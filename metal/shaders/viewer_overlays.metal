@@ -181,3 +181,22 @@ fragment float4 blit_frag(BlitVarying in [[stage_in]], texture2d<float> tex [[te
     constexpr sampler s(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
     return tex.sample(s, in.uv);
 }
+
+fragment float4 blit_split_frag(
+    BlitVarying in                 [[stage_in]],
+    texture2d<float> rendered      [[texture(0)]],
+    texture2d<float> gt            [[texture(1)]],
+    constant SplitBlitUniforms& u  [[buffer(0)]])
+{
+    constexpr sampler s_ren(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
+    constexpr sampler s_gt(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    if (u.enabled != 0u) {
+        if (fabs(in.uv.x - u.split_x) < u.divider_width_uv) {
+            return float4(1.0f, 1.0f, 1.0f, 0.95f);
+        }
+        if (in.uv.x >= u.split_x) {
+            return gt.sample(s_gt, in.uv);
+        }
+    }
+    return rendered.sample(s_ren, in.uv);
+}

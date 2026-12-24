@@ -1,3 +1,4 @@
+#include "metal/common/exporters.h"
 #include "metal/training/metal_trainer.h"
 #include "metal/shaders/shader_types.h"
 
@@ -122,6 +123,48 @@ float MetalTrainer::compute_loss(
     const double ms = MetalContext::commit_and_wait(cb);
     if (out_ms) *out_ms = ms;
     return loss_accum_.data_as<float>()[0];
+}
+
+void MetalTrainer::eval_psnr_ssim(
+    const MetalBuffer& pred_chw,
+    const MetalBuffer& target_chw,
+    uint32_t width, uint32_t height,
+    float& out_psnr,
+    float& out_ssim) {
+    if (width == 0u || height == 0u) {
+        out_psnr = 0.0f;
+        out_ssim = 0.0f;
+        return;
+    }
+    const uint32_t C = 3u;
+    const size_t total_elems = static_cast<size_t>(width) * static_cast<size_t>(height) * C;
+    const uint32_t two = 2u;
+
+    LossUniforms u{};
+    u.width = width;
+    u.height = height;
+    u.channels = C;
+    u.C1 = 0.01f * 0.01f;
+    u.C2 = 0.03f * 0.03f;
+    u.inv_count = 1.0f / static_cast<float>(total_elems);
+
+    void* cb = ctx_.begin_command_buffer();
+    void* enc = ctx_.begin_compute_encoder(cb);
+    ctx_.encode_compute(enc, "clear_float_buffer",
+                        {loss_accum_.binding()},
+                        {{&two, sizeof(two)}},
+                        2, 1, 1, 2, 1, 1);
+    ctx_.encode_compute(enc, "eval_ssim_11x11",
+                        {pred_chw.binding(), target_chw.binding(), loss_accum_.binding()},
+                        {{&u, sizeof(u)}},
+                        width, height, C,
+                        IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+    MetalContext::end_compute_encoder(enc);
+    MetalContext::commit_and_wait(cb);
+
+    out_ssim = loss_accum_.data_as<float>()[0];
+    const float mse = loss_accum_.data_as<float>()[1];
+    out_psnr = mse > 0.0f ? static_cast<float>(-10.0 * std::log10(static_cast<double>(mse))) : 99.0f;
 }
 
 void MetalTrainer::apply_adam_on_encoder(void* encoder, const AdamConfig& cfg) {
@@ -301,6 +344,7 @@ TrainStepResult MetalTrainer::train_batch_multi(
 
     const float inv_B = 1.0f / float(B);
     double loss_sum = 0.0;
+    double mse_sum = 0.0;
 
     for (uint32_t v = 0; v < B; ++v) {
         const uint32_t vw = widths[v];
@@ -336,6 +380,7 @@ TrainStepResult MetalTrainer::train_batch_multi(
         MetalContext::end_compute_encoder(enc);
         res.backward_render_ms += ft.preprocess_ms + MetalContext::commit_and_wait(cb);
         loss_sum += static_cast<double>(loss_accum_.data_as<float>()[0]);
+        mse_sum += static_cast<double>(loss_accum_.data_as<float>()[1]);
         if (per_view_stats) per_view_stats(v, vw, vh);
     }
 
@@ -363,6 +408,8 @@ TrainStepResult MetalTrainer::train_batch_multi(
     res.adam_ms = MetalContext::commit_and_wait(cb_step);
 
     res.loss = static_cast<float>(loss_sum * double(inv_B));
+    const double mean_mse = mse_sum * double(inv_B);
+    res.psnr = mean_mse > 0.0 ? static_cast<float>(-10.0 * std::log10(mean_mse)) : 99.0f;
     res.total_ms = res.backward_render_ms + res.adam_ms;
     return res;
 }
@@ -406,6 +453,32 @@ void MetalTrainer::export_ply(const std::string& path) const {
         f.write(reinterpret_cast<const char*>(rot + 4u * i), 4u * sizeof(float));
     }
     if (!f) throw std::runtime_error("Failed while writing PLY: " + path);
+}
+
+void MetalTrainer::export_splat(const std::string& path) const {
+    ExportGaussianData d{};
+    d.count = rast_.gaussian_count();
+    d.sh_degree = rast_.sh_degree();
+    d.means3D = rast_.means3D_buf().data_as<float>();
+    d.scales_raw = rast_.scales_raw_buf().data_as<float>();
+    d.rotations = rast_.rotations_buf().data_as<float>();
+    d.opacities = rast_.opacities_buf().data_as<float>();
+    d.sh_dc = rast_.sh_dc_buf().data_as<float>();
+    d.sh_rest_f = rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr;
+    igs_metal::export_splat(path, d);
+}
+
+void MetalTrainer::export_spz(const std::string& path, uint8_t fractional_bits) const {
+    ExportGaussianData d{};
+    d.count = rast_.gaussian_count();
+    d.sh_degree = rast_.sh_degree();
+    d.means3D = rast_.means3D_buf().data_as<float>();
+    d.scales_raw = rast_.scales_raw_buf().data_as<float>();
+    d.rotations = rast_.rotations_buf().data_as<float>();
+    d.opacities = rast_.opacities_buf().data_as<float>();
+    d.sh_dc = rast_.sh_dc_buf().data_as<float>();
+    d.sh_rest_f = rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr;
+    igs_metal::export_spz(path, d, fractional_bits);
 }
 
 }  // namespace igs_metal

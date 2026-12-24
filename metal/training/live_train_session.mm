@@ -172,6 +172,7 @@ bool LiveTrainSession::step(uint32_t num_steps) {
                 }
             });
         last_loss_ = res.loss;
+        last_psnr_ = res.psnr;
 
         const bool in_density = (iter >= cfg_.densify_from_iter && iter <= cfg_.densify_until_iter);
         if (in_density && iter % cfg_.structure_densification_interval == 0) {
@@ -201,6 +202,14 @@ void LiveTrainSession::save_checkpoint(const std::string& model_dir) const {
     save_instantgs_metadata(model_dir, scene_, cfg_.compact_box_mult, cfg_.white_background, eval_split_);
     const std::string ply_out = model_dir + "/point_cloud/iteration_" + std::to_string(iter_) + "/point_cloud.ply";
     trainer_->export_ply(ply_out);
+}
+
+void LiveTrainSession::export_splat(const std::string& path) const {
+    trainer_->export_splat(path);
+}
+
+void LiveTrainSession::export_spz(const std::string& path, uint8_t fractional_bits) const {
+    trainer_->export_spz(path, fractional_bits);
 }
 
 }  // namespace igs_metal

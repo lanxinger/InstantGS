@@ -64,6 +64,7 @@ add_library(instantgs_metal STATIC
     metal/training/metal_densification.mm
     metal/training/live_train_session.mm
     metal/cli/colmap_loader.mm
+    metal/common/exporters.cpp
 )
 add_dependencies(instantgs_metal instantgs_metallib)
 target_include_directories(instantgs_metal PUBLIC
@@ -80,6 +81,7 @@ target_link_libraries(instantgs_metal PUBLIC
     "-framework ImageIO"
     "-framework CoreGraphics"
     "-framework UniformTypeIdentifiers"
+    z
 )
 
 # Verification & benchmark executable.

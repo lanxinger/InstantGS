@@ -44,13 +44,14 @@ constexpr const char* kUsage =
     "instantgs-viewer -m MODEL [--iteration N] [--headless-png PATH] [--width W] [--height H] "
     "[--mode splats|points|ellipsoids] [--cameras] [--scale S]\n"
     "Live training: instantgs-viewer --train -s SOURCE_PATH [-m OUT_MODEL] [-i images] [-r RES] "
-    "[--iterations N] [--steps-per-frame K] [--eval] [--white_background] [--progressive|--no_progressive] [--fp32_sh_moments]";
+    "[--iterations N] [--steps-per-frame K] [--split-gt RATIO] [--eval] [--white_background] [--progressive|--no_progressive] [--fp32_sh_moments]";
 
 enum class ViewMode { Splats, Points, Ellipsoids };
 enum class CameraMode { Free, Follow };
 enum class UiAction {
     None, ToggleCamera, TogglePause, Snap, Previous, Next, Jump,
-    ToggleTrainPause, TrainSingleStep, SaveCheckpoint, CycleStepsPerFrame
+    ToggleTrainPause, TrainSingleStep, SaveCheckpoint, SaveSpz, SaveSplat,
+    CycleStepsPerFrame, ToggleSplitGT
 };
 
 struct PanelState {
@@ -79,8 +80,15 @@ struct PanelState {
     uint32_t train_sh_deg = 0;
     uint32_t steps_per_frame = 2;
     float train_loss = 0.0f;
+    float train_psnr = 0.0f;
     double train_elapsed_s = 0.0;
+    std::vector<float> loss_history;
+    std::vector<float> psnr_history;
     std::string save_status;
+    // Split-screen GT comparison.
+    bool split_available = false;
+    bool split_gt = false;
+    float split_x = 0.5f;
 };
 
 struct OverlayFonts {
@@ -135,6 +143,32 @@ void write_png_rgba8(const std::string& path, int width, int height, const uint8
     CGDataProviderRelease(provider);
     CGColorSpaceRelease(cs);
     if (!ok) throw std::runtime_error("Failed to write PNG: " + path);
+}
+
+id<MTLTexture> upload_gt_texture(id<MTLDevice> dev, const igs_metal::ColmapView& view) {
+    const uint32_t W = view.width;
+    const uint32_t H = view.height;
+    if (W == 0u || H == 0u || !view.image_chw.data()) return nil;
+    const size_t plane = static_cast<size_t>(W) * static_cast<size_t>(H);
+    const float* chw = view.image_chw.data_as<float>();
+    std::vector<uint8_t> rgba(plane * 4u);
+    for (size_t i = 0; i < plane; ++i) {
+        rgba[4u * i + 0u] = static_cast<uint8_t>(std::clamp(std::lround(chw[0u * plane + i] * 255.0f), 0L, 255L));
+        rgba[4u * i + 1u] = static_cast<uint8_t>(std::clamp(std::lround(chw[1u * plane + i] * 255.0f), 0L, 255L));
+        rgba[4u * i + 2u] = static_cast<uint8_t>(std::clamp(std::lround(chw[2u * plane + i] * 255.0f), 0L, 255L));
+        rgba[4u * i + 3u] = 255u;
+    }
+    MTLTextureDescriptor* td = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                     width:W height:H mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    [tex replaceRegion:MTLRegionMake2D(0, 0, W, H)
+           mipmapLevel:0
+             withBytes:rgba.data()
+           bytesPerRow:static_cast<NSUInteger>(W) * 4u];
+    return tex;
 }
 
 void build_frustum(OverlayVertex* out, const igs::CameraEntry& camera) {
@@ -202,6 +236,7 @@ public:
         };
 
         blit_pso_ = make_pso(@"blit_vert", @"blit_frag", false, false);
+        blit_split_pso_ = make_pso(@"blit_vert", @"blit_split_frag", false, false);
         camera_pso_ = make_pso(@"camera_vert", @"color_frag", true, true);
         point_pso_ = make_pso(@"point_vert", @"color_frag", true, true);
         ellipsoid_pso_ = make_pso(@"ellipsoid_vert", @"ellipsoid_frag", true, true);
@@ -305,11 +340,26 @@ public:
                       ViewMode mode,
                       bool show_cameras,
                       float scale,
-                      int width, int height) {
+                      int width, int height,
+                      id<MTLTexture> gt_tex = nil,
+                      bool split_gt = false,
+                      float split_x = 0.5f) {
         if (mode == ViewMode::Splats && splat_tex) {
-            [enc setRenderPipelineState:blit_pso_];
-            [enc setFragmentTexture:splat_tex atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            if (split_gt && gt_tex) {
+                SplitBlitUniforms su{};
+                su.split_x = std::clamp(split_x, 0.0f, 1.0f);
+                su.enabled = 1u;
+                su.divider_width_uv = 1.5f / static_cast<float>(std::max(width, 1));
+                [enc setRenderPipelineState:blit_split_pso_];
+                [enc setFragmentTexture:splat_tex atIndex:0];
+                [enc setFragmentTexture:gt_tex atIndex:1];
+                [enc setFragmentBytes:&su length:sizeof(su) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            } else {
+                [enc setRenderPipelineState:blit_pso_];
+                [enc setFragmentTexture:splat_tex atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
         }
 
         ensure_buffers(mode, show_cameras);
@@ -358,6 +408,7 @@ private:
     const igs::PlyGaussians& ply_;
     const std::vector<igs::Point>& points_;
     id<MTLRenderPipelineState> blit_pso_ = nil;
+    id<MTLRenderPipelineState> blit_split_pso_ = nil;
     id<MTLRenderPipelineState> camera_pso_ = nil;
     id<MTLRenderPipelineState> point_pso_ = nil;
     id<MTLRenderPipelineState> ellipsoid_pso_ = nil;
@@ -378,8 +429,8 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
     constexpr ImU32 soft = IM_COL32(255, 255, 255, 19);
 
     const bool follow = p.camera == CameraMode::Follow;
-    const float train_extra = (p.live_training && p.expanded && !p.help) ? 106.0f : 0.0f;
-    const float h = (!p.expanded ? 107.0f : p.help ? 470.0f : follow ? 365.0f : 306.0f) + train_extra;
+    const float train_extra = (p.live_training && p.expanded && !p.help) ? 186.0f : 0.0f;
+    const float h = (!p.expanded ? 107.0f : p.help ? 490.0f : follow ? 365.0f : 306.0f) + train_extra;
     const auto screen = GetIO().DisplaySize;
     const float k = std::min({1.0f, screen.x / 246.0f, screen.y / (h + 32.0f)});
     const float x = screen.x - 230.0f * k, y = 16.0f * k;
@@ -452,7 +503,7 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
             {"Move", "W A S D"}, {"Down / up", "Q   E"}, {"Look", "RMB + drag"}, {"Speed", "RMB + wheel"},
             {"Faster", "Shift"}, {"Roll", "U   O"}, {"Free / Follow", "V"}, {"Pause follow", "Space"},
             {"Step camera", "Left / Right"}, {"Snap nearest", "P"}, {"Toggle cameras", "C"}, {"Train pause", "T"},
-            {"Save PLY", "K"}, {"Hide UI", "H"}, {"Fullscreen", "F11"}, {"Quit", "Esc"}
+            {"Split GT view", "G"}, {"Save PLY", "K"}, {"Hide UI", "H"}, {"Fullscreen", "F11"}, {"Quit", "Esc"}
         };
         float row = 152;
         for (const auto& pair : rows) {
@@ -550,29 +601,77 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
             box(14, ty + 29, 186 * std::clamp(frac, 0.0f, 1.0f), 4, 2.0f, mint);
 
             char meta[64];
-            std::snprintf(meta, sizeof(meta), "loss %.4f   %.1fs", p.train_loss, p.train_elapsed_s);
+            std::snprintf(meta, sizeof(meta), "loss %.4f  %.1fdB  %.1fs",
+                          p.train_loss, p.train_psnr, p.train_elapsed_s);
             text(14, ty + 45, meta, 11, grey);
 
-            box(13, ty + 58, 62, 24, 6, soft);
-            text(44, ty + 70, p.train_finished ? "Done" : (p.train_paused ? "Resume" : "Pause"), 11, white, 1, true);
-            if (button("tr_pause", 13, ty + 58, 62, 24) && !p.train_finished) action = UiAction::ToggleTrainPause;
+            // Live Loss (orange) & PSNR (mint) sparkline canvas.
+            const float gx = 14.0f, gy = ty + 55.0f, gw = 186.0f, gh = 42.0f;
+            box(gx, gy, gw, gh, 5.0f, IM_COL32(8, 11, 15, 220));
+            d->AddRect(at(gx, gy), at(gx + gw, gy + gh), line, 5.0f * k);
+            if (p.loss_history.size() >= 2) {
+                float l_min = p.loss_history[0], l_max = p.loss_history[0];
+                for (float v : p.loss_history) { l_min = std::min(l_min, v); l_max = std::max(l_max, v); }
+                const float l_span = std::max(l_max - l_min, 1e-4f);
+                std::vector<ImVec2> pts(p.loss_history.size());
+                for (size_t i = 0; i < p.loss_history.size(); ++i) {
+                    const float fx = float(i) / float(p.loss_history.size() - 1);
+                    const float fy = std::clamp((p.loss_history[i] - l_min) / l_span, 0.0f, 1.0f);
+                    pts[i] = at(gx + 3.0f + fx * (gw - 6.0f), gy + gh - 3.0f - fy * (gh - 6.0f));
+                }
+                d->AddPolyline(pts.data(), int(pts.size()), IM_COL32(255, 160, 64, 240), 0, 1.4f * k);
+            }
+            if (p.psnr_history.size() >= 2) {
+                float p_min = p.psnr_history[0], p_max = p.psnr_history[0];
+                for (float v : p.psnr_history) { p_min = std::min(p_min, v); p_max = std::max(p_max, v); }
+                const float p_span = std::max(p_max - p_min, 0.5f);
+                std::vector<ImVec2> pts(p.psnr_history.size());
+                for (size_t i = 0; i < p.psnr_history.size(); ++i) {
+                    const float fx = float(i) / float(p.psnr_history.size() - 1);
+                    const float fy = std::clamp((p.psnr_history[i] - p_min) / p_span, 0.0f, 1.0f);
+                    pts[i] = at(gx + 3.0f + fx * (gw - 6.0f), gy + gh - 3.0f - fy * (gh - 6.0f));
+                }
+                d->AddPolyline(pts.data(), int(pts.size()), mint, 0, 1.4f * k);
+            }
+            text(gx + 4.0f, gy + 7.0f, "Loss", 9, IM_COL32(255, 160, 64, 220));
+            text(gx + gw - 4.0f, gy + 7.0f, "PSNR", 9, mint, 2);
 
-            box(79, ty + 58, 42, 24, 6, soft);
-            text(100, ty + 70, "+1", 11, white, 1, true);
-            if (button("tr_step", 79, ty + 58, 42, 24) && !p.train_finished) action = UiAction::TrainSingleStep;
+            const float by = ty + 104.0f;
+            box(13, by, 62, 24, 6, soft);
+            text(44, by + 12, p.train_finished ? "Done" : (p.train_paused ? "Resume" : "Pause"), 11, white, 1, true);
+            if (button("tr_pause", 13, by, 62, 24) && !p.train_finished) action = UiAction::ToggleTrainPause;
+
+            box(79, by, 42, 24, 6, soft);
+            text(100, by + 12, "+1", 11, white, 1, true);
+            if (button("tr_step", 79, by, 42, 24) && !p.train_finished) action = UiAction::TrainSingleStep;
 
             char ipf[16];
             std::snprintf(ipf, sizeof(ipf), "%u/f", p.steps_per_frame);
-            box(125, ty + 58, 36, 24, 6, soft);
-            text(143, ty + 70, ipf, 11, white, 1, true);
-            if (button("tr_ipf", 125, ty + 58, 36, 24)) action = UiAction::CycleStepsPerFrame;
+            box(125, by, 36, 24, 6, soft);
+            text(143, by + 12, ipf, 11, white, 1, true);
+            if (button("tr_ipf", 125, by, 36, 24)) action = UiAction::CycleStepsPerFrame;
 
-            box(165, ty + 58, 36, 24, 6, soft);
-            text(183, ty + 70, "Save", 11, mint, 1, true);
-            if (button("tr_save", 165, ty + 58, 36, 24)) action = UiAction::SaveCheckpoint;
+            box(165, by, 36, 24, 6, soft);
+            text(183, by + 12, "PLY", 11, mint, 1, true);
+            if (button("tr_save", 165, by, 36, 24)) action = UiAction::SaveCheckpoint;
+
+            // Compressed exports + Split-screen GT toggle row.
+            const float by2 = by + 28.0f;
+            box(13, by2, 56, 22, 6, soft);
+            text(41, by2 + 11, "Save SPZ", 10, mint, 1, true);
+            if (button("tr_spz", 13, by2, 56, 22)) action = UiAction::SaveSpz;
+
+            box(73, by2, 60, 22, 6, soft);
+            text(103, by2 + 11, "Save Splat", 10, mint, 1, true);
+            if (button("tr_splat", 73, by2, 60, 22)) action = UiAction::SaveSplat;
+
+            box(137, by2, 64, 22, 6, p.split_gt ? IM_COL32(123, 233, 205, 55) : soft);
+            text(169, by2 + 11, p.split_gt ? "GT On [G]" : "Split [G]", 10,
+                 p.split_available ? (p.split_gt ? mint : white) : grey, 1, true);
+            if (button("tr_split", 137, by2, 64, 22) && p.split_available) action = UiAction::ToggleSplitGT;
 
             if (!p.save_status.empty()) {
-                text(14, ty + 90, p.save_status, 10, mint);
+                text(14, by2 + 30.0f, p.save_status, 10, mint);
             }
         }
         text(14, h - 20, "Controls", 13, mint);
@@ -617,6 +716,8 @@ int main(int argc, char** argv) {
         int progressive_override = -1;
         bool fp16_sh = true;
         uint32_t steps_per_frame = 2;
+        bool initial_split_gt = false;
+        float initial_split_x = 0.5f;
         igs_metal::TrainConfig tcfg{};
         ViewMode initial_mode = ViewMode::Splats;
         bool initial_cameras = false;
@@ -644,6 +745,9 @@ int main(int argc, char** argv) {
                 tcfg.iterations = static_cast<uint32_t>(std::max(1, std::stoi(next())));
             } else if (arg == "--steps-per-frame") {
                 steps_per_frame = static_cast<uint32_t>(std::clamp(std::stoi(next()), 1, 16));
+            } else if (arg == "--split-gt") {
+                initial_split_gt = true;
+                initial_split_x = std::clamp(std::stof(next()), 0.02f, 0.98f);
             } else if (arg == "--eval") {
                 eval_split = true;
             } else if (arg == "--white_background" || arg == "-w") {
@@ -693,6 +797,7 @@ int main(int argc, char** argv) {
         igs::ModelFolder model{};
         igs::PlyGaussians ply{};
         std::vector<igs::Point> sfm_points;
+        std::vector<const igs_metal::ColmapView*> camera_gt_views;
         std::unique_ptr<igs_metal::LiveTrainSession> live_session;
 
         int win_w = 1280, win_h = 720;
@@ -722,8 +827,14 @@ int main(int argc, char** argv) {
                 e.fy = v.fy;
                 model.train_cameras.push_back(e);
             };
-            for (const auto& v : cs.test_views) append_cam(v);
-            for (const auto& v : cs.train_views) append_cam(v);
+            for (const auto& v : cs.test_views) {
+                append_cam(v);
+                camera_gt_views.push_back(&v);
+            }
+            for (const auto& v : cs.train_views) {
+                append_cam(v);
+                camera_gt_views.push_back(&v);
+            }
 
             const size_t n_pts = cs.points_xyz.size() / 3u;
             sfm_points.resize(n_pts);
@@ -807,6 +918,12 @@ int main(int argc, char** argv) {
                 }
                 overlays.ensure_depth(win_w, win_h);
 
+                id<MTLTexture> gt_tex = nil;
+                const bool do_split = initial_split_gt && !camera_gt_views.empty() && initial_mode == ViewMode::Splats;
+                if (do_split) {
+                    gt_tex = upload_gt_texture(dev, *camera_gt_views[0]);
+                }
+
                 igs_metal::RenderTimings t{};
                 if (initial_mode == ViewMode::Splats) {
                     t = rasterizer.render_to_texture(
@@ -828,7 +945,8 @@ int main(int argc, char** argv) {
                 rpd.depthAttachment.clearDepth = 1.0;
 
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-                overlays.encode_scene(enc, splat_tex, cam, initial_mode, initial_cameras, initial_scale, win_w, win_h);
+                overlays.encode_scene(enc, splat_tex, cam, initial_mode, initial_cameras, initial_scale, win_w, win_h,
+                                      gt_tex, do_split, initial_split_x);
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
@@ -919,9 +1037,20 @@ int main(int argc, char** argv) {
             panel.train_max_iters = live_session->max_iterations();
             panel.steps_per_frame = steps_per_frame;
         }
+        panel.split_available = !camera_gt_views.empty();
+        panel.split_gt = initial_split_gt && panel.split_available;
+        panel.split_x = initial_split_x;
+        if (panel.split_gt) {
+            panel.camera = CameraMode::Follow;
+            follow_cam.jump_to(0);
+            follow_cam.paused = true;
+        }
         uint32_t last_ell_iter = 0xFFFFFFFFu;
 
         id<MTLTexture> splat_tex = nil;
+        id<MTLTexture> gt_tex = nil;
+        size_t gt_tex_cam = SIZE_MAX;
+        bool dragging_split = false;
         bool looking = false;
         double last_mx = 0, last_my = 0;
         auto prev_time = std::chrono::steady_clock::now();
@@ -999,7 +1128,46 @@ int main(int argc, char** argv) {
                                 rasterizer.switch_to_float_sh_rest();
                                 live_session->save_checkpoint(model.model_path);
                                 if (was_q) rasterizer.switch_to_quantized_sh_rest();
-                                panel.save_status = "Saved iter " + std::to_string(live_session->iteration());
+                                panel.save_status = "Saved PLY iter " + std::to_string(live_session->iteration());
+                            }
+                            break;
+                        case UiAction::SaveSpz:
+                            if (live_session) {
+                                const bool was_q = !rasterizer.sh_rest_is_float();
+                                rasterizer.switch_to_float_sh_rest();
+                                const std::string p_out = model.model_path + "/export_iter_" +
+                                    std::to_string(live_session->iteration()) + ".spz";
+                                live_session->export_spz(p_out);
+                                if (was_q) rasterizer.switch_to_quantized_sh_rest();
+                                const double mb = double(std::filesystem::file_size(p_out)) / (1024.0 * 1024.0);
+                                char msg[64];
+                                std::snprintf(msg, sizeof(msg), "Saved .spz (%.1f MB)", mb);
+                                panel.save_status = msg;
+                            }
+                            break;
+                        case UiAction::SaveSplat:
+                            if (live_session) {
+                                const bool was_q = !rasterizer.sh_rest_is_float();
+                                rasterizer.switch_to_float_sh_rest();
+                                const std::string p_out = model.model_path + "/export_iter_" +
+                                    std::to_string(live_session->iteration()) + ".splat";
+                                live_session->export_splat(p_out);
+                                if (was_q) rasterizer.switch_to_quantized_sh_rest();
+                                const double mb = double(std::filesystem::file_size(p_out)) / (1024.0 * 1024.0);
+                                char msg[64];
+                                std::snprintf(msg, sizeof(msg), "Saved .splat (%.1f MB)", mb);
+                                panel.save_status = msg;
+                            }
+                            break;
+                        case UiAction::ToggleSplitGT:
+                            if (panel.split_available) {
+                                panel.split_gt = !panel.split_gt;
+                                if (panel.split_gt) {
+                                    follow_cam.snap_nearest(fol ? follow_cam.pose() : free_cam.pose);
+                                    follow_cam.paused = true;
+                                    panel.camera = CameraMode::Follow;
+                                    panel.camera_index = follow_cam.key_before();
+                                }
                             }
                             break;
                         default: break;
@@ -1017,6 +1185,7 @@ int main(int argc, char** argv) {
                     else if (key == GLFW_KEY_V) apply_action(UiAction::ToggleCamera);
                     else if (key == GLFW_KEY_SPACE) apply_action(UiAction::TogglePause);
                     else if (key == GLFW_KEY_T) apply_action(UiAction::ToggleTrainPause);
+                    else if (key == GLFW_KEY_G) apply_action(UiAction::ToggleSplitGT);
                     else if (key == GLFW_KEY_K) apply_action(UiAction::SaveCheckpoint);
                     else if (key == GLFW_KEY_P) apply_action(UiAction::Snap);
                     else if (key == GLFW_KEY_LEFT) apply_action(UiAction::Previous);
@@ -1026,6 +1195,7 @@ int main(int argc, char** argv) {
 
                 // Advance live training directly on unified memory (zero GPU->CPU copy!).
                 if (live_session) {
+                    const uint32_t prev_iter = live_session->iteration();
                     if (!panel.train_paused && !live_session->is_finished()) {
                         rasterizer.switch_to_float_sh_rest();
                         live_session->step(panel.steps_per_frame);
@@ -1037,8 +1207,15 @@ int main(int argc, char** argv) {
                     panel.train_iter = live_session->iteration();
                     panel.train_sh_deg = live_session->sh_degree();
                     panel.train_loss = live_session->last_loss();
+                    panel.train_psnr = live_session->last_psnr();
                     panel.train_elapsed_s = live_session->train_elapsed_s();
                     panel.train_finished = live_session->is_finished();
+                    if (panel.train_iter != prev_iter) {
+                        panel.loss_history.push_back(panel.train_loss);
+                        panel.psnr_history.push_back(panel.train_psnr);
+                        if (panel.loss_history.size() > 400) panel.loss_history.erase(panel.loss_history.begin());
+                        if (panel.psnr_history.size() > 400) panel.psnr_history.erase(panel.psnr_history.begin());
+                    }
                     if (panel.mode == ViewMode::Ellipsoids && last_ell_iter != panel.train_iter) {
                         overlays.rebuild_ellipsoids_from_rasterizer(rasterizer);
                         last_ell_iter = panel.train_iter;
@@ -1078,8 +1255,25 @@ int main(int argc, char** argv) {
                     panel.paused = follow_cam.paused;
                 }
 
+                // Interactive split-screen divider dragging with LMB.
+                const bool lmb = glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+                if (panel.split_gt && lmb && !ImGui::GetIO().WantCaptureMouse && w > 0) {
+                    dragging_split = true;
+                    panel.split_x = std::clamp(static_cast<float>(input.x / double(w)), 0.02f, 0.98f);
+                } else if (!lmb) {
+                    dragging_split = false;
+                }
+                (void)dragging_split;
+
                 const igs::Pose cur_pose = panel.camera == CameraMode::Follow ? follow_cam.pose() : free_cam.pose;
                 const IgsCamera cur_cam = igs::camera_of(cur_pose, fbw, fbh);
+
+                if (panel.split_gt && panel.camera_index < camera_gt_views.size()) {
+                    if (gt_tex_cam != panel.camera_index || !gt_tex) {
+                        gt_tex = upload_gt_texture(dev, *camera_gt_views[panel.camera_index]);
+                        gt_tex_cam = panel.camera_index;
+                    }
+                }
 
                 id<CAMetalDrawable> drawable = [layer nextDrawable];
                 if (!drawable) continue;
@@ -1116,10 +1310,19 @@ int main(int argc, char** argv) {
                 if (!panel.hidden) {
                     apply_action(draw_overlay_ui(fonts, panel, fbw, fbh));
                 }
+                if (panel.split_gt && gt_tex) {
+                    auto* bg = ImGui::GetBackgroundDrawList();
+                    ImFont* fnt = fonts.regular ? fonts.regular : ImGui::GetFont();
+                    bg->AddRectFilled(ImVec2(12, h - 34), ImVec2(88, h - 10), IM_COL32(15, 19, 25, 200), 6.0f);
+                    bg->AddText(fnt, 12.0f, ImVec2(22, h - 29), IM_COL32(123, 233, 205, 255), "Rendered");
+                    bg->AddRectFilled(ImVec2(w - 110, h - 34), ImVec2(w - 12, h - 10), IM_COL32(15, 19, 25, 200), 6.0f);
+                    bg->AddText(fnt, 12.0f, ImVec2(w - 98, h - 29), IM_COL32(248, 250, 253, 255), "Ground Truth");
+                }
                 ImGui::Render();
 
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-                overlays.encode_scene(enc, splat_tex, cur_cam, panel.mode, panel.show_cameras, panel.scale, fbw, fbh);
+                overlays.encode_scene(enc, splat_tex, cur_cam, panel.mode, panel.show_cameras, panel.scale, fbw, fbh,
+                                      gt_tex, panel.split_gt && gt_tex != nil, panel.split_x);
                 ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), cb, enc);
                 [enc endEncoding];
 

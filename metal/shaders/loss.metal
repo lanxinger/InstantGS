@@ -299,3 +299,114 @@ kernel void loss_fused_l1_ssim(
         }
     }
 }
+
+// Standard 3DGS evaluation 11x11 separable Gaussian window (sigma = 1.5, normalized sum = 1.0).
+constant float kSsim11W[11] = {
+    0.001028380084f,
+    0.007598758135f,
+    0.036000772128f,
+    0.109360689510f,
+    0.213005537711f,
+    0.266011724862f,
+    0.213005537711f,
+    0.109360689510f,
+    0.036000772128f,
+    0.007598758135f,
+    0.001028380084f,
+};
+
+// Evaluation-only 11x11 Gaussian SSIM + MSE (zero-padded boundary matching PyTorch F.conv2d padding=5).
+// out_accum[0] = mean SSIM, out_accum[1] = mean MSE.
+kernel void eval_ssim_11x11(
+    device const float* pred        [[buffer(0)]],
+    device const float* target      [[buffer(1)]],
+    device atomic<float>* out_accum [[buffer(2)]],
+    constant LossUniforms& u        [[buffer(3)]],
+    uint3 gid                       [[thread_position_in_grid]],
+    uint3 tg_id                     [[threadgroup_position_in_grid]],
+    uint3 local_xy                  [[thread_position_in_threadgroup]],
+    uint local_rank                 [[thread_index_in_threadgroup]],
+    uint sg_id                      [[simdgroup_index_in_threadgroup]],
+    uint lane                       [[thread_index_in_simdgroup]])
+{
+    // 16x8 tile + radius 5 halo -> 26x18 patch per channel.
+    threadgroup float s_pred[18][26];
+    threadgroup float s_targ[18][26];
+    threadgroup float sg_ssim[4];
+    threadgroup float sg_mse[4];
+
+    const int W = int(u.width);
+    const int H = int(u.height);
+    const int tile_x = int(tg_id.x * IGS_BLOCK_X);
+    const int tile_y = int(tg_id.y * IGS_BLOCK_Y);
+    const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
+    const uint64_t c_base = uint64_t(gid.z) * plane;
+    const bool valid_ch = (gid.z < u.channels);
+
+    for (uint32_t i = local_rank; i < 468u; i += IGS_BLOCK_SIZE) {
+        const int ly = int(i / 26u);
+        const int lx = int(i - uint32_t(ly) * 26u);
+        const int gx = tile_x + lx - 5;
+        const int gy = tile_y + ly - 5;
+        float pv = 0.0f, tv = 0.0f;
+        if (valid_ch && gx >= 0 && gx < W && gy >= 0 && gy < H) {
+            const uint64_t idx = c_base + uint64_t(gy) * uint64_t(W) + uint64_t(gx);
+            pv = pred[idx];
+            tv = target[idx];
+        }
+        s_pred[ly][lx] = pv;
+        s_targ[ly][lx] = tv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int cx = tile_x + int(local_xy.x);
+    const int cy = tile_y + int(local_xy.y);
+    float pix_ssim = 0.0f;
+    float pix_mse = 0.0f;
+
+    if (valid_ch && cx < W && cy < H) {
+        float mu1 = 0.0f, mu2 = 0.0f, s11 = 0.0f, s22 = 0.0f, s12 = 0.0f;
+        for (int dy = 0; dy < 11; ++dy) {
+            const float wy = kSsim11W[dy];
+            const int sy = int(local_xy.y) + dy;
+            for (int dx = 0; dx < 11; ++dx) {
+                const float w = wy * kSsim11W[dx];
+                const int sx = int(local_xy.x) + dx;
+                const float p = s_pred[sy][sx];
+                const float t = s_targ[sy][sx];
+                mu1 += w * p;
+                mu2 += w * t;
+                s11 += w * p * p;
+                s22 += w * t * t;
+                s12 += w * p * t;
+            }
+        }
+        const float sigma1_sq = s11 - mu1 * mu1;
+        const float sigma2_sq = s22 - mu2 * mu2;
+        const float sigma12 = s12 - mu1 * mu2;
+        const float num = (2.0f * mu1 * mu2 + u.C1) * (2.0f * sigma12 + u.C2);
+        const float den = (mu1 * mu1 + mu2 * mu2 + u.C1) * (sigma1_sq + sigma2_sq + u.C2);
+        pix_ssim = num / den;
+
+        const float d = s_pred[local_xy.y + 5u][local_xy.x + 5u] - s_targ[local_xy.y + 5u][local_xy.x + 5u];
+        pix_mse = d * d;
+    }
+
+    const float ss = simd_sum(pix_ssim);
+    const float sm = simd_sum(pix_mse);
+    if (lane == 0u) {
+        sg_ssim[sg_id] = ss;
+        sg_mse[sg_id] = sm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (local_rank == 0u) {
+        const float total_ssim = (sg_ssim[0] + sg_ssim[1]) + (sg_ssim[2] + sg_ssim[3]);
+        const float total_mse = (sg_mse[0] + sg_mse[1]) + (sg_mse[2] + sg_mse[3]);
+        if (total_ssim != 0.0f) {
+            atomic_fetch_add_explicit(&out_accum[0], total_ssim * u.inv_count, memory_order_relaxed);
+        }
+        if (total_mse != 0.0f) {
+            atomic_fetch_add_explicit(&out_accum[1], total_mse * u.inv_count, memory_order_relaxed);
+        }
+    }
+}

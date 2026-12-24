@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -78,6 +79,14 @@ public:
 
     float last_mse() const { return loss_accum_.data_as<float>()[1]; }
 
+    // Evaluates exact PSNR and standard 3DGS 11x11 Gaussian-window SSIM on GPU.
+    void eval_psnr_ssim(
+        const MetalBuffer& pred_chw,
+        const MetalBuffer& target_chw,
+        uint32_t width, uint32_t height,
+        float& out_psnr,
+        float& out_ssim);
+
     // Executes one complete forward -> loss -> backward -> Adam iteration.
     TrainStepResult train_step(
         const CameraParams& cam,
@@ -120,6 +129,10 @@ public:
             const double fused_ms = MetalContext::commit_and_wait(cb);
             out.pairs = ft.total_pairs;
             out.loss = loss_accum_.data_as<float>()[0];
+            {
+                const float mse = loss_accum_.data_as<float>()[1];
+                out.psnr = mse > 0.0f ? static_cast<float>(-10.0 * std::log10(static_cast<double>(mse))) : 99.0f;
+            }
             out.forward_ms = ft.preprocess_ms + fused_ms;
             per_view_stats(0u, vw, vh);
             out.adam_ms = apply_adam_all(adam_cfg, nullptr);
@@ -174,6 +187,10 @@ public:
 
     // Writes the current trained Gaussians as a binary little-endian InstantGS PLY file.
     void export_ply(const std::string& path) const;
+    // Writes antimatter15 / web-viewer compatible .splat (32 bytes/Gaussian).
+    void export_splat(const std::string& path) const;
+    // Writes Niantic Scaniverse SPZ v2 gzip-compressed Gaussian Splat format.
+    void export_spz(const std::string& path, uint8_t fractional_bits = 12) const;
 
     // Exposed gradient buffers for finite-difference verification.
     MetalBuffer& pred_buf() { return pred_chw_; }
