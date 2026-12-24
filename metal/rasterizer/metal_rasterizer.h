@@ -6,6 +6,8 @@
 
 #include "metal/runtime/metal_context.h"
 
+struct BinningUniforms;
+
 namespace igs_metal {
 
 struct CameraParams {
@@ -85,6 +87,15 @@ public:
         const CameraParams& cam,
         uint32_t width, uint32_t height,
         const std::array<float, 3>& bg,
+        float scale_modifier,
+        void* mtl_texture,
+        void* external_cmd_buf = nullptr);
+
+    // Renders Turbo inverse-depth map into RGBA/BGRA float-writable MTLTexture.
+    RenderTimings render_depth_to_texture(
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        float near_depth, float far_depth,
         float scale_modifier,
         void* mtl_texture,
         void* external_cmd_buf = nullptr);
@@ -191,6 +202,11 @@ public:
         uint32_t count, uint32_t active_bits,
         MetalBuffer** out_keys, MetalBuffer** out_vals,
         void* cmd_buf = nullptr);
+    void radix_sort_pairs_u32(
+        MetalBuffer& keys_in, MetalBuffer& vals_in,
+        uint32_t count,
+        MetalBuffer** out_keys, MetalBuffer** out_vals,
+        void* cmd_buf = nullptr);
     void decode_sh_rest(const int8_t* sh_rest_q, size_t bytes, uint32_t count, std::vector<float>& out_rgb);
 
     // Last rendered pair count (for diagnostics).
@@ -211,6 +227,19 @@ private:
         uint32_t active_bits,
         MetalBuffer*& sorted_keys,
         MetalBuffer*& sorted_vals);
+
+    uint32_t encode_radix_sort_u32_on_encoder(
+        void* encoder,
+        uint32_t count,
+        MetalBuffer*& sorted_keys,
+        MetalBuffer*& sorted_vals);
+
+    void encode_binning_and_sort_on_encoder(
+        void* encoder,
+        const BinningUniforms& bu,
+        MetalBuffer*& sorted_keys,
+        MetalBuffer*& sorted_vals,
+        uint32_t& sort_passes);
 
     void encode_exclusive_scan(
         void* cmd_buf,

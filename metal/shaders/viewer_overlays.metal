@@ -198,5 +198,7 @@ fragment float4 blit_split_frag(
             return gt.sample(s_gt, in.uv);
         }
     }
-    return rendered.sample(s_ren, in.uv);
+    const float4 col = rendered.sample(s_ren, in.uv);
+    const float3 graded = pow(max(col.rgb * u.exposure_mult, 0.0f), float3(u.gamma_inv));
+    return float4(clamp(graded, 0.0f, 1.0f), col.a);
 }

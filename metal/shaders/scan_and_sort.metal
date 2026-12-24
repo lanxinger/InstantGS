@@ -190,3 +190,108 @@ kernel void radix_scatter(
         }
     }
 }
+
+// --- 4-pass 32-bit Key / 32-bit Value Stable Radix Sort (8 bits/pass) ---
+
+kernel void radix_histogram_u32(
+    device const uint32_t* keys_in    [[buffer(0)]],
+    device uint32_t* histograms       [[buffer(1)]],
+    constant RadixUniforms& u         [[buffer(2)]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint tg_id                        [[threadgroup_position_in_grid]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    threadgroup atomic_uint local_hist[IGS_RADIX_BINS];
+    atomic_store_explicit(&local_hist[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint32_t block_start = tg_id * IGS_RADIX_BLOCK_ITEMS;
+    const uint32_t lane_lower_mask = (1u << lane) - 1u;
+    for (uint32_t i = 0; i < IGS_RADIX_ITEMS_PER_THREAD; ++i) {
+        const uint32_t idx = block_start + i * IGS_RADIX_THREADS + tid;
+        const bool valid = idx < u.count;
+        const uint32_t bin = valid ? ((keys_in[idx] >> u.bit_shift) & 0xFFu) : 0u;
+        uint32_t match = uint32_t(static_cast<simd_vote::vote_t>(simd_ballot(valid)));
+        for (uint32_t b = 0; b < IGS_RADIX_BITS; ++b) {
+            const bool bit = ((bin >> b) & 1u) != 0u;
+            const uint32_t bm = uint32_t(static_cast<simd_vote::vote_t>(simd_ballot(bit)));
+            match &= bit ? bm : ~bm;
+        }
+        const uint32_t lane_rank = popcount(match & lane_lower_mask);
+        if (valid && lane_rank == 0u) {
+            atomic_fetch_add_explicit(&local_hist[bin], popcount(match), memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    histograms[tid * u.num_blocks + tg_id] = atomic_load_explicit(&local_hist[tid], memory_order_relaxed);
+}
+
+kernel void radix_scatter_u32(
+    device const uint32_t* keys_in    [[buffer(0)]],
+    device const uint32_t* vals_in    [[buffer(1)]],
+    device uint32_t* keys_out         [[buffer(2)]],
+    device uint32_t* vals_out         [[buffer(3)]],
+    device const uint32_t* offsets    [[buffer(4)]],
+    constant RadixUniforms& u         [[buffer(5)]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint tg_id                        [[threadgroup_position_in_grid]],
+    uint sg_id                        [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    threadgroup uint32_t bin_offsets[2][IGS_RADIX_BINS];
+    threadgroup uchar sg_counts[2][IGS_RADIX_BINS][8];
+
+    uint32_t my_bin_off = offsets[tid * u.num_blocks + tg_id];
+    for (uint32_t s = 0; s < 8u; ++s) {
+        sg_counts[0][tid][s] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint32_t block_start = tg_id * IGS_RADIX_BLOCK_ITEMS;
+    const uint32_t lane_lower_mask = (1u << lane) - 1u;
+
+    for (uint32_t chunk = 0; chunk < IGS_RADIX_ITEMS_PER_THREAD; ++chunk) {
+        const uint32_t p = chunk & 1u;
+        const uint32_t np = p ^ 1u;
+
+        const uint32_t idx = block_start + chunk * IGS_RADIX_THREADS + tid;
+        const bool valid = idx < u.count;
+        const uint32_t key = valid ? keys_in[idx] : 0u;
+        const uint32_t val = valid ? vals_in[idx] : 0u;
+        const uint32_t bin = valid ? ((key >> u.bit_shift) & 0xFFu) : 0u;
+
+        uint32_t match = uint32_t(static_cast<simd_vote::vote_t>(simd_ballot(valid)));
+        for (uint32_t b = 0; b < IGS_RADIX_BITS; ++b) {
+            const bool bit = ((bin >> b) & 1u) != 0u;
+            const uint32_t bm = uint32_t(static_cast<simd_vote::vote_t>(simd_ballot(bit)));
+            match &= bit ? bm : ~bm;
+        }
+
+        const uint32_t lane_rank = popcount(match & lane_lower_mask);
+        const uint32_t lane_count = popcount(match);
+        if (valid && lane_rank == 0u) {
+            sg_counts[p][bin][sg_id] = uchar(lane_count);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint32_t sum = 0u;
+        for (uint32_t s = 0; s < 8u; ++s) {
+            const uint32_t c = uint32_t(sg_counts[p][tid][s]);
+            sg_counts[p][tid][s] = uchar(sum);
+            sum += c;
+        }
+        bin_offsets[p][tid] = my_bin_off;
+        my_bin_off += sum;
+        for (uint32_t s = 0; s < 8u; ++s) {
+            sg_counts[np][tid][s] = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid) {
+            const uint32_t dst = bin_offsets[p][bin] + uint32_t(sg_counts[p][bin][sg_id]) + lane_rank;
+            keys_out[dst] = key;
+            vals_out[dst] = val;
+        }
+    }
+}

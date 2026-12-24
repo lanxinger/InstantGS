@@ -113,16 +113,16 @@ kernel void backward_preprocess(
 
     if (visible_mask[idx] == 0u) return;
 
-    const uint64_t P = uint64_t(u.num_gaussians);
-    const float dL_dmx = projected_grads[uint64_t(IGS_GRAD_MEAN_X) * P + idx];
-    const float dL_dmy = projected_grads[uint64_t(IGS_GRAD_MEAN_Y) * P + idx];
-    const float dA = projected_grads[uint64_t(IGS_GRAD_CONIC_A) * P + idx];
-    const float dB = projected_grads[uint64_t(IGS_GRAD_CONIC_B) * P + idx];
-    const float dC = projected_grads[uint64_t(IGS_GRAD_CONIC_C) * P + idx];
-    float dL_dcr = projected_grads[uint64_t(IGS_GRAD_COLOR_R) * P + idx];
-    float dL_dcg = projected_grads[uint64_t(IGS_GRAD_COLOR_G) * P + idx];
-    float dL_dcb = projected_grads[uint64_t(IGS_GRAD_COLOR_B) * P + idx];
-    const float dL_dopw = projected_grads[uint64_t(IGS_GRAD_OPACITY_W) * P + idx];
+    const uint64_t gbase = uint64_t(idx) * uint64_t(IGS_PROJ_GRAD_FIELDS);
+    const float dL_dmx = projected_grads[gbase + IGS_GRAD_MEAN_X];
+    const float dL_dmy = projected_grads[gbase + IGS_GRAD_MEAN_Y];
+    const float dA = projected_grads[gbase + IGS_GRAD_CONIC_A];
+    const float dB = projected_grads[gbase + IGS_GRAD_CONIC_B];
+    const float dC = projected_grads[gbase + IGS_GRAD_CONIC_C];
+    float dL_dcr = projected_grads[gbase + IGS_GRAD_COLOR_R];
+    float dL_dcg = projected_grads[gbase + IGS_GRAD_COLOR_G];
+    float dL_dcb = projected_grads[gbase + IGS_GRAD_COLOR_B];
+    const float dL_dopw = projected_grads[gbase + IGS_GRAD_OPACITY_W];
 
     // SH clamp mask.
     const uint8_t cm = clamped_mask[idx];

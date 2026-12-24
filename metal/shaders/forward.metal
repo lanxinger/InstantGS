@@ -283,3 +283,114 @@ kernel void render_forward_training(
         final_T[p] = T;
     }
 }
+
+// Smooth Turbo polynomial colormap (Google AI Blog, Anton Mikhailov).
+inline float3 turbo_colormap(float t) {
+    t = clamp(t, 0.0f, 1.0f);
+    const float4 kRedVec4   = float4(0.13572138f, 4.61539260f, -42.66032258f, 132.13108234f);
+    const float4 kGreenVec4 = float4(0.09140261f, 2.19418839f,   4.84296658f, -14.18503333f);
+    const float4 kBlueVec4  = float4(0.10667330f, 12.64194608f, -60.58204836f, 110.36276771f);
+    const float2 kRedVec2   = float2(-152.94239396f, 59.28637943f);
+    const float2 kGreenVec2 = float2(   4.27729857f,  2.82956604f);
+    const float2 kBlueVec2  = float2( -89.90310912f, 27.34824973f);
+
+    const float4 v4 = float4(1.0f, t, t * t, t * t * t);
+    const float2 v2 = v4.zw * v4.z;
+    return clamp(float3(
+        dot(v4, kRedVec4)   + dot(v2, kRedVec2),
+        dot(v4, kGreenVec4) + dot(v2, kGreenVec2),
+        dot(v4, kBlueVec4)  + dot(v2, kBlueVec2)), 0.0f, 1.0f);
+}
+
+// Renders expected inverse depth (sum(w / max(depth, 1e-4)) / sum(w)) mapped through Turbo.
+// u.bg_r = inv_near, u.bg_g = inv_far.
+kernel void render_forward_depth_texture(
+    device const TileRange* ranges           [[buffer(0)]],
+    device const uint32_t* point_list        [[buffer(1)]],
+    device const Mean2DConicOpacity* proj    [[buffer(2)]],
+    device const RGBOpacity* rgb_opacity     [[buffer(3)]],
+    texture2d<float, access::write> out_tex  [[texture(0)]],
+    constant RenderUniforms& u               [[buffer(4)]],
+    uint2 tg_id                              [[threadgroup_position_in_grid]],
+    uint2 local_xy                           [[thread_position_in_threadgroup]],
+    uint local_rank                          [[thread_index_in_threadgroup]],
+    uint sg_id                               [[simdgroup_index_in_threadgroup]],
+    uint lane                                [[thread_index_in_simdgroup]])
+{
+    threadgroup float2 shared_xy[IGS_BLOCK_SIZE];
+    threadgroup packed_float3 shared_conic[IGS_BLOCK_SIZE];
+    threadgroup float2 shared_op_invz[IGS_BLOCK_SIZE];  // (opacity_exp, 1/depth)
+    threadgroup uint32_t sg_active[4];
+
+    const uint32_t tile_id = tg_id.y * u.grid_x + tg_id.x;
+    const uint32_t pix_x = tg_id.x * IGS_BLOCK_X + local_xy.x;
+    const uint32_t pix_y = tg_id.y * IGS_BLOCK_Y + local_xy.y;
+    const bool inside = (pix_x < u.width && pix_y < u.height);
+    const float2 pixf = float2(float(pix_x), float(pix_y));
+
+    const TileRange range = ranges[tile_id];
+    const uint32_t num_splats = (range.end > range.start) ? (range.end - range.start) : 0u;
+
+    bool done = !inside;
+    float T = 1.0f;
+    float inv_z_acc = 0.0f;
+    float weight_acc = 0.0f;
+
+    if (num_splats > 0u) {
+        const uint32_t rounds = (num_splats + IGS_BLOCK_SIZE - 1u) / IGS_BLOCK_SIZE;
+        for (uint32_t r = 0; r < rounds; ++r) {
+            const uint32_t base_offset = r * IGS_BLOCK_SIZE;
+            if (base_offset + local_rank < num_splats) {
+                const uint32_t g = point_list[range.start + base_offset + local_rank];
+                const Mean2DConicOpacity pg = proj[g];
+                const RGBOpacity pc = rgb_opacity[g];
+                shared_xy[local_rank] = float2(pg.x, pg.y);
+                shared_conic[local_rank] = packed_float3(pg.conic_a, pg.conic_b, pg.conic_c);
+                shared_op_invz[local_rank] = float2(pc.opacity_exp, 1.0f / max(pg.depth, 1.0e-4f));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (!done) {
+                const uint32_t batch_count = min(IGS_BLOCK_SIZE, num_splats - base_offset);
+                for (uint32_t j = 0; j < batch_count; ++j) {
+                    const float2 xy = shared_xy[j];
+                    const float3 con = float3(shared_conic[j]);
+                    const float2 oz = shared_op_invz[j];
+                    const float dx = pixf.x - xy.x;
+                    const float dy = pixf.y - xy.y;
+                    const float power = oz.x
+                        - (con.x * dx * dx + con.z * dy * dy + 2.0f * con.y * dx * dy);
+                    if (power < IGS_MIN_ALPHA_LOG2) {
+                        continue;
+                    }
+                    const float alpha = min(IGS_MAX_ALPHA, exp2(power));
+                    const float w = T * alpha;
+                    inv_z_acc += w * oz.y;
+                    weight_acc += w;
+                    T *= (1.0f - alpha);
+                    if (!(T > IGS_STOP_TRANSMITTANCE)) {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+
+            const uint32_t act = simd_any(!done) ? 1u : 0u;
+            if (lane == 0u) sg_active[sg_id] = act;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (((sg_active[0] | sg_active[1]) | (sg_active[2] | sg_active[3])) == 0u) break;
+        }
+    }
+
+    if (inside) {
+        if (weight_acc < 1.0e-4f) {
+            out_tex.write(float4(0.05f, 0.06f, 0.08f, 1.0f), uint2(pix_x, pix_y));
+        } else {
+            const float inv_z = inv_z_acc / weight_acc;
+            const float inv_near = u.bg_r;
+            const float inv_far = u.bg_g;
+            const float t = (inv_z - inv_far) / max(inv_near - inv_far, 1.0e-5f);
+            out_tex.write(float4(turbo_colormap(t), 1.0f), uint2(pix_x, pix_y));
+        }
+    }
+}

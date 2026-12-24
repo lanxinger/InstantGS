@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <spawn.h>
 #include <stdexcept>
@@ -50,18 +51,20 @@ namespace {
 
 constexpr const char* kUsage =
     "instantgs-viewer [-m MODEL_OR_FILE | FILE] [--iteration N] [--headless-png PATH] [--width W] [--height H] "
-    "[--mode splats|points|ellipsoids] [--cameras] [--scale S] [--min-opacity A] [--max-scale S]\n"
+    "[--mode splats|depth|points|ellipsoids] [--cameras] [--scale S] [--min-opacity A] [--max-scale S] "
+    "[--exposure EV] [--gamma G] [--keyframes PATH.json]\n"
     "  FILE may be a model directory, .spz, .splat, or standalone .ply\n"
-    "  Export: [--export-frames DIR] [--export-video PATH.mp4] [--num-frames N] [--video-fps F]\n"
+    "  Export: [--export-frames DIR] [--export-video PATH.mp4] [--num-frames N] [--video-fps F] [--keyframes PATH.json]\n"
     "Live training: instantgs-viewer --train -s SOURCE_PATH [-m OUT_MODEL] [-i images] [-r RES] "
     "[--iterations N] [--steps-per-frame K] [--split-gt RATIO] [--eval] [--white_background] [--progressive|--no_progressive] [--fp32_sh_moments]";
 
-enum class ViewMode { Splats, Points, Ellipsoids };
+enum class ViewMode { Splats, Depth, Points, Ellipsoids };
 enum class CameraMode { Free, Follow };
 enum class UiAction {
     None, ToggleCamera, TogglePause, Snap, Previous, Next, Jump,
     ToggleTrainPause, TrainSingleStep, SaveCheckpoint, SaveSpz, SaveSplat,
-    CycleStepsPerFrame, ToggleSplitGT, ToggleShMode
+    CycleStepsPerFrame, ToggleSplitGT, ToggleShMode,
+    AddKeyframe, ClearKeyframes, PlayKeyframes, SaveKeyframes, ExportKeyframeVideo
 };
 
 struct PanelState {
@@ -107,6 +110,14 @@ struct PanelState {
     float max_scale = 0.0f;
     bool resetting_min_op = false;
     bool resetting_max_sc = false;
+    // Tone controls (exposure EV & gamma).
+    float exposure_ev = 0.0f;
+    float gamma = 1.0f;
+    bool resetting_exp = false;
+    bool resetting_gamma = false;
+    // Camera keyframe editor.
+    size_t keyframe_count = 0;
+    bool playing_keyframes = false;
 };
 
 struct OverlayFonts {
@@ -130,6 +141,7 @@ std::string grouped(int64_t value) {
 
 const char* mode_name(ViewMode mode) {
     switch (mode) {
+        case ViewMode::Depth: return "Depth";
         case ViewMode::Points: return "Initial Points";
         case ViewMode::Ellipsoids: return "Ellipsoids";
         default: return "Splats";
@@ -357,6 +369,180 @@ void run_process_no_shell(const std::string& exe, const std::vector<std::string>
     }
 }
 
+void save_keyframes_json(const std::string& path, const std::vector<igs::CameraEntry>& keys) {
+    const auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent);
+    std::ofstream out(path);
+    if (!out) throw std::runtime_error("Failed to open keyframes JSON for writing: " + path);
+    out << "[\n";
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto& k = keys[i];
+        out << "  {\n"
+            << "    \"id\": " << i << ",\n"
+            << "    \"width\": " << k.width << ",\n"
+            << "    \"height\": " << k.height << ",\n"
+            << "    \"position\": [" << k.position[0] << ", " << k.position[1] << ", " << k.position[2] << "],\n"
+            << "    \"rotation\": [\n"
+            << "      [" << k.rotation[0] << ", " << k.rotation[1] << ", " << k.rotation[2] << "],\n"
+            << "      [" << k.rotation[3] << ", " << k.rotation[4] << ", " << k.rotation[5] << "],\n"
+            << "      [" << k.rotation[6] << ", " << k.rotation[7] << ", " << k.rotation[8] << "]\n"
+            << "    ],\n"
+            << "    \"fx\": " << k.fx << ",\n"
+            << "    \"fy\": " << k.fy << "\n"
+            << "  }" << (i + 1 < keys.size() ? "," : "") << "\n";
+    }
+    out << "]\n";
+}
+
+std::vector<igs::CameraEntry> load_keyframes_json(const std::string& path) {
+    @autoreleasepool {
+        NSString* nspath = [NSString stringWithUTF8String:path.c_str()];
+        NSData* data = [NSData dataWithContentsOfFile:nspath];
+        if (!data) throw std::runtime_error("Failed to read keyframes JSON: " + path);
+        NSError* err = nil;
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+        if (!obj || ![obj isKindOfClass:[NSArray class]]) {
+            std::string msg = err ? [err.localizedDescription UTF8String] : "expected JSON array";
+            throw std::runtime_error("Invalid keyframes JSON (" + path + "): " + msg);
+        }
+        std::vector<igs::CameraEntry> keys;
+        for (id item in (NSArray*)obj) {
+            if (![item isKindOfClass:[NSDictionary class]]) {
+                throw std::runtime_error("Invalid keyframe entry (expected object) in " + path);
+            }
+            NSDictionary* d = (NSDictionary*)item;
+            igs::CameraEntry e{};
+            e.id = d[@"id"] ? [d[@"id"] intValue] : static_cast<int>(keys.size());
+            e.width = d[@"width"] ? [d[@"width"] intValue] : 1280;
+            e.height = d[@"height"] ? [d[@"height"] intValue] : 720;
+            e.fx = d[@"fx"] ? [d[@"fx"] doubleValue] : 0.9 * double(e.width);
+            e.fy = d[@"fy"] ? [d[@"fy"] doubleValue] : e.fx;
+            NSArray* pos = d[@"position"];
+            NSArray* rot = d[@"rotation"];
+            if (![pos isKindOfClass:[NSArray class]] || pos.count != 3) {
+                throw std::runtime_error("Invalid keyframe position in " + path);
+            }
+            for (int k = 0; k < 3; ++k) e.position[k] = [pos[k] doubleValue];
+            if (![rot isKindOfClass:[NSArray class]] || rot.count != 3) {
+                throw std::runtime_error("Invalid keyframe rotation in " + path);
+            }
+            for (int r = 0; r < 3; ++r) {
+                NSArray* row = rot[r];
+                if (![row isKindOfClass:[NSArray class]] || row.count != 3) {
+                    throw std::runtime_error("Invalid keyframe rotation row in " + path);
+                }
+                for (int c = 0; c < 3; ++c) e.rotation[3 * r + c] = [row[c] doubleValue];
+            }
+            if (e.width <= 0 || e.height <= 0 || e.fx <= 0.0 || e.fy <= 0.0) {
+                throw std::runtime_error("Invalid keyframe dimensions or focal length in " + path);
+            }
+            keys.push_back(e);
+        }
+        if (keys.empty()) {
+            throw std::runtime_error("Keyframes JSON is empty: " + path);
+        }
+        return keys;
+    }
+}
+
+void reload_viewer_scene(
+    const std::string& path,
+    int iteration,
+    int win_w, int win_h,
+    igs_metal::MetalContext& ctx,
+    igs_metal::MetalRasterizer& rasterizer,
+    igs::ModelFolder& model,
+    igs::PlyGaussians& ply,
+    std::vector<igs::Point>& sfm_points) {
+    igs::ModelFolder new_model{};
+    igs::PlyGaussians new_ply{};
+    std::vector<igs::Point> new_points;
+
+    const std::string ext = std::filesystem::is_regular_file(path) ? lower_ext(path) : "";
+    if (ext == ".spz" || ext == ".splat") {
+        igs_metal::OwnedGaussianData owned;
+        if (ext == ".spz") igs_metal::load_spz(path, owned);
+        else igs_metal::load_splat(path, owned);
+
+        igs_metal::GaussianScene scene{};
+        scene.count = owned.count;
+        scene.sh_degree = owned.sh_degree;
+        scene.compact_box_mult = 0.25f;
+        scene.means3D = owned.means3D.data();
+        scene.scales_raw = owned.scales_raw.data();
+        scene.rotations = owned.rotations.data();
+        scene.opacities = owned.opacities.data();
+        scene.sh_dc = owned.sh_dc.data();
+        scene.sh_rest_f = (owned.sh_degree > 0u && !owned.sh_rest_f.empty())
+                        ? owned.sh_rest_f.data() : nullptr;
+        rasterizer.upload_gaussians(scene);
+
+        new_ply.count = static_cast<int64_t>(owned.count);
+        new_ply.sh_degree = static_cast<int>(owned.sh_degree);
+        new_ply.xyz = std::move(owned.means3D);
+        new_ply.scale = std::move(owned.scales_raw);
+        new_ply.rotation = std::move(owned.rotations);
+        new_ply.opacity = std::move(owned.opacities);
+        new_ply.f_dc = std::move(owned.sh_dc);
+
+        new_model.model_path = path;
+        build_orbit_cameras_from_points(new_ply.xyz.data(), static_cast<uint32_t>(new_ply.count), win_w, win_h, new_model);
+        std::cout << "InstantGS Metal Viewer loaded " << new_ply.count << " Gaussians from "
+                  << path << " (SH deg " << new_ply.sh_degree << ") on "
+                  << ctx.device_name() << "\n";
+    } else if (ext == ".ply") {
+        new_ply = igs::load_ply(path);
+        new_model.model_path = path;
+        build_orbit_cameras_from_points(new_ply.xyz.data(), static_cast<uint32_t>(new_ply.count), win_w, win_h, new_model);
+
+        const size_t P = static_cast<size_t>(new_ply.count);
+        const std::vector<int8_t> sh_q = igs_metal::quantize_sh_rest(new_ply.f_rest.data(), P);
+        igs_metal::GaussianScene scene{};
+        scene.count = static_cast<uint32_t>(P);
+        scene.sh_degree = static_cast<uint32_t>(new_ply.sh_degree);
+        scene.compact_box_mult = static_cast<float>(new_model.compact_box_mult);
+        scene.means3D = new_ply.xyz.data();
+        scene.scales_raw = new_ply.scale.data();
+        scene.rotations = new_ply.rotation.data();
+        scene.opacities = new_ply.opacity.data();
+        scene.sh_dc = new_ply.f_dc.data();
+        scene.sh_rest_q = sh_q.data();
+        scene.sh_rest_q_bytes = sh_q.size();
+        rasterizer.upload_gaussians(scene);
+
+        std::cout << "InstantGS Metal Viewer loaded " << P << " Gaussians from standalone PLY "
+                  << path << " on " << ctx.device_name() << "\n";
+    } else {
+        new_model = igs::load_model_folder(path, iteration);
+        new_ply = igs::load_ply(new_model.ply_path);
+        const auto input_ply = std::filesystem::path(new_model.model_path) / "input.ply";
+        if (std::filesystem::is_regular_file(input_ply)) {
+            new_points = igs::load_points(input_ply.string());
+        }
+
+        const size_t P = static_cast<size_t>(new_ply.count);
+        const std::vector<int8_t> sh_q = igs_metal::quantize_sh_rest(new_ply.f_rest.data(), P);
+        igs_metal::GaussianScene scene{};
+        scene.count = static_cast<uint32_t>(P);
+        scene.sh_degree = static_cast<uint32_t>(new_ply.sh_degree);
+        scene.compact_box_mult = static_cast<float>(new_model.compact_box_mult);
+        scene.means3D = new_ply.xyz.data();
+        scene.scales_raw = new_ply.scale.data();
+        scene.rotations = new_ply.rotation.data();
+        scene.opacities = new_ply.opacity.data();
+        scene.sh_dc = new_ply.f_dc.data();
+        scene.sh_rest_q = sh_q.data();
+        scene.sh_rest_q_bytes = sh_q.size();
+        rasterizer.upload_gaussians(scene);
+
+        std::cout << "InstantGS Metal Viewer loaded " << P << " Gaussians on " << ctx.device_name() << "\n";
+    }
+
+    model = std::move(new_model);
+    ply = std::move(new_ply);
+    sfm_points = std::move(new_points);
+}
+
 igs_metal::CameraParams to_metal_camera(const IgsCamera& cam) {
     igs_metal::CameraParams out{};
     std::memcpy(out.viewmatrix, cam.view, sizeof(cam.view));
@@ -464,6 +650,13 @@ public:
 
     id<MTLTexture> depth_texture() const { return depth_tex_; }
 
+    void invalidate_buffers() {
+        points_buf_ = nil;
+        ellipsoid_buf_ = nil;
+        ellipsoid_count_ = 0;
+        cameras_buf_ = nil;
+    }
+
     void rebuild_ellipsoids_from_rasterizer(igs_metal::MetalRasterizer& rast) {
         const uint32_t P = rast.gaussian_count();
         if (P == 0u) {
@@ -504,23 +697,21 @@ public:
                       int width, int height,
                       id<MTLTexture> gt_tex = nil,
                       bool split_gt = false,
-                      float split_x = 0.5f) {
-        if (mode == ViewMode::Splats && splat_tex) {
-            if (split_gt && gt_tex) {
-                SplitBlitUniforms su{};
-                su.split_x = std::clamp(split_x, 0.0f, 1.0f);
-                su.enabled = 1u;
-                su.divider_width_uv = 1.5f / static_cast<float>(std::max(width, 1));
-                [enc setRenderPipelineState:blit_split_pso_];
-                [enc setFragmentTexture:splat_tex atIndex:0];
-                [enc setFragmentTexture:gt_tex atIndex:1];
-                [enc setFragmentBytes:&su length:sizeof(su) atIndex:0];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            } else {
-                [enc setRenderPipelineState:blit_pso_];
-                [enc setFragmentTexture:splat_tex atIndex:0];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            }
+                      float split_x = 0.5f,
+                      float exposure_ev = 0.0f,
+                      float gamma = 1.0f) {
+        if ((mode == ViewMode::Splats || mode == ViewMode::Depth) && splat_tex) {
+            SplitBlitUniforms su{};
+            su.split_x = std::clamp(split_x, 0.0f, 1.0f);
+            su.enabled = (mode == ViewMode::Splats && split_gt && gt_tex) ? 1u : 0u;
+            su.divider_width_uv = 1.5f / static_cast<float>(std::max(width, 1));
+            su.exposure_mult = (mode == ViewMode::Depth) ? 1.0f : std::pow(2.0f, exposure_ev);
+            su.gamma_inv = (mode == ViewMode::Depth) ? 1.0f : (1.0f / std::max(gamma, 0.1f));
+            [enc setRenderPipelineState:blit_split_pso_];
+            [enc setFragmentTexture:splat_tex atIndex:0];
+            [enc setFragmentTexture:(gt_tex ? gt_tex : splat_tex) atIndex:1];
+            [enc setFragmentBytes:&su length:sizeof(su) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
 
         ensure_buffers(mode, show_cameras);
@@ -591,8 +782,8 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
 
     const bool follow = p.camera == CameraMode::Follow;
     const float train_extra = (p.live_training && p.expanded && !p.help) ? 186.0f : 0.0f;
-    const float inspect_extra = (p.expanded && !p.help) ? 94.0f : 0.0f;
-    const float h = (!p.expanded ? 107.0f : p.help ? 512.0f : follow ? 365.0f : 306.0f) + train_extra + inspect_extra;
+    const float inspect_extra = (p.expanded && !p.help) ? 204.0f : 0.0f;
+    const float h = (!p.expanded ? 107.0f : p.help ? 548.0f : follow ? 365.0f : 306.0f) + train_extra + inspect_extra;
     const auto screen = GetIO().DisplaySize;
     const float k = std::min({1.0f, screen.x / 246.0f, screen.y / (h + 32.0f)});
     const float x = screen.x - 230.0f * k, y = 16.0f * k;
@@ -665,7 +856,7 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
             {"Move", "W A S D"}, {"Down / up", "Q   E"}, {"Look", "RMB + drag"}, {"Speed", "RMB + wheel"},
             {"Faster", "Shift"}, {"Roll", "U   O"}, {"Free / Follow", "V"}, {"Pause follow", "Space"},
             {"Step camera", "Left / Right"}, {"Snap nearest", "P"}, {"Toggle cameras", "C"}, {"Train pause", "T"},
-            {"Split GT view", "G"}, {"SH Quant/FP32", "M"}, {"Save PLY", "K"}, {"Hide UI", "H"}, {"Fullscreen", "F11"}, {"Quit", "Esc"}
+            {"Split GT view", "G"}, {"SH Quant/FP32", "M"}, {"Add keyframe", "B"}, {"Save PLY", "K"}, {"Hide UI", "H"}, {"Fullscreen", "F11"}, {"Quit", "Esc"}
         };
         float row = 152;
         for (const auto& pair : rows) {
@@ -687,7 +878,7 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
         PushStyleVar(ImGuiStyleVar_WindowPadding, {8 * k, 8 * k});
         PushStyleVar(ImGuiStyleVar_ItemSpacing, {8 * k, 4 * k});
         if (BeginPopup("modes")) {
-            for (auto mode : {ViewMode::Splats, ViewMode::Points, ViewMode::Ellipsoids}) {
+            for (auto mode : {ViewMode::Splats, ViewMode::Depth, ViewMode::Points, ViewMode::Ellipsoids}) {
                 BeginDisabled(mode == ViewMode::Points && !p.points_available);
                 if (Selectable(mode_name(mode), p.mode == mode)) p.mode = mode;
                 EndDisabled();
@@ -836,7 +1027,7 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
                 text(14, by2 + 30.0f, p.save_status, 10, mint);
             }
         }
-        // Inspection filters + SH precision toggle & VRAM readout.
+        // Inspection filters, tone controls, keyframe path editor & VRAM readout.
         {
             const float iy = (follow ? 324.0f : 276.0f) + (p.live_training ? 182.0f : 0.0f);
             stroke(14, iy, 200, iy, line, 1);
@@ -869,6 +1060,56 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
             text(14, iy + 64, "Max scale", 11, grey);
             text(200, iy + 64, p.max_scale > 0.0f ? sb : "off", 11, white, 2, true);
             track(iy + 78, p.max_scale / 2.0f);
+
+            button("exp_ev", 10, iy + 100, 194, 20);
+            if (IsItemActive() && !p.resetting_exp) p.exposure_ev = std::clamp((dragged() - 0.5f) * 8.0f, -4.0f, 4.0f);
+            if (IsItemHovered() && IsMouseDoubleClicked(0)) { p.resetting_exp = true; p.exposure_ev = 0.0f; }
+            if (!IsMouseDown(0)) p.resetting_exp = false;
+            char eb[24];
+            std::snprintf(eb, sizeof(eb), "%+.2f EV", p.exposure_ev);
+            text(14, iy + 96, "Exposure", 11, grey);
+            text(200, iy + 96, eb, 11, white, 2, true);
+            track(iy + 110, (p.exposure_ev + 4.0f) / 8.0f);
+
+            button("gamma_s", 10, iy + 132, 194, 20);
+            if (IsItemActive() && !p.resetting_gamma) p.gamma = std::clamp(0.5f + dragged() * 2.0f, 0.5f, 2.5f);
+            if (IsItemHovered() && IsMouseDoubleClicked(0)) { p.resetting_gamma = true; p.gamma = 1.0f; }
+            if (!IsMouseDown(0)) p.resetting_gamma = false;
+            char gb[24];
+            std::snprintf(gb, sizeof(gb), "%.2f", p.gamma);
+            text(14, iy + 128, "Gamma", 11, grey);
+            text(200, iy + 128, gb, 11, white, 2, true);
+            track(iy + 142, (p.gamma - 0.5f) / 2.0f);
+
+            // Keyframe path editor.
+            const float ky = iy + 158.0f;
+            char kb[48];
+            std::snprintf(kb, sizeof(kb), "Path Keys: %zu", p.keyframe_count);
+            text(14, ky + 10, kb, 11, grey);
+            box(106, ky, 50, 20, 5, soft);
+            text(131, ky + 10, "Add [B]", 10, mint, 1, true);
+            if (button("kf_add", 106, ky, 50, 20)) action = UiAction::AddKeyframe;
+            box(160, ky, 41, 20, 5, soft);
+            text(180, ky + 10, "Clear", 10, white, 1, true);
+            if (button("kf_clr", 160, ky, 41, 20)) action = UiAction::ClearKeyframes;
+
+            const float ky2 = ky + 24.0f;
+            box(13, ky2, 54, 20, 5, p.playing_keyframes ? IM_COL32(123, 233, 205, 55) : soft);
+            text(40, ky2 + 10, p.playing_keyframes ? "Stop" : "Play", 10,
+                 p.keyframe_count >= 2 ? mint : grey, 1, true);
+            if (button("kf_play", 13, ky2, 54, 20) && p.keyframe_count >= 2) action = UiAction::PlayKeyframes;
+
+            box(71, ky2, 62, 20, 5, soft);
+            text(102, ky2 + 10, "Save JSON", 10, p.keyframe_count >= 1 ? white : grey, 1, true);
+            if (button("kf_save", 71, ky2, 62, 20) && p.keyframe_count >= 1) action = UiAction::SaveKeyframes;
+
+            box(137, ky2, 64, 20, 5, soft);
+            text(169, ky2 + 10, "Export MP4", 10, p.keyframe_count >= 2 ? mint : grey, 1, true);
+            if (button("kf_mp4", 137, ky2, 64, 20) && p.keyframe_count >= 2) action = UiAction::ExportKeyframeVideo;
+
+            if (!p.live_training && !p.save_status.empty()) {
+                text(14, ky2 + 27.0f, p.save_status, 10, mint);
+            }
         }
         text(14, h - 20, "Controls", 13, mint);
         text(200, h - 20, "?", 13, grey, 2, true);
@@ -885,6 +1126,7 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
 struct InputState {
     double x = 0, y = 0, wheel = 0;
     std::vector<int> keys;
+    std::vector<std::string> dropped_paths;
 };
 
 int parse_int(const std::string& opt, const std::string& text) {
@@ -906,10 +1148,13 @@ int main(int argc, char** argv) {
         std::string headless_png;
         std::string export_frames_dir;
         std::string export_video_path;
+        std::string keyframes_path;
         int num_frames = 120;
         int video_fps = 30;
         float min_opacity = 0.0f;
         float max_scale = 0.0f;
+        float exposure_ev = 0.0f;
+        float gamma = 1.0f;
         int iteration = -1;
         int resolution = -1;
         int req_w = 0, req_h = 0;
@@ -978,6 +1223,12 @@ int main(int argc, char** argv) {
                 min_opacity = std::clamp(std::stof(next()), 0.0f, 0.99f);
             } else if (arg == "--max-scale") {
                 max_scale = std::max(0.0f, std::stof(next()));
+            } else if (arg == "--exposure") {
+                exposure_ev = std::clamp(std::stof(next()), -4.0f, 4.0f);
+            } else if (arg == "--gamma") {
+                gamma = std::clamp(std::stof(next()), 0.5f, 2.5f);
+            } else if (arg == "--keyframes") {
+                keyframes_path = next();
             } else if (arg == "--width") {
                 req_w = parse_int("--width", next());
             } else if (arg == "--height") {
@@ -985,6 +1236,7 @@ int main(int argc, char** argv) {
             } else if (arg == "--mode") {
                 const std::string m = next();
                 if (m == "splats") initial_mode = ViewMode::Splats;
+                else if (m == "depth") initial_mode = ViewMode::Depth;
                 else if (m == "points") initial_mode = ViewMode::Points;
                 else if (m == "ellipsoids") initial_mode = ViewMode::Ellipsoids;
                 else throw std::runtime_error("Unknown --mode: " + m);
@@ -1064,85 +1316,13 @@ int main(int argc, char** argv) {
                       << " SfM points, " << cs.train_views.size() << " train views on "
                       << ctx.device_name() << "\n";
         } else {
-            const std::string ext = std::filesystem::is_regular_file(model_path) ? lower_ext(model_path) : "";
-            if (ext == ".spz" || ext == ".splat") {
-                igs_metal::OwnedGaussianData owned;
-                if (ext == ".spz") igs_metal::load_spz(model_path, owned);
-                else igs_metal::load_splat(model_path, owned);
+            reload_viewer_scene(model_path, iteration, win_w, win_h, ctx, rasterizer, model, ply, sfm_points);
+        }
 
-                igs_metal::GaussianScene scene{};
-                scene.count = owned.count;
-                scene.sh_degree = owned.sh_degree;
-                scene.compact_box_mult = 0.25f;
-                scene.means3D = owned.means3D.data();
-                scene.scales_raw = owned.scales_raw.data();
-                scene.rotations = owned.rotations.data();
-                scene.opacities = owned.opacities.data();
-                scene.sh_dc = owned.sh_dc.data();
-                scene.sh_rest_f = (owned.sh_degree > 0u && !owned.sh_rest_f.empty())
-                                ? owned.sh_rest_f.data() : nullptr;
-                rasterizer.upload_gaussians(scene);
-
-                ply.count = static_cast<int64_t>(owned.count);
-                ply.sh_degree = static_cast<int>(owned.sh_degree);
-                ply.xyz = std::move(owned.means3D);
-                ply.scale = std::move(owned.scales_raw);
-                ply.rotation = std::move(owned.rotations);
-                ply.opacity = std::move(owned.opacities);
-                ply.f_dc = std::move(owned.sh_dc);
-
-                model.model_path = model_path;
-                build_orbit_cameras_from_points(ply.xyz.data(), static_cast<uint32_t>(ply.count), win_w, win_h, model);
-                std::cout << "InstantGS Metal Viewer loaded " << ply.count << " Gaussians from "
-                          << model_path << " (SH deg " << ply.sh_degree << ") on "
-                          << ctx.device_name() << "\n";
-            } else if (ext == ".ply") {
-                ply = igs::load_ply(model_path);
-                model.model_path = model_path;
-                build_orbit_cameras_from_points(ply.xyz.data(), static_cast<uint32_t>(ply.count), win_w, win_h, model);
-
-                const size_t P = static_cast<size_t>(ply.count);
-                const std::vector<int8_t> sh_q = igs_metal::quantize_sh_rest(ply.f_rest.data(), P);
-                igs_metal::GaussianScene scene{};
-                scene.count = static_cast<uint32_t>(P);
-                scene.sh_degree = static_cast<uint32_t>(ply.sh_degree);
-                scene.compact_box_mult = static_cast<float>(model.compact_box_mult);
-                scene.means3D = ply.xyz.data();
-                scene.scales_raw = ply.scale.data();
-                scene.rotations = ply.rotation.data();
-                scene.opacities = ply.opacity.data();
-                scene.sh_dc = ply.f_dc.data();
-                scene.sh_rest_q = sh_q.data();
-                scene.sh_rest_q_bytes = sh_q.size();
-                rasterizer.upload_gaussians(scene);
-
-                std::cout << "InstantGS Metal Viewer loaded " << P << " Gaussians from standalone PLY "
-                          << model_path << " on " << ctx.device_name() << "\n";
-            } else {
-                model = igs::load_model_folder(model_path, iteration);
-                ply = igs::load_ply(model.ply_path);
-                const auto input_ply = std::filesystem::path(model.model_path) / "input.ply";
-                if (std::filesystem::is_regular_file(input_ply)) {
-                    sfm_points = igs::load_points(input_ply.string());
-                }
-
-                const size_t P = static_cast<size_t>(ply.count);
-                const std::vector<int8_t> sh_q = igs_metal::quantize_sh_rest(ply.f_rest.data(), P);
-                igs_metal::GaussianScene scene{};
-                scene.count = static_cast<uint32_t>(P);
-                scene.sh_degree = static_cast<uint32_t>(ply.sh_degree);
-                scene.compact_box_mult = static_cast<float>(model.compact_box_mult);
-                scene.means3D = ply.xyz.data();
-                scene.scales_raw = ply.scale.data();
-                scene.rotations = ply.rotation.data();
-                scene.opacities = ply.opacity.data();
-                scene.sh_dc = ply.f_dc.data();
-                scene.sh_rest_q = sh_q.data();
-                scene.sh_rest_q_bytes = sh_q.size();
-                rasterizer.upload_gaussians(scene);
-
-                std::cout << "InstantGS Metal Viewer loaded " << P << " Gaussians on " << ctx.device_name() << "\n";
-            }
+        std::vector<igs::CameraEntry> user_keyframes;
+        if (!keyframes_path.empty()) {
+            user_keyframes = load_keyframes_json(keyframes_path);
+            std::cout << "Loaded " << user_keyframes.size() << " camera keyframes from " << keyframes_path << "\n";
         }
 
         const auto first_cam = igs::camera_from_entry(model.train_cameras.front(), win_w, win_h);
@@ -1151,19 +1331,24 @@ int main(int argc, char** argv) {
         rasterizer.set_min_opacity_cutoff(min_opacity);
         rasterizer.set_max_scale_cutoff(max_scale);
 
-        // Offscreen camera-path frame sequence / MP4 video export.
-        if (!export_frames_dir.empty() || !export_video_path.empty()) {
-            if (live_session) {
-                while (live_session->step(steps_per_frame)) {}
-                if (rasterizer.sh_degree() > 0u) rasterizer.switch_to_quantized_sh_rest();
-            }
+        auto render_path_video = [&](const std::vector<igs::CameraEntry>& path_keys,
+                                     const std::string& out_frames_dir,
+                                     const std::string& out_video_file,
+                                     ViewMode rmode,
+                                     bool show_cams,
+                                     float rscale,
+                                     float rev,
+                                     float rgamma,
+                                     int nframes,
+                                     int fps,
+                                     int vw, int vh) {
             std::string frames_dir;
             ScopedDirRemover temp_frames_guard;
-            if (!export_frames_dir.empty()) {
-                frames_dir = export_frames_dir;
+            if (!out_frames_dir.empty()) {
+                frames_dir = out_frames_dir;
                 std::filesystem::create_directories(frames_dir);
             } else {
-                const auto vparent = std::filesystem::path(export_video_path).parent_path();
+                const auto vparent = std::filesystem::path(out_video_file).parent_path();
                 if (!vparent.empty()) std::filesystem::create_directories(vparent);
                 const auto base_tmp = !vparent.empty() ? vparent : std::filesystem::temp_directory_path();
                 std::string tmpl = (base_tmp / ".instantgs_frames_XXXXXX").string();
@@ -1180,36 +1365,42 @@ int main(int argc, char** argv) {
                 id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device();
                 MTLTextureDescriptor* td = [MTLTextureDescriptor
                     texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                 width:win_w height:win_h mipmapped:NO];
+                                                 width:vw height:vh mipmapped:NO];
                 td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
                 td.storageMode = MTLStorageModeShared;
                 id<MTLTexture> target_tex = [dev newTextureWithDescriptor:td];
                 id<MTLTexture> splat_tex = [dev newTextureWithDescriptor:td];
 
                 igs::FollowCamera path_cam;
-                path_cam.build(model.train_cameras, model.cameras_extent);
+                path_cam.build(path_keys, model.cameras_extent);
                 const double loop_len = path_cam.length();
 
-                OverlayRenderer overlays(ctx, MTLPixelFormatRGBA8Unorm, model, ply, sfm_points);
-                if (live_session && initial_mode == ViewMode::Ellipsoids) {
-                    overlays.rebuild_ellipsoids_from_rasterizer(rasterizer);
+                OverlayRenderer exp_overlays(ctx, MTLPixelFormatRGBA8Unorm, model, ply, sfm_points);
+                if (live_session && rmode == ViewMode::Ellipsoids) {
+                    exp_overlays.rebuild_ellipsoids_from_rasterizer(rasterizer);
                 }
-                overlays.ensure_depth(win_w, win_h);
+                exp_overlays.ensure_depth(vw, vh);
                 id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx.mtl_queue();
 
-                const size_t row_bytes = static_cast<size_t>(win_w) * 4u;
-                std::vector<uint8_t> rgba(row_bytes * static_cast<size_t>(win_h));
-                for (int fi = 0; fi < num_frames; ++fi) {
+                const float d_near = std::max(0.2f, float(0.25 * model.cameras_extent));
+                const float d_far = std::max(d_near + 1.0f, float(2.0 * model.cameras_extent));
+                const size_t row_bytes = static_cast<size_t>(vw) * 4u;
+                std::vector<uint8_t> rgba(row_bytes * static_cast<size_t>(vh));
+                for (int fi = 0; fi < nframes; ++fi) {
                     if (loop_len > 0.0) {
-                        path_cam.distance = loop_len * (double(fi) / double(num_frames));
+                        path_cam.distance = loop_len * (double(fi) / double(nframes));
                         path_cam.paused = false;
                     } else {
                         path_cam.jump_to(0);
                     }
-                    const IgsCamera cam = igs::camera_of(path_cam.pose(), win_w, win_h);
-                    if (initial_mode == ViewMode::Splats) {
+                    const IgsCamera cam = igs::camera_of(path_cam.pose(), vw, vh);
+                    if (rmode == ViewMode::Splats) {
                         rasterizer.render_to_texture(
-                            to_metal_camera(cam), win_w, win_h, model.background, initial_scale,
+                            to_metal_camera(cam), vw, vh, model.background, rscale,
+                            (__bridge void*)splat_tex, nullptr);
+                    } else if (rmode == ViewMode::Depth) {
+                        rasterizer.render_depth_to_texture(
+                            to_metal_camera(cam), vw, vh, d_near, d_far, rscale,
                             (__bridge void*)splat_tex, nullptr);
                     }
                     id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -1219,47 +1410,60 @@ int main(int argc, char** argv) {
                     rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
                     rpd.colorAttachments[0].clearColor = MTLClearColorMake(
                         model.background[0], model.background[1], model.background[2], 1.0);
-                    rpd.depthAttachment.texture = overlays.depth_texture();
+                    rpd.depthAttachment.texture = exp_overlays.depth_texture();
                     rpd.depthAttachment.loadAction = MTLLoadActionClear;
                     rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
                     rpd.depthAttachment.clearDepth = 1.0;
 
                     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-                    overlays.encode_scene(enc, splat_tex, cam, initial_mode, initial_cameras, initial_scale, win_w, win_h);
+                    exp_overlays.encode_scene(enc, splat_tex, cam, rmode, show_cams, rscale, vw, vh,
+                                              nil, false, 0.5f, rev, rgamma);
                     [enc endEncoding];
                     [cb commit];
                     [cb waitUntilCompleted];
 
                     [target_tex getBytes:rgba.data()
                              bytesPerRow:row_bytes
-                              fromRegion:MTLRegionMake2D(0, 0, win_w, win_h)
+                              fromRegion:MTLRegionMake2D(0, 0, vw, vh)
                              mipmapLevel:0];
                     char fname[64];
                     std::snprintf(fname, sizeof(fname), "/frame_%04d.png", fi);
-                    write_png_rgba8(frames_dir + fname, win_w, win_h, rgba.data(), row_bytes);
+                    write_png_rgba8(frames_dir + fname, vw, vh, rgba.data(), row_bytes);
                 }
-                std::cout << "Exported " << num_frames << " frames (" << win_w << "x" << win_h
+                std::cout << "Exported " << nframes << " frames (" << vw << "x" << vh
                           << ") to " << frames_dir << "\n";
             }
 
-            if (!export_video_path.empty()) {
-                const auto vparent = std::filesystem::path(export_video_path).parent_path();
+            if (!out_video_file.empty()) {
+                const auto vparent = std::filesystem::path(out_video_file).parent_path();
                 if (!vparent.empty()) std::filesystem::create_directories(vparent);
                 const std::string ffmpeg = std::filesystem::is_regular_file("/opt/homebrew/bin/ffmpeg")
                     ? "/opt/homebrew/bin/ffmpeg" : "ffmpeg";
                 const std::vector<std::string> ff_args = {
                     "-y", "-loglevel", "error",
-                    "-framerate", std::to_string(video_fps),
+                    "-framerate", std::to_string(fps),
                     "-i", (std::filesystem::path(frames_dir) / "frame_%04d.png").string(),
-                    "-frames:v", std::to_string(num_frames),
+                    "-frames:v", std::to_string(nframes),
                     "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
-                    export_video_path,
+                    out_video_file,
                 };
                 run_process_no_shell(ffmpeg, ff_args);
-                const double mb = double(std::filesystem::file_size(export_video_path)) / (1024.0 * 1024.0);
-                std::cout << "Exported video to " << export_video_path << " (" << mb << " MB)\n";
+                const double mb = double(std::filesystem::file_size(out_video_file)) / (1024.0 * 1024.0);
+                std::cout << "Exported video to " << out_video_file << " (" << mb << " MB)\n";
             }
+        };
+
+        // Offscreen camera-path frame sequence / MP4 video export.
+        if (!export_frames_dir.empty() || !export_video_path.empty()) {
+            if (live_session) {
+                while (live_session->step(steps_per_frame)) {}
+                if (rasterizer.sh_degree() > 0u) rasterizer.switch_to_quantized_sh_rest();
+            }
+            const auto& path_keys = !user_keyframes.empty() ? user_keyframes : model.train_cameras;
+            render_path_video(path_keys, export_frames_dir, export_video_path,
+                              initial_mode, initial_cameras, initial_scale, exposure_ev, gamma,
+                              num_frames, video_fps, win_w, win_h);
             (void)first_cam;
             return 0;
         }
@@ -1291,7 +1495,7 @@ int main(int argc, char** argv) {
                 td.storageMode = MTLStorageModeShared;
                 id<MTLTexture> target_tex = [dev newTextureWithDescriptor:td];
                 id<MTLTexture> splat_tex = nil;
-                if (initial_mode == ViewMode::Splats) {
+                if (initial_mode == ViewMode::Splats || initial_mode == ViewMode::Depth) {
                     splat_tex = [dev newTextureWithDescriptor:td];
                 }
 
@@ -1317,6 +1521,12 @@ int main(int argc, char** argv) {
                     t = rasterizer.render_to_texture(
                         to_metal_camera(cam), win_w, win_h, model.background, initial_scale,
                         (__bridge void*)splat_tex, nullptr);
+                } else if (initial_mode == ViewMode::Depth) {
+                    const float d_near = std::max(0.2f, float(0.25 * model.cameras_extent));
+                    const float d_far = std::max(d_near + 1.0f, float(2.0 * model.cameras_extent));
+                    t = rasterizer.render_depth_to_texture(
+                        to_metal_camera(cam), win_w, win_h, d_near, d_far, initial_scale,
+                        (__bridge void*)splat_tex, nullptr);
                 }
 
                 id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx.mtl_queue();
@@ -1334,7 +1544,7 @@ int main(int argc, char** argv) {
 
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
                 overlays.encode_scene(enc, splat_tex, cam, initial_mode, initial_cameras, initial_scale, win_w, win_h,
-                                      gt_tex, do_split, initial_split_x);
+                                      gt_tex, do_split, initial_split_x, exposure_ev, gamma);
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
@@ -1378,6 +1588,12 @@ int main(int argc, char** argv) {
             const int chord = GLFW_MOD_CONTROL | GLFW_MOD_ALT | GLFW_MOD_SUPER;
             if (action == GLFW_PRESS && !(mods & chord)) {
                 static_cast<InputState*>(glfwGetWindowUserPointer(w))->keys.push_back(key);
+            }
+        });
+        glfwSetDropCallback(window, [](GLFWwindow* w, int count, const char** paths) {
+            auto& st = *static_cast<InputState*>(glfwGetWindowUserPointer(w));
+            for (int i = 0; i < count; ++i) {
+                if (paths[i]) st.dropped_paths.emplace_back(paths[i]);
             }
         });
 
@@ -1430,6 +1646,9 @@ int main(int argc, char** argv) {
         panel.split_x = initial_split_x;
         panel.min_opacity = min_opacity;
         panel.max_scale = max_scale;
+        panel.exposure_ev = exposure_ev;
+        panel.gamma = gamma;
+        panel.keyframe_count = user_keyframes.size();
         if (panel.split_gt) {
             panel.camera = CameraMode::Follow;
             follow_cam.jump_to(0);
@@ -1566,9 +1785,104 @@ int main(int argc, char** argv) {
                                 else rasterizer.switch_to_float_sh_rest();
                             }
                             break;
+                        case UiAction::AddKeyframe: {
+                            const igs::Pose kp = fol ? follow_cam.pose() : free_cam.pose;
+                            igs::CameraEntry e{};
+                            e.id = static_cast<int>(user_keyframes.size());
+                            e.width = fbw;
+                            e.height = fbh;
+                            e.position = kp.position;
+                            e.rotation = kp.rotation;
+                            e.fy = double(fbh) / (2.0 * kp.tan_fovy);
+                            e.fx = (kp.tan_fovx > 0.0) ? (double(fbw) / (2.0 * kp.tan_fovx)) : e.fy;
+                            user_keyframes.push_back(e);
+                            panel.keyframe_count = user_keyframes.size();
+                            panel.save_status = "Added key #" + std::to_string(user_keyframes.size());
+                            break;
+                        }
+                        case UiAction::ClearKeyframes:
+                            user_keyframes.clear();
+                            panel.keyframe_count = 0;
+                            panel.playing_keyframes = false;
+                            follow_cam.build(model.train_cameras, model.cameras_extent);
+                            panel.camera_count = model.train_cameras.size();
+                            panel.save_status = "Cleared keyframes";
+                            break;
+                        case UiAction::PlayKeyframes:
+                            if (user_keyframes.size() >= 2) {
+                                panel.playing_keyframes = !panel.playing_keyframes;
+                                if (panel.playing_keyframes) {
+                                    follow_cam.build(user_keyframes, model.cameras_extent);
+                                    follow_cam.distance = 0.0;
+                                    follow_cam.paused = false;
+                                    panel.camera = CameraMode::Follow;
+                                    panel.camera_count = user_keyframes.size();
+                                } else {
+                                    follow_cam.build(model.train_cameras, model.cameras_extent);
+                                    panel.camera_count = model.train_cameras.size();
+                                }
+                            }
+                            break;
+                        case UiAction::SaveKeyframes:
+                            if (!user_keyframes.empty()) {
+                                try {
+                                    const auto base = std::filesystem::is_directory(model.model_path)
+                                        ? std::filesystem::path(model.model_path)
+                                        : std::filesystem::path(model.model_path).parent_path();
+                                    const std::string out_json = (base / "keyframes.json").string();
+                                    save_keyframes_json(out_json, user_keyframes);
+                                    panel.save_status = "Saved keyframes.json";
+                                } catch (const std::exception& e) {
+                                    panel.save_status = std::string("Err: ") + e.what();
+                                }
+                            }
+                            break;
+                        case UiAction::ExportKeyframeVideo:
+                            if (user_keyframes.size() >= 2) {
+                                try {
+                                    const auto base = std::filesystem::is_directory(model.model_path)
+                                        ? std::filesystem::path(model.model_path)
+                                        : std::filesystem::path(model.model_path).parent_path();
+                                    const std::string out_mp4 = (base / "keyframe_path.mp4").string();
+                                    render_path_video(user_keyframes, "", out_mp4,
+                                                      panel.mode, panel.show_cameras, panel.scale,
+                                                      panel.exposure_ev, panel.gamma,
+                                                      num_frames, video_fps, fbw, fbh);
+                                    panel.save_status = "Exported keyframe_path.mp4";
+                                } catch (const std::exception& e) {
+                                    panel.save_status = std::string("Err: ") + e.what();
+                                }
+                            }
+                            break;
                         default: break;
                     }
                 };
+                if (!input.dropped_paths.empty()) {
+                    const std::string drop_path = input.dropped_paths.back();
+                    input.dropped_paths.clear();
+                    try {
+                        live_session.reset();
+                        camera_gt_views.clear();
+                        gt_tex = nil;
+                        gt_tex_cam = SIZE_MAX;
+                        reload_viewer_scene(drop_path, -1, fbw, fbh, ctx, rasterizer, model, ply, sfm_points);
+                        overlays.invalidate_buffers();
+                        free_cam.reset(model.train_cameras.front(), model.cameras_extent);
+                        free_cam.level_up(model.train_cameras);
+                        follow_cam.build(model.train_cameras, model.cameras_extent);
+                        panel.live_training = false;
+                        panel.split_available = false;
+                        panel.split_gt = false;
+                        panel.points_available = !sfm_points.empty();
+                        if (!panel.points_available && panel.mode == ViewMode::Points) panel.mode = ViewMode::Splats;
+                        panel.camera_count = model.train_cameras.size();
+                        panel.gaussians = ply.count;
+                        panel.playing_keyframes = false;
+                        panel.save_status = "Loaded " + std::filesystem::path(drop_path).filename().string();
+                    } catch (const std::exception& e) {
+                        panel.save_status = std::string("Drop err: ") + e.what();
+                    }
+                }
                 for (int key : input.keys) {
                     if (key == GLFW_KEY_ESCAPE) {
                         if (!ImGui::GetCurrentContext()->OpenPopupStack.empty()) {
@@ -1583,6 +1897,7 @@ int main(int argc, char** argv) {
                     else if (key == GLFW_KEY_T) apply_action(UiAction::ToggleTrainPause);
                     else if (key == GLFW_KEY_G) apply_action(UiAction::ToggleSplitGT);
                     else if (key == GLFW_KEY_M) apply_action(UiAction::ToggleShMode);
+                    else if (key == GLFW_KEY_B) apply_action(UiAction::AddKeyframe);
                     else if (key == GLFW_KEY_K) apply_action(UiAction::SaveCheckpoint);
                     else if (key == GLFW_KEY_P) apply_action(UiAction::Snap);
                     else if (key == GLFW_KEY_LEFT) apply_action(UiAction::Previous);
@@ -1691,6 +2006,16 @@ int main(int argc, char** argv) {
                     const double inst_fps = 1.0 / dt;
                     smooth_fps = smooth_fps == 0.0 ? inst_fps : (0.9 * smooth_fps + 0.1 * inst_fps);
                     panel.fps = smooth_fps;
+                } else if (panel.mode == ViewMode::Depth) {
+                    const float d_near = std::max(0.2f, float(0.25 * model.cameras_extent));
+                    const float d_far = std::max(d_near + 1.0f, float(2.0 * model.cameras_extent));
+                    const auto t = rasterizer.render_depth_to_texture(
+                        to_metal_camera(cur_cam), fbw, fbh, d_near, d_far, panel.scale,
+                        (__bridge void*)splat_tex, (__bridge void*)cb);
+                    panel.pairs = t.total_pairs;
+                    const double inst_fps = 1.0 / dt;
+                    smooth_fps = smooth_fps == 0.0 ? inst_fps : (0.9 * smooth_fps + 0.1 * inst_fps);
+                    panel.fps = smooth_fps;
                 }
 
                 MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1726,7 +2051,8 @@ int main(int argc, char** argv) {
 
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
                 overlays.encode_scene(enc, splat_tex, cur_cam, panel.mode, panel.show_cameras, panel.scale, fbw, fbh,
-                                      gt_tex, panel.split_gt && gt_tex != nil, panel.split_x);
+                                      gt_tex, panel.split_gt && gt_tex != nil, panel.split_x,
+                                      panel.exposure_ev, panel.gamma);
                 ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), cb, enc);
                 [enc endEncoding];
 

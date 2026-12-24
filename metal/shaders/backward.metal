@@ -26,13 +26,13 @@ kernel void backward_render(
     uint sg_id                                [[simdgroup_index_in_threadgroup]],
     uint lane                                 [[thread_index_in_simdgroup]])
 {
-    constexpr uint32_t kSubBatch = 32u;
+    constexpr uint32_t kSubBatch = 16u;
 
     threadgroup float2 shared_xy[IGS_BLOCK_SIZE];
     threadgroup packed_float3 shared_conic[IGS_BLOCK_SIZE];
     threadgroup half4 shared_rgb[IGS_BLOCK_SIZE];
     threadgroup uint32_t shared_gid[IGS_BLOCK_SIZE];
-    threadgroup float red[kSubBatch][4][IGS_PROJ_GRAD_FIELDS];  // 32 * 4 * 11 * 4B = 5,632 B
+    threadgroup float red[kSubBatch][4][IGS_PROJ_GRAD_FIELDS];  // 16 * 4 * 11 * 4B = 2,816 B
     threadgroup uint32_t sg_touch_mask[4];
 
     const uint32_t tile_id = tg_id.y * u.grid_x + tg_id.x;
@@ -49,6 +49,7 @@ kernel void backward_render(
     const uint64_t pix = uint64_t(pix_y) * uint64_t(u.width) + uint64_t(pix_x);
 
     const uint32_t last_c = inside ? n_contrib[pix] : 0u;
+    const uint32_t sg_max_c = simd_max(last_c);
     float T = inside ? final_T[pix] : 0.0f;
     const float3 dL_dpix = inside
         ? float3(dL_dpixels[pix], dL_dpixels[plane + pix], dL_dpixels[2u * plane + pix])
@@ -56,7 +57,6 @@ kernel void backward_render(
     float accum_rec = dot(float3(u.bg_r, u.bg_g, u.bg_b), dL_dpix);
 
     const float inv_conic_scale = 2.0f / IGS_LOG2E;  // 2 * ln(2)
-    const uint64_t P = uint64_t(u.num_gaussians);
 
     for (int batch_end = int(num_splats); batch_end > 0; batch_end -= int(IGS_BLOCK_SIZE)) {
         const int batch_start = max(0, batch_end - int(IGS_BLOCK_SIZE));
@@ -76,85 +76,95 @@ kernel void backward_render(
 
         for (uint32_t sub_base = 0; sub_base < batch_count; sub_base += kSubBatch) {
             const uint32_t sub_count = min(kSubBatch, batch_count - sub_base);
+            const uint32_t sub_lo_rank = uint32_t(batch_end - int(sub_base + sub_count));
             uint32_t my_mask = 0u;
 
-            for (uint32_t k = 0; k < sub_count; ++k) {
-                const uint32_t j = sub_base + k;
-                const uint32_t splat_rank = uint32_t(batch_end - 1 - int(j));
+            if (sub_lo_rank < sg_max_c) {
+                for (uint32_t k = 0; k < sub_count; ++k) {
+                    const uint32_t j = sub_base + k;
+                    const uint32_t splat_rank = uint32_t(batch_end - 1 - int(j));
+                    if (splat_rank >= sg_max_c) continue;
 
-                bool hit = false;
-                float g_mx = 0.0f, g_my = 0.0f;
-                float g_ca = 0.0f, g_cb = 0.0f, g_cc = 0.0f;
-                float g_cr = 0.0f, g_cg = 0.0f, g_cb_col = 0.0f;
-                float g_opw = 0.0f;
-                float g_amx = 0.0f, g_amy = 0.0f;
+                    bool hit = false;
+                    bool geom_hit = false;
+                    float g_mx = 0.0f, g_my = 0.0f;
+                    float g_ca = 0.0f, g_cb = 0.0f, g_cc = 0.0f;
+                    float g_cr = 0.0f, g_cg = 0.0f, g_cb_col = 0.0f;
+                    float g_opw = 0.0f;
+                    float g_amx = 0.0f, g_amy = 0.0f;
 
-                if (inside && splat_rank < last_c) {
-                    const float2 xy = shared_xy[j];
-                    const float3 con = float3(shared_conic[j]);
-                    const float4 c = float4(shared_rgb[j]);
-                    const float dx = pixf.x - xy.x;
-                    const float dy = pixf.y - xy.y;
-                    const float power = c.w
-                        - (con.x * dx * dx + con.z * dy * dy + 2.0f * con.y * dx * dy);
-                    if (power >= IGS_MIN_ALPHA_LOG2) {
-                        hit = true;
-                        const float raw_alpha = exp2(power);
-                        const float alpha = min(IGS_MAX_ALPHA, raw_alpha);
-                        const float T_before = min(1.0f, T / max(1.0f - alpha, 1.0e-6f));
-                        const float dch_dc = alpha * T_before;
+                    if (inside && splat_rank < last_c) {
+                        const float2 xy = shared_xy[j];
+                        const float3 con = float3(shared_conic[j]);
+                        const float4 c = float4(shared_rgb[j]);
+                        const float dx = pixf.x - xy.x;
+                        const float dy = pixf.y - xy.y;
+                        const float power = c.w
+                            - (con.x * dx * dx + con.z * dy * dy + 2.0f * con.y * dx * dy);
+                        if (power >= IGS_MIN_ALPHA_LOG2) {
+                            hit = true;
+                            const float raw_alpha = exp2(power);
+                            const float alpha = min(IGS_MAX_ALPHA, raw_alpha);
+                            const float T_before = min(1.0f, T / max(1.0f - alpha, 1.0e-6f));
+                            const float dch_dc = alpha * T_before;
 
-                        g_cr = dch_dc * dL_dpix.x;
-                        g_cg = dch_dc * dL_dpix.y;
-                        g_cb_col = dch_dc * dL_dpix.z;
+                            g_cr = dch_dc * dL_dpix.x;
+                            g_cg = dch_dc * dL_dpix.y;
+                            g_cb_col = dch_dc * dL_dpix.z;
 
-                        const float delta = dot(c.xyz, dL_dpix) - accum_rec;
-                        accum_rec += alpha * delta;
-                        T = T_before;
+                            const float delta = dot(c.xyz, dL_dpix) - accum_rec;
+                            accum_rec += alpha * delta;
+                            T = T_before;
 
-                        if (raw_alpha < IGS_MAX_ALPHA) {
-                            const float d_G = dch_dc * delta;
-                            // Factor constant scalars (inv_conic_scale, -0.5, -1.0) to flush time.
-                            g_mx = d_G * (con.x * dx + con.y * dy);
-                            g_my = d_G * (con.y * dx + con.z * dy);
-                            g_amx = fabs(g_mx);
-                            g_amy = fabs(g_my);
-                            g_ca = d_G * dx * dx;
-                            g_cb = d_G * dx * dy;
-                            g_cc = d_G * dy * dy;
-                            g_opw = d_G;
+                            if (raw_alpha < IGS_MAX_ALPHA) {
+                                geom_hit = true;
+                                const float d_G = dch_dc * delta;
+                                // Factor constant scalars (inv_conic_scale, -0.5, -1.0) to flush time.
+                                g_mx = d_G * (con.x * dx + con.y * dy);
+                                g_my = d_G * (con.y * dx + con.z * dy);
+                                g_amx = fabs(g_mx);
+                                g_amy = fabs(g_my);
+                                g_ca = d_G * dx * dx;
+                                g_cb = d_G * dx * dy;
+                                g_cc = d_G * dy * dy;
+                                g_opw = d_G;
+                            }
                         }
                     }
-                }
 
-                if (!simd_any(hit)) {
-                    continue;
-                }
+                    if (!simd_any(hit)) {
+                        continue;
+                    }
 
-                const float s0 = simd_sum(g_mx);
-                const float s1 = simd_sum(g_my);
-                const float s2 = simd_sum(g_ca);
-                const float s3 = simd_sum(g_cb);
-                const float s4 = simd_sum(g_cc);
-                const float s5 = simd_sum(g_cr);
-                const float s6 = simd_sum(g_cg);
-                const float s7 = simd_sum(g_cb_col);
-                const float s8 = simd_sum(g_opw);
-                const float s9 = simd_sum(g_amx);
-                const float s10 = simd_sum(g_amy);
-                if (lane == 0u) {
-                    red[k][sg_id][0] = s0;
-                    red[k][sg_id][1] = s1;
-                    red[k][sg_id][2] = s2;
-                    red[k][sg_id][3] = s3;
-                    red[k][sg_id][4] = s4;
-                    red[k][sg_id][5] = s5;
-                    red[k][sg_id][6] = s6;
-                    red[k][sg_id][7] = s7;
-                    red[k][sg_id][8] = s8;
-                    red[k][sg_id][9] = s9;
-                    red[k][sg_id][10] = s10;
-                    my_mask |= (1u << k);
+                    const float s5 = simd_sum(g_cr);
+                    const float s6 = simd_sum(g_cg);
+                    const float s7 = simd_sum(g_cb_col);
+                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                    float s4 = 0.0f, s8 = 0.0f, s9 = 0.0f, s10 = 0.0f;
+                    if (simd_any(geom_hit)) {
+                        s0 = simd_sum(g_mx);
+                        s1 = simd_sum(g_my);
+                        s2 = simd_sum(g_ca);
+                        s3 = simd_sum(g_cb);
+                        s4 = simd_sum(g_cc);
+                        s8 = simd_sum(g_opw);
+                        s9 = simd_sum(g_amx);
+                        s10 = simd_sum(g_amy);
+                    }
+                    if (lane == 0u) {
+                        red[k][sg_id][0] = s0;
+                        red[k][sg_id][1] = s1;
+                        red[k][sg_id][2] = s2;
+                        red[k][sg_id][3] = s3;
+                        red[k][sg_id][4] = s4;
+                        red[k][sg_id][5] = s5;
+                        red[k][sg_id][6] = s6;
+                        red[k][sg_id][7] = s7;
+                        red[k][sg_id][8] = s8;
+                        red[k][sg_id][9] = s9;
+                        red[k][sg_id][10] = s10;
+                        my_mask |= (1u << k);
+                    }
                 }
             }
 
@@ -172,7 +182,8 @@ kernel void backward_render(
             if (any_m != 0u) {
                 const uint32_t total_work = sub_count * IGS_PROJ_GRAD_FIELDS;
                 for (uint32_t w = local_rank; w < total_work; w += IGS_BLOCK_SIZE) {
-                    const uint32_t k = w / IGS_PROJ_GRAD_FIELDS;
+                    // Exact integer division by 11 for w <= 176 (16 * 11).
+                    const uint32_t k = (w * 5958u) >> 16u;
                     const uint32_t f = w - k * IGS_PROJ_GRAD_FIELDS;
                     const uint32_t bit = 1u << k;
                     if ((any_m & bit) == 0u) continue;
@@ -193,7 +204,7 @@ kernel void backward_render(
                         }
                         const uint32_t gid = shared_gid[sub_base + k];
                         atomic_fetch_add_explicit(
-                            &projected_grads[uint64_t(f) * P + uint64_t(gid)],
+                            &projected_grads[uint64_t(gid) * uint64_t(IGS_PROJ_GRAD_FIELDS) + uint64_t(f)],
                             total,
                             memory_order_relaxed);
                     }
