@@ -173,3 +173,26 @@ add_custom_command(TARGET instantgs-viewer POST_BUILD
         "${CMAKE_CURRENT_BINARY_DIR}/fonts"
     COMMENT "Copying viewer fonts"
 )
+
+# Optional pybind11 Python bindings (_instantgs_metal + PyTorch MPS autograd wrapper).
+option(INSTANTGS_BUILD_PYTHON "Build pybind11 Python bindings (_instantgs_metal)" OFF)
+if(INSTANTGS_BUILD_PYTHON)
+    find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)
+    find_package(pybind11 CONFIG REQUIRED)
+    pybind11_add_module(_instantgs_metal MODULE metal/python/bindings.cpp)
+    add_dependencies(_instantgs_metal instantgs_metallib)
+    target_compile_options(_instantgs_metal PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(_instantgs_metal PRIVATE instantgs_metal)
+    set_target_properties(_instantgs_metal PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/python/instantgs_metal"
+    )
+    add_custom_command(TARGET _instantgs_metal POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/metal/python/instantgs_metal/__init__.py"
+            "${CMAKE_CURRENT_BINARY_DIR}/python/instantgs_metal/__init__.py"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${METALLIB_OUTPUT}"
+            "${CMAKE_CURRENT_BINARY_DIR}/python/instantgs_metal/instantgs_metal.metallib"
+        COMMENT "Staging instantgs_metal Python package"
+    )
+endif()

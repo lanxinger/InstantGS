@@ -130,3 +130,28 @@ Measured on **Apple M4 Pro (24 GB unified memory)**, macOS arm64:
 ./build/instantgs-metal-phase3-test
 ./build/instantgs-metal-phase4-test
 ```
+
+## Python & PyTorch MPS Bindings
+
+Build the optional pybind11 module (`_instantgs_metal` + `MetalGaussianRasterizer` PyTorch autograd wrapper):
+```bash
+uv venv --python python3.13 build/venv
+uv pip install --python build/venv/bin/python pybind11 numpy torch
+cmake -S . -B build -G Ninja -DINSTANTGS_BUILD_PYTHON=ON \
+  -DPython3_EXECUTABLE=$PWD/build/venv/bin/python \
+  -Dpybind11_DIR=$(./build/venv/bin/python -m pybind11 --cmakedir)
+cmake --build build
+PYTHONPATH=build/python ./build/venv/bin/python metal/tests/test_python_bindings.py
+```
+
+Minimal PyTorch MPS example:
+```python
+import torch, torch.nn.functional as F
+import instantgs_metal as igs
+
+rast = igs.MetalGaussianRasterizer()
+cam = igs.make_camera_params(w2c_T_flat16, campos3, tan_fovx, tan_fovy)
+pred = rast(means3D, scales, rotations, opacities, sh_dc, sh_rest, cam, W, H)  # device="mps"
+loss = F.l1_loss(pred, target)
+loss.backward()  # exact Metal gradients flow into torch.nn.Parameters on MPS
+```
