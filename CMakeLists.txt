@@ -62,6 +62,7 @@ add_library(instantgs_metal STATIC
     metal/training/metal_knn.mm
     metal/training/metal_structure_tensor.mm
     metal/training/metal_densification.mm
+    metal/cli/colmap_loader.mm
 )
 add_dependencies(instantgs_metal instantgs_metallib)
 target_include_directories(instantgs_metal PUBLIC
@@ -75,6 +76,9 @@ target_link_libraries(instantgs_metal PUBLIC
     "-framework Foundation"
     "-framework Cocoa"
     "-framework IOKit"
+    "-framework ImageIO"
+    "-framework CoreGraphics"
+    "-framework UniformTypeIdentifiers"
 )
 
 # Verification & benchmark executable.
@@ -107,7 +111,6 @@ target_link_libraries(instantgs-metal-phase4-test PRIVATE instantgs_metal)
 
 # Standalone native Apple Silicon training CLI (COLMAP binary -> InstantGS checkpoint).
 add_executable(instantgs-train
-    metal/cli/colmap_loader.mm
     metal/cli/train_main.mm
 )
 add_dependencies(instantgs-train instantgs_metallib)

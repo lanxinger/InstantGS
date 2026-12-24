@@ -5,12 +5,16 @@
 #include "metal/cli/colmap_loader.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -44,10 +48,39 @@ T read_val(std::ifstream& f) {
     return v;
 }
 
-std::string find_sparse_dir(const std::string& root) {
-    fs::path p0 = fs::path(root) / "sparse" / "0";
-    if (fs::is_regular_file(p0 / "images.bin")) return p0.string();
-    return (fs::path(root) / "sparse").string();
+int camera_model_id_from_name(const std::string& name) {
+    if (name == "SIMPLE_PINHOLE") return 0;
+    if (name == "PINHOLE") return 1;
+    if (name == "SIMPLE_RADIAL") return 2;
+    if (name == "RADIAL") return 3;
+    if (name == "OPENCV") return 4;
+    throw std::runtime_error("Unsupported COLMAP camera model: " + name);
+}
+
+int camera_model_num_params(int model_id) {
+    switch (model_id) {
+        case 0: return 3;  // SIMPLE_PINHOLE: f, cx, cy
+        case 1: return 4;  // PINHOLE: fx, fy, cx, cy
+        case 2: return 4;  // SIMPLE_RADIAL: f, cx, cy, k
+        case 3: return 5;  // RADIAL: f, cx, cy, k1, k2
+        case 4: return 8;  // OPENCV: fx, fy, cx, cy, k1, k2, p1, p2
+        default: throw std::runtime_error("Unsupported COLMAP camera model id: " + std::to_string(model_id));
+    }
+}
+
+std::string find_sparse_dir(const std::string& root, bool& out_is_binary) {
+    const fs::path candidates[] = {fs::path(root) / "sparse" / "0", fs::path(root) / "sparse"};
+    for (const auto& d : candidates) {
+        if (fs::is_regular_file(d / "images.bin") && fs::is_regular_file(d / "cameras.bin")) {
+            out_is_binary = true;
+            return d.string();
+        }
+        if (fs::is_regular_file(d / "images.txt") && fs::is_regular_file(d / "cameras.txt")) {
+            out_is_binary = false;
+            return d.string();
+        }
+    }
+    throw std::runtime_error("Could not find COLMAP cameras/images.{bin,txt} under " + root + "/sparse");
 }
 
 std::map<int, RawCamera> read_cameras_bin(const std::string& path) {
@@ -60,21 +93,40 @@ std::map<int, RawCamera> read_cameras_bin(const std::string& path) {
         const int model_id = read_val<int32_t>(f);
         const uint64_t w = read_val<uint64_t>(f);
         const uint64_t h = read_val<uint64_t>(f);
-        int n_params = 0;
-        switch (model_id) {
-            case 0: n_params = 3; break;  // SIMPLE_PINHOLE
-            case 1: n_params = 4; break;  // PINHOLE
-            case 2: n_params = 4; break;  // SIMPLE_RADIAL
-            case 3: n_params = 5; break;  // RADIAL
-            case 4: n_params = 8; break;  // OPENCV
-            default: throw std::runtime_error("Unsupported COLMAP camera model id: " + std::to_string(model_id));
-        }
+        const int n_params = camera_model_num_params(model_id);
         RawCamera c;
         c.model_id = model_id;
         c.width = static_cast<uint32_t>(w);
         c.height = static_cast<uint32_t>(h);
         c.params.resize(static_cast<size_t>(n_params));
         f.read(reinterpret_cast<char*>(c.params.data()), n_params * sizeof(double));
+        out.emplace(cam_id, std::move(c));
+    }
+    return out;
+}
+
+std::map<int, RawCamera> read_cameras_txt(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) throw std::runtime_error("Failed to open " + path);
+    std::map<int, RawCamera> out;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream iss(line);
+        int cam_id = 0;
+        std::string model_name;
+        uint64_t w = 0, h = 0;
+        if (!(iss >> cam_id >> model_name >> w >> h)) continue;
+        RawCamera c;
+        c.model_id = camera_model_id_from_name(model_name);
+        c.width = static_cast<uint32_t>(w);
+        c.height = static_cast<uint32_t>(h);
+        double p = 0.0;
+        while (iss >> p) c.params.push_back(p);
+        const int expected = camera_model_num_params(c.model_id);
+        if (static_cast<int>(c.params.size()) < expected) {
+            throw std::runtime_error("Too few params for camera " + std::to_string(cam_id) + " in " + path);
+        }
         out.emplace(cam_id, std::move(c));
     }
     return out;
@@ -106,6 +158,31 @@ std::vector<RawImage> read_images_bin(const std::string& path) {
     return out;
 }
 
+std::vector<RawImage> read_images_txt(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) throw std::runtime_error("Failed to open " + path);
+    std::vector<RawImage> out;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream iss(line);
+        RawImage img;
+        if (!(iss >> img.image_id >> img.qw >> img.qx >> img.qy >> img.qz
+                  >> img.tx >> img.ty >> img.tz >> img.camera_id)) {
+            continue;
+        }
+        std::getline(iss >> std::ws, img.name);
+        while (!img.name.empty() && (img.name.back() == '\r' || img.name.back() == ' ')) {
+            img.name.pop_back();
+        }
+        out.push_back(std::move(img));
+        // Skip the paired POINTS2D[] line.
+        std::string pts_line;
+        std::getline(f, pts_line);
+    }
+    return out;
+}
+
 void read_points3d_bin(const std::string& path, std::vector<float>& xyz, std::vector<float>& rgb) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("Failed to open " + path);
@@ -132,8 +209,130 @@ void read_points3d_bin(const std::string& path, std::vector<float>& xyz, std::ve
     }
 }
 
-void decode_image_chw(const std::string& path, uint32_t target_w, uint32_t target_h,
-                      MetalContext& ctx, MetalBuffer& out_buf) {
+void read_points3d_txt(const std::string& path, std::vector<float>& xyz, std::vector<float>& rgb) {
+    std::ifstream f(path);
+    if (!f) throw std::runtime_error("Failed to open " + path);
+    xyz.clear();
+    rgb.clear();
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream iss(line);
+        uint64_t id = 0;
+        double x = 0, y = 0, z = 0;
+        int r = 0, g = 0, b = 0;
+        if (!(iss >> id >> x >> y >> z >> r >> g >> b)) continue;
+        xyz.push_back(static_cast<float>(x));
+        xyz.push_back(static_cast<float>(y));
+        xyz.push_back(static_cast<float>(z));
+        rgb.push_back(static_cast<float>(r) / 255.0f);
+        rgb.push_back(static_cast<float>(g) / 255.0f);
+        rgb.push_back(static_cast<float>(b) / 255.0f);
+    }
+}
+
+void read_points3d_ply(const std::string& path, std::vector<float>& xyz, std::vector<float>& rgb) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("Failed to open " + path);
+    std::string line;
+    size_t count = 0;
+    bool has_normals = false;
+    bool in_vertex = false;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("element vertex ", 0) == 0) {
+            count = static_cast<size_t>(std::stoull(line.substr(15)));
+            in_vertex = true;
+        } else if (line.rfind("element ", 0) == 0) {
+            in_vertex = false;
+        } else if (in_vertex && line.find(" nx") != std::string::npos) {
+            has_normals = true;
+        } else if (line == "end_header") {
+            break;
+        }
+    }
+    xyz.resize(count * 3u);
+    rgb.resize(count * 3u);
+    for (size_t i = 0; i < count; ++i) {
+        float pos[3] = {};
+        f.read(reinterpret_cast<char*>(pos), sizeof(pos));
+        if (has_normals) {
+            float nrm[3] = {};
+            f.read(reinterpret_cast<char*>(nrm), sizeof(nrm));
+        }
+        uint8_t c[3] = {};
+        f.read(reinterpret_cast<char*>(c), sizeof(c));
+        xyz[3u * i + 0u] = pos[0]; xyz[3u * i + 1u] = pos[1]; xyz[3u * i + 2u] = pos[2];
+        rgb[3u * i + 0u] = float(c[0]) / 255.0f;
+        rgb[3u * i + 1u] = float(c[1]) / 255.0f;
+        rgb[3u * i + 2u] = float(c[2]) / 255.0f;
+    }
+}
+
+std::string to_lower(std::string s) {
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+}
+
+std::string resolve_image_path(const fs::path& folder, const std::string& name) {
+    const fs::path exact = folder / name;
+    if (fs::is_regular_file(exact)) return exact.string();
+
+    // Try case-insensitive extension / filename match inside the same parent directory.
+    const fs::path target_rel(name);
+    const fs::path search_dir = target_rel.has_parent_path() ? (folder / target_rel.parent_path()) : folder;
+    const std::string want_lower = to_lower(target_rel.filename().string());
+    if (fs::is_directory(search_dir)) {
+        for (const auto& entry : fs::directory_iterator(search_dir)) {
+            if (!entry.is_regular_file()) continue;
+            if (to_lower(entry.path().filename().string()) == want_lower) {
+                return entry.path().string();
+            }
+        }
+        // Fallback: match stem with any supported image extension.
+        const std::string want_stem = to_lower(target_rel.stem().string());
+        for (const auto& entry : fs::directory_iterator(search_dir)) {
+            if (!entry.is_regular_file()) continue;
+            if (to_lower(entry.path().stem().string()) == want_stem) {
+                return entry.path().string();
+            }
+        }
+    }
+    throw std::runtime_error("Image file not found: " + exact.string());
+}
+
+void downsample_2x_box_chw(
+    const float* src, uint32_t sw, uint32_t sh,
+    MetalContext& ctx, MetalBuffer& dst_buf, uint32_t& dw, uint32_t& dh) {
+    dw = std::max(1u, sw / 2u);
+    dh = std::max(1u, sh / 2u);
+    const size_t s_plane = static_cast<size_t>(sw) * sh;
+    const size_t d_plane = static_cast<size_t>(dw) * dh;
+    dst_buf.resize(ctx.mtl_device(), d_plane * 3u * sizeof(float));
+    float* dst = dst_buf.data_as<float>();
+    for (uint32_t c = 0; c < 3u; ++c) {
+        const float* sc = src + c * s_plane;
+        float* dc = dst + c * d_plane;
+        for (uint32_t y = 0; y < dh; ++y) {
+            const uint32_t sy0 = std::min(sh - 1u, y * 2u);
+            const uint32_t sy1 = std::min(sh - 1u, sy0 + 1u);
+            for (uint32_t x = 0; x < dw; ++x) {
+                const uint32_t sx0 = std::min(sw - 1u, x * 2u);
+                const uint32_t sx1 = std::min(sw - 1u, sx0 + 1u);
+                dc[y * dw + x] = 0.25f * (sc[sy0 * sw + sx0] + sc[sy0 * sw + sx1] +
+                                          sc[sy1 * sw + sx0] + sc[sy1 * sw + sx1]);
+            }
+        }
+    }
+}
+
+void decode_image_chw(
+    const std::string& path,
+    uint32_t req_w, uint32_t req_h,
+    bool keep_native_size,
+    MetalContext& ctx,
+    MetalBuffer& out_buf,
+    uint32_t& out_w, uint32_t& out_h) {
     @autoreleasepool {
         NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
         CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
@@ -141,6 +340,11 @@ void decode_image_chw(const std::string& path, uint32_t target_w, uint32_t targe
         CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
         CFRelease(src);
         if (!img) throw std::runtime_error("ImageIO failed to decode: " + path);
+
+        const uint32_t target_w = keep_native_size ? static_cast<uint32_t>(CGImageGetWidth(img)) : req_w;
+        const uint32_t target_h = keep_native_size ? static_cast<uint32_t>(CGImageGetHeight(img)) : req_h;
+        out_w = target_w;
+        out_h = target_h;
 
         std::vector<uint8_t> rgba(static_cast<size_t>(target_w) * target_h * 4u, 0);
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
@@ -178,41 +382,85 @@ ColmapScene load_colmap_scene(
     const std::string& images_dir,
     int resolution_arg,
     bool eval_split) {
-    const std::string sparse = find_sparse_dir(source_path);
-    const auto raw_cams = read_cameras_bin(sparse + "/cameras.bin");
-    auto raw_imgs = read_images_bin(sparse + "/images.bin");
+    bool is_binary = true;
+    const std::string sparse = find_sparse_dir(source_path, is_binary);
+    const auto raw_cams = is_binary
+        ? read_cameras_bin(sparse + "/cameras.bin")
+        : read_cameras_txt(sparse + "/cameras.txt");
+    auto raw_imgs = is_binary
+        ? read_images_bin(sparse + "/images.bin")
+        : read_images_txt(sparse + "/images.txt");
+
+    // Sort by image stem (matches upstream dataset_readers.py).
     std::sort(raw_imgs.begin(), raw_imgs.end(), [](const RawImage& a, const RawImage& b) {
-        return a.name < b.name;
+        return fs::path(a.name).stem().string() < fs::path(b.name).stem().string();
     });
 
-    ColmapScene scene;
-    read_points3d_bin(sparse + "/points3D.bin", scene.points_xyz, scene.points_rgb);
+    // Check for pre-downscaled images_<r> directory when using default "images".
+    fs::path img_folder = fs::path(source_path) / images_dir;
+    bool using_pre_downscaled = false;
+    if (images_dir == "images" && (resolution_arg == 2 || resolution_arg == 4 || resolution_arg == 8)) {
+        const fs::path pre = fs::path(source_path) / ("images_" + std::to_string(resolution_arg));
+        if (fs::is_directory(pre)) {
+            img_folder = pre;
+            using_pre_downscaled = true;
+        }
+    }
 
+    ColmapScene scene;
+    const fs::path p3d_bin = fs::path(sparse) / "points3D.bin";
+    const fs::path p3d_txt = fs::path(sparse) / "points3D.txt";
+    const fs::path p3d_ply = fs::path(sparse) / "points3D.ply";
+    if (fs::is_regular_file(p3d_bin)) {
+        read_points3d_bin(p3d_bin.string(), scene.points_xyz, scene.points_rgb);
+    } else if (fs::is_regular_file(p3d_txt)) {
+        read_points3d_txt(p3d_txt.string(), scene.points_xyz, scene.points_rgb);
+    } else if (fs::is_regular_file(p3d_ply)) {
+        read_points3d_ply(p3d_ply.string(), scene.points_xyz, scene.points_rgb);
+    } else {
+        throw std::runtime_error("Could not find points3D.{bin,txt,ply} under " + sparse);
+    }
+
+    bool warned_distortion = false;
+    std::set<std::string> seen_stems;
     std::vector<ColmapView> all_views;
     all_views.reserve(raw_imgs.size());
+
     for (size_t i = 0; i < raw_imgs.size(); ++i) {
         const auto& im = raw_imgs[i];
         auto cit = raw_cams.find(im.camera_id);
-        if (cit == raw_cams.end()) throw std::runtime_error("Missing camera_id in cameras.bin");
+        if (cit == raw_cams.end()) throw std::runtime_error("Missing camera_id in cameras file");
         const RawCamera& rc = cit->second;
-        if (rc.model_id != 0 && rc.model_id != 1) {
-            throw std::runtime_error("Only SIMPLE_PINHOLE and PINHOLE COLMAP models are supported in train CLI");
-        }
-        const double fx = rc.params[0];
-        const double fy = (rc.model_id == 0) ? rc.params[0] : rc.params[1];
 
-        uint32_t w = rc.width, h = rc.height;
-        if (resolution_arg == 2 || resolution_arg == 4 || resolution_arg == 8) {
-            w = std::max(1u, w / static_cast<uint32_t>(resolution_arg));
-            h = std::max(1u, h / static_cast<uint32_t>(resolution_arg));
-        } else if (resolution_arg > 1) {
-            const double scale = double(rc.width) / double(resolution_arg);
-            w = static_cast<uint32_t>(resolution_arg);
-            h = std::max(1u, static_cast<uint32_t>(std::lround(double(rc.height) / scale)));
-        } else if (resolution_arg == -1 && w > 1600u) {
-            const double scale = double(w) / 1600.0;
-            w = 1600u;
-            h = std::max(1u, static_cast<uint32_t>(std::lround(double(h) / scale)));
+        const double raw_fx = rc.params[0];
+        const double raw_fy = (rc.model_id == 1 || rc.model_id == 4) ? rc.params[1] : rc.params[0];
+        if (!warned_distortion) {
+            const size_t dist_start = (rc.model_id == 4) ? 4u : (rc.model_id >= 2 ? 3u : rc.params.size());
+            for (size_t k = dist_start; k < rc.params.size(); ++k) {
+                if (std::fabs(rc.params[k]) > 1.0e-4) {
+                    std::fprintf(stderr,
+                                 "colmap_loader: note: ignoring lens distortion params (pinhole approx) for model id %d\n",
+                                 rc.model_id);
+                    warned_distortion = true;
+                    break;
+                }
+            }
+        }
+
+        uint32_t req_w = rc.width, req_h = rc.height;
+        if (!using_pre_downscaled) {
+            if (resolution_arg == 2 || resolution_arg == 4 || resolution_arg == 8) {
+                req_w = std::max(1u, req_w / static_cast<uint32_t>(resolution_arg));
+                req_h = std::max(1u, req_h / static_cast<uint32_t>(resolution_arg));
+            } else if (resolution_arg > 1) {
+                const double scale = double(rc.width) / double(resolution_arg);
+                req_w = static_cast<uint32_t>(resolution_arg);
+                req_h = std::max(1u, static_cast<uint32_t>(std::lround(double(rc.height) / scale)));
+            } else if (resolution_arg == -1 && req_w > 1600u) {
+                const double scale = double(req_w) / 1600.0;
+                req_w = 1600u;
+                req_h = std::max(1u, static_cast<uint32_t>(std::lround(double(req_h) / scale)));
+            }
         }
 
         // qvec -> world-to-camera rotation R_wc
@@ -223,15 +471,20 @@ ColmapScene load_colmap_scene(
             {2*(qx*qy + qw*qz),     1 - 2*(qx*qx + qz*qz), 2*(qy*qz - qw*qx)},
             {2*(qz*qx - qw*qy),     2*(qy*qz + qw*qx),     1 - 2*(qx*qx + qy*qy)},
         };
-        // Camera-to-world rotation = Rwc^T, camera center = -Rwc^T * t
+
         ColmapView v;
         v.id = static_cast<int>(i);
         v.name = im.name;
-        v.image_path = (fs::path(source_path) / images_dir / im.name).string();
-        v.width = w;
-        v.height = h;
-        v.fx = fx * (double(w) / double(rc.width));
-        v.fy = fy * (double(h) / double(rc.height));
+        v.stem = fs::path(im.name).stem().string();
+        if (!seen_stems.insert(v.stem).second) {
+            throw std::runtime_error("Duplicate image stem in COLMAP scene: " + v.stem);
+        }
+        v.image_path = resolve_image_path(img_folder, im.name);
+
+        decode_image_chw(v.image_path, req_w, req_h, using_pre_downscaled, ctx, v.image_chw, v.width, v.height);
+
+        v.fx = raw_fx * (double(v.width) / double(rc.width));
+        v.fy = raw_fy * (double(v.height) / double(rc.height));
         for (int r = 0; r < 3; ++r) {
             for (int c = 0; c < 3; ++c) v.rotation[r * 3 + c] = Rwc[c][r];
             v.position[r] = -(Rwc[0][r] * im.tx + Rwc[1][r] * im.ty + Rwc[2][r] * im.tz);
@@ -249,19 +502,23 @@ ColmapScene load_colmap_scene(
         v.camera.campos[0] = static_cast<float>(v.position[0]);
         v.camera.campos[1] = static_cast<float>(v.position[1]);
         v.camera.campos[2] = static_cast<float>(v.position[2]);
-        v.camera.tan_fovx = static_cast<float>(double(w) / (2.0 * v.fx));
-        v.camera.tan_fovy = static_cast<float>(double(h) / (2.0 * v.fy));
+        v.camera.tan_fovx = static_cast<float>(double(v.width) / (2.0 * v.fx));
+        v.camera.tan_fovy = static_cast<float>(double(v.height) / (2.0 * v.fy));
 
-        decode_image_chw(v.image_path, w, h, ctx, v.image_chw);
         all_views.push_back(std::move(v));
     }
 
-    // Match InstantGS LLFF 1-in-8 holdout split.
+    // Match InstantGS LLFF 1-in-8 holdout split; build half/quarter mips on train views.
     for (size_t i = 0; i < all_views.size(); ++i) {
         if (eval_split && (i % 8u == 0u)) {
             scene.test_views.push_back(std::move(all_views[i]));
         } else {
-            scene.train_views.push_back(std::move(all_views[i]));
+            ColmapView tv = std::move(all_views[i]);
+            downsample_2x_box_chw(tv.image_chw.data_as<float>(), tv.width, tv.height,
+                                  ctx, tv.image_chw_half, tv.width_half, tv.height_half);
+            downsample_2x_box_chw(tv.image_chw_half.data_as<float>(), tv.width_half, tv.height_half,
+                                  ctx, tv.image_chw_quarter, tv.width_quarter, tv.height_quarter);
+            scene.train_views.push_back(std::move(tv));
         }
     }
 
@@ -312,7 +569,7 @@ void save_instantgs_metadata(
         const auto& v = *ordered[i];
         cj << "  {\n"
            << "    \"id\": " << i << ",\n"
-           << "    \"img_name\": \"" << v.name << "\",\n"
+           << "    \"img_name\": \"" << v.stem << "\",\n"
            << "    \"width\": " << v.width << ",\n"
            << "    \"height\": " << v.height << ",\n"
            << "    \"position\": [" << v.position[0] << ", " << v.position[1] << ", " << v.position[2] << "],\n"

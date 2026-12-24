@@ -89,8 +89,49 @@ public:
         float scale_modifier = 1.0f,
         bool profile_stages = false);
 
-    // Executes one mini-batch iteration: accumulates gradients across views, optionally invokes
-    // per_view_stats(view_idx, width, height) after each backward pass, then applies one Adam step.
+    // Executes one mini-batch iteration supporting mixed per-view resolutions.
+    template <typename StatsFn>
+    TrainStepResult train_batch_step(
+        const std::vector<CameraParams>& cams,
+        const std::vector<const MetalBuffer*>& targets,
+        const std::vector<uint32_t>& widths,
+        const std::vector<uint32_t>& heights,
+        const std::array<float, 3>& bg,
+        const LossConfig& loss_cfg,
+        const AdamConfig& adam_cfg,
+        StatsFn&& per_view_stats,
+        float scale_modifier = 1.0f) {
+        TrainStepResult out{};
+        const uint32_t B = static_cast<uint32_t>(cams.size());
+        if (B == 0u) return out;
+        if (B == 1u) {
+            const uint32_t vw = widths[0], vh = heights[0];
+            RenderTimings ft{};
+            rast_.forward_training_prepare(cams[0], vw, vh, scale_modifier, pred_chw_, &ft, false);
+            void* cb = ctx_.begin_command_buffer();
+            void* enc = ctx_.begin_compute_encoder(cb);
+            rast_.encode_forward_training_render(enc, vw, vh, bg, pred_chw_, &ft);
+            encode_loss(enc, pred_chw_, *targets[0], vw, vh, loss_cfg, dL_dpixels_);
+            rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_);
+            rast_.encode_backward_preprocess(enc, cams[0], vw, vh, scale_modifier, projected_grads_,
+                                             grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
+                                             grad_sh_dc_, grad_sh_rest_);
+            MetalContext::end_compute_encoder(enc);
+            const double fused_ms = MetalContext::commit_and_wait(cb);
+            out.pairs = ft.total_pairs;
+            out.loss = loss_accum_.data_as<float>()[0];
+            out.forward_ms = ft.preprocess_ms + fused_ms;
+            per_view_stats(0u, vw, vh);
+            out.adam_ms = apply_adam_all(adam_cfg, nullptr);
+            out.total_ms = out.forward_ms + out.adam_ms;
+            return out;
+        }
+        return train_batch_multi(cams, targets, widths, heights, bg, loss_cfg, adam_cfg,
+                                 [&](uint32_t v, uint32_t w, uint32_t h) { per_view_stats(v, w, h); },
+                                 scale_modifier);
+    }
+
+    // Convenience uniform-resolution overload (keeps existing callers untouched).
     template <typename StatsFn>
     TrainStepResult train_batch_step(
         const std::vector<CameraParams>& cams,
@@ -101,39 +142,16 @@ public:
         const AdamConfig& adam_cfg,
         StatsFn&& per_view_stats,
         float scale_modifier = 1.0f) {
-        TrainStepResult out{};
-        const uint32_t B = static_cast<uint32_t>(cams.size());
-        if (B == 0u) return out;
-        if (B == 1u) {
-            RenderTimings ft{};
-            rast_.forward_training_prepare(cams[0], width, height, scale_modifier, pred_chw_, &ft, false);
-            void* cb = ctx_.begin_command_buffer();
-            void* enc = ctx_.begin_compute_encoder(cb);
-            rast_.encode_forward_training_render(enc, width, height, bg, pred_chw_, &ft);
-            encode_loss(enc, pred_chw_, *targets[0], width, height, loss_cfg, dL_dpixels_);
-            rast_.encode_backward_render(enc, width, height, bg, dL_dpixels_, projected_grads_);
-            rast_.encode_backward_preprocess(enc, cams[0], width, height, scale_modifier, projected_grads_,
-                                             grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
-                                             grad_sh_dc_, grad_sh_rest_);
-            MetalContext::end_compute_encoder(enc);
-            const double fused_ms = MetalContext::commit_and_wait(cb);
-            out.pairs = ft.total_pairs;
-            out.loss = loss_accum_.data_as<float>()[0];
-            out.forward_ms = ft.preprocess_ms + fused_ms;
-            per_view_stats(0u, width, height);
-            out.adam_ms = apply_adam_all(adam_cfg, nullptr);
-            out.total_ms = out.forward_ms + out.adam_ms;
-            return out;
-        }
-        return train_batch_multi(cams, targets, width, height, bg, loss_cfg, adam_cfg,
-                                 [&](uint32_t v, uint32_t w, uint32_t h) { per_view_stats(v, w, h); },
-                                 scale_modifier);
+        std::vector<uint32_t> ws(cams.size(), width), hs(cams.size(), height);
+        return train_batch_step(cams, targets, ws, hs, bg, loss_cfg, adam_cfg,
+                                std::forward<StatsFn>(per_view_stats), scale_modifier);
     }
 
     TrainStepResult train_batch_multi(
         const std::vector<CameraParams>& cams,
         const std::vector<const MetalBuffer*>& targets,
-        uint32_t width, uint32_t height,
+        const std::vector<uint32_t>& widths,
+        const std::vector<uint32_t>& heights,
         const std::array<float, 3>& bg,
         const LossConfig& loss_cfg,
         const AdamConfig& adam_cfg,

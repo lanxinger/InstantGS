@@ -279,7 +279,8 @@ void MetalTrainer::resize_grad_buffers(uint32_t count) {
 TrainStepResult MetalTrainer::train_batch_multi(
     const std::vector<CameraParams>& cams,
     const std::vector<const MetalBuffer*>& targets,
-    uint32_t width, uint32_t height,
+    const std::vector<uint32_t>& widths,
+    const std::vector<uint32_t>& heights,
     const std::array<float, 3>& bg,
     const LossConfig& loss_cfg,
     const AdamConfig& adam_cfg,
@@ -290,7 +291,6 @@ TrainStepResult MetalTrainer::train_batch_multi(
     const uint32_t P = rast_.gaussian_count();
     if (B == 0u || P == 0u) return res;
 
-    void* dev = ctx_.mtl_device();
     const uint32_t c3 = P * 3u, c4 = P * 4u, c1 = P, c45 = P * IGS_SH_REST_VALUES;
     MetalBuffer acc_xyz = ctx_.make_buffer(size_t(c3) * sizeof(float));
     MetalBuffer acc_sc = ctx_.make_buffer(size_t(c3) * sizeof(float));
@@ -303,27 +303,28 @@ TrainStepResult MetalTrainer::train_batch_multi(
     double loss_sum = 0.0;
 
     for (uint32_t v = 0; v < B; ++v) {
-        const auto ft = rast_.forward_training(cams[v], width, height, bg, scale_modifier, pred_chw_, false);
-        res.forward_ms += ft.total_ms;
+        const uint32_t vw = widths[v];
+        const uint32_t vh = heights[v];
+        RenderTimings ft{};
+        rast_.forward_training_prepare(cams[v], vw, vh, scale_modifier, pred_chw_, &ft, false);
         res.pairs += ft.total_pairs;
 
-        double lms = 0.0;
-        loss_sum += compute_loss(pred_chw_, *targets[v], width, height, loss_cfg, dL_dpixels_, &lms);
-        res.loss_ms += lms;
-
         void* cb = ctx_.begin_command_buffer();
-        rast_.backward_render(width, height, bg, dL_dpixels_, projected_grads_, cb);
+        void* enc = ctx_.begin_compute_encoder(cb);
+        rast_.encode_forward_training_render(enc, vw, vh, bg, pred_chw_, &ft);
+        encode_loss(enc, pred_chw_, *targets[v], vw, vh, loss_cfg, dL_dpixels_);
+        rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_);
         if (v == 0u) {
-            rast_.backward_preprocess(cams[v], width, height, scale_modifier, projected_grads_,
-                                      acc_xyz, acc_sc, acc_rot, acc_op, acc_dc, acc_rest, cb);
+            rast_.encode_backward_preprocess(enc, cams[v], vw, vh, scale_modifier, projected_grads_,
+                                             acc_xyz, acc_sc, acc_rot, acc_op, acc_dc, acc_rest);
         } else {
-            rast_.backward_preprocess(cams[v], width, height, scale_modifier, projected_grads_,
-                                      grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
-                                      grad_sh_dc_, grad_sh_rest_, cb);
+            rast_.encode_backward_preprocess(enc, cams[v], vw, vh, scale_modifier, projected_grads_,
+                                             grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
+                                             grad_sh_dc_, grad_sh_rest_);
             auto accum = [&](MetalBuffer& dst, MetalBuffer& src, uint32_t n) {
-                ctx_.dispatch_compute(cb, "accumulate_float_buffer",
-                                      {{dst.mtl_buffer(), 0}, {src.mtl_buffer(), 0}},
-                                      {{&n, sizeof(n)}}, n, 1, 1, 256, 1, 1);
+                ctx_.encode_compute(enc, "accumulate_float_buffer",
+                                    {{dst.mtl_buffer(), 0}, {src.mtl_buffer(), 0}},
+                                    {{&n, sizeof(n)}}, n, 1, 1, 256, 1, 1);
             };
             accum(acc_xyz, grad_means3D_, c3);
             accum(acc_sc, grad_scales_, c3);
@@ -332,17 +333,20 @@ TrainStepResult MetalTrainer::train_batch_multi(
             accum(acc_dc, grad_sh_dc_, c3);
             accum(acc_rest, grad_sh_rest_, c45);
         }
-        res.backward_render_ms += MetalContext::commit_and_wait(cb);
-        if (per_view_stats) per_view_stats(v, width, height);
+        MetalContext::end_compute_encoder(enc);
+        res.backward_render_ms += ft.preprocess_ms + MetalContext::commit_and_wait(cb);
+        loss_sum += static_cast<double>(loss_accum_.data_as<float>()[0]);
+        if (per_view_stats) per_view_stats(v, vw, vh);
     }
 
-    // Scale accumulated gradients by 1 / B and run Adam.
+    // Scale accumulated gradients by 1 / B and run fused Adam on one encoder.
     void* cb_step = ctx_.begin_command_buffer();
+    void* enc_step = ctx_.begin_compute_encoder(cb_step);
     auto scale_g = [&](MetalBuffer& buf, uint32_t n) {
-        ctx_.dispatch_compute(cb_step, "scale_float_buffer",
-                              {{buf.mtl_buffer(), 0}},
-                              {{&inv_B, sizeof(inv_B)}, {&n, sizeof(n)}},
-                              n, 1, 1, 256, 1, 1);
+        ctx_.encode_compute(enc_step, "scale_float_buffer",
+                            {{buf.mtl_buffer(), 0}},
+                            {{&inv_B, sizeof(inv_B)}, {&n, sizeof(n)}},
+                            n, 1, 1, 256, 1, 1);
     };
     scale_g(acc_xyz, c3); scale_g(acc_sc, c3); scale_g(acc_rot, c4);
     scale_g(acc_op, c1);  scale_g(acc_dc, c3); scale_g(acc_rest, c45);
@@ -354,12 +358,12 @@ TrainStepResult MetalTrainer::train_batch_multi(
     std::swap(grad_sh_dc_, acc_dc);
     std::swap(grad_sh_rest_, acc_rest);
 
-    apply_adam_all(adam_cfg, cb_step);
+    apply_adam_on_encoder(enc_step, adam_cfg);
+    MetalContext::end_compute_encoder(enc_step);
     res.adam_ms = MetalContext::commit_and_wait(cb_step);
 
     res.loss = static_cast<float>(loss_sum * double(inv_B));
-    res.total_ms = res.forward_ms + res.loss_ms + res.backward_render_ms + res.adam_ms;
-    (void)dev;
+    res.total_ms = res.backward_render_ms + res.adam_ms;
     return res;
 }
 

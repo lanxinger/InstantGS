@@ -1,3 +1,4 @@
+#include "metal/cli/colmap_loader.h"
 #include "metal/common/sh_rest_codes.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
@@ -11,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <vector>
 
@@ -299,6 +302,103 @@ void test_fp16_sh_adam(igs_metal::MetalContext& ctx) {
             "FP16 SH-rest Adam moments regression");
 }
 
+void test_colmap_txt_mixed_res(igs_metal::MetalContext& ctx) {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::current_path() / "build/colmap_txt_test";
+    const fs::path sparse = root / "sparse/0";
+    const fs::path imgs = root / "images";
+    fs::create_directories(sparse);
+    fs::create_directories(imgs);
+
+    // Minimal valid uncompressed 24-bit BMP files (ImageIO decodes BMP natively).
+    auto write_bmp = [](const fs::path& p, int w, int h, uint8_t r, uint8_t g, uint8_t b) {
+        const uint32_t row_bytes = ((uint32_t(w) * 3u) + 3u) & ~3u;
+        const uint32_t img_size = row_bytes * uint32_t(h);
+        const uint32_t file_size = 54u + img_size;
+        std::vector<uint8_t> buf(file_size, 0);
+        buf[0] = 'B'; buf[1] = 'M';
+        std::memcpy(buf.data() + 2, &file_size, 4);
+        const uint32_t off = 54u, dib = 40u;
+        std::memcpy(buf.data() + 10, &off, 4);
+        std::memcpy(buf.data() + 14, &dib, 4);
+        std::memcpy(buf.data() + 18, &w, 4);
+        std::memcpy(buf.data() + 22, &h, 4);
+        const uint16_t planes = 1, bpp = 24;
+        std::memcpy(buf.data() + 26, &planes, 2);
+        std::memcpy(buf.data() + 28, &bpp, 2);
+        std::memcpy(buf.data() + 34, &img_size, 4);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t idx = 54u + size_t(y) * row_bytes + size_t(x) * 3u;
+                buf[idx + 0] = b; buf[idx + 1] = g; buf[idx + 2] = r;
+            }
+        }
+        std::ofstream f(p, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(buf.data()), buf.size());
+    };
+
+    // Intentionally uppercase .BMP extensions to test case-insensitive lookup.
+    write_bmp(imgs / "img_0.BMP", 64, 48, 220, 80, 60);
+    write_bmp(imgs / "img_1.BMP", 48, 64, 60, 180, 220);
+    write_bmp(imgs / "img_2.BMP", 64, 48, 90, 220, 90);
+    write_bmp(imgs / "img_3.BMP", 48, 64, 220, 200, 60);
+
+    {
+        std::ofstream cf(sparse / "cameras.txt");
+        cf << "# Camera list\n";
+        cf << "1 SIMPLE_RADIAL 64 48 60.0 32.0 24.0 0.01\n";
+        cf << "2 OPENCV 48 64 55.0 58.0 24.0 32.0 -0.02 0.001 0.0 0.0\n";
+    }
+    {
+        std::ofstream imf(sparse / "images.txt");
+        imf << "# Image list\n";
+        imf << "1 1 0 0 0 0 0 4 1 img_0.bmp\n\n";
+        imf << "2 1 0 0 0 0.5 0 4 2 img_1.bmp\n\n";
+        imf << "3 1 0 0 0 -0.5 0 4 1 img_2.bmp\n\n";
+        imf << "4 1 0 0 0 0 0.3 4 2 img_3.bmp\n\n";
+    }
+    {
+        std::ofstream pf(sparse / "points3D.txt");
+        pf << "# 3D point list\n";
+        for (int i = 0; i < 16; ++i) {
+            const float x = -0.5f + 1.0f * (i % 4) / 3.0f;
+            const float y = -0.5f + 1.0f * (i / 4) / 3.0f;
+            pf << (i + 1) << " " << x << " " << y << " 0.0 180 120 90 0.1 1 0\n";
+        }
+    }
+
+    auto scene = igs_metal::load_colmap_scene(ctx, root.string(), "images", -1, false);
+    require(scene.train_views.size() == 4u, "COLMAP .txt view count mismatch");
+    require(scene.train_views[0].width == 64u && scene.train_views[0].height == 48u, "SIMPLE_RADIAL size mismatch");
+    require(scene.train_views[1].width == 48u && scene.train_views[1].height == 64u, "OPENCV size mismatch");
+    require(scene.train_views[0].width_half == 32u && scene.train_views[0].width_quarter == 16u, "Mip size mismatch");
+    require(scene.train_views[0].stem == "img_0", "Image stem mismatch");
+    require(scene.points_xyz.size() == 48u, "points3D.txt count mismatch");
+
+    // Verify mixed-resolution batch training executes cleanly on Metal.
+    igs_metal::MetalRasterizer rast(ctx);
+    const uint32_t P = 16;
+    std::vector<float> sc(3 * P, -1.5f), rot(4 * P, 0.0f), op(P, 1.0f), dc(3 * P, 0.0f), rest(45 * P, 0.0f);
+    for (uint32_t i = 0; i < P; ++i) rot[4 * i] = 1.0f;
+    igs_metal::GaussianScene gs{P, 0u, 0.5f, scene.points_xyz.data(), sc.data(), rot.data(),
+                                op.data(), dc.data(), nullptr, 0, rest.data()};
+    rast.upload_gaussians(gs);
+    igs_metal::MetalTrainer trainer(ctx, rast);
+    igs_metal::LossConfig lc{0.8f, 0.2f, 0.0f, 1e-4f, 9e-4f};
+    igs_metal::AdamConfig ac{};
+    std::vector<igs_metal::CameraParams> bc = {scene.train_views[0].camera, scene.train_views[1].camera};
+    std::vector<const igs_metal::MetalBuffer*> bt = {&scene.train_views[0].image_chw, &scene.train_views[1].image_chw};
+    std::vector<uint32_t> bw = {scene.train_views[0].width, scene.train_views[1].width};
+    std::vector<uint32_t> bh = {scene.train_views[0].height, scene.train_views[1].height};
+    float last_loss = 0.0f;
+    for (int it = 0; it < 5; ++it) {
+        const auto r = trainer.train_batch_step(bc, bt, bw, bh, {0, 0, 0}, lc, ac, [](uint32_t, uint32_t, uint32_t) {});
+        require(std::isfinite(r.loss), "Non-finite loss in mixed-res COLMAP .txt batch test");
+        last_loss = r.loss;
+    }
+    std::printf("  [PASS] Test 5 (COLMAP .txt + mixed-res)   4 views (64x48 & 48x64)  loss=%.4f\n", last_loss);
+}
+
 void bench_all(igs_metal::MetalContext& ctx) {
     const std::array<float, 3> bg = {0.0f, 0.0f, 0.0f};
     const auto cam = make_orbit_camera(0.0f, 6.0f, 0.0f, 0.6f);
@@ -370,6 +470,7 @@ int main() {
     test_gpu_sh_pack(ctx, rast);
     test_fused_loss(ctx, rast);
     test_fp16_sh_adam(ctx);
+    test_colmap_txt_mixed_res(ctx);
     bench_all(ctx);
 
     std::printf("\nALL PHASE 4 TESTS PASSED.\n");
