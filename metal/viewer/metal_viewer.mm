@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -36,10 +37,14 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <spawn.h>
 #include <stdexcept>
 #include <string>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
+
+extern char** environ;
 
 namespace {
 
@@ -324,6 +329,33 @@ struct ScopedDirRemover {
         }
     }
 };
+
+void run_process_no_shell(const std::string& exe, const std::vector<std::string>& args) {
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 2);
+    argv.push_back(const_cast<char*>(exe.c_str()));
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+
+    pid_t pid = 0;
+    const int spawn_rc = posix_spawnp(&pid, exe.c_str(), nullptr, nullptr, argv.data(), environ);
+    if (spawn_rc != 0) {
+        throw std::runtime_error("Failed to launch " + exe + ": " + std::strerror(spawn_rc));
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            throw std::runtime_error("waitpid failed for " + exe + ": " + std::strerror(errno));
+        }
+    }
+    if (WIFSIGNALED(status)) {
+        throw std::runtime_error(exe + " terminated by signal " + std::to_string(WTERMSIG(status)));
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        throw std::runtime_error(exe + " failed with exit code " + std::to_string(code));
+    }
+}
 
 igs_metal::CameraParams to_metal_camera(const IgsCamera& cam) {
     igs_metal::CameraParams out{};
@@ -1215,11 +1247,14 @@ int main(int argc, char** argv) {
                 if (!vparent.empty()) std::filesystem::create_directories(vparent);
                 const std::string ffmpeg = std::filesystem::is_regular_file("/opt/homebrew/bin/ffmpeg")
                     ? "/opt/homebrew/bin/ffmpeg" : "ffmpeg";
-                const std::string cmd = ffmpeg + " -y -loglevel error -framerate " + std::to_string(video_fps)
-                    + " -i \"" + frames_dir + "/frame_%04d.png\""
-                    + " -c:v libx264 -pix_fmt yuv420p -crf 18 \"" + export_video_path + "\"";
-                const int rc = std::system(cmd.c_str());
-                if (rc != 0) throw std::runtime_error("ffmpeg failed with exit code " + std::to_string(rc));
+                const std::vector<std::string> ff_args = {
+                    "-y", "-loglevel", "error",
+                    "-framerate", std::to_string(video_fps),
+                    "-i", (std::filesystem::path(frames_dir) / "frame_%04d.png").string(),
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+                    export_video_path,
+                };
+                run_process_no_shell(ffmpeg, ff_args);
                 const double mb = double(std::filesystem::file_size(export_video_path)) / (1024.0 * 1024.0);
                 std::cout << "Exported video to " << export_video_path << " (" << mb << " MB)\n";
             }

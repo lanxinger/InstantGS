@@ -170,7 +170,7 @@ Storing training images as `uint8_t` CHW (`4×` smaller) with persistent batch a
 | `playroom` (`-r 1`) | 1264×832 | 3000 | 597,123 | 40.62 | 73.9 | 6,184 MB | 34.06 / 0.9340 | 29.74 / 0.8924 | 29.74 / 0.8924 (3.83×) |
 
 ### Releases & Continuous Integration
-- Prebuilt Apple Silicon binaries: [v0.1.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.1.0-metal) (`instantgs-metal-v0.1.0-macos-arm64.tar.gz`, 1.2 MB).
+- Prebuilt Apple Silicon binaries & Python wheel: [v0.2.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.2.0-metal) (`instantgs-metal-v0.2.0-macos-arm64.tar.gz`, `instantgs_metal-0.2.0-*.whl`, and self-contained source tarball).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
 
 ### Running Verification Suites
