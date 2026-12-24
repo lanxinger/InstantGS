@@ -98,6 +98,13 @@ add_executable(instantgs-metal-phase3-test
 target_compile_options(instantgs-metal-phase3-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(instantgs-metal-phase3-test PRIVATE instantgs_metal)
 
+# Phase 4 Apple Silicon optimization verification & benchmark executable.
+add_executable(instantgs-metal-phase4-test
+    metal/tests/test_phase4.mm
+)
+target_compile_options(instantgs-metal-phase4-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(instantgs-metal-phase4-test PRIVATE instantgs_metal)
+
 # Standalone native Apple Silicon training CLI (COLMAP binary -> InstantGS checkpoint).
 add_executable(instantgs-train
     metal/cli/colmap_loader.mm

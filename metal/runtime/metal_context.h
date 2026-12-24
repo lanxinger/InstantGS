@@ -72,6 +72,10 @@ public:
     // Commits a command buffer, waits until completed, and returns GPU duration in ms.
     static double commit_and_wait(void* cmd_buf);
 
+    // Opens/closes a single MTLComputeCommandEncoder for fusing multiple dispatches.
+    void* begin_compute_encoder(void* cmd_buf) const;
+    static void end_compute_encoder(void* encoder);
+
     // Helper to encode a 1D or 3D compute dispatch onto an existing command buffer.
     void dispatch_compute(
         void* cmd_buf,

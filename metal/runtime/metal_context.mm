@@ -213,6 +213,18 @@ double MetalContext::commit_and_wait(void* cmd_buf) {
     return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
 }
 
+void* MetalContext::begin_compute_encoder(void* cmd_buf) const {
+    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd_buf;
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!enc) throw std::runtime_error("Failed to create Metal compute command encoder");
+    return (void*)CFBridgingRetain(enc);
+}
+
+void MetalContext::end_compute_encoder(void* encoder) {
+    id<MTLComputeCommandEncoder> enc = (__bridge_transfer id<MTLComputeCommandEncoder>)encoder;
+    [enc endEncoding];
+}
+
 void MetalContext::encode_compute(
     void* encoder_ptr,
     const std::string& kernel_name,

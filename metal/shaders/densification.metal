@@ -569,3 +569,43 @@ kernel void gather_group_floats(
         dst[d_base + k] = src[s_base + k];
     }
 }
+
+// --- Phase 4: uint16 compaction & Morton gather for FP16 Adam moment buffers ---
+
+kernel void compact_group_u16(
+    device const uint16_t* src         [[buffer(0)]],
+    device uint16_t* dst               [[buffer(1)]],
+    device const uint32_t* keep_flags  [[buffer(2)]],
+    device const uint32_t* keep_offs   [[buffer(3)]],
+    device const uint8_t* zero_mask    [[buffer(4)]],
+    constant uint32_t& count           [[buffer(5)]],
+    constant uint32_t& stride          [[buffer(6)]],
+    constant uint32_t& apply_zero      [[buffer(7)]],
+    uint idx                           [[thread_position_in_grid]])
+{
+    if (idx >= count || keep_flags[idx] == 0u) return;
+    const uint32_t dst_i = keep_offs[idx];
+    const uint64_t s_base = uint64_t(idx) * uint64_t(stride);
+    const uint64_t d_base = uint64_t(dst_i) * uint64_t(stride);
+    const bool z = (apply_zero != 0u && zero_mask[idx] != 0u);
+    for (uint32_t k = 0; k < stride; ++k) {
+        dst[d_base + k] = z ? uint16_t(0u) : src[s_base + k];
+    }
+}
+
+kernel void gather_group_u16(
+    device const uint16_t* src         [[buffer(0)]],
+    device uint16_t* dst               [[buffer(1)]],
+    device const uint32_t* order       [[buffer(2)]],
+    constant uint32_t& count           [[buffer(3)]],
+    constant uint32_t& stride          [[buffer(4)]],
+    uint idx                           [[thread_position_in_grid]])
+{
+    if (idx >= count) return;
+    const uint32_t src_i = order[idx];
+    const uint64_t s_base = uint64_t(src_i) * uint64_t(stride);
+    const uint64_t d_base = uint64_t(idx) * uint64_t(stride);
+    for (uint32_t k = 0; k < stride; ++k) {
+        dst[d_base + k] = src[s_base + k];
+    }
+}

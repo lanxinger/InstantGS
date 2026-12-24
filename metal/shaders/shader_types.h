@@ -363,3 +363,25 @@ struct MortonUniforms {
     uint32_t pad;
 };
 IGS_STATIC_ASSERT(sizeof(MortonUniforms) == 32, "MortonUniforms size");
+
+// --- Phase 4: Fused Geometry+DC Adam & FP16 Scaled SH-Rest Moments ---
+
+struct FusedAdamGeomUniforms {
+    uint32_t count;
+    uint32_t step;
+    float beta1;
+    float beta2;
+    float eps;
+    float inv_bc1;
+    float inv_bc2_sqrt;
+    float scale_reg;
+    float lr_xyz;
+    float lr_scales;
+    float lr_rotations;
+    float lr_opacities;
+    float lr_sh_dc;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+IGS_STATIC_ASSERT(sizeof(FusedAdamGeomUniforms) == 64, "FusedAdamGeomUniforms size");

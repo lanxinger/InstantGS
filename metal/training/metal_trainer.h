@@ -55,7 +55,19 @@ public:
     void resize_grad_buffers(uint32_t count);
     uint32_t step() const { return step_; }
 
-    // Runs fused L1 + 3x3 D-SSIM + L2 loss & gradient. Returns scalar loss.
+    // Phase 4: FP16 scaled sh_rest Adam moments (halves sh_rest optimizer state memory).
+    void set_fp16_sh_moments(bool enabled);
+    bool fp16_sh_moments() const { return fp16_sh_moments_; }
+
+    // Runs single-pass fused L1 + 3x3 D-SSIM + L2 loss, MSE, & gradient. Returns scalar loss.
+    void encode_loss(
+        void* encoder,
+        const MetalBuffer& pred_chw,
+        const MetalBuffer& target_chw,
+        uint32_t width, uint32_t height,
+        const LossConfig& cfg,
+        MetalBuffer& dL_dpixels_out);
+
     float compute_loss(
         const MetalBuffer& pred_chw,
         const MetalBuffer& target_chw,
@@ -63,6 +75,8 @@ public:
         const LossConfig& cfg,
         MetalBuffer& dL_dpixels_out,
         double* out_ms = nullptr);
+
+    float last_mse() const { return loss_accum_.data_as<float>()[1]; }
 
     // Executes one complete forward -> loss -> backward -> Adam iteration.
     TrainStepResult train_step(
@@ -91,19 +105,24 @@ public:
         const uint32_t B = static_cast<uint32_t>(cams.size());
         if (B == 0u) return out;
         if (B == 1u) {
-            const auto fwd_t = rast_.forward_training(cams[0], width, height, bg, scale_modifier, pred_chw_, false);
-            out.forward_ms = fwd_t.total_ms;
-            out.pairs = fwd_t.total_pairs;
-            out.loss = compute_loss(pred_chw_, *targets[0], width, height, loss_cfg, dL_dpixels_, &out.loss_ms);
+            RenderTimings ft{};
+            rast_.forward_training_prepare(cams[0], width, height, scale_modifier, pred_chw_, &ft, false);
             void* cb = ctx_.begin_command_buffer();
-            rast_.backward_render(width, height, bg, dL_dpixels_, projected_grads_, cb);
-            rast_.backward_preprocess(cams[0], width, height, scale_modifier, projected_grads_,
-                                      grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
-                                      grad_sh_dc_, grad_sh_rest_, cb);
-            MetalContext::commit_and_wait(cb);
+            void* enc = ctx_.begin_compute_encoder(cb);
+            rast_.encode_forward_training_render(enc, width, height, bg, pred_chw_, &ft);
+            encode_loss(enc, pred_chw_, *targets[0], width, height, loss_cfg, dL_dpixels_);
+            rast_.encode_backward_render(enc, width, height, bg, dL_dpixels_, projected_grads_);
+            rast_.encode_backward_preprocess(enc, cams[0], width, height, scale_modifier, projected_grads_,
+                                             grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
+                                             grad_sh_dc_, grad_sh_rest_);
+            MetalContext::end_compute_encoder(enc);
+            const double fused_ms = MetalContext::commit_and_wait(cb);
+            out.pairs = ft.total_pairs;
+            out.loss = loss_accum_.data_as<float>()[0];
+            out.forward_ms = ft.preprocess_ms + fused_ms;
             per_view_stats(0u, width, height);
             out.adam_ms = apply_adam_all(adam_cfg, nullptr);
-            out.total_ms = out.forward_ms + out.loss_ms + out.adam_ms;
+            out.total_ms = out.forward_ms + out.adam_ms;
             return out;
         }
         return train_batch_multi(cams, targets, width, height, bg, loss_cfg, adam_cfg,
@@ -150,19 +169,18 @@ public:
     MetalBuffer& grad_sh_rest_buf() { return grad_sh_rest_; }
 
 private:
+    void apply_adam_on_encoder(void* encoder, const AdamConfig& cfg);
     double apply_adam_all(const AdamConfig& cfg, void* external_cmd_buf = nullptr);
 
     MetalContext& ctx_;
     MetalRasterizer& rast_;
     uint32_t step_ = 0;
+    bool fp16_sh_moments_ = true;
 
     // Loss scratch buffers.
     MetalBuffer pred_chw_;
     MetalBuffer dL_dpixels_;
-    MetalBuffer dm_mu1_;
-    MetalBuffer dm_s11_;
-    MetalBuffer dm_s12_;
-    MetalBuffer loss_accum_;
+    MetalBuffer loss_accum_;  // [0] = loss, [1] = mse
 
     // Gradient buffers.
     MetalBuffer projected_grads_;

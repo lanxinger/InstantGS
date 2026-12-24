@@ -19,10 +19,11 @@ void compact_one_pair(
     MetalContext& ctx, void* cb,
     MetalBuffer& param, MetalBuffer& tmp,
     const MetalBuffer& keep_flags, const MetalBuffer& keep_offs, const MetalBuffer& zero_mask,
-    uint32_t count, uint32_t stride, bool apply_zero) {
-    tmp.resize(ctx.mtl_device(), static_cast<size_t>(count) * stride * sizeof(float));
+    uint32_t count, uint32_t stride, bool apply_zero, bool is_u16 = false) {
+    const size_t elem_sz = is_u16 ? sizeof(uint16_t) : sizeof(float);
+    tmp.resize(ctx.mtl_device(), static_cast<size_t>(count) * stride * elem_sz);
     const uint32_t az_u32 = apply_zero ? 1u : 0u;
-    ctx.dispatch_compute(cb, "compact_group_floats",
+    ctx.dispatch_compute(cb, is_u16 ? "compact_group_u16" : "compact_group_floats",
                          {{param.mtl_buffer(), 0},
                           {tmp.mtl_buffer(), 0},
                           {keep_flags.mtl_buffer(), 0},
@@ -37,9 +38,10 @@ void compact_one_pair(
 void gather_one(
     MetalContext& ctx, void* cb,
     MetalBuffer& src, MetalBuffer& dst,
-    const MetalBuffer& order, uint32_t count, uint32_t stride) {
-    dst.resize(ctx.mtl_device(), static_cast<size_t>(count) * stride * sizeof(float));
-    ctx.dispatch_compute(cb, "gather_group_floats",
+    const MetalBuffer& order, uint32_t count, uint32_t stride, bool is_u16 = false) {
+    const size_t elem_sz = is_u16 ? sizeof(uint16_t) : sizeof(float);
+    dst.resize(ctx.mtl_device(), static_cast<size_t>(count) * stride * elem_sz);
+    ctx.dispatch_compute(cb, is_u16 ? "gather_group_u16" : "gather_group_floats",
                          {{src.mtl_buffer(), 0}, {dst.mtl_buffer(), 0}, {order.mtl_buffer(), 0}},
                          {{&count, sizeof(count)}, {&stride, sizeof(stride)}},
                          count, 1, 1, 128, 1, 1);
@@ -197,8 +199,12 @@ uint32_t DensityManager::compact_all(
     cp(trainer_.v_opacities_buf(), nv_op,   1u, apply_zero_mask);
     cp(trainer_.m_sh_dc_buf(),     nm_dc,   3u, apply_zero_mask);
     cp(trainer_.v_sh_dc_buf(),     nv_dc,   3u, apply_zero_mask);
-    cp(trainer_.m_sh_rest_buf(),   nm_rest, IGS_SH_REST_VALUES, apply_zero_mask);
-    cp(trainer_.v_sh_rest_buf(),   nv_rest, IGS_SH_REST_VALUES, apply_zero_mask);
+    const bool sh_u16 = trainer_.fp16_sh_moments();
+    const size_t sh_m_elem = sh_u16 ? sizeof(uint16_t) : sizeof(float);
+    compact_one_pair(ctx_, cb, trainer_.m_sh_rest_buf(), nm_rest, keep_flags, offsets_a_,
+                     reset_moment_mask, total_count, IGS_SH_REST_VALUES, apply_zero_mask, sh_u16);
+    compact_one_pair(ctx_, cb, trainer_.v_sh_rest_buf(), nv_rest, keep_flags, offsets_a_,
+                     reset_moment_mask, total_count, IGS_SH_REST_VALUES, apply_zero_mask, sh_u16);
 
     n_stats.resize(ctx_.mtl_device(), static_cast<size_t>(survivors) * sizeof(DensificationStats));
     n_freq.resize(ctx_.mtl_device(), static_cast<size_t>(survivors) * sizeof(FreqStats));
@@ -241,8 +247,8 @@ uint32_t DensityManager::compact_all(
     shrink_and_swap(trainer_.v_opacities_buf(), nv_op,   1u * sizeof(float));
     shrink_and_swap(trainer_.m_sh_dc_buf(),     nm_dc,   3u * sizeof(float));
     shrink_and_swap(trainer_.v_sh_dc_buf(),     nv_dc,   3u * sizeof(float));
-    shrink_and_swap(trainer_.m_sh_rest_buf(),   nm_rest, IGS_SH_REST_VALUES * sizeof(float));
-    shrink_and_swap(trainer_.v_sh_rest_buf(),   nv_rest, IGS_SH_REST_VALUES * sizeof(float));
+    shrink_and_swap(trainer_.m_sh_rest_buf(),   nm_rest, IGS_SH_REST_VALUES * sh_m_elem);
+    shrink_and_swap(trainer_.v_sh_rest_buf(),   nv_rest, IGS_SH_REST_VALUES * sh_m_elem);
 
     densification_stats_ = std::move(n_stats);
     freq_stats_ = std::move(n_freq);
@@ -318,10 +324,11 @@ DensityEventStats DensityManager::run_long_axis_split(
         grow_buf(trainer_.v_opacities_buf(), size_t(P) * sizeof(float),      size_t(total) * sizeof(float));
         grow_buf(trainer_.m_sh_dc_buf(),     size_t(P) * 3u * sizeof(float), size_t(total) * 3u * sizeof(float));
         grow_buf(trainer_.v_sh_dc_buf(),     size_t(P) * 3u * sizeof(float), size_t(total) * 3u * sizeof(float));
-        grow_buf(trainer_.m_sh_rest_buf(),   size_t(P) * IGS_SH_REST_VALUES * sizeof(float),
-                                             size_t(total) * IGS_SH_REST_VALUES * sizeof(float));
-        grow_buf(trainer_.v_sh_rest_buf(),   size_t(P) * IGS_SH_REST_VALUES * sizeof(float),
-                                             size_t(total) * IGS_SH_REST_VALUES * sizeof(float));
+        const size_t sh_m_elem = trainer_.fp16_sh_moments() ? sizeof(uint16_t) : sizeof(float);
+        grow_buf(trainer_.m_sh_rest_buf(),   size_t(P) * IGS_SH_REST_VALUES * sh_m_elem,
+                                             size_t(total) * IGS_SH_REST_VALUES * sh_m_elem);
+        grow_buf(trainer_.v_sh_rest_buf(),   size_t(P) * IGS_SH_REST_VALUES * sh_m_elem,
+                                             size_t(total) * IGS_SH_REST_VALUES * sh_m_elem);
         grow_buf(densification_stats_, size_t(P) * sizeof(DensificationStats), size_t(total) * sizeof(DensificationStats));
         grow_buf(freq_stats_,          size_t(P) * sizeof(FreqStats),          size_t(total) * sizeof(FreqStats));
 
@@ -451,10 +458,11 @@ DensityEventStats DensityManager::run_structure_densify(const TrainConfig& cfg, 
         grow_buf(trainer_.v_opacities_buf(), size_t(P) * sizeof(float),      size_t(capped_total) * sizeof(float));
         grow_buf(trainer_.m_sh_dc_buf(),     size_t(P) * 3u * sizeof(float), size_t(capped_total) * 3u * sizeof(float));
         grow_buf(trainer_.v_sh_dc_buf(),     size_t(P) * 3u * sizeof(float), size_t(capped_total) * 3u * sizeof(float));
-        grow_buf(trainer_.m_sh_rest_buf(),   size_t(P) * IGS_SH_REST_VALUES * sizeof(float),
-                                             size_t(capped_total) * IGS_SH_REST_VALUES * sizeof(float));
-        grow_buf(trainer_.v_sh_rest_buf(),   size_t(P) * IGS_SH_REST_VALUES * sizeof(float),
-                                             size_t(capped_total) * IGS_SH_REST_VALUES * sizeof(float));
+        const size_t sh_m_elem = trainer_.fp16_sh_moments() ? sizeof(uint16_t) : sizeof(float);
+        grow_buf(trainer_.m_sh_rest_buf(),   size_t(P) * IGS_SH_REST_VALUES * sh_m_elem,
+                                             size_t(capped_total) * IGS_SH_REST_VALUES * sh_m_elem);
+        grow_buf(trainer_.v_sh_rest_buf(),   size_t(P) * IGS_SH_REST_VALUES * sh_m_elem,
+                                             size_t(capped_total) * IGS_SH_REST_VALUES * sh_m_elem);
         grow_buf(densification_stats_, size_t(P) * sizeof(DensificationStats), size_t(capped_total) * sizeof(DensificationStats));
         grow_buf(freq_stats_,          size_t(P) * sizeof(FreqStats),          size_t(capped_total) * sizeof(FreqStats));
     }
@@ -595,10 +603,11 @@ void DensityManager::reorder_morton() {
     g(trainer_.v_rotations_buf(), nv_rot,  4u);
     g(trainer_.m_opacities_buf(), nm_op,   1u);
     g(trainer_.v_opacities_buf(), nv_op,   1u);
+    const bool sh_u16 = trainer_.fp16_sh_moments();
     g(trainer_.m_sh_dc_buf(),     nm_dc,   3u);
     g(trainer_.v_sh_dc_buf(),     nv_dc,   3u);
-    g(trainer_.m_sh_rest_buf(),   nm_rest, IGS_SH_REST_VALUES);
-    g(trainer_.v_sh_rest_buf(),   nv_rest, IGS_SH_REST_VALUES);
+    gather_one(ctx_, cb2, trainer_.m_sh_rest_buf(), nm_rest, *sorted_vals, P, IGS_SH_REST_VALUES, sh_u16);
+    gather_one(ctx_, cb2, trainer_.v_sh_rest_buf(), nv_rest, *sorted_vals, P, IGS_SH_REST_VALUES, sh_u16);
 
     // Keep densification & frequency stats aligned with reordered Gaussians.
     if (densification_stats_.size_bytes() >= size_t(P) * sizeof(DensificationStats)) {

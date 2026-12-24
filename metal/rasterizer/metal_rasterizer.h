@@ -81,6 +81,45 @@ public:
         MetalBuffer& out_chw_buf,
         bool profile_stages = false);
 
+    // Split forward training API for single-encoder fused train steps.
+    uint32_t forward_training_prepare(
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        float scale_modifier,
+        MetalBuffer& out_chw_buf,
+        RenderTimings* timings = nullptr,
+        bool profile_stages = false);
+
+    void encode_forward_training_render(
+        void* encoder,
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        MetalBuffer& out_chw_buf,
+        RenderTimings* timings = nullptr);
+
+    void encode_backward_render(
+        void* encoder,
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        const MetalBuffer& dL_dpixels_buf,
+        MetalBuffer& projected_grads_buf);
+
+    void encode_backward_preprocess(
+        void* encoder,
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        float scale_modifier,
+        const MetalBuffer& projected_grads_buf,
+        MetalBuffer& grad_means3D,
+        MetalBuffer& grad_scales_raw,
+        MetalBuffer& grad_rotations,
+        MetalBuffer& grad_opacities,
+        MetalBuffer& grad_sh_dc,
+        MetalBuffer& grad_sh_rest);
+
+    // Packs FP32 sh_rest_f_ on GPU into InstantGS quantized int8 blocks.
+    void quantize_sh_rest_gpu(MetalBuffer& out_q);
+
     double backward_render(
         uint32_t width, uint32_t height,
         const std::array<float, 3>& bg,
@@ -130,6 +169,21 @@ public:
     uint32_t last_pair_count() const { return last_pairs_; }
 
 private:
+    void encode_exclusive_scan_on_encoder(
+        void* encoder,
+        const MetalBuffer& input,
+        MetalBuffer& output,
+        uint32_t count,
+        uint32_t level,
+        bool write_total);
+
+    uint32_t encode_radix_sort_on_encoder(
+        void* encoder,
+        uint32_t count,
+        uint32_t active_bits,
+        MetalBuffer*& sorted_keys,
+        MetalBuffer*& sorted_vals);
+
     void encode_exclusive_scan(
         void* cmd_buf,
         const MetalBuffer& input,

@@ -32,10 +32,12 @@ inline float3 evaluate_tile_pixel(
     constant RenderUniforms& u,
     threadgroup Mean2DConicOpacity* shared_geom,
     threadgroup RGBOpacity* shared_rgb,
-    threadgroup atomic_uint* shared_active,
+    threadgroup uint32_t* sg_active,
     uint2 tg_id,
     uint2 local_xy,
-    uint local_rank)
+    uint local_rank,
+    uint sg_id,
+    uint lane)
 {
     const uint32_t tile_id = tg_id.y * u.grid_x + tg_id.x;
     const uint32_t pix_x = tg_id.x * IGS_BLOCK_X + local_xy.x;
@@ -50,58 +52,54 @@ inline float3 evaluate_tile_pixel(
     float T = 1.0f;
     float3 C = float3(0.0f);
 
-    const uint32_t rounds = (num_splats + IGS_BLOCK_SIZE - 1u) / IGS_BLOCK_SIZE;
-    for (uint32_t r = 0; r < rounds; ++r) {
-        if (local_rank == 0u) {
-            atomic_store_explicit(shared_active, 0u, memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (num_splats > 0u) {
+        const uint32_t rounds = (num_splats + IGS_BLOCK_SIZE - 1u) / IGS_BLOCK_SIZE;
+        for (uint32_t r = 0; r < rounds; ++r) {
+            const uint32_t base_offset = r * IGS_BLOCK_SIZE;
+            if (base_offset + local_rank < num_splats) {
+                const uint32_t g = point_list[range.start + base_offset + local_rank];
+                shared_geom[local_rank] = projected[g];
+                shared_rgb[local_rank] = rgb_opacity[g];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (!done) {
-            atomic_store_explicit(shared_active, 1u, memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (atomic_load_explicit(shared_active, memory_order_relaxed) == 0u) {
-            break;
-        }
-
-        const uint32_t load_idx = range.start + r * IGS_BLOCK_SIZE + local_rank;
-        const bool load_valid = (r * IGS_BLOCK_SIZE + local_rank) < num_splats;
-        if (load_valid) {
-            const uint32_t g = point_list[load_idx];
-            shared_geom[local_rank] = projected[g];
-            shared_rgb[local_rank] = rgb_opacity[g];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (!done) {
-            const uint32_t batch_count = min(IGS_BLOCK_SIZE, num_splats - r * IGS_BLOCK_SIZE);
-            for (uint32_t j = 0; j < batch_count; ++j) {
-                const Mean2DConicOpacity g = shared_geom[j];
-                const RGBOpacity c = shared_rgb[j];
-                const float dx = pixf.x - g.x;
-                const float dy = pixf.y - g.y;
-                // conic_a, conic_b, conic_c already include +0.5 * log2(e).
-                const float power = c.opacity_exp
-                    - (g.conic_a * dx * dx + g.conic_c * dy * dy + 2.0f * g.conic_b * dx * dy);
-                if (power < IGS_MIN_ALPHA_LOG2) {
-                    continue;
-                }
-                const float alpha = min(IGS_MAX_ALPHA, exp2(power));
-                const float next_T = T * (1.0f - alpha);
-                const float w = T * alpha;
-                C.x += w * c.r;
-                C.y += w * c.g;
-                C.z += w * c.b;
-                T = next_T;
-                if (!(T > IGS_STOP_TRANSMITTANCE)) {
-                    done = true;
-                    break;
+            if (!done) {
+                const uint32_t batch_count = min(IGS_BLOCK_SIZE, num_splats - base_offset);
+                for (uint32_t j = 0; j < batch_count; ++j) {
+                    const Mean2DConicOpacity g = shared_geom[j];
+                    const RGBOpacity c = shared_rgb[j];
+                    const float dx = pixf.x - g.x;
+                    const float dy = pixf.y - g.y;
+                    // conic_a, conic_b, conic_c already include +0.5 * log2(e).
+                    const float power = c.opacity_exp
+                        - (g.conic_a * dx * dx + g.conic_c * dy * dy + 2.0f * g.conic_b * dx * dy);
+                    if (power < IGS_MIN_ALPHA_LOG2) {
+                        continue;
+                    }
+                    const float alpha = min(IGS_MAX_ALPHA, exp2(power));
+                    const float next_T = T * (1.0f - alpha);
+                    const float w = T * alpha;
+                    C.x += w * c.r;
+                    C.y += w * c.g;
+                    C.z += w * c.b;
+                    T = next_T;
+                    if (!(T > IGS_STOP_TRANSMITTANCE)) {
+                        done = true;
+                        break;
+                    }
                 }
             }
+
+            const uint32_t act = simd_any(!done) ? 1u : 0u;
+            if (lane == 0u) {
+                sg_active[sg_id] = act;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (((sg_active[0] | sg_active[1]) | (sg_active[2] | sg_active[3])) == 0u) {
+                break;
+            }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     return C + T * float3(u.bg_r, u.bg_g, u.bg_b);
@@ -116,15 +114,17 @@ kernel void render_forward_buffer(
     constant RenderUniforms& u               [[buffer(5)]],
     uint2 tg_id                              [[threadgroup_position_in_grid]],
     uint2 local_xy                           [[thread_position_in_threadgroup]],
-    uint local_rank                          [[thread_index_in_threadgroup]])
+    uint local_rank                          [[thread_index_in_threadgroup]],
+    uint sg_id                               [[simdgroup_index_in_threadgroup]],
+    uint lane                                [[thread_index_in_simdgroup]])
 {
     threadgroup Mean2DConicOpacity shared_geom[IGS_BLOCK_SIZE];
     threadgroup RGBOpacity shared_rgb[IGS_BLOCK_SIZE];
-    threadgroup atomic_uint shared_active;
+    threadgroup uint32_t sg_active[4];
 
     const float3 color = evaluate_tile_pixel(
         ranges, point_list, proj, rgb_opacity, u,
-        shared_geom, shared_rgb, &shared_active, tg_id, local_xy, local_rank);
+        shared_geom, shared_rgb, sg_active, tg_id, local_xy, local_rank, sg_id, lane);
 
     const uint32_t pix_x = tg_id.x * IGS_BLOCK_X + local_xy.x;
     const uint32_t pix_y = tg_id.y * IGS_BLOCK_Y + local_xy.y;
@@ -146,15 +146,17 @@ kernel void render_forward_texture(
     constant RenderUniforms& u               [[buffer(4)]],
     uint2 tg_id                              [[threadgroup_position_in_grid]],
     uint2 local_xy                           [[thread_position_in_threadgroup]],
-    uint local_rank                          [[thread_index_in_threadgroup]])
+    uint local_rank                          [[thread_index_in_threadgroup]],
+    uint sg_id                               [[simdgroup_index_in_threadgroup]],
+    uint lane                                [[thread_index_in_simdgroup]])
 {
     threadgroup Mean2DConicOpacity shared_geom[IGS_BLOCK_SIZE];
     threadgroup RGBOpacity shared_rgb[IGS_BLOCK_SIZE];
-    threadgroup atomic_uint shared_active;
+    threadgroup uint32_t sg_active[4];
 
     const float3 color = evaluate_tile_pixel(
         ranges, point_list, proj, rgb_opacity, u,
-        shared_geom, shared_rgb, &shared_active, tg_id, local_xy, local_rank);
+        shared_geom, shared_rgb, sg_active, tg_id, local_xy, local_rank, sg_id, lane);
 
     const uint32_t pix_x = tg_id.x * IGS_BLOCK_X + local_xy.x;
     const uint32_t pix_y = tg_id.y * IGS_BLOCK_Y + local_xy.y;
@@ -182,7 +184,7 @@ kernel void render_forward_training(
 {
     threadgroup Mean2DConicOpacity shared_geom[IGS_BLOCK_SIZE];
     threadgroup RGBOpacity shared_rgb[IGS_BLOCK_SIZE];
-    threadgroup atomic_uint shared_active;
+    threadgroup uint32_t sg_active[4];
     threadgroup uint32_t sg_max[4];  // 128 / 32 = 4 SIMD groups
 
     const uint32_t tile_id = tg_id.y * u.grid_x + tg_id.x;
@@ -199,57 +201,53 @@ kernel void render_forward_training(
     float3 C = float3(0.0f);
     uint32_t last_contrib = 0u;
 
-    const uint32_t rounds = (num_splats + IGS_BLOCK_SIZE - 1u) / IGS_BLOCK_SIZE;
-    for (uint32_t r = 0; r < rounds; ++r) {
-        if (local_rank == 0u) {
-            atomic_store_explicit(&shared_active, 0u, memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (num_splats > 0u) {
+        const uint32_t rounds = (num_splats + IGS_BLOCK_SIZE - 1u) / IGS_BLOCK_SIZE;
+        for (uint32_t r = 0; r < rounds; ++r) {
+            const uint32_t base_offset = r * IGS_BLOCK_SIZE;
+            if (base_offset + local_rank < num_splats) {
+                const uint32_t g = point_list[range.start + base_offset + local_rank];
+                shared_geom[local_rank] = proj[g];
+                shared_rgb[local_rank] = rgb_opacity[g];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (!done) {
-            atomic_store_explicit(&shared_active, 1u, memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (atomic_load_explicit(&shared_active, memory_order_relaxed) == 0u) {
-            break;
-        }
-
-        const uint32_t base_offset = r * IGS_BLOCK_SIZE;
-        const uint32_t load_idx = range.start + base_offset + local_rank;
-        if (base_offset + local_rank < num_splats) {
-            const uint32_t g = point_list[load_idx];
-            shared_geom[local_rank] = proj[g];
-            shared_rgb[local_rank] = rgb_opacity[g];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (!done) {
-            const uint32_t batch_count = min(IGS_BLOCK_SIZE, num_splats - base_offset);
-            for (uint32_t j = 0; j < batch_count; ++j) {
-                const Mean2DConicOpacity g = shared_geom[j];
-                const RGBOpacity c = shared_rgb[j];
-                const float dx = pixf.x - g.x;
-                const float dy = pixf.y - g.y;
-                const float power = c.opacity_exp
-                    - (g.conic_a * dx * dx + g.conic_c * dy * dy + 2.0f * g.conic_b * dx * dy);
-                if (power < IGS_MIN_ALPHA_LOG2) {
-                    continue;
-                }
-                const float alpha = min(IGS_MAX_ALPHA, exp2(power));
-                const float w = T * alpha;
-                C.x += w * c.r;
-                C.y += w * c.g;
-                C.z += w * c.b;
-                T *= (1.0f - alpha);
-                last_contrib = base_offset + j + 1u;
-                if (!(T > IGS_STOP_TRANSMITTANCE)) {
-                    done = true;
-                    break;
+            if (!done) {
+                const uint32_t batch_count = min(IGS_BLOCK_SIZE, num_splats - base_offset);
+                for (uint32_t j = 0; j < batch_count; ++j) {
+                    const Mean2DConicOpacity g = shared_geom[j];
+                    const RGBOpacity c = shared_rgb[j];
+                    const float dx = pixf.x - g.x;
+                    const float dy = pixf.y - g.y;
+                    const float power = c.opacity_exp
+                        - (g.conic_a * dx * dx + g.conic_c * dy * dy + 2.0f * g.conic_b * dx * dy);
+                    if (power < IGS_MIN_ALPHA_LOG2) {
+                        continue;
+                    }
+                    const float alpha = min(IGS_MAX_ALPHA, exp2(power));
+                    const float w = T * alpha;
+                    C.x += w * c.r;
+                    C.y += w * c.g;
+                    C.z += w * c.b;
+                    T *= (1.0f - alpha);
+                    last_contrib = base_offset + j + 1u;
+                    if (!(T > IGS_STOP_TRANSMITTANCE)) {
+                        done = true;
+                        break;
+                    }
                 }
             }
+
+            const uint32_t act = simd_any(!done) ? 1u : 0u;
+            if (lane == 0u) {
+                sg_active[sg_id] = act;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (((sg_active[0] | sg_active[1]) | (sg_active[2] | sg_active[3])) == 0u) {
+                break;
+            }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     const uint32_t smax = simd_max(inside ? last_contrib : 0u);
