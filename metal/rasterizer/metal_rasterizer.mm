@@ -87,7 +87,13 @@ void MetalRasterizer::upload_gaussians(const GaussianScene& scene) {
     count_ = scene.count;
     sh_degree_ = scene.sh_degree;
     compact_box_mult_ = scene.compact_box_mult;
-    if (count_ == 0u) return;
+    if (count_ == 0u) {
+        sh_rest_f_ = MetalBuffer{};
+        sh_rest_q_ = MetalBuffer{};
+        sh_rest_is_float_ = false;
+        last_sorted_vals_ = nullptr;
+        return;
+    }
 
     void* dev = ctx_.mtl_device();
     const size_t P = static_cast<size_t>(count_);
@@ -100,11 +106,14 @@ void MetalRasterizer::upload_gaussians(const GaussianScene& scene) {
     if (scene.sh_rest_f != nullptr) {
         sh_rest_is_float_ = true;
         sh_rest_f_.upload(dev, scene.sh_rest_f, P * IGS_SH_REST_VALUES * sizeof(float));
+        sh_rest_q_ = MetalBuffer{};
     } else if (scene.sh_rest_q != nullptr && scene.sh_rest_q_bytes > 0) {
         sh_rest_is_float_ = false;
         sh_rest_q_.upload(dev, scene.sh_rest_q, scene.sh_rest_q_bytes);
+        sh_rest_f_ = MetalBuffer{};
     } else {
         sh_rest_is_float_ = false;
+        sh_rest_f_ = MetalBuffer{};
         // Allocate dummy zero buffer so shader bindings are always valid.
         const size_t min_bytes = ((P + 31u) / 32u) * 32u * IGS_SH_REST_ROWS;
         sh_rest_q_.resize(dev, min_bytes);
@@ -134,6 +143,9 @@ void MetalRasterizer::bind_external_gaussians(
     compact_box_mult_ = compact_box_mult;
     if (count == 0u) {
         count_ = 0u;
+        sh_rest_f_ = MetalBuffer{};
+        sh_rest_q_ = MetalBuffer{};
+        sh_rest_is_float_ = false;
         last_sorted_vals_ = nullptr;
         return;
     }
@@ -161,8 +173,10 @@ void MetalRasterizer::bind_external_gaussians(
         check_size("sh_rest_f", sh_rest_f.size_bytes, P * IGS_SH_REST_VALUES * sizeof(float));
         sh_rest_is_float_ = true;
         sh_rest_f_.wrap_external(reinterpret_cast<void*>(sh_rest_f.mtl_buffer_ptr), sh_rest_f.byte_offset, sh_rest_f.size_bytes, dev);
+        sh_rest_q_ = MetalBuffer{};
     } else {
         sh_rest_is_float_ = false;
+        sh_rest_f_ = MetalBuffer{};
         const size_t min_bytes = ((P + 31u) / 32u) * 32u * IGS_SH_REST_ROWS;
         sh_rest_q_.resize(dev, min_bytes);
         if (sh_rest_q_.data()) std::memset(sh_rest_q_.data(), 0, min_bytes);

@@ -444,6 +444,14 @@ void test_quantized_sh_switch(igs_metal::MetalContext& ctx) {
     std::printf("  [PASS] Test 6 (Quantized SH switch, P=%u)  PSNR=%.2f dB  ratio=%.2fx  restore_err=%.2e\n",
                 P, psnr, ratio, max_restore);
     require(psnr > 48.0 && max_restore == 0.0f, "Quantized SH switch verification failed");
+
+    // Verify uploading a quantized-only scene releases stale sh_rest_f_ buffer.
+    const std::vector<int8_t> q_only = igs_metal::quantize_sh_rest(rest.data(), P);
+    igs_metal::GaussianScene gs_q{P, 3u, 0.5f, xyz.data(), sc.data(), rot.data(),
+                                  op.data(), dc.data(), q_only.data(), q_only.size(), nullptr};
+    rast.upload_gaussians(gs_q);
+    require(!rast.sh_rest_has_float() && !rast.sh_rest_is_float(),
+            "Stale float sh_rest not released on quantized upload");
 }
 
 void test_eval_ssim_11x11(igs_metal::MetalContext& ctx, igs_metal::MetalRasterizer& rast) {

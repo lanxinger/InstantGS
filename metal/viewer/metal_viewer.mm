@@ -445,102 +445,111 @@ std::vector<igs::CameraEntry> load_keyframes_json(const std::string& path) {
     }
 }
 
-void reload_viewer_scene(
+struct StagedViewerScene {
+    igs::ModelFolder model{};
+    igs::PlyGaussians ply{};
+    std::vector<igs::Point> sfm_points;
+    std::vector<int8_t> sh_q;
+    std::vector<float> sh_rest_f;
+    uint32_t sh_degree = 0;
+    float compact_box_mult = 0.25f;
+    std::string log_msg;
+};
+
+StagedViewerScene stage_viewer_scene(
     const std::string& path,
     int iteration,
     int win_w, int win_h,
-    igs_metal::MetalContext& ctx,
-    igs_metal::MetalRasterizer& rasterizer,
-    igs::ModelFolder& model,
-    igs::PlyGaussians& ply,
-    std::vector<igs::Point>& sfm_points) {
-    igs::ModelFolder new_model{};
-    igs::PlyGaussians new_ply{};
-    std::vector<igs::Point> new_points;
-
+    igs_metal::MetalContext& ctx) {
+    StagedViewerScene st{};
     const std::string ext = std::filesystem::is_regular_file(path) ? lower_ext(path) : "";
     if (ext == ".spz" || ext == ".splat") {
         igs_metal::OwnedGaussianData owned;
         if (ext == ".spz") igs_metal::load_spz(path, owned);
         else igs_metal::load_splat(path, owned);
 
-        igs_metal::GaussianScene scene{};
-        scene.count = owned.count;
-        scene.sh_degree = owned.sh_degree;
-        scene.compact_box_mult = 0.25f;
-        scene.means3D = owned.means3D.data();
-        scene.scales_raw = owned.scales_raw.data();
-        scene.rotations = owned.rotations.data();
-        scene.opacities = owned.opacities.data();
-        scene.sh_dc = owned.sh_dc.data();
-        scene.sh_rest_f = (owned.sh_degree > 0u && !owned.sh_rest_f.empty())
-                        ? owned.sh_rest_f.data() : nullptr;
-        rasterizer.upload_gaussians(scene);
-
-        new_ply.count = static_cast<int64_t>(owned.count);
-        new_ply.sh_degree = static_cast<int>(owned.sh_degree);
-        new_ply.xyz = std::move(owned.means3D);
-        new_ply.scale = std::move(owned.scales_raw);
-        new_ply.rotation = std::move(owned.rotations);
-        new_ply.opacity = std::move(owned.opacities);
-        new_ply.f_dc = std::move(owned.sh_dc);
-
-        new_model.model_path = path;
-        build_orbit_cameras_from_points(new_ply.xyz.data(), static_cast<uint32_t>(new_ply.count), win_w, win_h, new_model);
-        std::cout << "InstantGS Metal Viewer loaded " << new_ply.count << " Gaussians from "
-                  << path << " (SH deg " << new_ply.sh_degree << ") on "
-                  << ctx.device_name() << "\n";
-    } else if (ext == ".ply") {
-        new_ply = igs::load_ply(path);
-        new_model.model_path = path;
-        build_orbit_cameras_from_points(new_ply.xyz.data(), static_cast<uint32_t>(new_ply.count), win_w, win_h, new_model);
-
-        const size_t P = static_cast<size_t>(new_ply.count);
-        const std::vector<int8_t> sh_q = igs_metal::quantize_sh_rest(new_ply.f_rest.data(), P);
-        igs_metal::GaussianScene scene{};
-        scene.count = static_cast<uint32_t>(P);
-        scene.sh_degree = static_cast<uint32_t>(new_ply.sh_degree);
-        scene.compact_box_mult = static_cast<float>(new_model.compact_box_mult);
-        scene.means3D = new_ply.xyz.data();
-        scene.scales_raw = new_ply.scale.data();
-        scene.rotations = new_ply.rotation.data();
-        scene.opacities = new_ply.opacity.data();
-        scene.sh_dc = new_ply.f_dc.data();
-        scene.sh_rest_q = sh_q.data();
-        scene.sh_rest_q_bytes = sh_q.size();
-        rasterizer.upload_gaussians(scene);
-
-        std::cout << "InstantGS Metal Viewer loaded " << P << " Gaussians from standalone PLY "
-                  << path << " on " << ctx.device_name() << "\n";
-    } else {
-        new_model = igs::load_model_folder(path, iteration);
-        new_ply = igs::load_ply(new_model.ply_path);
-        const auto input_ply = std::filesystem::path(new_model.model_path) / "input.ply";
-        if (std::filesystem::is_regular_file(input_ply)) {
-            new_points = igs::load_points(input_ply.string());
+        st.sh_degree = owned.sh_degree;
+        st.compact_box_mult = 0.25f;
+        if (owned.sh_degree > 0u && !owned.sh_rest_f.empty()) {
+            st.sh_rest_f = std::move(owned.sh_rest_f);
         }
 
-        const size_t P = static_cast<size_t>(new_ply.count);
-        const std::vector<int8_t> sh_q = igs_metal::quantize_sh_rest(new_ply.f_rest.data(), P);
-        igs_metal::GaussianScene scene{};
-        scene.count = static_cast<uint32_t>(P);
-        scene.sh_degree = static_cast<uint32_t>(new_ply.sh_degree);
-        scene.compact_box_mult = static_cast<float>(new_model.compact_box_mult);
-        scene.means3D = new_ply.xyz.data();
-        scene.scales_raw = new_ply.scale.data();
-        scene.rotations = new_ply.rotation.data();
-        scene.opacities = new_ply.opacity.data();
-        scene.sh_dc = new_ply.f_dc.data();
-        scene.sh_rest_q = sh_q.data();
-        scene.sh_rest_q_bytes = sh_q.size();
-        rasterizer.upload_gaussians(scene);
+        st.ply.count = static_cast<int64_t>(owned.count);
+        st.ply.sh_degree = static_cast<int>(owned.sh_degree);
+        st.ply.xyz = std::move(owned.means3D);
+        st.ply.scale = std::move(owned.scales_raw);
+        st.ply.rotation = std::move(owned.rotations);
+        st.ply.opacity = std::move(owned.opacities);
+        st.ply.f_dc = std::move(owned.sh_dc);
 
-        std::cout << "InstantGS Metal Viewer loaded " << P << " Gaussians on " << ctx.device_name() << "\n";
+        st.model.model_path = path;
+        build_orbit_cameras_from_points(st.ply.xyz.data(), static_cast<uint32_t>(st.ply.count), win_w, win_h, st.model);
+        st.log_msg = "InstantGS Metal Viewer loaded " + std::to_string(st.ply.count) +
+                     " Gaussians from " + path + " (SH deg " + std::to_string(st.ply.sh_degree) +
+                     ") on " + ctx.device_name() + "\n";
+    } else if (ext == ".ply") {
+        st.ply = igs::load_ply(path);
+        st.model.model_path = path;
+        build_orbit_cameras_from_points(st.ply.xyz.data(), static_cast<uint32_t>(st.ply.count), win_w, win_h, st.model);
+
+        const size_t P = static_cast<size_t>(st.ply.count);
+        st.sh_q = igs_metal::quantize_sh_rest(st.ply.f_rest.data(), P);
+        st.sh_degree = static_cast<uint32_t>(st.ply.sh_degree);
+        st.compact_box_mult = static_cast<float>(st.model.compact_box_mult);
+        st.log_msg = "InstantGS Metal Viewer loaded " + std::to_string(P) +
+                     " Gaussians from standalone PLY " + path + " on " + ctx.device_name() + "\n";
+    } else {
+        st.model = igs::load_model_folder(path, iteration);
+        st.ply = igs::load_ply(st.model.ply_path);
+        const auto input_ply = std::filesystem::path(st.model.model_path) / "input.ply";
+        if (std::filesystem::is_regular_file(input_ply)) {
+            st.sfm_points = igs::load_points(input_ply.string());
+        }
+
+        const size_t P = static_cast<size_t>(st.ply.count);
+        st.sh_q = igs_metal::quantize_sh_rest(st.ply.f_rest.data(), P);
+        st.sh_degree = static_cast<uint32_t>(st.ply.sh_degree);
+        st.compact_box_mult = static_cast<float>(st.model.compact_box_mult);
+        st.log_msg = "InstantGS Metal Viewer loaded " + std::to_string(P) +
+                     " Gaussians on " + ctx.device_name() + "\n";
     }
 
-    model = std::move(new_model);
-    ply = std::move(new_ply);
-    sfm_points = std::move(new_points);
+    if (st.model.train_cameras.empty()) {
+        throw std::runtime_error("Loaded scene has no cameras: " + path);
+    }
+    if (st.model.train_cameras.size() >= 2) {
+        igs::FollowCamera chk;
+        chk.build(st.model.train_cameras, st.model.cameras_extent);
+    }
+    return st;
+}
+
+void commit_viewer_scene(
+    StagedViewerScene&& st,
+    igs_metal::MetalRasterizer& rasterizer,
+    igs::ModelFolder& model,
+    igs::PlyGaussians& ply,
+    std::vector<igs::Point>& sfm_points) {
+    igs_metal::GaussianScene scene{};
+    scene.count = static_cast<uint32_t>(st.ply.count);
+    scene.sh_degree = st.sh_degree;
+    scene.compact_box_mult = st.compact_box_mult;
+    scene.means3D = st.ply.xyz.data();
+    scene.scales_raw = st.ply.scale.data();
+    scene.rotations = st.ply.rotation.data();
+    scene.opacities = st.ply.opacity.data();
+    scene.sh_dc = st.ply.f_dc.data();
+    if (!st.sh_rest_f.empty()) {
+        scene.sh_rest_f = st.sh_rest_f.data();
+    } else if (!st.sh_q.empty()) {
+        scene.sh_rest_q = st.sh_q.data();
+        scene.sh_rest_q_bytes = st.sh_q.size();
+    }
+    rasterizer.upload_gaussians(scene);
+    model = std::move(st.model);
+    ply = std::move(st.ply);
+    sfm_points = std::move(st.sfm_points);
+    std::cout << st.log_msg;
 }
 
 igs_metal::CameraParams to_metal_camera(const IgsCamera& cam) {
@@ -1316,7 +1325,8 @@ int main(int argc, char** argv) {
                       << " SfM points, " << cs.train_views.size() << " train views on "
                       << ctx.device_name() << "\n";
         } else {
-            reload_viewer_scene(model_path, iteration, win_w, win_h, ctx, rasterizer, model, ply, sfm_points);
+            commit_viewer_scene(stage_viewer_scene(model_path, iteration, win_w, win_h, ctx),
+                                rasterizer, model, ply, sfm_points);
         }
 
         std::vector<igs::CameraEntry> user_keyframes;
@@ -1772,6 +1782,11 @@ int main(int argc, char** argv) {
                             if (panel.split_available) {
                                 panel.split_gt = !panel.split_gt;
                                 if (panel.split_gt) {
+                                    if (panel.playing_keyframes) {
+                                        follow_cam.build(model.train_cameras, model.cameras_extent);
+                                        panel.camera_count = model.train_cameras.size();
+                                        panel.playing_keyframes = false;
+                                    }
                                     follow_cam.snap_nearest(fol ? follow_cam.pose() : free_cam.pose);
                                     follow_cam.paused = true;
                                     panel.camera = CameraMode::Follow;
@@ -1810,16 +1825,25 @@ int main(int argc, char** argv) {
                             break;
                         case UiAction::PlayKeyframes:
                             if (user_keyframes.size() >= 2) {
-                                panel.playing_keyframes = !panel.playing_keyframes;
-                                if (panel.playing_keyframes) {
-                                    follow_cam.build(user_keyframes, model.cameras_extent);
-                                    follow_cam.distance = 0.0;
-                                    follow_cam.paused = false;
-                                    panel.camera = CameraMode::Follow;
-                                    panel.camera_count = user_keyframes.size();
+                                if (!panel.playing_keyframes) {
+                                    try {
+                                        igs::FollowCamera kf_cam;
+                                        kf_cam.build(user_keyframes, model.cameras_extent);
+                                        kf_cam.distance = 0.0;
+                                        kf_cam.paused = false;
+                                        follow_cam = std::move(kf_cam);
+                                        panel.playing_keyframes = true;
+                                        panel.split_gt = false;
+                                        panel.camera = CameraMode::Follow;
+                                        panel.camera_count = user_keyframes.size();
+                                    } catch (const std::exception& e) {
+                                        panel.playing_keyframes = false;
+                                        panel.save_status = std::string("Path err: ") + e.what();
+                                    }
                                 } else {
                                     follow_cam.build(model.train_cameras, model.cameras_extent);
                                     panel.camera_count = model.train_cameras.size();
+                                    panel.playing_keyframes = false;
                                 }
                             }
                             break;
@@ -1861,15 +1885,22 @@ int main(int argc, char** argv) {
                     const std::string drop_path = input.dropped_paths.back();
                     input.dropped_paths.clear();
                     try {
+                        // Stage and validate fully before mutating live_session or current scene.
+                        auto staged = stage_viewer_scene(drop_path, -1, fbw, fbh, ctx);
+                        igs::FreeCamera new_free;
+                        new_free.reset(staged.model.train_cameras.front(), staged.model.cameras_extent);
+                        new_free.level_up(staged.model.train_cameras);
+                        igs::FollowCamera new_follow;
+                        new_follow.build(staged.model.train_cameras, staged.model.cameras_extent);
+
                         live_session.reset();
                         camera_gt_views.clear();
                         gt_tex = nil;
                         gt_tex_cam = SIZE_MAX;
-                        reload_viewer_scene(drop_path, -1, fbw, fbh, ctx, rasterizer, model, ply, sfm_points);
+                        commit_viewer_scene(std::move(staged), rasterizer, model, ply, sfm_points);
                         overlays.invalidate_buffers();
-                        free_cam.reset(model.train_cameras.front(), model.cameras_extent);
-                        free_cam.level_up(model.train_cameras);
-                        follow_cam.build(model.train_cameras, model.cameras_extent);
+                        free_cam = new_free;
+                        follow_cam = std::move(new_follow);
                         panel.live_training = false;
                         panel.split_available = false;
                         panel.split_gt = false;
@@ -1986,7 +2017,8 @@ int main(int argc, char** argv) {
                 const igs::Pose cur_pose = panel.camera == CameraMode::Follow ? follow_cam.pose() : free_cam.pose;
                 IgsCamera cur_cam = igs::camera_of(cur_pose, fbw, fbh);
 
-                if (panel.split_gt && panel.camera_index < camera_gt_views.size()) {
+                const bool active_split_gt = panel.split_gt && !panel.playing_keyframes;
+                if (active_split_gt && panel.camera_index < camera_gt_views.size()) {
                     apply_gt_view_fov(cur_cam, *camera_gt_views[panel.camera_index]);
                     if (gt_tex_cam != panel.camera_index || !gt_tex) {
                         gt_tex = upload_gt_texture(dev, *camera_gt_views[panel.camera_index]);
@@ -2039,7 +2071,7 @@ int main(int argc, char** argv) {
                 if (!panel.hidden) {
                     apply_action(draw_overlay_ui(fonts, panel, fbw, fbh));
                 }
-                if (panel.split_gt && gt_tex) {
+                if (active_split_gt && gt_tex) {
                     auto* bg = ImGui::GetBackgroundDrawList();
                     ImFont* fnt = fonts.regular ? fonts.regular : ImGui::GetFont();
                     bg->AddRectFilled(ImVec2(12, h - 34), ImVec2(88, h - 10), IM_COL32(15, 19, 25, 200), 6.0f);
@@ -2051,7 +2083,7 @@ int main(int argc, char** argv) {
 
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
                 overlays.encode_scene(enc, splat_tex, cur_cam, panel.mode, panel.show_cameras, panel.scale, fbw, fbh,
-                                      gt_tex, panel.split_gt && gt_tex != nil, panel.split_x,
+                                      gt_tex, active_split_gt && gt_tex != nil, panel.split_x,
                                       panel.exposure_ev, panel.gamma);
                 ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), cb, enc);
                 [enc endEncoding];
