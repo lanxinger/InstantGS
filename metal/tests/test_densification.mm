@@ -375,6 +375,132 @@ void test_dynamic_sparse_training(igs_metal::MetalContext& ctx, igs_metal::Metal
             "Dynamic sparse training did not meet Phase 3 targets");
 }
 
+void test_codex_densification_regressions(igs_metal::MetalContext& ctx, igs_metal::MetalRasterizer& rast) {
+    constexpr uint32_t P = 16, W = 64, H = 48;
+    const auto cam = make_orbit_camera(0.0f, 4.0f, 0.0f, 0.6f);
+    const std::array<float, 3> bg = {0.0f, 0.0f, 0.0f};
+
+    auto target_buf = ctx.make_buffer(W * H * 3u * sizeof(float));
+    std::fill_n(target_buf.data_as<float>(), W * H * 3u, 0.9f);
+    auto st_map = ctx.make_buffer(W * H * sizeof(float));
+    std::fill_n(st_map.data_as<float>(), W * H, 1.0f);
+
+    auto seed_scene = [&](uint32_t count, float q_z_deg, float s0, float s1, float s2) {
+        std::vector<float> xyz(3 * count, 0.0f), sc(3 * count), rot(4 * count, 0.0f),
+                           op(count, 2.0f), dc(3 * count, -0.5f), rest(45 * count, 0.0f);
+        const float half = 0.5f * q_z_deg * float(M_PI) / 180.0f;
+        const float qw = std::cos(half), qz = std::sin(half);
+        for (uint32_t i = 0; i < count; ++i) {
+            const float x = (count == 1u) ? 0.0f : (-0.9f + 1.8f * float(i % 4u) / 3.0f);
+            const float y = (count == 1u) ? 0.0f : (-0.6f + 1.2f * float(i / 4u) / 3.0f);
+            xyz[3 * i + 0] = x;
+            xyz[3 * i + 1] = y;
+            sc[3 * i + 0] = s0;
+            sc[3 * i + 1] = s1;
+            sc[3 * i + 2] = s2;
+            rot[4 * i + 0] = qw;
+            rot[4 * i + 3] = qz;
+        }
+        igs_metal::GaussianScene gs{count, 0, 0.5f, xyz.data(), sc.data(), rot.data(),
+                                    op.data(), dc.data(), nullptr, 0, rest.data()};
+        rast.upload_gaussians(gs);
+    };
+
+    auto drive_stats = [&](igs_metal::MetalTrainer& trainer, igs_metal::DensityManager& dm, const igs_metal::TrainConfig& cfg) {
+        igs_metal::LossConfig lc{0.8f, 0.2f, 0.0f, 1e-4f, 9e-4f};
+        igs_metal::AdamConfig ac{};
+        ac.lr_xyz = 0.0f;
+        ac.lr_scales = 0.0f;
+        ac.lr_rotations = 0.0f;
+        ac.lr_opacities = 0.0f;
+        ac.lr_sh_dc = 0.0f;
+        ac.lr_sh_rest = 0.0f;
+        trainer.train_step(cam, W, H, bg, target_buf, lc, ac);
+        dm.accumulate_step_stats(W, H);
+        dm.accumulate_freq_stats(cam, W, H, st_map, cfg, 42u);
+    };
+
+    auto make_struct_cfg = [&](uint32_t max_g) {
+        igs_metal::TrainConfig cfg{};
+        cfg.max_gaussians = max_g;
+        cfg.percent_dense = 0.01f;
+        cfg.importance_score_threshold = 0.0f;
+        cfg.structure_grad_threshold = 1e-9f;
+        cfg.structure_grad_abs_threshold = 1e-9f;
+        cfg.split_ratio_grad_threshold = 1e-9f;
+        cfg.split_ratio_threshold = 0.0f;
+        cfg.prune_ratio_threshold = 2.0f;  // never prune by low eta
+        cfg.freq_opacity_threshold = 0.01f;
+        cfg.freq_grad_threshold = 0.0f;
+        cfg.prune_min_opacity = 0.01f;
+        cfg.prune_max_scale = 0.0f;
+        return cfg;
+    };
+
+    // Control: verify the same scene genuinely triggers splits when capacity allows.
+    {
+        seed_scene(P, 0.0f, std::log(0.45f), std::log(0.08f), std::log(0.08f));
+        igs_metal::MetalTrainer trainer(ctx, rast);
+        igs_metal::DensityManager dm(ctx, rast, trainer);
+        const auto cfg = make_struct_cfg(P * 64u);
+        drive_stats(trainer, dm, cfg);
+        const auto ctrl = dm.run_structure_densify(cfg, 1.0f);
+        require(ctrl.split_children > 0u, "Test 5 control failed: expected structure splits with ample capacity");
+    }
+
+    // 5a: When max_gaussians == P, structure densify must retain valid split parents (not delete them without children).
+    {
+        seed_scene(P, 0.0f, std::log(0.45f), std::log(0.08f), std::log(0.08f));
+        igs_metal::MetalTrainer trainer(ctx, rast);
+        igs_metal::DensityManager dm(ctx, rast, trainer);
+        const auto cfg = make_struct_cfg(P);
+        drive_stats(trainer, dm, cfg);
+        const auto st = dm.run_structure_densify(cfg, 1.0f);
+        require(st.count_after == P && st.split_children == 0u && st.pruned == 0u,
+                "Test 5a failed: split parents were deleted when max_gaussians == P");
+    }
+
+    // 5b: When initial P > max_gaussians, run_structure_densify must not OOB write keep_tmp or crash.
+    {
+        seed_scene(P, 0.0f, std::log(0.45f), std::log(0.08f), std::log(0.08f));
+        igs_metal::MetalTrainer trainer(ctx, rast);
+        igs_metal::DensityManager dm(ctx, rast, trainer);
+        const auto cfg = make_struct_cfg(P / 2u);
+        drive_stats(trainer, dm, cfg);
+        const auto st = dm.run_structure_densify(cfg, 1.0f);
+        require(st.count_after == P && st.split_children == 0u && st.cloned == 0u && st.pruned == 0u,
+                "Test 5b failed: initial P > max_gaussians mishandled");
+    }
+
+    // 5c: +45 deg Z-rotated Gaussian with largest local X scale splits along (+cos45, +sin45, 0), not transpose.
+    float dot_axis = 0.0f;
+    {
+        seed_scene(1u, 45.0f, std::log(0.8f), std::log(0.05f), std::log(0.05f));
+        igs_metal::MetalTrainer trainer(ctx, rast);
+        igs_metal::DensityManager dm(ctx, rast, trainer);
+        igs_metal::TrainConfig cfg{};
+        cfg.densify_grad_abs_threshold = 0.0f;
+        cfg.densify_grad_consistency_mult = 1.0f;
+        cfg.densify_child_offset = 0.5f;
+        drive_stats(trainer, dm, cfg);
+        const auto sp = dm.run_long_axis_split(cfg, 1.0f, false, false);
+        require(sp.count_after == 2u, "Test 5c failed: expected 1 split child");
+        const float* xyz = rast.means3D_buf().data_as<float>();
+        const float dx = xyz[0] - xyz[3];
+        const float dy = xyz[1] - xyz[4];
+        const float dz = xyz[2] - xyz[5];
+        const float norm = std::sqrt(dx * dx + dy * dy + dz * dz);
+        require(norm > 1e-4f, "Test 5c failed: split displacement was zero");
+        const float ux = dx / norm, uy = dy / norm, uz = dz / norm;
+        const float c45 = std::sqrt(0.5f);
+        dot_axis = ux * c45 + uy * c45 + uz * 0.0f;
+        require(dot_axis > 0.9999f, "Test 5c failed: split axis does not match +45 deg Z local X axis");
+    }
+
+    std::printf("  [PASS] Test 5 (Codex Regressions)          cap_keep=%u  overcap_safe=ok  axis_dot=%.6f\n",
+                P, dot_axis);
+}
+
 }  // namespace
 
 int main() {
@@ -386,6 +512,7 @@ int main() {
     test_structure_tensor(ctx);
     test_densification_invariants(ctx, rast);
     test_dynamic_sparse_training(ctx, rast);
+    test_codex_densification_regressions(ctx, rast);
 
     std::printf("\nALL PHASE 3 TESTS PASSED.\n");
     return 0;

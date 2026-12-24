@@ -381,6 +381,8 @@ void MetalRasterizer::prepare_and_count(
     PreprocessUniforms pu = make_preprocess_uniforms(
         cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
         sh_rest_is_float_, grid_x, grid_y);
+    pu.min_opacity_cutoff = min_opacity_cutoff_;
+    pu.max_scale_cutoff = max_scale_cutoff_;
 
     BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
     BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
@@ -1065,6 +1067,19 @@ void MetalRasterizer::switch_to_float_sh_rest() {
     if (sh_rest_f_.valid()) {
         sh_rest_is_float_ = true;
     }
+}
+
+size_t MetalRasterizer::gaussian_vram_bytes() const {
+    if (count_ == 0u) return 0u;
+    size_t total = means3D_.size_bytes()
+                 + scales_raw_.size_bytes()
+                 + rotations_.size_bytes()
+                 + opacities_.size_bytes()
+                 + sh_dc_.size_bytes();
+    if (sh_degree_ > 0u) {
+        total += sh_rest_is_float_ ? sh_rest_f_.size_bytes() : sh_rest_q_.size_bytes();
+    }
+    return total;
 }
 
 }  // namespace igs_metal

@@ -37,4 +37,7 @@ void export_spz(const std::string& path, const ExportGaussianData& data, uint8_t
 // Loads an SPZ v2 file back into InstantGS host float arrays (for round-trip verification & viewing).
 void load_spz(const std::string& path, OwnedGaussianData& out);
 
+// Loads an antimatter15 / web-viewer .splat file (32 bytes/Gaussian) into InstantGS host float arrays.
+void load_splat(const std::string& path, OwnedGaussianData& out);
+
 }  // namespace igs_metal

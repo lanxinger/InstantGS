@@ -20,6 +20,7 @@ __all__ = [
     "MetalRasterizer",
     "MetalTrainer",
     "create_live_session",
+    "default_metallib_path",
     "make_camera_params",
 ]
 
@@ -27,6 +28,9 @@ __all__ = [
 def _default_metallib_path() -> str:
     candidate = os.path.join(os.path.dirname(__file__), "instantgs_metal.metallib")
     return candidate if os.path.isfile(candidate) else ""
+
+
+default_metallib_path = _default_metallib_path
 
 
 def _to_numpy_f32(x) -> np.ndarray:

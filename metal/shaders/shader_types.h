@@ -89,8 +89,8 @@ struct PreprocessUniforms {
     uint32_t width;
     uint32_t height;
     uint32_t sh_rest_is_float;  // 0 = InstantGS quantized int8 blocks, 1 = raw float [P, 3, 15]
-    uint32_t pad0;
-    uint32_t pad1;
+    float min_opacity_cutoff;   // > 0: cull Gaussians with sigmoid(opacity) < cutoff (inference only)
+    float max_scale_cutoff;     // > 0: cull Gaussians with max axis scale > cutoff (inference only)
     uint32_t pad2;
 };
 IGS_STATIC_ASSERT(sizeof(PreprocessUniforms) == 160, "PreprocessUniforms size");

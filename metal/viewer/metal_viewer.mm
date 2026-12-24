@@ -19,6 +19,7 @@
 #include "camera.h"
 #include "model.h"
 #include "metal/cli/colmap_loader.h"
+#include "metal/common/exporters.h"
 #include "metal/common/sh_rest_codes.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
@@ -26,6 +27,8 @@
 #include "metal/training/live_train_session.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -34,15 +37,22 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <spawn.h>
 #include <stdexcept>
 #include <string>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
+
+extern char** environ;
 
 namespace {
 
 constexpr const char* kUsage =
-    "instantgs-viewer -m MODEL [--iteration N] [--headless-png PATH] [--width W] [--height H] "
-    "[--mode splats|points|ellipsoids] [--cameras] [--scale S]\n"
+    "instantgs-viewer [-m MODEL_OR_FILE | FILE] [--iteration N] [--headless-png PATH] [--width W] [--height H] "
+    "[--mode splats|points|ellipsoids] [--cameras] [--scale S] [--min-opacity A] [--max-scale S]\n"
+    "  FILE may be a model directory, .spz, .splat, or standalone .ply\n"
+    "  Export: [--export-frames DIR] [--export-video PATH.mp4] [--num-frames N] [--video-fps F]\n"
     "Live training: instantgs-viewer --train -s SOURCE_PATH [-m OUT_MODEL] [-i images] [-r RES] "
     "[--iterations N] [--steps-per-frame K] [--split-gt RATIO] [--eval] [--white_background] [--progressive|--no_progressive] [--fp32_sh_moments]";
 
@@ -51,7 +61,7 @@ enum class CameraMode { Free, Follow };
 enum class UiAction {
     None, ToggleCamera, TogglePause, Snap, Previous, Next, Jump,
     ToggleTrainPause, TrainSingleStep, SaveCheckpoint, SaveSpz, SaveSplat,
-    CycleStepsPerFrame, ToggleSplitGT
+    CycleStepsPerFrame, ToggleSplitGT, ToggleShMode
 };
 
 struct PanelState {
@@ -89,6 +99,14 @@ struct PanelState {
     bool split_available = false;
     bool split_gt = false;
     float split_x = 0.5f;
+    // SH precision mode, VRAM readout & inspection filters.
+    double vram_mb = 0.0;
+    bool sh_is_float = false;
+    bool sh_toggle_available = false;
+    float min_opacity = 0.0f;
+    float max_scale = 0.0f;
+    bool resetting_min_op = false;
+    bool resetting_max_sc = false;
 };
 
 struct OverlayFonts {
@@ -150,13 +168,23 @@ id<MTLTexture> upload_gt_texture(id<MTLDevice> dev, const igs_metal::ColmapView&
     const uint32_t H = view.height;
     if (W == 0u || H == 0u || !view.image_chw.data()) return nil;
     const size_t plane = static_cast<size_t>(W) * static_cast<size_t>(H);
-    const float* chw = view.image_chw.data_as<float>();
     std::vector<uint8_t> rgba(plane * 4u);
-    for (size_t i = 0; i < plane; ++i) {
-        rgba[4u * i + 0u] = static_cast<uint8_t>(std::clamp(std::lround(chw[0u * plane + i] * 255.0f), 0L, 255L));
-        rgba[4u * i + 1u] = static_cast<uint8_t>(std::clamp(std::lround(chw[1u * plane + i] * 255.0f), 0L, 255L));
-        rgba[4u * i + 2u] = static_cast<uint8_t>(std::clamp(std::lround(chw[2u * plane + i] * 255.0f), 0L, 255L));
-        rgba[4u * i + 3u] = 255u;
+    if (view.image_chw.size_bytes() == plane * 3u) {
+        const uint8_t* chw = view.image_chw.data_as<uint8_t>();
+        for (size_t i = 0; i < plane; ++i) {
+            rgba[4u * i + 0u] = chw[0u * plane + i];
+            rgba[4u * i + 1u] = chw[1u * plane + i];
+            rgba[4u * i + 2u] = chw[2u * plane + i];
+            rgba[4u * i + 3u] = 255u;
+        }
+    } else {
+        const float* chw = view.image_chw.data_as<float>();
+        for (size_t i = 0; i < plane; ++i) {
+            rgba[4u * i + 0u] = static_cast<uint8_t>(std::clamp(std::lround(chw[0u * plane + i] * 255.0f), 0L, 255L));
+            rgba[4u * i + 1u] = static_cast<uint8_t>(std::clamp(std::lround(chw[1u * plane + i] * 255.0f), 0L, 255L));
+            rgba[4u * i + 2u] = static_cast<uint8_t>(std::clamp(std::lround(chw[2u * plane + i] * 255.0f), 0L, 255L));
+            rgba[4u * i + 3u] = 255u;
+        }
     }
     MTLTextureDescriptor* td = [MTLTextureDescriptor
         texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -169,6 +197,92 @@ id<MTLTexture> upload_gt_texture(id<MTLDevice> dev, const igs_metal::ColmapView&
              withBytes:rgba.data()
            bytesPerRow:static_cast<NSUInteger>(W) * 4u];
     return tex;
+}
+
+std::string lower_ext(const std::string& path) {
+    std::string ext = std::filesystem::path(path).extension().string();
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return ext;
+}
+
+void build_orbit_cameras_from_points(
+    const float* xyz, uint32_t P, int w, int h, igs::ModelFolder& model) {
+    model.train_cameras.clear();
+    model.compact_box_mult = 0.25;
+    model.background = {0.0f, 0.0f, 0.0f};
+    if (P == 0u || !xyz) {
+        model.cameras_extent = 4.0;
+        igs::CameraEntry e{};
+        e.id = 0; e.width = w; e.height = h;
+        e.position = {0.0, 0.0, -4.0};
+        e.rotation = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        e.fx = e.fy = 0.9 * double(w);
+        model.train_cameras.push_back(e);
+        return;
+    }
+
+    // Subsample up to 20k points for robust interquartile (25th-75th) hero framing.
+    const uint32_t stride = std::max(1u, P / 20000u);
+    std::vector<float> xs, ys, zs;
+    xs.reserve(P / stride + 1);
+    ys.reserve(P / stride + 1);
+    zs.reserve(P / stride + 1);
+    for (uint32_t i = 0; i < P; i += stride) {
+        xs.push_back(xyz[3u * i + 0u]);
+        ys.push_back(xyz[3u * i + 1u]);
+        zs.push_back(xyz[3u * i + 2u]);
+    }
+    auto pct = [](std::vector<float>& v, double q) -> double {
+        const size_t idx = std::min(v.size() - 1, static_cast<size_t>(q * double(v.size() - 1)));
+        std::nth_element(v.begin(), v.begin() + idx, v.end());
+        return static_cast<double>(v[idx]);
+    };
+    const double x25 = pct(xs, 0.25), x75 = pct(xs, 0.75);
+    const double y25 = pct(ys, 0.25), y75 = pct(ys, 0.75);
+    const double z25 = pct(zs, 0.25), z75 = pct(zs, 0.75);
+    const std::array<double, 3> center = {0.5 * (x25 + x75), 0.5 * (y25 + y75), 0.5 * (z25 + z75)};
+    const double dx = x75 - x25, dy = y75 - y25, dz = z75 - z25;
+    const double radius = std::max(0.5 * std::sqrt(dx * dx + dy * dy + dz * dz), 0.5);
+    model.cameras_extent = radius * 2.0;
+
+    auto norm3 = [](std::array<double, 3> a) {
+        const double n = std::sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
+        if (n > 0.0) { a[0] /= n; a[1] /= n; a[2] /= n; }
+        return a;
+    };
+    auto cross3 = [](const std::array<double, 3>& a, const std::array<double, 3>& b) {
+        return std::array<double, 3>{
+            a[1]*b[2] - a[2]*b[1],
+            a[2]*b[0] - a[0]*b[2],
+            a[0]*b[1] - a[1]*b[0]};
+    };
+
+    constexpr int kNumCams = 24;
+    const double dist = 1.25 * radius;
+    const double elev = -0.10 * radius;
+    const std::array<double, 3> down_ref = {0.0, 1.0, 0.0};  // InstantGS +Y is down
+    for (int i = 0; i < kNumCams; ++i) {
+        const double th = (2.0 * M_PI * double(i)) / double(kNumCams);
+        const std::array<double, 3> pos = {
+            center[0] + dist * std::sin(th),
+            center[1] + elev,
+            center[2] - dist * std::cos(th)};
+        const auto fwd = norm3({center[0] - pos[0], center[1] - pos[1], center[2] - pos[2]});
+        const auto right = norm3(cross3(down_ref, fwd));
+        const auto down = cross3(fwd, right);
+
+        igs::CameraEntry e{};
+        e.id = i;
+        e.width = w;
+        e.height = h;
+        e.position = pos;
+        e.rotation = {
+            right[0], down[0], fwd[0],
+            right[1], down[1], fwd[1],
+            right[2], down[2], fwd[2]};
+        e.fx = e.fy = 0.9 * double(w);
+        model.train_cameras.push_back(e);
+    }
 }
 
 void build_frustum(OverlayVertex* out, const igs::CameraEntry& camera) {
@@ -193,6 +307,53 @@ void build_frustum(OverlayVertex* out, const igs::CameraEntry& camera) {
         *out++ = corners[i];
         *out++ = corners[i];
         *out++ = corners[(i + 1) % 4];
+    }
+}
+
+void apply_gt_view_fov(IgsCamera& cam, const igs_metal::ColmapView& gt_view) {
+    if (gt_view.camera.tan_fovx > 0.0f && gt_view.camera.tan_fovy > 0.0f) {
+        cam.tan_fovx = gt_view.camera.tan_fovx;
+        cam.tan_fovy = gt_view.camera.tan_fovy;
+        cam.projection[0] = 1.0f / cam.tan_fovx;
+        cam.projection[5] = 1.0f / cam.tan_fovy;
+    }
+}
+
+struct ScopedDirRemover {
+    std::string path;
+    bool active = false;
+    ~ScopedDirRemover() {
+        if (active && !path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+};
+
+void run_process_no_shell(const std::string& exe, const std::vector<std::string>& args) {
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 2);
+    argv.push_back(const_cast<char*>(exe.c_str()));
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+
+    pid_t pid = 0;
+    const int spawn_rc = posix_spawnp(&pid, exe.c_str(), nullptr, nullptr, argv.data(), environ);
+    if (spawn_rc != 0) {
+        throw std::runtime_error("Failed to launch " + exe + ": " + std::strerror(spawn_rc));
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            throw std::runtime_error("waitpid failed for " + exe + ": " + std::strerror(errno));
+        }
+    }
+    if (WIFSIGNALED(status)) {
+        throw std::runtime_error(exe + " terminated by signal " + std::to_string(WTERMSIG(status)));
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        throw std::runtime_error(exe + " failed with exit code " + std::to_string(code));
     }
 }
 
@@ -430,7 +591,8 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
 
     const bool follow = p.camera == CameraMode::Follow;
     const float train_extra = (p.live_training && p.expanded && !p.help) ? 186.0f : 0.0f;
-    const float h = (!p.expanded ? 107.0f : p.help ? 490.0f : follow ? 365.0f : 306.0f) + train_extra;
+    const float inspect_extra = (p.expanded && !p.help) ? 94.0f : 0.0f;
+    const float h = (!p.expanded ? 107.0f : p.help ? 512.0f : follow ? 365.0f : 306.0f) + train_extra + inspect_extra;
     const auto screen = GetIO().DisplaySize;
     const float k = std::min({1.0f, screen.x / 246.0f, screen.y / (h + 32.0f)});
     const float x = screen.x - 230.0f * k, y = 16.0f * k;
@@ -503,7 +665,7 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
             {"Move", "W A S D"}, {"Down / up", "Q   E"}, {"Look", "RMB + drag"}, {"Speed", "RMB + wheel"},
             {"Faster", "Shift"}, {"Roll", "U   O"}, {"Free / Follow", "V"}, {"Pause follow", "Space"},
             {"Step camera", "Left / Right"}, {"Snap nearest", "P"}, {"Toggle cameras", "C"}, {"Train pause", "T"},
-            {"Split GT view", "G"}, {"Save PLY", "K"}, {"Hide UI", "H"}, {"Fullscreen", "F11"}, {"Quit", "Esc"}
+            {"Split GT view", "G"}, {"SH Quant/FP32", "M"}, {"Save PLY", "K"}, {"Hide UI", "H"}, {"Fullscreen", "F11"}, {"Quit", "Esc"}
         };
         float row = 152;
         for (const auto& pair : rows) {
@@ -674,6 +836,40 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
                 text(14, by2 + 30.0f, p.save_status, 10, mint);
             }
         }
+        // Inspection filters + SH precision toggle & VRAM readout.
+        {
+            const float iy = (follow ? 324.0f : 276.0f) + (p.live_training ? 182.0f : 0.0f);
+            stroke(14, iy, 200, iy, line, 1);
+            char vbuf[64];
+            std::snprintf(vbuf, sizeof(vbuf), "VRAM %.1f MB (%s)",
+                          p.vram_mb, p.sh_is_float ? "FP32" : "Quant8");
+            text(14, iy + 15, vbuf, 11, grey);
+            if (p.sh_toggle_available) {
+                box(144, iy + 5, 57, 20, 5, p.sh_is_float ? soft : IM_COL32(123, 233, 205, 50));
+                text(172, iy + 15, p.sh_is_float ? "Quant [M]" : "FP32 [M]", 10, mint, 1, true);
+                if (button("sh_mode", 144, iy + 5, 57, 20)) action = UiAction::ToggleShMode;
+            }
+
+            button("min_op", 10, iy + 36, 194, 20);
+            if (IsItemActive() && !p.resetting_min_op) p.min_opacity = std::clamp(dragged() * 0.95f, 0.0f, 0.95f);
+            if (IsItemHovered() && IsMouseDoubleClicked(0)) { p.resetting_min_op = true; p.min_opacity = 0.0f; }
+            if (!IsMouseDown(0)) p.resetting_min_op = false;
+            char ob[24];
+            std::snprintf(ob, sizeof(ob), "%.2f", p.min_opacity);
+            text(14, iy + 32, "Min α", 11, grey);
+            text(200, iy + 32, p.min_opacity > 0.0f ? ob : "off", 11, white, 2, true);
+            track(iy + 46, p.min_opacity / 0.95f);
+
+            button("max_sc", 10, iy + 68, 194, 20);
+            if (IsItemActive() && !p.resetting_max_sc) p.max_scale = std::clamp(dragged() * 2.0f, 0.0f, 2.0f);
+            if (IsItemHovered() && IsMouseDoubleClicked(0)) { p.resetting_max_sc = true; p.max_scale = 0.0f; }
+            if (!IsMouseDown(0)) p.resetting_max_sc = false;
+            char sb[24];
+            std::snprintf(sb, sizeof(sb), "%.2f", p.max_scale);
+            text(14, iy + 64, "Max scale", 11, grey);
+            text(200, iy + 64, p.max_scale > 0.0f ? sb : "off", 11, white, 2, true);
+            track(iy + 78, p.max_scale / 2.0f);
+        }
         text(14, h - 20, "Controls", 13, mint);
         text(200, h - 20, "?", 13, grey, 2, true);
         if (button("controls", 10, h - 33, 192, 26)) p.help = true;
@@ -708,6 +904,12 @@ int main(int argc, char** argv) {
         std::string source_path;
         std::string images_dir = "images";
         std::string headless_png;
+        std::string export_frames_dir;
+        std::string export_video_path;
+        int num_frames = 120;
+        int video_fps = 30;
+        float min_opacity = 0.0f;
+        float max_scale = 0.0f;
         int iteration = -1;
         int resolution = -1;
         int req_w = 0, req_h = 0;
@@ -764,6 +966,18 @@ int main(int argc, char** argv) {
                 iteration = parse_int("--iteration", next());
             } else if (arg == "--headless-png") {
                 headless_png = next();
+            } else if (arg == "--export-frames") {
+                export_frames_dir = next();
+            } else if (arg == "--export-video") {
+                export_video_path = next();
+            } else if (arg == "--num-frames") {
+                num_frames = std::max(1, parse_int("--num-frames", next()));
+            } else if (arg == "--video-fps") {
+                video_fps = std::max(1, parse_int("--video-fps", next()));
+            } else if (arg == "--min-opacity") {
+                min_opacity = std::clamp(std::stof(next()), 0.0f, 0.99f);
+            } else if (arg == "--max-scale") {
+                max_scale = std::max(0.0f, std::stof(next()));
             } else if (arg == "--width") {
                 req_w = parse_int("--width", next());
             } else if (arg == "--height") {
@@ -778,6 +992,8 @@ int main(int argc, char** argv) {
                 initial_cameras = true;
             } else if (arg == "--scale") {
                 initial_scale = std::max(0.01f, std::stof(next()));
+            } else if (!arg.empty() && arg[0] != '-' && model_path.empty()) {
+                model_path = arg;
             } else {
                 throw std::runtime_error("Unrecognized argument: " + arg);
             }
@@ -848,34 +1064,205 @@ int main(int argc, char** argv) {
                       << " SfM points, " << cs.train_views.size() << " train views on "
                       << ctx.device_name() << "\n";
         } else {
-            model = igs::load_model_folder(model_path, iteration);
-            ply = igs::load_ply(model.ply_path);
-            const auto input_ply = std::filesystem::path(model.model_path) / "input.ply";
-            if (std::filesystem::is_regular_file(input_ply)) {
-                sfm_points = igs::load_points(input_ply.string());
+            const std::string ext = std::filesystem::is_regular_file(model_path) ? lower_ext(model_path) : "";
+            if (ext == ".spz" || ext == ".splat") {
+                igs_metal::OwnedGaussianData owned;
+                if (ext == ".spz") igs_metal::load_spz(model_path, owned);
+                else igs_metal::load_splat(model_path, owned);
+
+                igs_metal::GaussianScene scene{};
+                scene.count = owned.count;
+                scene.sh_degree = owned.sh_degree;
+                scene.compact_box_mult = 0.25f;
+                scene.means3D = owned.means3D.data();
+                scene.scales_raw = owned.scales_raw.data();
+                scene.rotations = owned.rotations.data();
+                scene.opacities = owned.opacities.data();
+                scene.sh_dc = owned.sh_dc.data();
+                scene.sh_rest_f = (owned.sh_degree > 0u && !owned.sh_rest_f.empty())
+                                ? owned.sh_rest_f.data() : nullptr;
+                rasterizer.upload_gaussians(scene);
+
+                ply.count = static_cast<int64_t>(owned.count);
+                ply.sh_degree = static_cast<int>(owned.sh_degree);
+                ply.xyz = std::move(owned.means3D);
+                ply.scale = std::move(owned.scales_raw);
+                ply.rotation = std::move(owned.rotations);
+                ply.opacity = std::move(owned.opacities);
+                ply.f_dc = std::move(owned.sh_dc);
+
+                model.model_path = model_path;
+                build_orbit_cameras_from_points(ply.xyz.data(), static_cast<uint32_t>(ply.count), win_w, win_h, model);
+                std::cout << "InstantGS Metal Viewer loaded " << ply.count << " Gaussians from "
+                          << model_path << " (SH deg " << ply.sh_degree << ") on "
+                          << ctx.device_name() << "\n";
+            } else if (ext == ".ply") {
+                ply = igs::load_ply(model_path);
+                model.model_path = model_path;
+                build_orbit_cameras_from_points(ply.xyz.data(), static_cast<uint32_t>(ply.count), win_w, win_h, model);
+
+                const size_t P = static_cast<size_t>(ply.count);
+                const std::vector<int8_t> sh_q = igs_metal::quantize_sh_rest(ply.f_rest.data(), P);
+                igs_metal::GaussianScene scene{};
+                scene.count = static_cast<uint32_t>(P);
+                scene.sh_degree = static_cast<uint32_t>(ply.sh_degree);
+                scene.compact_box_mult = static_cast<float>(model.compact_box_mult);
+                scene.means3D = ply.xyz.data();
+                scene.scales_raw = ply.scale.data();
+                scene.rotations = ply.rotation.data();
+                scene.opacities = ply.opacity.data();
+                scene.sh_dc = ply.f_dc.data();
+                scene.sh_rest_q = sh_q.data();
+                scene.sh_rest_q_bytes = sh_q.size();
+                rasterizer.upload_gaussians(scene);
+
+                std::cout << "InstantGS Metal Viewer loaded " << P << " Gaussians from standalone PLY "
+                          << model_path << " on " << ctx.device_name() << "\n";
+            } else {
+                model = igs::load_model_folder(model_path, iteration);
+                ply = igs::load_ply(model.ply_path);
+                const auto input_ply = std::filesystem::path(model.model_path) / "input.ply";
+                if (std::filesystem::is_regular_file(input_ply)) {
+                    sfm_points = igs::load_points(input_ply.string());
+                }
+
+                const size_t P = static_cast<size_t>(ply.count);
+                const std::vector<int8_t> sh_q = igs_metal::quantize_sh_rest(ply.f_rest.data(), P);
+                igs_metal::GaussianScene scene{};
+                scene.count = static_cast<uint32_t>(P);
+                scene.sh_degree = static_cast<uint32_t>(ply.sh_degree);
+                scene.compact_box_mult = static_cast<float>(model.compact_box_mult);
+                scene.means3D = ply.xyz.data();
+                scene.scales_raw = ply.scale.data();
+                scene.rotations = ply.rotation.data();
+                scene.opacities = ply.opacity.data();
+                scene.sh_dc = ply.f_dc.data();
+                scene.sh_rest_q = sh_q.data();
+                scene.sh_rest_q_bytes = sh_q.size();
+                rasterizer.upload_gaussians(scene);
+
+                std::cout << "InstantGS Metal Viewer loaded " << P << " Gaussians on " << ctx.device_name() << "\n";
             }
-
-            const size_t P = static_cast<size_t>(ply.count);
-            const std::vector<int8_t> sh_q = igs_metal::quantize_sh_rest(ply.f_rest.data(), P);
-            igs_metal::GaussianScene scene{};
-            scene.count = static_cast<uint32_t>(P);
-            scene.sh_degree = static_cast<uint32_t>(ply.sh_degree);
-            scene.compact_box_mult = static_cast<float>(model.compact_box_mult);
-            scene.means3D = ply.xyz.data();
-            scene.scales_raw = ply.scale.data();
-            scene.rotations = ply.rotation.data();
-            scene.opacities = ply.opacity.data();
-            scene.sh_dc = ply.f_dc.data();
-            scene.sh_rest_q = sh_q.data();
-            scene.sh_rest_q_bytes = sh_q.size();
-            rasterizer.upload_gaussians(scene);
-
-            std::cout << "InstantGS Metal Viewer loaded " << P << " Gaussians on " << ctx.device_name() << "\n";
         }
 
         const auto first_cam = igs::camera_from_entry(model.train_cameras.front(), win_w, win_h);
         if (req_w > 0) win_w = req_w;
         if (req_h > 0) win_h = req_h;
+        rasterizer.set_min_opacity_cutoff(min_opacity);
+        rasterizer.set_max_scale_cutoff(max_scale);
+
+        // Offscreen camera-path frame sequence / MP4 video export.
+        if (!export_frames_dir.empty() || !export_video_path.empty()) {
+            if (live_session) {
+                while (live_session->step(steps_per_frame)) {}
+                if (rasterizer.sh_degree() > 0u) rasterizer.switch_to_quantized_sh_rest();
+            }
+            std::string frames_dir;
+            ScopedDirRemover temp_frames_guard;
+            if (!export_frames_dir.empty()) {
+                frames_dir = export_frames_dir;
+                std::filesystem::create_directories(frames_dir);
+            } else {
+                const auto vparent = std::filesystem::path(export_video_path).parent_path();
+                if (!vparent.empty()) std::filesystem::create_directories(vparent);
+                const auto base_tmp = !vparent.empty() ? vparent : std::filesystem::temp_directory_path();
+                std::string tmpl = (base_tmp / ".instantgs_frames_XXXXXX").string();
+                char* created = mkdtemp(tmpl.data());
+                if (!created) {
+                    throw std::runtime_error("Failed to create temporary frames directory under " + base_tmp.string());
+                }
+                frames_dir = created;
+                temp_frames_guard.path = frames_dir;
+                temp_frames_guard.active = true;
+            }
+
+            @autoreleasepool {
+                id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device();
+                MTLTextureDescriptor* td = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                 width:win_w height:win_h mipmapped:NO];
+                td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+                td.storageMode = MTLStorageModeShared;
+                id<MTLTexture> target_tex = [dev newTextureWithDescriptor:td];
+                id<MTLTexture> splat_tex = [dev newTextureWithDescriptor:td];
+
+                igs::FollowCamera path_cam;
+                path_cam.build(model.train_cameras, model.cameras_extent);
+                const double loop_len = path_cam.length();
+
+                OverlayRenderer overlays(ctx, MTLPixelFormatRGBA8Unorm, model, ply, sfm_points);
+                if (live_session && initial_mode == ViewMode::Ellipsoids) {
+                    overlays.rebuild_ellipsoids_from_rasterizer(rasterizer);
+                }
+                overlays.ensure_depth(win_w, win_h);
+                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx.mtl_queue();
+
+                const size_t row_bytes = static_cast<size_t>(win_w) * 4u;
+                std::vector<uint8_t> rgba(row_bytes * static_cast<size_t>(win_h));
+                for (int fi = 0; fi < num_frames; ++fi) {
+                    if (loop_len > 0.0) {
+                        path_cam.distance = loop_len * (double(fi) / double(num_frames));
+                        path_cam.paused = false;
+                    } else {
+                        path_cam.jump_to(0);
+                    }
+                    const IgsCamera cam = igs::camera_of(path_cam.pose(), win_w, win_h);
+                    if (initial_mode == ViewMode::Splats) {
+                        rasterizer.render_to_texture(
+                            to_metal_camera(cam), win_w, win_h, model.background, initial_scale,
+                            (__bridge void*)splat_tex, nullptr);
+                    }
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpd.colorAttachments[0].texture = target_tex;
+                    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    rpd.colorAttachments[0].clearColor = MTLClearColorMake(
+                        model.background[0], model.background[1], model.background[2], 1.0);
+                    rpd.depthAttachment.texture = overlays.depth_texture();
+                    rpd.depthAttachment.loadAction = MTLLoadActionClear;
+                    rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+                    rpd.depthAttachment.clearDepth = 1.0;
+
+                    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+                    overlays.encode_scene(enc, splat_tex, cam, initial_mode, initial_cameras, initial_scale, win_w, win_h);
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+
+                    [target_tex getBytes:rgba.data()
+                             bytesPerRow:row_bytes
+                              fromRegion:MTLRegionMake2D(0, 0, win_w, win_h)
+                             mipmapLevel:0];
+                    char fname[64];
+                    std::snprintf(fname, sizeof(fname), "/frame_%04d.png", fi);
+                    write_png_rgba8(frames_dir + fname, win_w, win_h, rgba.data(), row_bytes);
+                }
+                std::cout << "Exported " << num_frames << " frames (" << win_w << "x" << win_h
+                          << ") to " << frames_dir << "\n";
+            }
+
+            if (!export_video_path.empty()) {
+                const auto vparent = std::filesystem::path(export_video_path).parent_path();
+                if (!vparent.empty()) std::filesystem::create_directories(vparent);
+                const std::string ffmpeg = std::filesystem::is_regular_file("/opt/homebrew/bin/ffmpeg")
+                    ? "/opt/homebrew/bin/ffmpeg" : "ffmpeg";
+                const std::vector<std::string> ff_args = {
+                    "-y", "-loglevel", "error",
+                    "-framerate", std::to_string(video_fps),
+                    "-i", (std::filesystem::path(frames_dir) / "frame_%04d.png").string(),
+                    "-frames:v", std::to_string(num_frames),
+                    "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+                    export_video_path,
+                };
+                run_process_no_shell(ffmpeg, ff_args);
+                const double mb = double(std::filesystem::file_size(export_video_path)) / (1024.0 * 1024.0);
+                std::cout << "Exported video to " << export_video_path << " (" << mb << " MB)\n";
+            }
+            (void)first_cam;
+            return 0;
+        }
 
         // Headless PNG export path (renders offscreen with zero windowing dependency).
         if (!headless_png.empty()) {
@@ -910,7 +1297,7 @@ int main(int argc, char** argv) {
 
                 igs::FreeCamera cam_ctrl;
                 cam_ctrl.reset(model.train_cameras.front(), model.cameras_extent);
-                const IgsCamera cam = igs::camera_of(cam_ctrl.pose, win_w, win_h);
+                IgsCamera cam = igs::camera_of(cam_ctrl.pose, win_w, win_h);
 
                 OverlayRenderer overlays(ctx, MTLPixelFormatRGBA8Unorm, model, ply, sfm_points);
                 if (live_session && initial_mode == ViewMode::Ellipsoids) {
@@ -921,6 +1308,7 @@ int main(int argc, char** argv) {
                 id<MTLTexture> gt_tex = nil;
                 const bool do_split = initial_split_gt && !camera_gt_views.empty() && initial_mode == ViewMode::Splats;
                 if (do_split) {
+                    apply_gt_view_fov(cam, *camera_gt_views[0]);
                     gt_tex = upload_gt_texture(dev, *camera_gt_views[0]);
                 }
 
@@ -1040,6 +1428,8 @@ int main(int argc, char** argv) {
         panel.split_available = !camera_gt_views.empty();
         panel.split_gt = initial_split_gt && panel.split_available;
         panel.split_x = initial_split_x;
+        panel.min_opacity = min_opacity;
+        panel.max_scale = max_scale;
         if (panel.split_gt) {
             panel.camera = CameraMode::Follow;
             follow_cam.jump_to(0);
@@ -1170,6 +1560,12 @@ int main(int argc, char** argv) {
                                 }
                             }
                             break;
+                        case UiAction::ToggleShMode:
+                            if (rasterizer.sh_degree() > 0u && rasterizer.sh_rest_has_float()) {
+                                if (rasterizer.sh_rest_is_float()) rasterizer.switch_to_quantized_sh_rest();
+                                else rasterizer.switch_to_float_sh_rest();
+                            }
+                            break;
                         default: break;
                     }
                 };
@@ -1186,6 +1582,7 @@ int main(int argc, char** argv) {
                     else if (key == GLFW_KEY_SPACE) apply_action(UiAction::TogglePause);
                     else if (key == GLFW_KEY_T) apply_action(UiAction::ToggleTrainPause);
                     else if (key == GLFW_KEY_G) apply_action(UiAction::ToggleSplitGT);
+                    else if (key == GLFW_KEY_M) apply_action(UiAction::ToggleShMode);
                     else if (key == GLFW_KEY_K) apply_action(UiAction::SaveCheckpoint);
                     else if (key == GLFW_KEY_P) apply_action(UiAction::Snap);
                     else if (key == GLFW_KEY_LEFT) apply_action(UiAction::Previous);
@@ -1265,10 +1662,17 @@ int main(int argc, char** argv) {
                 }
                 (void)dragging_split;
 
+                rasterizer.set_min_opacity_cutoff(panel.min_opacity);
+                rasterizer.set_max_scale_cutoff(panel.max_scale);
+                panel.vram_mb = double(rasterizer.gaussian_vram_bytes()) / (1024.0 * 1024.0);
+                panel.sh_is_float = rasterizer.sh_rest_is_float();
+                panel.sh_toggle_available = (rasterizer.sh_degree() > 0u && rasterizer.sh_rest_has_float());
+
                 const igs::Pose cur_pose = panel.camera == CameraMode::Follow ? follow_cam.pose() : free_cam.pose;
-                const IgsCamera cur_cam = igs::camera_of(cur_pose, fbw, fbh);
+                IgsCamera cur_cam = igs::camera_of(cur_pose, fbw, fbh);
 
                 if (panel.split_gt && panel.camera_index < camera_gt_views.size()) {
+                    apply_gt_view_fov(cur_cam, *camera_gt_views[panel.camera_index]);
                     if (gt_tex_cam != panel.camera_index || !gt_tex) {
                         gt_tex = upload_gt_texture(dev, *camera_gt_views[panel.camera_index]);
                         gt_tex_cam = panel.camera_index;

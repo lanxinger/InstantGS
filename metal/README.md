@@ -13,11 +13,11 @@ All Metal port code lives under `metal/` (plus `CMakeLists.txt` and ImGui's Meta
 | `metal/rasterizer/` | `MetalRasterizer` (inference & training forward/backward, scan, radix sort, GPU quantized `sh_rest` packer) |
 | `metal/training/` | `MetalTrainer`, `DensityManager`, `LiveTrainSession`, GPU KNN, multi-scale structure tensor, training schedules, GPU 11×11 SSIM evaluator |
 | `metal/cli/` | Hardened COLMAP loader (`.bin`/`.txt`/`points3D.ply`, mixed resolutions, progressive mips) and standalone `instantgs-train` CLI |
-| `metal/viewer/` | Native `instantgs-viewer` (Splats / Initial Points / Ellipsoids, camera frustums, headless PNG export, zero-copy live training, live loss/PSNR sparkline, split-screen GT comparison) |
-| `metal/tests/` | Four native verification & benchmark suites (Phases 1–4 + COLMAP + SSIM + SPZ/SPLAT) and Python/PyTorch MPS tests |
-| `metal/common/` | Pure-C++ InstantGS block-quantized `sh_rest` encoder/decoder and `.splat` / Niantic `.spz` v2 exporters |
-| `metal/python/` | pybind11 bindings (`_instantgs_metal`) and zero-copy PyTorch MPS `MetalGaussianRasterizer` autograd wrapper |
-| `metal/scripts/` | Selective HTTP Range dataset downloader (`fetch_tandt_db.py`) and multi-scene benchmark runner (`benchmark_scenes.py`) |
+| `metal/viewer/` | Native `instantgs-viewer` (Splats / Initial Points / Ellipsoids, direct `.spz`/`.splat`/`.ply` opening, camera frustums, headless PNG & MP4 turntable export, zero-copy live training, live loss/PSNR sparkline, split-screen GT comparison, `[M]` Quant8/FP32 toggle, VRAM readout, opacity/scale filters) |
+| `metal/tests/` | Four native verification & benchmark suites (Phases 1–4 + COLMAP + SSIM + `u8` parity + SPZ/SPLAT round-trip) and Python/PyTorch MPS tests |
+| `metal/common/` | Pure-C++ InstantGS block-quantized `sh_rest` encoder/decoder and `.splat` / Niantic `.spz` v2 exporters & loaders |
+| `metal/python/` | Installable package (`pyproject.toml` + `setup.py`) with pybind11 bindings (`_instantgs_metal`) and zero-copy PyTorch MPS `MetalGaussianRasterizer` autograd wrapper |
+| `metal/scripts/` | Selective HTTP Range dataset downloader (`fetch_tandt_db.py`), multi-scene benchmark runner (`benchmark_scenes.py`), and PyTorch MPS trainer (`train_mps.py`) |
 
 Key optimizations for Apple Silicon:
 - **No decoupled lookback**: hierarchical threadgroup-safe exclusive prefix scan and double-buffered 64-bit stable WLMS radix sort (`uchar` counts + `simd_ballot` histogram pre-aggregation).
@@ -28,7 +28,8 @@ Key optimizations for Apple Silicon:
 - **GPU block-quantized `sh_rest` packer**: `pack_sh_rest_quantized` matches the CPU `quantize_sh_rest()` encoder byte-for-byte.
 - **Zero-copy live training**: `LiveTrainSession` trains directly on the same unified-memory buffers rendered by `instantgs-viewer` at interactive frame rates.
 - **Zero-copy PyTorch MPS interop**: `MetalGaussianRasterizer` extracts `untyped_storage().data_ptr()` + `storage_offset() * element_size()` directly into `MetalBuffer::wrap_external` (2.12× faster fwd+bwd than CPU NumPy staging, with zero `libtorch` C++ linkage).
-- **Compressed export formats**: `.splat` (32 B/Gaussian web-viewer format, importance-sorted) and Niantic Scaniverse `.spz` v2 (gzip-compressed fixed-point + bucket-quantized SH via system `libz`).
+- **4× smaller training image footprint**: `ColmapView` targets and progressive mips are stored as `uint8_t` CHW and decoded on the fly in `loss_fused_l1_ssim_u8`, `eval_ssim_11x11_u8`, and `st_u8_to_f32`, unlocking full-resolution (`-r 1`, `1957×1091`) training on 24 GB unified memory.
+- **Compressed export formats**: `.splat` (32 B/Gaussian web-viewer format, importance-sorted) and Niantic Scaniverse `.spz` v2 (gzip-compressed fixed-point + bucket-quantized SH via system `libz`), both directly viewable in `instantgs-viewer`.
 
 ## Prerequisites & Build
 
@@ -87,14 +88,17 @@ Example:
 
 ## Native Metal Viewer & Live Training (`instantgs-viewer`)
 
-View a trained checkpoint:
+View a trained checkpoint, or open a standalone `.spz`, `.splat`, or `.ply` directly (auto-framed orbit cameras):
 ```bash
 ./build/instantgs-viewer -m ./out/truck_1k
+./build/instantgs-viewer ./out/truck.spz
+./build/instantgs-viewer ./out/truck.splat
 ```
 
-Headless PNG export:
+Headless PNG export & camera-path MP4 turntable export (via `ffmpeg`):
 ```bash
 ./build/instantgs-viewer -m ./out/truck_1k --headless-png render.png --width 979 --height 546 --cameras
+./build/instantgs-viewer ./out/truck.spz --export-frames ./frames --export-video turntable.mp4 --num-frames 120 --video-fps 30 --width 1280 --height 720
 ```
 
 Zero-copy live training (orbit and inspect in real time while training runs on unified memory, with live loss/PSNR sparkline, one-click `.ply`/`.spz`/`.splat` export, and split-screen Ground Truth comparison):
@@ -109,7 +113,7 @@ Headless split-screen Ground Truth comparison PNG:
 
 Controls:
 - **Camera**: `W A S D` move, `Q / E` down/up, `RMB + drag` look, `RMB + wheel` speed, `Shift` faster, `U / O` roll
-- **Modes & playback**: `V` Free/Follow camera, `Space` pause follow, `Left / Right` step camera, `P` snap nearest, `C` toggle camera frustums
+- **Modes & inspection**: `V` Free/Follow camera, `Space` pause follow, `Left / Right` step camera, `P` snap nearest, `C` toggle camera frustums, `M` toggle Quant8/FP32 SH precision (with live VRAM readout), `Min α` / `Max scale` sliders (`--min-opacity`, `--max-scale`)
 - **Live training**: `T` pause/resume training, `G` toggle split-screen Ground Truth comparison (drag divider with LMB), `K` save checkpoint PLY (`+1` step, `steps/frame` cycle `1/2/4/8`, `Save SPZ`, and `Save Splat` in UI panel)
 - **General**: `H` hide UI, `F11` fullscreen, `Esc` quit
 
@@ -155,8 +159,19 @@ Real-scene compressed export sizes on `truck` (`1,000` iters, `584,025` Gaussian
 - **`.splat` (web viewer, 32 B/Gaussian)**: **`17.82 MB`** (**`7.38x`** vs PLY)
 - **`.spz` (Niantic Scaniverse v2 gzip)**: **`10.09 MB`** (**`13.03x`** vs PLY)
 
-### Continuous Integration
-GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) builds all native C++/Obj-C++/Metal targets, links `instantgs_metal.metallib`, builds `_instantgs_metal` Python bindings on Apple Silicon macOS runners, and runs the Metal test suites whenever a GPU device is exposed.
+### Full-Resolution (`-r 1`, `uint8_t` Targets) Benchmarks on Apple M4 Pro (24 GB)
+Storing training images as `uint8_t` CHW (`4×` smaller) with persistent batch accumulators and automatic release of stale mips / structure-tensor maps cuts `truck -r 2` peak RSS to `5,311 MB` (`64.3 it/s`) and unlocks full-resolution `-r 1` training:
+
+| Scene | Res | Iters | Final P | Train (s) | it/s | Peak RSS | Train PSNR / SSIM | Test PSNR / SSIM | Quant SH PSNR / SSIM (ratio) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `truck` | 978×545 | 1000 | 583,741 | 15.55 | 64.3 | 5,311 MB | 24.20 / 0.8587 | 23.66 / 0.8502 | 23.66 / 0.8502 (3.83×) |
+| `truck` (`-r 1`) | 1957×1091 | 1000 | 1,181,822 | 30.15 | 33.2 | 6,471 MB | 24.39 / 0.8675 | 23.71 / 0.8561 | 23.71 / 0.8561 (3.83×) |
+| `truck` (`-r 1`) | 1957×1091 | 3000 | 877,140 | 87.34 | 34.3 | 10,833 MB | 26.08 / 0.8922 | 24.79 / 0.8727 | 24.79 / 0.8727 (3.83×) |
+| `playroom` (`-r 1`) | 1264×832 | 3000 | 597,123 | 40.62 | 73.9 | 6,184 MB | 34.06 / 0.9340 | 29.74 / 0.8924 | 29.74 / 0.8924 (3.83×) |
+
+### Releases & Continuous Integration
+- Prebuilt Apple Silicon binaries & Python wheel: [v0.2.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.2.0-metal) (`instantgs-metal-v0.2.0-macos-arm64.tar.gz`, `instantgs_metal-0.2.0-*.whl`, and self-contained source tarball).
+- GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
 
 ### Running Verification Suites
 ```bash
@@ -168,15 +183,13 @@ GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflo
 
 ## Python & PyTorch MPS Bindings
 
-Build the optional pybind11 module (`_instantgs_metal` + `MetalGaussianRasterizer` PyTorch autograd wrapper):
+Install as an editable package (builds `_instantgs_metal` and stages `instantgs_metal.metallib`):
 ```bash
 uv venv --python python3.13 build/venv
 uv pip install --python build/venv/bin/python pybind11 numpy torch
-cmake -S . -B build -G Ninja -DINSTANTGS_BUILD_PYTHON=ON \
-  -DPython3_EXECUTABLE=$PWD/build/venv/bin/python \
-  -Dpybind11_DIR=$(./build/venv/bin/python -m pybind11 --cmakedir)
-cmake --build build
-PYTHONPATH=build/python ./build/venv/bin/python metal/tests/test_python_bindings.py
+uv pip install --python build/venv/bin/python --no-build-isolation -e metal/python
+build/venv/bin/python metal/tests/test_python_bindings.py
+build/venv/bin/python metal/scripts/train_mps.py --synthetic --iterations 120
 ```
 
 Minimal PyTorch MPS example:

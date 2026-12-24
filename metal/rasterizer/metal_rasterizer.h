@@ -138,7 +138,15 @@ public:
     void quantize_sh_rest_gpu(MetalBuffer& out_q);
     void switch_to_quantized_sh_rest();
     void switch_to_float_sh_rest();
+    bool sh_rest_has_float() const { return sh_rest_f_.valid() && sh_rest_f_.size_bytes() > 0; }
     size_t sh_rest_q_bytes() const { return sh_rest_q_.size_bytes(); }
+    size_t gaussian_vram_bytes() const;
+
+    // Inference-only inspection filters (0 = disabled).
+    void set_min_opacity_cutoff(float v) { min_opacity_cutoff_ = v; }
+    float min_opacity_cutoff() const { return min_opacity_cutoff_; }
+    void set_max_scale_cutoff(float v) { max_scale_cutoff_ = v; }
+    float max_scale_cutoff() const { return max_scale_cutoff_; }
 
     double backward_render(
         uint32_t width, uint32_t height,
@@ -234,6 +242,8 @@ private:
     uint32_t count_ = 0;
     uint32_t sh_degree_ = 3;
     float compact_box_mult_ = 0.25f;
+    float min_opacity_cutoff_ = 0.0f;
+    float max_scale_cutoff_ = 0.0f;
     bool sh_rest_is_float_ = false;
     MetalBuffer means3D_;
     MetalBuffer scales_raw_;

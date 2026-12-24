@@ -17,13 +17,14 @@ inline float d_child_opacity_logit(float parent_logit, float scale) {
     return d_logit(d_sigmoid(parent_logit) * scale);
 }
 
-inline void d_quat_to_rot_cols(float4 q_raw, thread float3& c0, thread float3& c1, thread float3& c2) {
+// World-space local principal axes (columns of R(q), matching preprocess.metal where Sigma = R S^2 R^T).
+inline void d_quat_to_local_axes(float4 q_raw, thread float3& a0, thread float3& a1, thread float3& a2) {
     const float inv_n = rsqrt(max(dot(q_raw, q_raw), 1.0e-24f));
     const float4 q = q_raw * inv_n;
     const float r = q.x, x = q.y, y = q.z, z = q.w;
-    c0 = float3(1.0f - 2.0f * (y * y + z * z), 2.0f * (x * y - r * z), 2.0f * (x * z + r * y));
-    c1 = float3(2.0f * (x * y + r * z), 1.0f - 2.0f * (x * x + z * z), 2.0f * (y * z - r * x));
-    c2 = float3(2.0f * (x * z - r * y), 2.0f * (y * z + r * x), 1.0f - 2.0f * (x * x + y * y));
+    a0 = float3(1.0f - 2.0f * (y * y + z * z), 2.0f * (x * y + r * z), 2.0f * (x * z - r * y));
+    a1 = float3(2.0f * (x * y - r * z), 1.0f - 2.0f * (x * x + z * z), 2.0f * (y * z + r * x));
+    a2 = float3(2.0f * (x * z + r * y), 2.0f * (y * z - r * x), 1.0f - 2.0f * (x * x + y * y));
 }
 
 inline uint32_t d_pcg_hash(uint32_t v) {
@@ -179,7 +180,7 @@ kernel void accumulate_freq_stats(
         rotations_raw[idx * 4u], rotations_raw[idx * 4u + 1u],
         rotations_raw[idx * 4u + 2u], rotations_raw[idx * 4u + 3u]);
     float3 R0, R1, R2;
-    d_quat_to_rot_cols(q, R0, R1, R2);
+    d_quat_to_local_axes(q, R0, R1, R2);
 
     // Local axes transformed into camera space: R_view * R_local[:, j] * scale[j].
     float3 Rc[3] = {R0, R1, R2};
@@ -284,7 +285,7 @@ kernel void select_structure_densify(
     bool prune = ((low_ratio > u.prune_ratio_threshold) && valid) || (s.ever_visible == 0u);
     if (d_sigmoid(opacities[idx]) < u.prune_min_opacity) prune = true;
     if (u.max_scale_gate != 0u && max_s > u.prune_max_scale) prune = true;
-    if (do_split) prune = true;  // parent replaced by analytic grid children
+    // Note: split parents are marked pruned on the host ONLY if all split children fit under max_gaussians.
 
     clone_flags[idx] = do_clone ? 1u : 0u;
     split_counts[idx] = children;
@@ -330,7 +331,7 @@ kernel void apply_long_axis_split(
     const float4 q = float4(rotations[pidx * 4u], rotations[pidx * 4u + 1u],
                             rotations[pidx * 4u + 2u], rotations[pidx * 4u + 3u]);
     float3 R0, R1, R2;
-    d_quat_to_rot_cols(q, R0, R1, R2);
+    d_quat_to_local_axes(q, R0, R1, R2);
     const float3 dir = (axis == 0) ? R0 : (axis == 1) ? R1 : R2;
     const float3 disp = dir * (max_s * u.child_offset);
 
@@ -427,7 +428,7 @@ kernel void apply_structure_clone_and_split(
         const float sz_step = kSqrt12 * exp(s2) / float(kz);
 
         float3 R0, R1, R2;
-        d_quat_to_rot_cols(q, R0, R1, R2);
+        d_quat_to_local_axes(q, R0, R1, R2);
 
         for (uint32_t r = 0; r < n_children; ++r) {
             const uint32_t dst = base_dst + r;

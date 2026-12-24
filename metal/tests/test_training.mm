@@ -412,8 +412,12 @@ void test_multiview_convergence(igs_metal::MetalContext& ctx, igs_metal::MetalRa
                                       gt_ops.data(), gt_dc.data(), nullptr, 0, gt_rest.data()};
     rast.upload_gaussians(gt_scene);
 
-    // Export GT scene for side-by-side visual comparison.
-    const std::string gt_dir = "/Users/markus/.gemini/antigravity/scratch/InstantGS/build/gt_scene";
+    // Export GT scene for side-by-side visual comparison (portable output dir).
+    const char* env_out = std::getenv("INSTANTGS_TEST_OUT_DIR");
+    const std::string test_out_root = (env_out && *env_out)
+        ? std::string(env_out)
+        : (std::filesystem::temp_directory_path() / "instantgs_metal_train_test").string();
+    const std::string gt_dir = test_out_root + "/gt_scene";
     write_scene_metadata(gt_dir, W, H, tan_fov, NUM_VIEWS, 0.5f);
     {
         igs_metal::MetalTrainer gt_exp(ctx, rast);
@@ -497,7 +501,7 @@ void test_multiview_convergence(igs_metal::MetalContext& ctx, igs_metal::MetalRa
                 init_psnr, final_psnr);
     require(init_psnr < 16.0f && final_psnr > 28.0f, "Convergence test did not meet PSNR targets");
 
-    const std::string out_dir = "/Users/markus/.gemini/antigravity/scratch/InstantGS/build/trained_scene";
+    const std::string out_dir = test_out_root + "/trained_scene";
     write_scene_metadata(out_dir, W, H, tan_fov, NUM_VIEWS, 0.5f);
     trainer.export_ply(out_dir + "/point_cloud/iteration_300/point_cloud.ply");
 }

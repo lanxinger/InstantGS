@@ -112,13 +112,25 @@ void compute_structure_tensor_map(
     std::array<MetalBuffer, 3> band_levels;
     std::array<uint32_t, 3> band_w{}, band_h{};
 
-    // Hold temporary buffers alive until command buffer completes.
+    // Hold temporary buffers alive until command buffer completes (max 12 + 3*7 = 33 pushes).
     std::vector<MetalBuffer> keep_alive;
-    keep_alive.reserve(24);
+    keep_alive.reserve(40);
 
     void* cb = ctx.begin_command_buffer();
+    // Auto-expand uint8_t CHW images to temporary FP32 on GPU.
+    MetalBuffer f32_input;
+    const MetalBuffer* img_src = &img_chw;
+    if (img_chw.size_bytes() == static_cast<size_t>(width) * height * 3u) {
+        const uint32_t n_elems = width * height * 3u;
+        f32_input.resize(dev, static_cast<size_t>(n_elems) * sizeof(float));
+        ctx.dispatch_compute(cb, "st_u8_to_f32",
+                             {img_chw.binding(), f32_input.binding()},
+                             {{&n_elems, sizeof(n_elems)}},
+                             n_elems, 1, 1, 256, 1, 1);
+        img_src = &f32_input;
+    }
     // Pre-smooth with sigma=1.0 and compute base Sobel structure tensor.
-    encode_blur(ctx, cb, img_chw, tmp_rgb, presmooth, width, height, 3u, 1.0);
+    encode_blur(ctx, cb, *img_src, tmp_rgb, presmooth, width, height, 3u, 1.0);
     StBlurUniforms sb{width, height, 3u, 1};
     ctx.dispatch_compute(cb, "st_sobel_tensor",
                          {{presmooth.mtl_buffer(), 0}, {base_tensor.mtl_buffer(), 0}, {max_trace.mtl_buffer(), 0}},
@@ -160,8 +172,11 @@ void compute_structure_tensor_map(
     }
 
     // Build 3 band-response maps between consecutive scale-smoothed images.
-    MetalBuffer* cur_ptr = &presmooth;
+    int cur_keep_idx = -1;
     for (size_t i = 1; i < 4; ++i) {
+        const MetalBuffer& cur_buf = (cur_keep_idx < 0)
+            ? presmooth
+            : keep_alive[static_cast<size_t>(cur_keep_idx)];
         const double sigma = std::sqrt(std::max(1.0e-6, kScales[i] * kScales[i] - kScales[i - 1] * kScales[i - 1]));
         const int r_s = blur_radius_for(width, height, sigma);
         MetalBuffer w_s = make_gaussian_weights(ctx, r_s, sigma);
@@ -169,7 +184,7 @@ void compute_structure_tensor_map(
         MetalBuffer next_img = ctx.make_buffer(rgb_bytes);
         StBlurUniforms bus{width, height, 3u, r_s};
         ctx.dispatch_compute(cb, "st_gaussian_blur_h",
-                             {{cur_ptr->mtl_buffer(), 0}, {w_s.mtl_buffer(), 0}, {t_s.mtl_buffer(), 0}},
+                             {{cur_buf.mtl_buffer(), 0}, {w_s.mtl_buffer(), 0}, {t_s.mtl_buffer(), 0}},
                              {{&bus, sizeof(bus)}},
                              width, height, 3, 16, 8, 1);
         ctx.dispatch_compute(cb, "st_gaussian_blur_v",
@@ -180,7 +195,7 @@ void compute_structure_tensor_map(
         MetalBuffer raw_band = ctx.make_buffer(plane_bytes);
         StResampleUniforms br{width, height, width, height, 3u, 0u, 0u, 0u};
         ctx.dispatch_compute(cb, "st_band_response",
-                             {{cur_ptr->mtl_buffer(), 0}, {next_img.mtl_buffer(), 0}, {raw_band.mtl_buffer(), 0}},
+                             {{cur_buf.mtl_buffer(), 0}, {next_img.mtl_buffer(), 0}, {raw_band.mtl_buffer(), 0}},
                              {{&br, sizeof(br)}},
                              width, height, 1, 16, 8, 1);
 
@@ -215,7 +230,7 @@ void compute_structure_tensor_map(
         keep_alive.push_back(std::move(w_s));
         keep_alive.push_back(std::move(t_s));
         keep_alive.push_back(std::move(next_img));
-        cur_ptr = &keep_alive.back();
+        cur_keep_idx = static_cast<int>(keep_alive.size()) - 1;
         keep_alive.push_back(std::move(raw_band));
         keep_alive.push_back(std::move(ds_b));
         keep_alive.push_back(std::move(t_b));
@@ -236,7 +251,7 @@ void compute_structure_tensor_map(
     }
 
     ctx.dispatch_compute(cb, "st_multiscale_blend",
-                         {{img_chw.mtl_buffer(), 0},
+                         {img_src->binding(),
                           {presmooth.mtl_buffer(), 0},
                           {st_levels[0].mtl_buffer(), 0},
                           {st_levels[1].mtl_buffer(), 0},

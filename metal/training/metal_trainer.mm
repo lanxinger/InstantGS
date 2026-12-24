@@ -99,11 +99,12 @@ void MetalTrainer::encode_loss(
     u.C2 = cfg.C2;
     u.inv_count = 1.0f / static_cast<float>(total_elems);
 
-    ctx_.encode_compute(encoder, "loss_fused_l1_ssim",
-                        {{pred_chw.mtl_buffer(), 0},
-                         {target_chw.mtl_buffer(), 0},
-                         {dL_dpixels_out.mtl_buffer(), 0},
-                         {loss_accum_.mtl_buffer(), 0}},
+    const bool is_u8 = (target_chw.size_bytes() == total_elems);
+    ctx_.encode_compute(encoder, is_u8 ? "loss_fused_l1_ssim_u8" : "loss_fused_l1_ssim",
+                        {pred_chw.binding(),
+                         target_chw.binding(),
+                         dL_dpixels_out.binding(),
+                         loss_accum_.binding()},
                         {{&u, sizeof(u)}},
                         width, height, C,
                         IGS_BLOCK_X, IGS_BLOCK_Y, 1);
@@ -154,7 +155,8 @@ void MetalTrainer::eval_psnr_ssim(
                         {loss_accum_.binding()},
                         {{&two, sizeof(two)}},
                         2, 1, 1, 2, 1, 1);
-    ctx_.encode_compute(enc, "eval_ssim_11x11",
+    const bool is_u8 = (target_chw.size_bytes() == total_elems);
+    ctx_.encode_compute(enc, is_u8 ? "eval_ssim_11x11_u8" : "eval_ssim_11x11",
                         {pred_chw.binding(), target_chw.binding(), loss_accum_.binding()},
                         {{&u, sizeof(u)}},
                         width, height, C,
@@ -334,13 +336,14 @@ TrainStepResult MetalTrainer::train_batch_multi(
     const uint32_t P = rast_.gaussian_count();
     if (B == 0u || P == 0u) return res;
 
+    void* dev = ctx_.mtl_device();
     const uint32_t c3 = P * 3u, c4 = P * 4u, c1 = P, c45 = P * IGS_SH_REST_VALUES;
-    MetalBuffer acc_xyz = ctx_.make_buffer(size_t(c3) * sizeof(float));
-    MetalBuffer acc_sc = ctx_.make_buffer(size_t(c3) * sizeof(float));
-    MetalBuffer acc_rot = ctx_.make_buffer(size_t(c4) * sizeof(float));
-    MetalBuffer acc_op = ctx_.make_buffer(size_t(c1) * sizeof(float));
-    MetalBuffer acc_dc = ctx_.make_buffer(size_t(c3) * sizeof(float));
-    MetalBuffer acc_rest = ctx_.make_buffer(size_t(c45) * sizeof(float));
+    acc_xyz_.resize(dev, size_t(c3) * sizeof(float));
+    acc_sc_.resize(dev, size_t(c3) * sizeof(float));
+    acc_rot_.resize(dev, size_t(c4) * sizeof(float));
+    acc_op_.resize(dev, size_t(c1) * sizeof(float));
+    acc_dc_.resize(dev, size_t(c3) * sizeof(float));
+    acc_rest_.resize(dev, size_t(c45) * sizeof(float));
 
     const float inv_B = 1.0f / float(B);
     double loss_sum = 0.0;
@@ -360,22 +363,22 @@ TrainStepResult MetalTrainer::train_batch_multi(
         rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_);
         if (v == 0u) {
             rast_.encode_backward_preprocess(enc, cams[v], vw, vh, scale_modifier, projected_grads_,
-                                             acc_xyz, acc_sc, acc_rot, acc_op, acc_dc, acc_rest);
+                                             acc_xyz_, acc_sc_, acc_rot_, acc_op_, acc_dc_, acc_rest_);
         } else {
             rast_.encode_backward_preprocess(enc, cams[v], vw, vh, scale_modifier, projected_grads_,
                                              grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
                                              grad_sh_dc_, grad_sh_rest_);
             auto accum = [&](MetalBuffer& dst, MetalBuffer& src, uint32_t n) {
                 ctx_.encode_compute(enc, "accumulate_float_buffer",
-                                    {{dst.mtl_buffer(), 0}, {src.mtl_buffer(), 0}},
+                                    {dst.binding(), src.binding()},
                                     {{&n, sizeof(n)}}, n, 1, 1, 256, 1, 1);
             };
-            accum(acc_xyz, grad_means3D_, c3);
-            accum(acc_sc, grad_scales_, c3);
-            accum(acc_rot, grad_rotations_, c4);
-            accum(acc_op, grad_opacities_, c1);
-            accum(acc_dc, grad_sh_dc_, c3);
-            accum(acc_rest, grad_sh_rest_, c45);
+            accum(acc_xyz_, grad_means3D_, c3);
+            accum(acc_sc_, grad_scales_, c3);
+            accum(acc_rot_, grad_rotations_, c4);
+            accum(acc_op_, grad_opacities_, c1);
+            accum(acc_dc_, grad_sh_dc_, c3);
+            accum(acc_rest_, grad_sh_rest_, c45);
         }
         MetalContext::end_compute_encoder(enc);
         res.backward_render_ms += ft.preprocess_ms + MetalContext::commit_and_wait(cb);
@@ -389,19 +392,19 @@ TrainStepResult MetalTrainer::train_batch_multi(
     void* enc_step = ctx_.begin_compute_encoder(cb_step);
     auto scale_g = [&](MetalBuffer& buf, uint32_t n) {
         ctx_.encode_compute(enc_step, "scale_float_buffer",
-                            {{buf.mtl_buffer(), 0}},
+                            {buf.binding()},
                             {{&inv_B, sizeof(inv_B)}, {&n, sizeof(n)}},
                             n, 1, 1, 256, 1, 1);
     };
-    scale_g(acc_xyz, c3); scale_g(acc_sc, c3); scale_g(acc_rot, c4);
-    scale_g(acc_op, c1);  scale_g(acc_dc, c3); scale_g(acc_rest, c45);
+    scale_g(acc_xyz_, c3); scale_g(acc_sc_, c3); scale_g(acc_rot_, c4);
+    scale_g(acc_op_, c1);  scale_g(acc_dc_, c3); scale_g(acc_rest_, c45);
 
-    std::swap(grad_means3D_, acc_xyz);
-    std::swap(grad_scales_, acc_sc);
-    std::swap(grad_rotations_, acc_rot);
-    std::swap(grad_opacities_, acc_op);
-    std::swap(grad_sh_dc_, acc_dc);
-    std::swap(grad_sh_rest_, acc_rest);
+    std::swap(grad_means3D_, acc_xyz_);
+    std::swap(grad_scales_, acc_sc_);
+    std::swap(grad_rotations_, acc_rot_);
+    std::swap(grad_opacities_, acc_op_);
+    std::swap(grad_sh_dc_, acc_dc_);
+    std::swap(grad_sh_rest_, acc_rest_);
 
     apply_adam_on_encoder(enc_step, adam_cfg);
     MetalContext::end_compute_encoder(enc_step);

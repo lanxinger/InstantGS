@@ -332,4 +332,64 @@ void load_spz(const std::string& path, OwnedGaussianData& out) {
     }
 }
 
+void load_splat(const std::string& path, OwnedGaussianData& out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) throw std::runtime_error("Failed to open .splat for reading: " + path);
+    const std::streamsize bytes = f.tellg();
+    if (bytes < 0 || (bytes % 32) != 0) {
+        throw std::runtime_error("Invalid .splat file size (must be multiple of 32 bytes): " + path);
+    }
+    f.seekg(0, std::ios::beg);
+
+    struct SplatRecord {
+        float pos[3];
+        float scale[3];
+        uint8_t rgba[4];
+        uint8_t rot[4];
+    };
+    static_assert(sizeof(SplatRecord) == 32, "SplatRecord must be 32 bytes");
+
+    const uint32_t P = static_cast<uint32_t>(bytes / 32);
+    std::vector<SplatRecord> buf(P);
+    if (P > 0u) {
+        f.read(reinterpret_cast<char*>(buf.data()), bytes);
+        if (!f) throw std::runtime_error("Failed reading .splat file: " + path);
+    }
+
+    out.count = P;
+    out.sh_degree = 0u;
+    out.means3D.resize(size_t(P) * 3u);
+    out.scales_raw.resize(size_t(P) * 3u);
+    out.rotations.resize(size_t(P) * 4u);
+    out.opacities.resize(P);
+    out.sh_dc.resize(size_t(P) * 3u);
+    out.sh_rest_f.clear();
+
+    for (uint32_t i = 0; i < P; ++i) {
+        const auto& r = buf[i];
+        for (int c = 0; c < 3; ++c) {
+            out.means3D[3u * i + c] = r.pos[c];
+            out.scales_raw[3u * i + c] = std::log(std::max(r.scale[c], 1.0e-7f));
+            out.sh_dc[3u * i + c] = (static_cast<float>(r.rgba[c]) / 255.0f - 0.5f) / kShC0;
+        }
+        out.opacities[i] = inv_sigmoidf_safe(static_cast<float>(r.rgba[3]) / 255.0f);
+
+        float qw = (static_cast<float>(r.rot[0]) - 128.0f) / 128.0f;
+        float qx = (static_cast<float>(r.rot[1]) - 128.0f) / 128.0f;
+        float qy = (static_cast<float>(r.rot[2]) - 128.0f) / 128.0f;
+        float qz = (static_cast<float>(r.rot[3]) - 128.0f) / 128.0f;
+        const float norm = std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+        if (norm > 0.0f) {
+            const float inv = 1.0f / norm;
+            qw *= inv; qx *= inv; qy *= inv; qz *= inv;
+        } else {
+            qw = 1.0f; qx = qy = qz = 0.0f;
+        }
+        out.rotations[4u * i + 0u] = qw;
+        out.rotations[4u * i + 1u] = qx;
+        out.rotations[4u * i + 2u] = qy;
+        out.rotations[4u * i + 3u] = qz;
+    }
+}
+
 }  // namespace igs_metal

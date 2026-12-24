@@ -1,0 +1,7 @@
+*.metallib
+*.air
+*.so
+*.egg-info/
+_native_src/
+dist/
+build/
