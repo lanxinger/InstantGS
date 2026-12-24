@@ -43,12 +43,29 @@ struct RenderTimings {
     uint32_t sort_passes = 0;
 };
 
+struct ExternalBufferRef {
+    uintptr_t mtl_buffer_ptr = 0;
+    size_t byte_offset = 0;
+    size_t size_bytes = 0;
+};
+
 class MetalRasterizer {
 public:
     explicit MetalRasterizer(MetalContext& ctx);
     ~MetalRasterizer() = default;
 
     void upload_gaussians(const GaussianScene& scene);
+    // Zero-copy binding of external id<MTLBuffer> slices (e.g. PyTorch MPS tensors).
+    void bind_external_gaussians(
+        uint32_t count,
+        uint32_t sh_degree,
+        float compact_box_mult,
+        const ExternalBufferRef& means3D,
+        const ExternalBufferRef& scales_raw,
+        const ExternalBufferRef& rotations,
+        const ExternalBufferRef& opacities,
+        const ExternalBufferRef& sh_dc,
+        const ExternalBufferRef& sh_rest_f);
     uint32_t gaussian_count() const { return count_; }
 
     // Renders CHW float32 image into out_chw (size 3 * width * height).

@@ -1,4 +1,5 @@
 #include "metal/cli/colmap_loader.h"
+#include "metal/common/exporters.h"
 #include "metal/common/sh_rest_codes.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
@@ -445,6 +446,147 @@ void test_quantized_sh_switch(igs_metal::MetalContext& ctx) {
     require(psnr > 48.0 && max_restore == 0.0f, "Quantized SH switch verification failed");
 }
 
+void test_eval_ssim_11x11(igs_metal::MetalContext& ctx, igs_metal::MetalRasterizer& rast) {
+    constexpr uint32_t W = 137, H = 99;
+    const size_t plane = size_t(W) * H;
+    const size_t N = plane * 3u;
+    std::mt19937 rng(31415);
+    std::uniform_real_distribution<float> u(0.05f, 0.95f);
+    std::vector<float> pred(N), targ(N);
+    for (size_t i = 0; i < N; ++i) {
+        targ[i] = u(rng);
+        pred[i] = std::clamp(targ[i] + 0.12f * (u(rng) - 0.5f), 0.0f, 1.0f);
+    }
+
+    // Exact double-precision CPU 11x11 Gaussian SSIM (sigma=1.5, zero-padded).
+    double w11[11];
+    double ws = 0.0;
+    for (int i = 0; i < 11; ++i) {
+        const double d = double(i - 5);
+        w11[i] = std::exp(-(d * d) / (2.0 * 1.5 * 1.5));
+        ws += w11[i];
+    }
+    for (int i = 0; i < 11; ++i) w11[i] /= ws;
+
+    const double C1 = 0.01 * 0.01, C2 = 0.03 * 0.03;
+    double sum_ssim = 0.0, sum_mse = 0.0;
+    for (uint32_t c = 0; c < 3u; ++c) {
+        const size_t cb = size_t(c) * plane;
+        for (int y = 0; y < int(H); ++y) {
+            for (int x = 0; x < int(W); ++x) {
+                double mu1 = 0, mu2 = 0, s11 = 0, s22 = 0, s12 = 0;
+                for (int dy = 0; dy < 11; ++dy) {
+                    const int ny = y + dy - 5;
+                    if (ny < 0 || ny >= int(H)) continue;
+                    const double wy = w11[dy];
+                    for (int dx = 0; dx < 11; ++dx) {
+                        const int nx = x + dx - 5;
+                        if (nx < 0 || nx >= int(W)) continue;
+                        const double w = wy * w11[dx];
+                        const size_t idx = cb + size_t(ny) * W + size_t(nx);
+                        const double p = double(pred[idx]), t = double(targ[idx]);
+                        mu1 += w * p; mu2 += w * t;
+                        s11 += w * p * p; s22 += w * t * t; s12 += w * p * t;
+                    }
+                }
+                const double sig1 = s11 - mu1 * mu1;
+                const double sig2 = s22 - mu2 * mu2;
+                const double sig12 = s12 - mu1 * mu2;
+                sum_ssim += ((2.0 * mu1 * mu2 + C1) * (2.0 * sig12 + C2)) /
+                            ((mu1 * mu1 + mu2 * mu2 + C1) * (sig1 + sig2 + C2));
+                const size_t idx = cb + size_t(y) * W + size_t(x);
+                const double d = double(pred[idx]) - double(targ[idx]);
+                sum_mse += d * d;
+            }
+        }
+    }
+    const double ref_ssim = sum_ssim / double(N);
+    const double ref_psnr = -10.0 * std::log10(sum_mse / double(N));
+
+    auto pb = ctx.make_buffer(N * sizeof(float));
+    auto tb = ctx.make_buffer(N * sizeof(float));
+    pb.upload(ctx.mtl_device(), pred.data(), N * sizeof(float));
+    tb.upload(ctx.mtl_device(), targ.data(), N * sizeof(float));
+    igs_metal::MetalTrainer trainer(ctx, rast);
+    float gpu_psnr = 0.0f, gpu_ssim = 0.0f;
+    trainer.eval_psnr_ssim(pb, tb, W, H, gpu_psnr, gpu_ssim);
+    const double ssim_err = std::fabs(double(gpu_ssim) - ref_ssim);
+    const double psnr_err = std::fabs(double(gpu_psnr) - ref_psnr);
+    std::printf("  [PASS] Test 7 (Eval 11x11 SSIM %ux%u)     SSIM=%.5f (err=%.2e)  PSNR=%.3f dB (err=%.2e)\n",
+                W, H, gpu_ssim, ssim_err, gpu_psnr, psnr_err);
+    require(ssim_err < 1e-5 && psnr_err < 1e-4, "eval_ssim_11x11 parity check failed");
+}
+
+void test_spz_splat_exporters(igs_metal::MetalContext& ctx) {
+    namespace fs = std::filesystem;
+    constexpr uint32_t P = 4096, W = 160, H = 120;
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> pos(-2.0f, 2.0f), col(-1.0f, 1.0f), shd(-0.12f, 0.12f);
+    std::uniform_real_distribution<float> sc_d(-3.2f, -1.6f), op_d(-0.5f, 3.0f), qd(-1.0f, 1.0f);
+
+    std::vector<float> xyz(3u * P), sc(3u * P), rot(4u * P), op(P), dc(3u * P), rest(size_t(P) * 45u);
+    for (uint32_t i = 0; i < P; ++i) {
+        xyz[3*i] = pos(rng); xyz[3*i+1] = pos(rng); xyz[3*i+2] = pos(rng);
+        sc[3*i] = sc_d(rng); sc[3*i+1] = sc_d(rng); sc[3*i+2] = sc_d(rng);
+        float w = qd(rng), x = qd(rng), y = qd(rng), z = qd(rng);
+        float n = std::sqrt(w*w + x*x + y*y + z*z);
+        rot[4*i] = w/n; rot[4*i+1] = x/n; rot[4*i+2] = y/n; rot[4*i+3] = z/n;
+        op[i] = op_d(rng);
+        dc[3*i] = col(rng); dc[3*i+1] = col(rng); dc[3*i+2] = col(rng);
+        for (uint32_t k = 0; k < 45u; ++k) rest[size_t(i) * 45u + k] = shd(rng);
+    }
+
+    igs_metal::MetalRasterizer rast(ctx);
+    igs_metal::GaussianScene gs{P, 3u, 0.5f, xyz.data(), sc.data(), rot.data(),
+                                op.data(), dc.data(), nullptr, 0, rest.data()};
+    rast.upload_gaussians(gs);
+    igs_metal::MetalTrainer trainer(ctx, rast);
+
+    const fs::path tmp_dir = fs::current_path() / "build/models/export_test";
+    fs::create_directories(tmp_dir);
+    const std::string ply_p = (tmp_dir / "test.ply").string();
+    const std::string splat_p = (tmp_dir / "test.splat").string();
+    const std::string spz_p = (tmp_dir / "test.spz").string();
+
+    trainer.export_ply(ply_p);
+    trainer.export_splat(splat_p);
+    trainer.export_spz(spz_p);
+
+    const size_t ply_b = fs::file_size(ply_p);
+    const size_t splat_b = fs::file_size(splat_p);
+    const size_t spz_b = fs::file_size(spz_p);
+    require(splat_b == size_t(P) * 32u, ".splat size mismatch");
+
+    igs_metal::OwnedGaussianData dec;
+    igs_metal::load_spz(spz_p, dec);
+    require(dec.count == P && dec.sh_degree == 3u, "SPZ decoded header mismatch");
+
+    const auto cam = make_orbit_camera(20.0f, 5.0f, -0.3f, 0.6f);
+    const std::array<float, 3> bg = {0.0f, 0.0f, 0.0f};
+    std::vector<float> img_ref, img_spz;
+    rast.render_to_buffer(cam, W, H, bg, 1.0f, img_ref);
+
+    igs_metal::GaussianScene gs_dec{dec.count, dec.sh_degree, 0.5f,
+                                    dec.means3D.data(), dec.scales_raw.data(),
+                                    dec.rotations.data(), dec.opacities.data(),
+                                    dec.sh_dc.data(), nullptr, 0, dec.sh_rest_f.data()};
+    rast.upload_gaussians(gs_dec);
+    rast.render_to_buffer(cam, W, H, bg, 1.0f, img_spz);
+
+    double mse = 0.0;
+    for (size_t i = 0; i < img_ref.size(); ++i) {
+        const double d = double(img_ref[i]) - double(img_spz[i]);
+        mse += d * d;
+    }
+    mse /= double(img_ref.size());
+    const double psnr = mse > 0.0 ? -10.0 * std::log10(mse) : 99.0;
+    const double spz_ratio = double(ply_b) / double(spz_b);
+    const double splat_ratio = double(ply_b) / double(splat_b);
+    std::printf("  [PASS] Test 8 (SPZ/SPLAT export, P=%u)  PLY=%zu KB  SPLAT=%zu KB (%.2fx)  SPZ=%zu KB (%.2fx)  RT_PSNR=%.2f dB\n",
+                P, ply_b / 1024u, splat_b / 1024u, splat_ratio, spz_b / 1024u, spz_ratio, psnr);
+    require(psnr > 32.0 && spz_ratio > 4.0, "SPZ round-trip quality or compression check failed");
+}
+
 void bench_all(igs_metal::MetalContext& ctx) {
     const std::array<float, 3> bg = {0.0f, 0.0f, 0.0f};
     const auto cam = make_orbit_camera(0.0f, 6.0f, 0.0f, 0.6f);
@@ -518,6 +660,8 @@ int main() {
     test_fp16_sh_adam(ctx);
     test_colmap_txt_mixed_res(ctx);
     test_quantized_sh_switch(ctx);
+    test_eval_ssim_11x11(ctx, rast);
+    test_spz_splat_exporters(ctx);
     bench_all(ctx);
 
     std::printf("\nALL PHASE 4 TESTS PASSED.\n");

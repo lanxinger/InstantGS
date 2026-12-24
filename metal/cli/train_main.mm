@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -27,7 +28,8 @@ constexpr const char* kUsage =
     "instantgs-train -s SOURCE_PATH -m MODEL_PATH [-i images] [-r RES] "
     "[--iterations N] [--eval] [--white_background] [--compact_box_mult M] "
     "[--lambda_dssim D] [--max_gaussians K] [--batch_size B] "
-    "[--progressive | --no_progressive] [--fp32_sh_moments] [--sh_degree D]";
+    "[--progressive | --no_progressive] [--fp32_sh_moments] [--sh_degree D] "
+    "[--export_splat PATH] [--export_spz PATH]";
 
 constexpr float kShC0 = 0.28209479177387814f;
 
@@ -38,27 +40,29 @@ double peak_rss_mb() {
     return static_cast<double>(ru.ru_maxrss) / (1024.0 * 1024.0);
 }
 
-float eval_views_psnr(
+struct EvalMetrics {
+    float psnr = 0.0f;
+    float ssim = 0.0f;
+};
+
+EvalMetrics eval_views_metrics(
     igs_metal::MetalRasterizer& rast,
     igs_metal::MetalTrainer& trainer,
     const std::vector<igs_metal::ColmapView>& views,
     const std::array<float, 3>& bg) {
-    if (views.empty()) return 0.0f;
-    double sum_psnr = 0.0;
+    if (views.empty()) return {};
+    double sum_psnr = 0.0, sum_ssim = 0.0;
     for (const auto& v : views) {
         rast.forward_training(v.camera, v.width, v.height, bg, 1.0f, trainer.pred_buf());
-        const size_t N = static_cast<size_t>(v.width) * v.height * 3u;
-        const float* p = trainer.pred_buf().data_as<float>();
-        const float* t = v.image_chw.data_as<float>();
-        double mse = 0.0;
-        for (size_t i = 0; i < N; ++i) {
-            const double d = double(p[i]) - double(t[i]);
-            mse += d * d;
-        }
-        mse /= double(N);
-        sum_psnr += mse > 0.0 ? -10.0 * std::log10(mse) : 99.0;
+        float psnr = 0.0f, ssim = 0.0f;
+        trainer.eval_psnr_ssim(trainer.pred_buf(), v.image_chw, v.width, v.height, psnr, ssim);
+        sum_psnr += double(psnr);
+        sum_ssim += double(ssim);
     }
-    return static_cast<float>(sum_psnr / double(views.size()));
+    return {
+        static_cast<float>(sum_psnr / double(views.size())),
+        static_cast<float>(sum_ssim / double(views.size())),
+    };
 }
 
 }  // namespace
@@ -66,6 +70,7 @@ float eval_views_psnr(
 int main(int argc, char** argv) {
     try {
         std::string source_path, model_path, images_dir = "images";
+        std::string export_splat_path, export_spz_path;
         int resolution = -1;
         bool eval_split = false;
         int progressive_override = -1;  // -1 auto (>= 800 iters), 0 off, 1 on
@@ -114,6 +119,10 @@ int main(int argc, char** argv) {
                 fp16_sh = false;
             } else if (a == "--sh_degree") {
                 cfg.max_sh_degree = static_cast<uint32_t>(std::clamp(std::stoi(next()), 0, 3));
+            } else if (a == "--export_splat") {
+                export_splat_path = next();
+            } else if (a == "--export_spz") {
+                export_spz_path = next();
             } else {
                 throw std::runtime_error("Unrecognized argument: " + a);
             }
@@ -314,8 +323,8 @@ int main(int argc, char** argv) {
         }
 
         const auto t_trained = std::chrono::steady_clock::now();
-        const float train_psnr = eval_views_psnr(rast, trainer, scene.train_views, bg);
-        const float test_psnr = eval_views_psnr(rast, trainer, scene.test_views, bg);
+        const EvalMetrics train_m = eval_views_metrics(rast, trainer, scene.train_views, bg);
+        const EvalMetrics test_m = eval_views_metrics(rast, trainer, scene.test_views, bg);
 
         const double load_s = std::chrono::duration<double>(t_loaded - t_start).count();
         const double init_s = std::chrono::duration<double>(t_init - t_loaded).count();
@@ -326,16 +335,18 @@ int main(int argc, char** argv) {
                     rast.gaussian_count(), peak_rss_mb());
         std::printf("  Timings   : load=%.2fs  init=%.2fs  train=%.2fs (%.1f it/s)  total=%.2fs\n",
                     load_s, init_s, train_s, train_s > 0.0 ? double(cfg.iterations) / train_s : 0.0, total_s);
-        std::printf("  Train PSNR: %.2f dB (%zu views)\n", train_psnr, scene.train_views.size());
+        std::printf("  Train     : PSNR=%.2f dB  SSIM=%.4f (%zu views)\n",
+                    train_m.psnr, train_m.ssim, scene.train_views.size());
         if (!scene.test_views.empty()) {
-            std::printf("  Test  PSNR: %.2f dB (%zu views)\n", test_psnr, scene.test_views.size());
+            std::printf("  Test      : PSNR=%.2f dB  SSIM=%.4f (%zu views)\n",
+                        test_m.psnr, test_m.ssim, scene.test_views.size());
             if (rast.sh_degree() > 0u && rast.sh_rest_is_float()) {
                 rast.switch_to_quantized_sh_rest();
-                const float q_test_psnr = eval_views_psnr(rast, trainer, scene.test_views, bg);
+                const EvalMetrics q_test_m = eval_views_metrics(rast, trainer, scene.test_views, bg);
                 const double fp32_mb = double(rast.gaussian_count()) * 180.0 / (1024.0 * 1024.0);
                 const double q_mb = double(rast.sh_rest_q_bytes()) / (1024.0 * 1024.0);
-                std::printf("  Quant SH  : %.2f dB test PSNR  (%.1f MB -> %.1f MB, %.2fx)\n",
-                            q_test_psnr, fp32_mb, q_mb, q_mb > 0.0 ? fp32_mb / q_mb : 0.0);
+                std::printf("  Quant SH  : PSNR=%.2f dB  SSIM=%.4f  (%.1f MB -> %.1f MB, %.2fx)\n",
+                            q_test_m.psnr, q_test_m.ssim, fp32_mb, q_mb, q_mb > 0.0 ? fp32_mb / q_mb : 0.0);
                 rast.switch_to_float_sh_rest();
             }
         }
@@ -343,7 +354,20 @@ int main(int argc, char** argv) {
         igs_metal::save_instantgs_metadata(model_path, scene, cfg.compact_box_mult, cfg.white_background, eval_split);
         const std::string ply_out = model_path + "/point_cloud/iteration_" + std::to_string(cfg.iterations) + "/point_cloud.ply";
         trainer.export_ply(ply_out);
-        std::printf("Saved checkpoint to %s\n", ply_out.c_str());
+        const double ply_mb = double(std::filesystem::file_size(ply_out)) / (1024.0 * 1024.0);
+        std::printf("Saved checkpoint to %s (%.2f MB)\n", ply_out.c_str(), ply_mb);
+        if (!export_splat_path.empty()) {
+            trainer.export_splat(export_splat_path);
+            const double mb = double(std::filesystem::file_size(export_splat_path)) / (1024.0 * 1024.0);
+            std::printf("Exported .splat to %s (%.2f MB, %.2fx vs PLY)\n",
+                        export_splat_path.c_str(), mb, mb > 0.0 ? ply_mb / mb : 0.0);
+        }
+        if (!export_spz_path.empty()) {
+            trainer.export_spz(export_spz_path);
+            const double mb = double(std::filesystem::file_size(export_spz_path)) / (1024.0 * 1024.0);
+            std::printf("Exported .spz to %s (%.2f MB, %.2fx vs PLY)\n",
+                        export_spz_path.c_str(), mb, mb > 0.0 ? ply_mb / mb : 0.0);
+        }
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "instantgs-train: " << e.what() << "\n";

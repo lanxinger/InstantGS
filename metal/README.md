@@ -11,11 +11,13 @@ All Metal port code lives under `metal/` (plus `CMakeLists.txt` and ImGui's Meta
 | `metal/runtime/` | `MetalContext`, shared unified-memory `MetalBuffer`, pipeline cache, compute-encoder fusion helpers |
 | `metal/shaders/` | Metal 3.1 kernels: prefix scan, 64-bit WLMS radix sort, preprocess, compact tile binning, forward/backward rasterizer, single-pass tiled L1+D-SSIM+L2 loss, fused Adam + FP16 `sh_rest` + GPU SH packer, GPU 3-NN KNN, multi-scale structure tensor, densification/pruning/Morton reorder, viewer overlays |
 | `metal/rasterizer/` | `MetalRasterizer` (inference & training forward/backward, scan, radix sort, GPU quantized `sh_rest` packer) |
-| `metal/training/` | `MetalTrainer`, `DensityManager`, `LiveTrainSession`, GPU KNN, multi-scale structure tensor, training schedules |
+| `metal/training/` | `MetalTrainer`, `DensityManager`, `LiveTrainSession`, GPU KNN, multi-scale structure tensor, training schedules, GPU 11×11 SSIM evaluator |
 | `metal/cli/` | Hardened COLMAP loader (`.bin`/`.txt`/`points3D.ply`, mixed resolutions, progressive mips) and standalone `instantgs-train` CLI |
-| `metal/viewer/` | Native `instantgs-viewer` (Splats / Initial Points / Ellipsoids, camera frustums, headless PNG export, zero-copy live training) |
-| `metal/tests/` | Four verification & benchmark suites covering Phases 1–4 and COLMAP loading |
-| `metal/common/` | Pure-C++ InstantGS block-quantized `sh_rest` encoder/decoder |
+| `metal/viewer/` | Native `instantgs-viewer` (Splats / Initial Points / Ellipsoids, camera frustums, headless PNG export, zero-copy live training, live loss/PSNR sparkline, split-screen GT comparison) |
+| `metal/tests/` | Four native verification & benchmark suites (Phases 1–4 + COLMAP + SSIM + SPZ/SPLAT) and Python/PyTorch MPS tests |
+| `metal/common/` | Pure-C++ InstantGS block-quantized `sh_rest` encoder/decoder and `.splat` / Niantic `.spz` v2 exporters |
+| `metal/python/` | pybind11 bindings (`_instantgs_metal`) and zero-copy PyTorch MPS `MetalGaussianRasterizer` autograd wrapper |
+| `metal/scripts/` | Selective HTTP Range dataset downloader (`fetch_tandt_db.py`) and multi-scene benchmark runner (`benchmark_scenes.py`) |
 
 Key optimizations for Apple Silicon:
 - **No decoupled lookback**: hierarchical threadgroup-safe exclusive prefix scan and double-buffered 64-bit stable WLMS radix sort (`uchar` counts + `simd_ballot` histogram pre-aggregation).
@@ -25,6 +27,8 @@ Key optimizations for Apple Silicon:
 - **FP16 scaled `sh_rest` Adam moments**: cuts `sh_rest` optimizer state memory by 50% with matching quality (toggleable via `--fp32_sh_moments`).
 - **GPU block-quantized `sh_rest` packer**: `pack_sh_rest_quantized` matches the CPU `quantize_sh_rest()` encoder byte-for-byte.
 - **Zero-copy live training**: `LiveTrainSession` trains directly on the same unified-memory buffers rendered by `instantgs-viewer` at interactive frame rates.
+- **Zero-copy PyTorch MPS interop**: `MetalGaussianRasterizer` extracts `untyped_storage().data_ptr()` + `storage_offset() * element_size()` directly into `MetalBuffer::wrap_external` (2.12× faster fwd+bwd than CPU NumPy staging, with zero `libtorch` C++ linkage).
+- **Compressed export formats**: `.splat` (32 B/Gaussian web-viewer format, importance-sorted) and Niantic Scaniverse `.spz` v2 (gzip-compressed fixed-point + bucket-quantized SH via system `libz`).
 
 ## Prerequisites & Build
 
@@ -69,7 +73,7 @@ Example:
 | `-i`, `--images` | `images` | Images subdirectory name (auto-detects `images_<r>` when `-r` is `2`, `4`, or `8`) |
 | `-r`, `--resolution` | `-1` | `1/2/4/8` divides size; other `>1` sets width; `-1` caps width at `1600` |
 | `--iterations` | `1000` | Total training iterations |
-| `--eval` | off | Hold out every 8th camera for test PSNR evaluation |
+| `--eval` | off | Hold out every 8th camera for test PSNR and 11×11 SSIM evaluation |
 | `-w`, `--white_background` | off | Use white background instead of black |
 | `--compact_box_mult` | `0.25` | Compact tile-culling box multiplier |
 | `--lambda_dssim` | `0.2` | D-SSIM loss weight (`lambda_l1 = 1 - lambda_dssim`) |
@@ -78,6 +82,8 @@ Example:
 | `--progressive` / `--no_progressive` | auto (`>= 800`) | Enable/disable `quarter -> half -> full` resolution training |
 | `--fp32_sh_moments` | off | Use FP32 instead of FP16 scaled `sh_rest` Adam moments |
 | `--sh_degree` | `3` | Maximum spherical harmonics degree (`0..3`) |
+| `--export_splat PATH` | off | Export antimatter15 / web-viewer `.splat` (32 B/Gaussian) |
+| `--export_spz PATH` | off | Export Niantic Scaniverse `.spz` v2 (gzip via `libz`) |
 
 ## Native Metal Viewer & Live Training (`instantgs-viewer`)
 
@@ -91,15 +97,20 @@ Headless PNG export:
 ./build/instantgs-viewer -m ./out/truck_1k --headless-png render.png --width 979 --height 546 --cameras
 ```
 
-Zero-copy live training (orbit and inspect in real time while training runs on unified memory):
+Zero-copy live training (orbit and inspect in real time while training runs on unified memory, with live loss/PSNR sparkline, one-click `.ply`/`.spz`/`.splat` export, and split-screen Ground Truth comparison):
 ```bash
-./build/instantgs-viewer --train -s /path/to/truck -m ./out/truck_live -r 2 --iterations 1000 --steps-per-frame 2
+./build/instantgs-viewer --train -s /path/to/truck -m ./out/truck_live -r 2 --iterations 1000 --steps-per-frame 2 --eval
+```
+
+Headless split-screen Ground Truth comparison PNG:
+```bash
+./build/instantgs-viewer --train -s /path/to/truck -r 2 --iterations 300 --eval --split-gt 0.5 --headless-png split.png --width 978 --height 545
 ```
 
 Controls:
 - **Camera**: `W A S D` move, `Q / E` down/up, `RMB + drag` look, `RMB + wheel` speed, `Shift` faster, `U / O` roll
 - **Modes & playback**: `V` Free/Follow camera, `Space` pause follow, `Left / Right` step camera, `P` snap nearest, `C` toggle camera frustums
-- **Live training**: `T` pause/resume training, `K` save checkpoint PLY (`+1` step and `steps/frame` cycle `1/2/4/8` in UI panel)
+- **Live training**: `T` pause/resume training, `G` toggle split-screen Ground Truth comparison (drag divider with LMB), `K` save checkpoint PLY (`+1` step, `steps/frame` cycle `1/2/4/8`, `Save SPZ`, and `Save Splat` in UI panel)
 - **General**: `H` hide UI, `F11` fullscreen, `Esc` quit
 
 ## Verified Apple M4 Pro Benchmarks
@@ -116,13 +127,36 @@ Measured on **Apple M4 Pro (24 GB unified memory)**, macOS arm64:
 | GPU `sh_rest` packer (`P=10,013`) | `0 / 470,752` byte mismatches, `0.391 ms` |
 | Quantized SH inference switch (`P=2,048`) | `70.78 dB`, **`3.83x`** smaller, bit-exact FP32 restore (`0.00e+00`) |
 | FP16 `sh_rest` Adam (SH deg 3) | `43.62 dB` (`16 KB`) vs FP32 `43.73 dB` (`33 KB`) — **50% memory savings** |
+| Zero-copy PyTorch MPS fwd+bwd (`P=100k @ 800×600`) | **`4.15 ms`** vs **`8.80 ms`** CPU-staged (**`2.12x`** speedup, `0.00e+00` img diff) |
+| GPU 11×11 SSIM evaluator (`137×99`) | `0.99284` (`3.38e-08` err vs FP64 CPU reference) |
+| `.spz` v2 round-trip (`P=4,096` SH3) | `945 KB` PLY → `117 KB` SPZ (**`8.08x`**), `34.49 dB` round-trip PSNR |
 
-### Real-World Scene: Tanks & Temples `truck`
-251 real photos (`219` train / `32` held-out test, `-r 2` → `978×545`, `136,029` initial SfM points → `581,345` final Gaussians, SH degree `3`, `1,000` iterations, progressive + FP16 SH moments):
-- **Load**: `1.70 s` | **Init (GPU 3-NN KNN)**: `0.02 s` | **Train**: **`16.60 s`** (`60.3 it/s`) | **Total**: `19.18 s`
-- **Train PSNR**: **`24.20 dB`** (219 views) | **Test PSNR (FP32)**: **`23.64 dB`** (32 held-out views)
-- **Quantized SH Test PSNR**: **`23.64 dB`** (`99.8 MB -> 26.1 MB`, **`3.83x`** compression, `0.00 dB` drop)
-- **Viewer render (`979×546`)**: **`7.43 ms`** (**`134 FPS`**)
+### Multi-Scene Real-World Benchmarks (Tanks & Temples + Deep Blending, `-r 2 --eval`)
+Download scenes selectively via HTTP Range:
+```bash
+python3 metal/scripts/fetch_tandt_db.py --scenes truck train playroom drjohnson --out build/datasets
+python3 metal/scripts/benchmark_scenes.py --scenes truck train playroom drjohnson --iterations 1000 --resolution 2
+python3 metal/scripts/benchmark_scenes.py --scenes truck train playroom drjohnson --iterations 3000 --resolution 2
+```
+
+| Scene | Res | Iters | Final P | Train (s) | it/s | Peak RSS | Train PSNR / SSIM | Test PSNR / SSIM | Quant SH PSNR / SSIM (ratio) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `truck` | 978×545 | 1000 | 582,922 | 16.64 | 60.1 | 5,558 MB | 24.20 / 0.8587 | 23.63 / 0.8500 | 23.63 / 0.8500 (3.83x) |
+| `train` | 979×545 | 1000 | 592,921 | 19.06 | 52.5 | 7,410 MB | 20.72 / 0.7684 | 19.45 / 0.7507 | 19.45 / 0.7507 (3.83x) |
+| `playroom` | 632×416 | 1000 | 367,175 | 6.98 | 143.3 | 3,911 MB | 30.89 / 0.9190 | 28.42 / 0.8810 | 28.42 / 0.8810 (3.83x) |
+| `drjohnson` | 666×438 | 1000 | 521,323 | 9.34 | 107.1 | 5,684 MB | 29.05 / 0.8730 | 26.91 / 0.8490 | 26.91 / 0.8490 (3.83x) |
+| `truck` | 978×545 | 3000 | 406,642 | 49.21 | 61.0 | 6,851 MB | 25.74 / 0.8854 | 24.66 / 0.8693 | 24.66 / 0.8693 (3.83x) |
+| `train` | 979×545 | 3000 | 444,365 | 60.06 | 50.0 | 7,924 MB | 23.03 / 0.8217 | 21.00 / 0.7900 | 21.00 / 0.7900 (3.83x) |
+| `playroom` | 632×416 | 3000 | 259,238 | 22.32 | 134.4 | 3,545 MB | 34.08 / 0.9490 | 29.76 / 0.9028 | 29.76 / 0.9028 (3.83x) |
+| `drjohnson` | 666×438 | 3000 | 386,180 | 30.75 | 97.6 | 5,203 MB | 32.38 / 0.9234 | 28.87 / 0.8882 | 28.87 / 0.8882 (3.83x) |
+
+Real-scene compressed export sizes on `truck` (`1,000` iters, `584,025` Gaussians, SH degree `3`):
+- **PLY (`point_cloud.ply`)**: **`131.45 MB`**
+- **`.splat` (web viewer, 32 B/Gaussian)**: **`17.82 MB`** (**`7.38x`** vs PLY)
+- **`.spz` (Niantic Scaniverse v2 gzip)**: **`10.09 MB`** (**`13.03x`** vs PLY)
+
+### Continuous Integration
+GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) builds all native C++/Obj-C++/Metal targets, links `instantgs_metal.metallib`, builds `_instantgs_metal` Python bindings on Apple Silicon macOS runners, and runs the Metal test suites whenever a GPU device is exposed.
 
 ### Running Verification Suites
 ```bash

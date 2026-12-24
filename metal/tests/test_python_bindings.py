@@ -168,10 +168,107 @@ def test_python_live_session():
     print(f"  [PASS] Test 4 (Python LiveTrainSession)     iter={session.iteration()}  P={session.gaussian_count()}  loss={session.last_loss():.4f}  t={session.train_elapsed_s():.2f}s")
 
 
+def test_zero_copy_mps_parity():
+    import time
+    device = torch.device("mps")
+    rast_zc = igs.MetalGaussianRasterizer(force_cpu_staging=False)
+    rast_cpu = igs.MetalGaussianRasterizer(force_cpu_staging=True)
+    cam = make_orbit_camera(25.0)
+    P, W, H = 64, 160, 120
+    torch.manual_seed(123)
+    target = torch.empty((3, H, W), device=device).uniform_(0.0, 1.0)
+
+    def make_params(sliced: bool = False):
+        if not sliced:
+            xyz = torch.nn.Parameter(torch.empty((P, 3), device=device).uniform_(-1.0, 1.0))
+            sc = torch.nn.Parameter(torch.full((P, 3), -1.6, device=device))
+            rot = torch.nn.Parameter(torch.zeros((P, 4), device=device))
+            with torch.no_grad():
+                rot[:, 0] = 1.0
+            op = torch.nn.Parameter(torch.full((P, 1), 0.5, device=device))
+            dc = torch.nn.Parameter(torch.empty((P, 3), device=device).uniform_(-0.7, 0.7))
+            rest = torch.nn.Parameter(torch.empty((P, 3, 15), device=device).normal_(0.0, 0.08))
+            return xyz, sc, rot, op, dc, rest
+        # Build non-zero storage_offset slices to ensure MetalBuffer byte_offset is honored everywhere.
+        pad = 7
+        def sl(tensor):
+            buf = torch.cat([torch.zeros((pad,) + tensor.shape[1:], device=device), tensor], dim=0)
+            s = buf[pad:]
+            assert s.storage_offset() > 0 and s.is_contiguous()
+            return s.detach().clone()
+        xyz0 = torch.empty((P, 3), device=device).uniform_(-1.0, 1.0)
+        sc0 = torch.full((P, 3), -1.6, device=device)
+        rot0 = torch.zeros((P, 4), device=device); rot0[:, 0] = 1.0
+        op0 = torch.full((P, 1), 0.5, device=device)
+        dc0 = torch.empty((P, 3), device=device).uniform_(-0.7, 0.7)
+        rest0 = torch.empty((P, 3, 15), device=device).normal_(0.0, 0.08)
+        def mk_param(t):
+            buf = torch.cat([torch.zeros((pad,) + t.shape[1:], device=device), t], dim=0)
+            return buf[pad:].requires_grad_(True)
+        return mk_param(xyz0), mk_param(sc0), mk_param(rot0), mk_param(op0), mk_param(dc0), mk_param(rest0)
+
+    for label, sliced in [("contiguous", False), ("sliced_offset", True)]:
+        p_zc = make_params(sliced)
+        p_cpu = tuple(torch.nn.Parameter(t.detach().clone()) for t in p_zc)
+
+        # Wait: for sliced leaf tensors, retain grad via autograd.grad.
+        out_zc = rast_zc(*p_zc, cam, W, H, sh_degree=3, compact_box_mult=0.5)
+        assert rast_zc.last_zero_copy, "Expected zero-copy MPS path to activate"
+        out_cpu = rast_cpu(*p_cpu, cam, W, H, sh_degree=3, compact_box_mult=0.5)
+        assert not rast_cpu.last_zero_copy, "Expected CPU staging path"
+
+        img_diff = (out_zc - out_cpu).abs().max().item()
+        loss_zc = F.l1_loss(out_zc, target)
+        loss_cpu = F.l1_loss(out_cpu, target)
+        g_zc = torch.autograd.grad(loss_zc, p_zc)
+        g_cpu = torch.autograd.grad(loss_cpu, p_cpu)
+        max_g_diff = max((a - b).abs().max().item() for a, b in zip(g_zc, g_cpu))
+        assert img_diff < 1e-5, f"{label} image diff too large: {img_diff}"
+        assert max_g_diff < 1e-5, f"{label} grad diff too large: {max_g_diff}"
+        print(f"  [PASS] Test 5 ({label:13s} zero-copy MPS)  img_diff={img_diff:.2e}  grad_diff={max_g_diff:.2e}")
+
+    # Benchmark P=100k @ 800x600: zero-copy MPS vs CPU-staged round-trip.
+    Pb, Wb, Hb = 100000, 800, 600
+    xyz = torch.nn.Parameter(torch.empty((Pb, 3), device=device).uniform_(-3.0, 3.0))
+    sc = torch.nn.Parameter(torch.full((Pb, 3), math.log(0.04), device=device))
+    rot = torch.nn.Parameter(torch.zeros((Pb, 4), device=device))
+    with torch.no_grad():
+        rot[:, 0] = 1.0
+    op = torch.nn.Parameter(torch.full((Pb, 1), 0.2, device=device))
+    dc = torch.nn.Parameter(torch.empty((Pb, 3), device=device).uniform_(-1.0, 1.0))
+    rest = torch.nn.Parameter(torch.zeros((Pb, 3, 15), device=device))
+    targ_b = torch.full((3, Hb, Wb), 0.5, device=device)
+    cam_b = make_orbit_camera(0.0, radius=6.0, height=0.0, tan_fov=0.6)
+
+    def bench(mod, iters=6):
+        # Warmup
+        for _ in range(2):
+            for p in (xyz, sc, rot, op, dc, rest):
+                p.grad = None
+            out = mod(xyz, sc, rot, op, dc, rest, cam_b, Wb, Hb, sh_degree=3, compact_box_mult=0.25)
+            loss = (out - targ_b).abs().mean()
+            loss.backward()
+            torch.mps.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            for p in (xyz, sc, rot, op, dc, rest):
+                p.grad = None
+            out = mod(xyz, sc, rot, op, dc, rest, cam_b, Wb, Hb, sh_degree=3, compact_box_mult=0.25)
+            loss = (out - targ_b).abs().mean()
+            loss.backward()
+            torch.mps.synchronize()
+        return (time.perf_counter() - t0) * 1000.0 / iters
+
+    ms_zc = bench(rast_zc)
+    ms_cpu = bench(rast_cpu)
+    print(f"  [PASS] Test 6 (P=100k @ 800x600 fwd+bwd)    zero_copy={ms_zc:.2f} ms  cpu_staged={ms_cpu:.2f} ms  speedup={ms_cpu / ms_zc:.2f}x")
+
+
 if __name__ == "__main__":
     print(f"InstantGS Metal Python/PyTorch MPS Test Suite (torch={torch.__version__}, mps={torch.backends.mps.is_available()})\n")
     test_numpy_and_sh_pack()
     test_pytorch_mps_autograd_fd()
     test_pytorch_mps_adam_opt()
     test_python_live_session()
+    test_zero_copy_mps_parity()
     print("\nALL PYTHON/MPS TESTS PASSED.")

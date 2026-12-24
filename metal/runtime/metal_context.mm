@@ -59,10 +59,16 @@ MetalBuffer::~MetalBuffer() {
 }
 
 MetalBuffer::MetalBuffer(MetalBuffer&& other) noexcept
-    : buffer_(other.buffer_), capacity_(other.capacity_), size_(other.size_) {
+    : buffer_(other.buffer_),
+      capacity_(other.capacity_),
+      size_(other.size_),
+      offset_(other.offset_),
+      external_(other.external_) {
     other.buffer_ = nullptr;
     other.capacity_ = 0;
     other.size_ = 0;
+    other.offset_ = 0;
+    other.external_ = false;
 }
 
 MetalBuffer& MetalBuffer::operator=(MetalBuffer&& other) noexcept {
@@ -71,9 +77,13 @@ MetalBuffer& MetalBuffer::operator=(MetalBuffer&& other) noexcept {
         buffer_ = other.buffer_;
         capacity_ = other.capacity_;
         size_ = other.size_;
+        offset_ = other.offset_;
+        external_ = other.external_;
         other.buffer_ = nullptr;
         other.capacity_ = 0;
         other.size_ = 0;
+        other.offset_ = 0;
+        other.external_ = false;
     }
     return *this;
 }
@@ -85,10 +95,46 @@ void MetalBuffer::release() {
     }
     capacity_ = 0;
     size_ = 0;
+    offset_ = 0;
+    external_ = false;
+}
+
+void MetalBuffer::wrap_external(
+    void* mtl_buffer, size_t byte_offset, size_t size_bytes, void* expected_device) {
+    if (!mtl_buffer) {
+        throw std::invalid_argument("wrap_external: null MTLBuffer pointer");
+    }
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)mtl_buffer;
+    if (![buf conformsToProtocol:@protocol(MTLBuffer)]) {
+        throw std::invalid_argument("wrap_external: pointer is not an id<MTLBuffer>");
+    }
+    if (expected_device && buf.device != (__bridge id<MTLDevice>)expected_device) {
+        throw std::invalid_argument("wrap_external: MTLBuffer belongs to a different Metal device");
+    }
+    const size_t buf_len = static_cast<size_t>(buf.length);
+    if (byte_offset > buf_len || size_bytes > buf_len - byte_offset) {
+        throw std::invalid_argument(
+            "wrap_external: slice [" + std::to_string(byte_offset) + ", +" +
+            std::to_string(size_bytes) + ") exceeds MTLBuffer length " + std::to_string(buf_len));
+    }
+    release();
+    buffer_ = const_cast<void*>(CFRetain(mtl_buffer));
+    capacity_ = size_bytes;
+    size_ = size_bytes;
+    offset_ = byte_offset;
+    external_ = true;
 }
 
 void MetalBuffer::reserve(void* mtl_device, size_t bytes) {
     if (bytes == 0) return;
+    if (external_) {
+        if (bytes > capacity_) {
+            throw std::runtime_error(
+                "External MetalBuffer too small: need " + std::to_string(bytes) +
+                " bytes, have " + std::to_string(capacity_));
+        }
+        return;
+    }
     if (bytes <= capacity_) return;
     id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device;
     // Grow in 256-byte aligned chunks.
@@ -100,6 +146,8 @@ void MetalBuffer::reserve(void* mtl_device, size_t bytes) {
     if (buffer_) CFRelease(buffer_);
     buffer_ = (void*)CFBridgingRetain(buf);
     capacity_ = alloc;
+    offset_ = 0;
+    external_ = false;
 }
 
 void MetalBuffer::resize(void* mtl_device, size_t bytes) {
@@ -117,7 +165,8 @@ void MetalBuffer::upload(void* mtl_device, const void* src, size_t bytes) {
 void* MetalBuffer::data() const {
     if (!buffer_) return nullptr;
     id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer_;
-    return [buf contents];
+    if (buf.storageMode == MTLStorageModePrivate) return nullptr;
+    return static_cast<uint8_t*>([buf contents]) + offset_;
 }
 
 MetalContext::MetalContext(const std::string& metallib_path) {

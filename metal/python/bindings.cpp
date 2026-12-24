@@ -174,6 +174,91 @@ struct PyRasterizer {
         if (n > 0) std::memcpy(arr.mutable_data(), sh_q.data(), static_cast<size_t>(n));
         return arr;
     }
+
+    static igs_metal::ExternalBufferRef to_ext_ref(const py::tuple& t) {
+        if (t.size() != 3)
+            throw std::invalid_argument("MPS buffer tuple must be (storage_ptr, byte_offset, size_bytes)");
+        igs_metal::ExternalBufferRef r{};
+        r.mtl_buffer_ptr = static_cast<uintptr_t>(t[0].cast<uint64_t>());
+        r.byte_offset = t[1].cast<size_t>();
+        r.size_bytes = t[2].cast<size_t>();
+        return r;
+    }
+
+    void bind_mps_gaussians(
+        uint32_t P,
+        uint32_t sh_degree,
+        float compact_box_mult,
+        const py::tuple& xyz_t,
+        const py::tuple& sc_t,
+        const py::tuple& rot_t,
+        const py::tuple& op_t,
+        const py::tuple& dc_t,
+        const py::object& rest_obj) {
+        igs_metal::ExternalBufferRef rest_ref{};
+        if (!rest_obj.is_none()) {
+            rest_ref = to_ext_ref(rest_obj.cast<py::tuple>());
+        }
+        rast.bind_external_gaussians(
+            P, sh_degree, compact_box_mult,
+            to_ext_ref(xyz_t), to_ext_ref(sc_t), to_ext_ref(rot_t),
+            to_ext_ref(op_t), to_ext_ref(dc_t), rest_ref);
+    }
+
+    py::dict forward_training_mps(
+        const igs_metal::CameraParams& cam,
+        uint32_t width, uint32_t height,
+        const py::sequence& bg,
+        float scale_modifier,
+        const py::tuple& out_t) {
+        const auto out_ref = to_ext_ref(out_t);
+        igs_metal::MetalBuffer ext_out;
+        ext_out.wrap_external(reinterpret_cast<void*>(out_ref.mtl_buffer_ptr),
+                              out_ref.byte_offset, out_ref.size_bytes, ctx.mtl_device());
+        const auto t = rast.forward_training(cam, width, height, to_bg(bg), scale_modifier, ext_out, false);
+        return timings_to_dict(t);
+    }
+
+    void backward_mps(
+        const igs_metal::CameraParams& cam,
+        uint32_t width, uint32_t height,
+        const py::sequence& bg,
+        float scale_modifier,
+        const py::tuple& dL_t,
+        const py::tuple& g_xyz_t,
+        const py::tuple& g_sc_t,
+        const py::tuple& g_rot_t,
+        const py::tuple& g_op_t,
+        const py::tuple& g_dc_t,
+        const py::object& g_rest_obj) {
+        auto wrap = [&](const py::tuple& tup) {
+            const auto r = to_ext_ref(tup);
+            igs_metal::MetalBuffer b;
+            b.wrap_external(reinterpret_cast<void*>(r.mtl_buffer_ptr),
+                            r.byte_offset, r.size_bytes, ctx.mtl_device());
+            return b;
+        };
+        igs_metal::MetalBuffer ext_dL = wrap(dL_t);
+        igs_metal::MetalBuffer ext_xyz = wrap(g_xyz_t);
+        igs_metal::MetalBuffer ext_sc = wrap(g_sc_t);
+        igs_metal::MetalBuffer ext_rot = wrap(g_rot_t);
+        igs_metal::MetalBuffer ext_op = wrap(g_op_t);
+        igs_metal::MetalBuffer ext_dc = wrap(g_dc_t);
+        igs_metal::MetalBuffer ext_rest;
+        igs_metal::MetalBuffer* rest_ptr = &g_rest;
+        if (!g_rest_obj.is_none()) {
+            ext_rest = wrap(g_rest_obj.cast<py::tuple>());
+            rest_ptr = &ext_rest;
+        }
+
+        void* cb = ctx.begin_command_buffer();
+        void* enc = ctx.begin_compute_encoder(cb);
+        rast.encode_backward_render(enc, width, height, to_bg(bg), ext_dL, proj_grads);
+        rast.encode_backward_preprocess(enc, cam, width, height, scale_modifier, proj_grads,
+                                        ext_xyz, ext_sc, ext_rot, ext_op, ext_dc, *rest_ptr);
+        igs_metal::MetalContext::end_compute_encoder(enc);
+        igs_metal::MetalContext::commit_and_wait(cb);
+    }
 };
 
 struct PyTrainer {
@@ -204,6 +289,22 @@ struct PyTrainer {
         py::array_t<float> g({ssize_t(3), ssize_t(H), ssize_t(W)});
         std::memcpy(g.mutable_data(), grad_buf.data(), n * sizeof(float));
         return py::make_tuple(loss, mse, std::move(g));
+    }
+
+    py::tuple eval_psnr_ssim(FArray pred, FArray target) {
+        if (pred.ndim() != 3 || pred.shape(0) != 3)
+            throw std::invalid_argument("pred must have shape [3, H, W]");
+        const uint32_t H = static_cast<uint32_t>(pred.shape(1));
+        const uint32_t W = static_cast<uint32_t>(pred.shape(2));
+        const size_t n = size_t(3) * H * W;
+        if (target.size() != ssize_t(n))
+            throw std::invalid_argument("target must match pred shape");
+
+        pred_buf.upload(ctx.mtl_device(), pred.data(), n * sizeof(float));
+        targ_buf.upload(ctx.mtl_device(), target.data(), n * sizeof(float));
+        float psnr = 0.0f, ssim = 0.0f;
+        trainer.eval_psnr_ssim(pred_buf, targ_buf, W, H, psnr, ssim);
+        return py::make_tuple(psnr, ssim);
     }
 
     py::dict train_step(
@@ -293,6 +394,20 @@ PYBIND11_MODULE(_instantgs_metal, m) {
              py::arg("camera"), py::arg("width"), py::arg("height"),
              py::arg("bg"), py::arg("dL_dpixels"),
              py::arg("scale_modifier") = 1.0f)
+        .def("bind_mps_gaussians", &PyRasterizer::bind_mps_gaussians,
+             py::arg("count"), py::arg("sh_degree"), py::arg("compact_box_mult"),
+             py::arg("means3D"), py::arg("scales"), py::arg("rotations"),
+             py::arg("opacities"), py::arg("sh_dc"), py::arg("sh_rest") = py::none())
+        .def("forward_training_mps", &PyRasterizer::forward_training_mps,
+             py::arg("camera"), py::arg("width"), py::arg("height"),
+             py::arg("bg"), py::arg("scale_modifier"), py::arg("out_buf"))
+        .def("backward_mps", &PyRasterizer::backward_mps,
+             py::arg("camera"), py::arg("width"), py::arg("height"),
+             py::arg("bg"), py::arg("scale_modifier"),
+             py::arg("dL_dpixels"),
+             py::arg("grad_means3D"), py::arg("grad_scales"), py::arg("grad_rotations"),
+             py::arg("grad_opacities"), py::arg("grad_sh_dc"),
+             py::arg("grad_sh_rest") = py::none())
         .def("quantize_sh_rest", &PyRasterizer::quantize_sh_rest)
         .def("switch_to_quantized_sh_rest", [](PyRasterizer& r) { r.rast.switch_to_quantized_sh_rest(); })
         .def("switch_to_float_sh_rest", [](PyRasterizer& r) { r.rast.switch_to_float_sh_rest(); })
@@ -309,6 +424,8 @@ PYBIND11_MODULE(_instantgs_metal, m) {
         .def("compute_loss", &PyTrainer::compute_loss,
              py::arg("pred_chw"), py::arg("target_chw"),
              py::arg("lambda_l1") = 0.8f, py::arg("lambda_dssim") = 0.2f, py::arg("lambda_l2") = 0.0f)
+        .def("eval_psnr_ssim", &PyTrainer::eval_psnr_ssim,
+             py::arg("pred_chw"), py::arg("target_chw"))
         .def("train_step", &PyTrainer::train_step,
              py::arg("camera"), py::arg("target_chw"),
              py::arg("bg") = py::make_tuple(0.0f, 0.0f, 0.0f),
@@ -317,17 +434,24 @@ PYBIND11_MODULE(_instantgs_metal, m) {
              py::arg("lr_opacities") = 5.0e-2f, py::arg("lr_sh_dc") = 2.5e-3f, py::arg("lr_sh_rest") = 1.25e-4f,
              py::arg("beta1") = 0.9f, py::arg("beta2") = 0.999f, py::arg("eps") = 1.0e-8f, py::arg("scale_reg") = 0.0f)
         .def("export_ply", [](const PyTrainer& t, const std::string& p) { t.trainer.export_ply(p); })
+        .def("export_splat", [](const PyTrainer& t, const std::string& p) { t.trainer.export_splat(p); })
+        .def("export_spz", [](const PyTrainer& t, const std::string& p, uint8_t fb) { t.trainer.export_spz(p, fb); },
+             py::arg("path"), py::arg("fractional_bits") = uint8_t(12))
         .def("set_fp16_sh_moments", [](PyTrainer& t, bool en) { t.trainer.set_fp16_sh_moments(en); })
         .def("fp16_sh_moments", [](const PyTrainer& t) { return t.trainer.fp16_sh_moments(); });
 
     py::class_<igs_metal::LiveTrainSession>(m, "LiveTrainSession")
         .def("step", &igs_metal::LiveTrainSession::step, py::arg("num_steps") = 1u)
         .def("save_checkpoint", &igs_metal::LiveTrainSession::save_checkpoint, py::arg("model_dir"))
+        .def("export_splat", &igs_metal::LiveTrainSession::export_splat, py::arg("path"))
+        .def("export_spz", &igs_metal::LiveTrainSession::export_spz,
+             py::arg("path"), py::arg("fractional_bits") = uint8_t(12))
         .def("iteration", &igs_metal::LiveTrainSession::iteration)
         .def("max_iterations", &igs_metal::LiveTrainSession::max_iterations)
         .def("gaussian_count", &igs_metal::LiveTrainSession::gaussian_count)
         .def("sh_degree", &igs_metal::LiveTrainSession::sh_degree)
         .def("last_loss", &igs_metal::LiveTrainSession::last_loss)
+        .def("last_psnr", &igs_metal::LiveTrainSession::last_psnr)
         .def("train_elapsed_s", &igs_metal::LiveTrainSession::train_elapsed_s)
         .def("is_finished", &igs_metal::LiveTrainSession::is_finished);
 

@@ -35,6 +35,8 @@ public:
 
     // Saves InstantGS-compatible metadata + PLY checkpoint to model_dir.
     void save_checkpoint(const std::string& model_dir) const;
+    void export_splat(const std::string& path) const;
+    void export_spz(const std::string& path, uint8_t fractional_bits = 12) const;
 
     const ColmapScene& scene() const { return scene_; }
     const TrainConfig& config() const { return cfg_; }
@@ -46,6 +48,7 @@ public:
     int last_level() const { return last_lvl_; }
     uint32_t last_batch_size() const { return last_bs_; }
     float last_loss() const { return last_loss_; }
+    float last_psnr() const { return last_psnr_; }
     double train_elapsed_s() const { return train_elapsed_s_; }
     bool is_finished() const { return iter_ >= cfg_.iterations; }
     MetalTrainer& trainer() { return *trainer_; }
@@ -73,6 +76,7 @@ private:
     int last_lvl_ = 0;
     uint32_t last_bs_ = 1;
     float last_loss_ = 0.0f;
+    float last_psnr_ = 0.0f;
     double train_elapsed_s_ = 0.0;
 };
 

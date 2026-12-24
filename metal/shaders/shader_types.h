@@ -385,3 +385,11 @@ struct FusedAdamGeomUniforms {
     uint32_t pad2;
 };
 IGS_STATIC_ASSERT(sizeof(FusedAdamGeomUniforms) == 64, "FusedAdamGeomUniforms size");
+
+struct SplitBlitUniforms {
+    float split_x;
+    uint32_t enabled;
+    float divider_width_uv;
+    uint32_t pad;
+};
+IGS_STATIC_ASSERT(sizeof(SplitBlitUniforms) == 16, "SplitBlitUniforms size");
