@@ -38,6 +38,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -303,6 +304,26 @@ void build_frustum(OverlayVertex* out, const igs::CameraEntry& camera) {
         *out++ = corners[(i + 1) % 4];
     }
 }
+
+void apply_gt_view_fov(IgsCamera& cam, const igs_metal::ColmapView& gt_view) {
+    if (gt_view.camera.tan_fovx > 0.0f && gt_view.camera.tan_fovy > 0.0f) {
+        cam.tan_fovx = gt_view.camera.tan_fovx;
+        cam.tan_fovy = gt_view.camera.tan_fovy;
+        cam.projection[0] = 1.0f / cam.tan_fovx;
+        cam.projection[5] = 1.0f / cam.tan_fovy;
+    }
+}
+
+struct ScopedDirRemover {
+    std::string path;
+    bool active = false;
+    ~ScopedDirRemover() {
+        if (active && !path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+};
 
 igs_metal::CameraParams to_metal_camera(const IgsCamera& cam) {
     igs_metal::CameraParams out{};
@@ -1104,10 +1125,24 @@ int main(int argc, char** argv) {
                 while (live_session->step(steps_per_frame)) {}
                 if (rasterizer.sh_degree() > 0u) rasterizer.switch_to_quantized_sh_rest();
             }
-            const std::string frames_dir = !export_frames_dir.empty()
-                ? export_frames_dir
-                : (std::filesystem::path(export_video_path).parent_path() / "_tmp_export_frames").string();
-            std::filesystem::create_directories(frames_dir);
+            std::string frames_dir;
+            ScopedDirRemover temp_frames_guard;
+            if (!export_frames_dir.empty()) {
+                frames_dir = export_frames_dir;
+                std::filesystem::create_directories(frames_dir);
+            } else {
+                const auto vparent = std::filesystem::path(export_video_path).parent_path();
+                if (!vparent.empty()) std::filesystem::create_directories(vparent);
+                const auto base_tmp = !vparent.empty() ? vparent : std::filesystem::temp_directory_path();
+                std::string tmpl = (base_tmp / ".instantgs_frames_XXXXXX").string();
+                char* created = mkdtemp(tmpl.data());
+                if (!created) {
+                    throw std::runtime_error("Failed to create temporary frames directory under " + base_tmp.string());
+                }
+                frames_dir = created;
+                temp_frames_guard.path = frames_dir;
+                temp_frames_guard.active = true;
+            }
 
             @autoreleasepool {
                 id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device();
@@ -1187,9 +1222,6 @@ int main(int argc, char** argv) {
                 if (rc != 0) throw std::runtime_error("ffmpeg failed with exit code " + std::to_string(rc));
                 const double mb = double(std::filesystem::file_size(export_video_path)) / (1024.0 * 1024.0);
                 std::cout << "Exported video to " << export_video_path << " (" << mb << " MB)\n";
-                if (export_frames_dir.empty()) {
-                    std::filesystem::remove_all(frames_dir);
-                }
             }
             (void)first_cam;
             return 0;
@@ -1228,7 +1260,7 @@ int main(int argc, char** argv) {
 
                 igs::FreeCamera cam_ctrl;
                 cam_ctrl.reset(model.train_cameras.front(), model.cameras_extent);
-                const IgsCamera cam = igs::camera_of(cam_ctrl.pose, win_w, win_h);
+                IgsCamera cam = igs::camera_of(cam_ctrl.pose, win_w, win_h);
 
                 OverlayRenderer overlays(ctx, MTLPixelFormatRGBA8Unorm, model, ply, sfm_points);
                 if (live_session && initial_mode == ViewMode::Ellipsoids) {
@@ -1239,6 +1271,7 @@ int main(int argc, char** argv) {
                 id<MTLTexture> gt_tex = nil;
                 const bool do_split = initial_split_gt && !camera_gt_views.empty() && initial_mode == ViewMode::Splats;
                 if (do_split) {
+                    apply_gt_view_fov(cam, *camera_gt_views[0]);
                     gt_tex = upload_gt_texture(dev, *camera_gt_views[0]);
                 }
 
@@ -1599,9 +1632,10 @@ int main(int argc, char** argv) {
                 panel.sh_toggle_available = (rasterizer.sh_degree() > 0u && rasterizer.sh_rest_has_float());
 
                 const igs::Pose cur_pose = panel.camera == CameraMode::Follow ? follow_cam.pose() : free_cam.pose;
-                const IgsCamera cur_cam = igs::camera_of(cur_pose, fbw, fbh);
+                IgsCamera cur_cam = igs::camera_of(cur_pose, fbw, fbh);
 
                 if (panel.split_gt && panel.camera_index < camera_gt_views.size()) {
+                    apply_gt_view_fov(cur_cam, *camera_gt_views[panel.camera_index]);
                     if (gt_tex_cam != panel.camera_index || !gt_tex) {
                         gt_tex = upload_gt_texture(dev, *camera_gt_views[panel.camera_index]);
                         gt_tex_cam = panel.camera_index;

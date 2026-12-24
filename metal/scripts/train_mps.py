@@ -116,7 +116,7 @@ def run_synthetic(iterations: int, lambda_dssim: float):
 
 
 def run_colmap(source_path: str, model_path: str, resolution: int, iterations: int, eval_split: bool, export_spz: str | None):
-    ctx = igs.MetalContext()
+    ctx = igs.MetalContext(igs.default_metallib_path())
     rast = igs.MetalRasterizer(ctx)
     session = igs.create_live_session(
         ctx, rast, source_path, resolution=resolution, iterations=iterations, eval_split=eval_split, progressive=True

@@ -425,10 +425,38 @@ DensityEventStats DensityManager::run_structure_densify(const TrainConfig& cfg, 
         MetalContext::commit_and_wait(cb);
     }
 
+    // Cap clones and splits against max_gaussians BEFORE marking split parents for removal,
+    // and ensure capped_total is always >= P even when initial P > cfg.max_gaussians.
+    const uint32_t room = (cfg.max_gaussians > P) ? (cfg.max_gaussians - P) : 0u;
+    uint32_t* cf = flags_a_.data_as<uint32_t>();
+    uint32_t* sc = flags_b_.data_as<uint32_t>();
+    uint32_t* pf = flags_c_.data_as<uint32_t>();
+    uint32_t used = 0u;
+    for (uint32_t i = 0; i < P; ++i) {
+        if (cf[i] != 0u) {
+            if (used < room) {
+                ++used;
+            } else {
+                cf[i] = 0u;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < P; ++i) {
+        const uint32_t need = sc[i];
+        if (need > 0u) {
+            if (need <= room - used) {
+                used += need;
+                pf[i] = 1u;  // parent replaced by analytic grid children
+            } else {
+                sc[i] = 0u;  // cannot fit children; keep parent unless intrinsically pruned
+            }
+        }
+    }
+
     const uint32_t num_clones = rast_.exclusive_scan(flags_a_, offsets_a_, P);
     const uint32_t num_split_children = rast_.exclusive_scan(flags_b_, offsets_b_, P);
     const uint32_t fresh = num_clones + num_split_children;
-    const uint32_t capped_total = std::min(P + fresh, cfg.max_gaussians);
+    const uint32_t capped_total = P + fresh;
 
     stats.cloned = num_clones;
     stats.split_children = num_split_children;

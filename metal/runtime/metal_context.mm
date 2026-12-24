@@ -156,6 +156,7 @@ void MetalBuffer::resize(void* mtl_device, size_t bytes) {
 }
 
 void MetalBuffer::upload(void* mtl_device, const void* src, size_t bytes) {
+    if (external_) release();
     resize(mtl_device, bytes);
     if (bytes > 0 && src != nullptr) {
         std::memcpy(data(), src, bytes);

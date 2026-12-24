@@ -264,6 +264,46 @@ def test_zero_copy_mps_parity():
     print(f"  [PASS] Test 6 (P=100k @ 800x600 fwd+bwd)    zero_copy={ms_zc:.2f} ms  cpu_staged={ms_cpu:.2f} ms  speedup={ms_cpu / ms_zc:.2f}x")
 
 
+def test_external_buffer_detach_on_staged_upload():
+    """Reusing a MetalGaussianRasterizer for CPU-staged upload after zero-copy MPS must detach and never mutate MPS tensors."""
+    device = torch.device("mps")
+    rast = igs.MetalGaussianRasterizer(force_cpu_staging=False)
+    W, H = 64, 48
+    cam = make_orbit_camera(0.0, radius=4.2, height=0.0, tan_fov=0.55)
+
+    def mk(n: int, fill_dc: float):
+        xyz = torch.nn.Parameter(torch.empty((n, 3), device=device).uniform_(-0.8, 0.8))
+        sc = torch.nn.Parameter(torch.full((n, 3), -1.6, device=device))
+        rot = torch.nn.Parameter(torch.zeros((n, 4), device=device))
+        with torch.no_grad():
+            rot[:, 0] = 1.0
+        op = torch.nn.Parameter(torch.full((n, 1), 0.5, device=device))
+        dc = torch.nn.Parameter(torch.full((n, 3), fill_dc, device=device))
+        rest = torch.nn.Parameter(torch.zeros((n, 3, 15), device=device))
+        return xyz, sc, rot, op, dc, rest
+
+    # 1. Bind zero-copy MPS tensors with P=32.
+    p_zc = mk(32, 0.3)
+    snap_zc = tuple(t.detach().clone() for t in p_zc)
+    out0 = rast(*p_zc, cam, W, H, sh_degree=3, compact_box_mult=0.5)
+    assert rast.last_zero_copy and torch.isfinite(out0).all()
+
+    # 2. Switch same rasterizer to CPU-staged uploads with smaller (P=12) then larger (P=64) scene.
+    rast.force_cpu_staging = True
+    for n_new, fill in [(12, -0.4), (64, 0.8)]:
+        p_new = mk(n_new, fill)
+        out_n = rast(*p_new, cam, W, H, sh_degree=3, compact_box_mult=0.5)
+        assert not rast.last_zero_copy and torch.isfinite(out_n).all()
+        loss_n = out_n.mean()
+        loss_n.backward()
+
+    # 3. Verify original zero-copy MPS tensors were completely untouched.
+    torch.mps.synchronize()
+    max_mut = max((a.detach() - b).abs().max().item() for a, b in zip(p_zc, snap_zc))
+    assert max_mut == 0.0, f"Original MPS tensor was mutated by staged upload! max_mut={max_mut}"
+    print(f"  [PASS] Test 7 (Detach ext -> staged upload) max_mps_mutation={max_mut:.2e}")
+
+
 if __name__ == "__main__":
     print(f"InstantGS Metal Python/PyTorch MPS Test Suite (torch={torch.__version__}, mps={torch.backends.mps.is_available()})\n")
     test_numpy_and_sh_pack()
@@ -271,4 +311,5 @@ if __name__ == "__main__":
     test_pytorch_mps_adam_opt()
     test_python_live_session()
     test_zero_copy_mps_parity()
+    test_external_buffer_detach_on_staged_upload()
     print("\nALL PYTHON/MPS TESTS PASSED.")
