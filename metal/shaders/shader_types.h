@@ -1,0 +1,186 @@
+#pragma once
+
+#ifdef __METAL_VERSION__
+#include <metal_stdlib>
+using namespace metal;
+#define IGS_STATIC_ASSERT static_assert
+#define IGS_CONST constant constexpr
+#else
+#include <cstdint>
+#define IGS_STATIC_ASSERT static_assert
+#define IGS_CONST constexpr
+#endif
+
+// Tile dimensions matching InstantGS (BLOCK_X=16, BLOCK_Y=8, BLOCK_SIZE=128).
+IGS_CONST uint32_t IGS_BLOCK_X = 16;
+IGS_CONST uint32_t IGS_BLOCK_Y = 8;
+IGS_CONST uint32_t IGS_BLOCK_SIZE = IGS_BLOCK_X * IGS_BLOCK_Y;
+
+// Scan / radix sort constants.
+IGS_CONST uint32_t IGS_SCAN_THREADS = 256;
+IGS_CONST uint32_t IGS_SCAN_ITEMS_PER_THREAD = 2;
+IGS_CONST uint32_t IGS_SCAN_BLOCK_ITEMS = IGS_SCAN_THREADS * IGS_SCAN_ITEMS_PER_THREAD;  // 512
+
+IGS_CONST uint32_t IGS_RADIX_THREADS = 256;
+IGS_CONST uint32_t IGS_RADIX_BITS = 8;
+IGS_CONST uint32_t IGS_RADIX_BINS = 1u << IGS_RADIX_BITS;  // 256
+IGS_CONST uint32_t IGS_RADIX_ITEMS_PER_THREAD = 8;
+IGS_CONST uint32_t IGS_RADIX_BLOCK_ITEMS = IGS_RADIX_THREADS * IGS_RADIX_ITEMS_PER_THREAD;  // 2048
+
+// InstantGS rasterizer constants (verified from kernels.h, projection.cuh, formats.h).
+IGS_CONST float IGS_NEAR_PLANE = 0.2f;
+IGS_CONST float IGS_FRUSTUM_GUARD = 1.3f;
+IGS_CONST float IGS_FILTER_VARIANCE = 0.1f;
+IGS_CONST float IGS_DETERMINANT_FLOOR = 1e-6f;
+IGS_CONST float IGS_LOG2E = 1.4426950408889634f;
+IGS_CONST float IGS_CONIC_LOG2_SCALE = -0.5f * IGS_LOG2E;
+IGS_CONST int IGS_MIN_ALPHA_EXPONENT = 8;
+IGS_CONST float IGS_MIN_ALPHA_LOG2 = -8.0f;
+IGS_CONST float IGS_INV_MIN_ALPHA = 256.0f;
+IGS_CONST float IGS_MAX_ALPHA = 255.0f / 256.0f;
+// Real transmittance stop threshold (InstantGS uses kHalfColorScale/8192 = 1/64 on 128-scaled T -> 1/8192 real T).
+IGS_CONST float IGS_STOP_TRANSMITTANCE = 1.0f / 8192.0f;
+IGS_CONST float IGS_CUTOFF_MARGIN_BASE = 0.0625f;
+IGS_CONST float IGS_CUTOFF_MARGIN_TERMS = 1.0f / 262144.0f;
+
+// SH layout constants (matches instantgs/common/formats.h).
+IGS_CONST int IGS_SH_REST_COEFFS = 15;
+IGS_CONST int IGS_SH_REST_VALUES = 45;
+IGS_CONST int IGS_SH_REST_ROWS = 47;
+IGS_CONST int IGS_SH_BLOCK_GAUSSIANS = 32;
+IGS_CONST int IGS_SH_BLUE_OFFSET = 64;
+
+// Note: NEVER put MSL float3 in shared C++/MSL structs (MSL float3 is 16-byte aligned).
+// Always use scalar floats or float[N].
+
+struct ScanUniforms {
+    uint32_t count;
+    uint32_t num_blocks;
+    uint32_t write_total;
+    uint32_t pad;
+};
+IGS_STATIC_ASSERT(sizeof(ScanUniforms) == 16, "ScanUniforms size");
+
+struct RadixUniforms {
+    uint32_t count;
+    uint32_t num_blocks;
+    uint32_t bit_shift;
+    uint32_t pad;
+};
+IGS_STATIC_ASSERT(sizeof(RadixUniforms) == 16, "RadixUniforms size");
+
+struct PreprocessUniforms {
+    float viewmatrix[16];     // world_view_transform = W2C^T stored row-major (same as InstantGS)
+    float cam_pos[4];         // xyz + pad
+    float limx;
+    float limy;
+    float focal_x;
+    float focal_y;
+    float image_centre_x;
+    float image_centre_y;
+    float last_pixel_x;
+    float last_pixel_y;
+    float compact_box_mult;
+    float scale_modifier;
+    uint32_t num_gaussians;
+    uint32_t sh_degree;
+    uint32_t grid_x;
+    uint32_t grid_y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t sh_rest_is_float;  // 0 = InstantGS quantized int8 blocks, 1 = raw float [P, 3, 15]
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+IGS_STATIC_ASSERT(sizeof(PreprocessUniforms) == 160, "PreprocessUniforms size");
+
+// Per-projected Gaussian geometry & conic (FP32 for exact parity in Phase 1).
+struct Mean2DConicOpacity {
+    float x;
+    float y;
+    float conic_a;  // positive (negated conic * kConicLog2Scale)
+    float conic_b;  // signed   (negated conic * kConicLog2Scale)
+    float conic_c;  // positive (negated conic * kConicLog2Scale)
+    float opacity;  // filtered sigmoid opacity in [0, 1]
+    float depth;    // view-space z > 0
+    float pad;
+};
+IGS_STATIC_ASSERT(sizeof(Mean2DConicOpacity) == 32, "Mean2DConicOpacity size");
+
+struct RGBOpacity {
+    float r;
+    float g;
+    float b;
+    float opacity_exp;  // log2(min(opacity, kMaxAlpha))
+};
+IGS_STATIC_ASSERT(sizeof(RGBOpacity) == 16, "RGBOpacity size");
+
+struct TileRect {
+    uint32_t min_x;
+    uint32_t max_x;
+    uint32_t min_y;
+    uint32_t max_y;
+};
+IGS_STATIC_ASSERT(sizeof(TileRect) == 16, "TileRect size");
+
+struct BinningUniforms {
+    uint32_t num_gaussians;
+    uint32_t num_tiles;
+    uint32_t num_pairs;
+    uint32_t grid_x;
+    uint32_t grid_y;
+    float compact_box_mult;
+    float last_pixel_x;
+    float last_pixel_y;
+};
+IGS_STATIC_ASSERT(sizeof(BinningUniforms) == 32, "BinningUniforms size");
+
+struct RenderUniforms {
+    uint32_t width;
+    uint32_t height;
+    uint32_t grid_x;
+    uint32_t grid_y;
+    float bg_r;
+    float bg_g;
+    float bg_b;
+    uint32_t pad;
+};
+IGS_STATIC_ASSERT(sizeof(RenderUniforms) == 32, "RenderUniforms size");
+
+struct TileRange {
+    uint32_t start;
+    uint32_t end;
+};
+IGS_STATIC_ASSERT(sizeof(TileRange) == 8, "TileRange size");
+
+struct ViewerOverlayUniforms {
+    float view[16];
+    float proj_x;
+    float proj_y;
+    float proj_z;
+    float proj_w;
+    float pixel_x;
+    float pixel_y;
+    float point_size;
+    float ellipsoid_scale;
+    float camera_scale;
+    float pad0;
+    float pad1;
+    float pad2;
+};
+IGS_STATIC_ASSERT(sizeof(ViewerOverlayUniforms) == 112, "ViewerOverlayUniforms size");
+
+struct OverlayVertex {
+    float x, y, z;
+    float r, g, b;
+};
+IGS_STATIC_ASSERT(sizeof(OverlayVertex) == 24, "OverlayVertex size");
+
+struct EllipsoidInstance {
+    float x, y, z;
+    float r, g, b;
+    float rx, ry, rz;
+    float qw, qx, qy, qz;
+};
+IGS_STATIC_ASSERT(sizeof(EllipsoidInstance) == 52, "EllipsoidInstance size");

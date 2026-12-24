@@ -1,0 +1,124 @@
+cmake_minimum_required(VERSION 3.22)
+project(InstantGS_Metal LANGUAGES C CXX OBJCXX)
+
+if(NOT APPLE)
+    message(FATAL_ERROR "This CMakeLists.txt builds the Apple Silicon Metal port on macOS.")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_OBJCXX_STANDARD 20)
+set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+
+find_package(glfw3 3.3 REQUIRED HINTS /opt/homebrew/opt/glfw /usr/local/opt/glfw)
+
+# Compile Metal shaders into a single metallib placed alongside executables.
+set(METAL_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders")
+set(METAL_SHADER_SOURCES
+    "${METAL_SHADER_DIR}/scan_and_sort.metal"
+    "${METAL_SHADER_DIR}/preprocess.metal"
+    "${METAL_SHADER_DIR}/binning.metal"
+    "${METAL_SHADER_DIR}/forward.metal"
+    "${METAL_SHADER_DIR}/viewer_overlays.metal"
+)
+
+set(METAL_AIR_FILES "")
+foreach(shader ${METAL_SHADER_SOURCES})
+    get_filename_component(name ${shader} NAME_WE)
+    set(air_file "${CMAKE_CURRENT_BINARY_DIR}/metal_air/${name}.air")
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/metal_air")
+    add_custom_command(
+        OUTPUT "${air_file}"
+        COMMAND xcrun -sdk macosx metal -std=metal3.1 -O2 -I "${METAL_SHADER_DIR}" -c "${shader}" -o "${air_file}"
+        DEPENDS "${shader}" "${METAL_SHADER_DIR}/shader_types.h"
+        COMMENT "Compiling Metal shader ${name}.metal"
+        VERBATIM
+    )
+    list(APPEND METAL_AIR_FILES "${air_file}")
+endforeach()
+
+set(METALLIB_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/instantgs_metal.metallib")
+add_custom_command(
+    OUTPUT "${METALLIB_OUTPUT}"
+    COMMAND xcrun -sdk macosx metallib ${METAL_AIR_FILES} -o "${METALLIB_OUTPUT}"
+    DEPENDS ${METAL_AIR_FILES}
+    COMMENT "Linking instantgs_metal.metallib"
+    VERBATIM
+)
+add_custom_target(instantgs_metallib ALL DEPENDS "${METALLIB_OUTPUT}")
+
+# Shared Metal runtime + forward rasterizer static library.
+add_library(instantgs_metal STATIC
+    metal/runtime/metal_context.mm
+    metal/rasterizer/metal_rasterizer.mm
+)
+add_dependencies(instantgs_metal instantgs_metallib)
+target_include_directories(instantgs_metal PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders"
+)
+target_compile_options(instantgs_metal PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(instantgs_metal PUBLIC
+    "-framework Metal"
+    "-framework QuartzCore"
+    "-framework Foundation"
+    "-framework Cocoa"
+    "-framework IOKit"
+)
+
+# Verification & benchmark executable.
+add_executable(instantgs-metal-test
+    metal/tests/test_main.mm
+)
+target_compile_options(instantgs-metal-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(instantgs-metal-test PRIVATE instantgs_metal)
+
+# Native Metal viewer executable (reuses pure-C++ InstantGS model/camera + ImGui Metal backend).
+set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/viewer/third_party/imgui")
+add_library(imgui_metal STATIC
+    "${IMGUI_DIR}/imgui.cpp"
+    "${IMGUI_DIR}/imgui_draw.cpp"
+    "${IMGUI_DIR}/imgui_tables.cpp"
+    "${IMGUI_DIR}/imgui_widgets.cpp"
+    "${IMGUI_DIR}/backends/imgui_impl_glfw.cpp"
+    "${IMGUI_DIR}/backends/imgui_impl_metal.mm"
+)
+target_include_directories(imgui_metal PUBLIC "${IMGUI_DIR}" "${IMGUI_DIR}/backends")
+target_compile_options(imgui_metal PRIVATE -O2)
+set_source_files_properties("${IMGUI_DIR}/backends/imgui_impl_metal.mm" PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+target_link_libraries(imgui_metal PUBLIC
+    glfw
+    "-framework Metal"
+    "-framework MetalKit"
+    "-framework QuartzCore"
+    "-framework Cocoa"
+    "-framework IOKit"
+    "-framework CoreVideo"
+)
+
+add_executable(instantgs-viewer
+    viewer/model.cpp
+    viewer/camera.cpp
+    metal/viewer/metal_viewer.mm
+)
+add_dependencies(instantgs-viewer instantgs_metallib)
+target_include_directories(instantgs-viewer PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/viewer"
+)
+target_compile_options(instantgs-viewer PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(instantgs-viewer PRIVATE
+    instantgs_metal
+    imgui_metal
+    "-framework ImageIO"
+    "-framework CoreGraphics"
+    "-framework UniformTypeIdentifiers"
+)
+
+# Copy fonts next to the viewer binary.
+add_custom_command(TARGET instantgs-viewer POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/viewer/third_party/inter"
+        "${CMAKE_CURRENT_BINARY_DIR}/fonts"
+    COMMENT "Copying viewer fonts"
+)

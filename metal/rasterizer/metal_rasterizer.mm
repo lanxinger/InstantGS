@@ -1,0 +1,604 @@
+#import <Metal/Metal.h>
+
+#include "metal/rasterizer/metal_rasterizer.h"
+#include "metal/shaders/shader_types.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+
+namespace igs_metal {
+namespace {
+
+inline uint32_t div_up(uint32_t a, uint32_t b) {
+    return (a + b - 1u) / b;
+}
+
+inline uint32_t active_bits_for_tiles(uint32_t num_tiles) {
+    if (num_tiles <= 1u) return 32u;
+    uint32_t t = num_tiles - 1u;
+    uint32_t tile_bits = 0u;
+    while (t > 0u) {
+        ++tile_bits;
+        t >>= 1u;
+    }
+    return 32u + tile_bits;
+}
+
+inline PreprocessUniforms make_preprocess_uniforms(
+    const CameraParams& cam,
+    uint32_t width, uint32_t height,
+    uint32_t count, uint32_t sh_degree,
+    float compact_box_mult, float scale_modifier,
+    bool sh_rest_is_float,
+    uint32_t grid_x, uint32_t grid_y) {
+    PreprocessUniforms u{};
+    std::memcpy(u.viewmatrix, cam.viewmatrix, sizeof(u.viewmatrix));
+    u.cam_pos[0] = cam.campos[0];
+    u.cam_pos[1] = cam.campos[1];
+    u.cam_pos[2] = cam.campos[2];
+    u.limx = IGS_FRUSTUM_GUARD * cam.tan_fovx;
+    u.limy = IGS_FRUSTUM_GUARD * cam.tan_fovy;
+    u.focal_x = static_cast<float>(width) / (2.0f * cam.tan_fovx);
+    u.focal_y = static_cast<float>(height) / (2.0f * cam.tan_fovy);
+    u.image_centre_x = 0.5f * static_cast<float>(width - 1u);
+    u.image_centre_y = 0.5f * static_cast<float>(height - 1u);
+    u.last_pixel_x = static_cast<float>(width - 1u);
+    u.last_pixel_y = static_cast<float>(height - 1u);
+    u.compact_box_mult = compact_box_mult;
+    u.scale_modifier = scale_modifier;
+    u.num_gaussians = count;
+    u.sh_degree = sh_degree;
+    u.grid_x = grid_x;
+    u.grid_y = grid_y;
+    u.width = width;
+    u.height = height;
+    u.sh_rest_is_float = sh_rest_is_float ? 1u : 0u;
+    return u;
+}
+
+}  // namespace
+
+MetalRasterizer::MetalRasterizer(MetalContext& ctx) : ctx_(ctx) {
+    total_pairs_buf_ = ctx_.make_buffer(sizeof(uint32_t));
+}
+
+void MetalRasterizer::upload_gaussians(const GaussianScene& scene) {
+    count_ = scene.count;
+    sh_degree_ = scene.sh_degree;
+    compact_box_mult_ = scene.compact_box_mult;
+    if (count_ == 0u) return;
+
+    void* dev = ctx_.mtl_device();
+    const size_t P = static_cast<size_t>(count_);
+    means3D_.upload(dev, scene.means3D, P * 3 * sizeof(float));
+    scales_raw_.upload(dev, scene.scales_raw, P * 3 * sizeof(float));
+    rotations_.upload(dev, scene.rotations, P * 4 * sizeof(float));
+    opacities_.upload(dev, scene.opacities, P * sizeof(float));
+    sh_dc_.upload(dev, scene.sh_dc, P * 3 * sizeof(float));
+
+    if (scene.sh_rest_f != nullptr) {
+        sh_rest_is_float_ = true;
+        sh_rest_f_.upload(dev, scene.sh_rest_f, P * IGS_SH_REST_VALUES * sizeof(float));
+    } else if (scene.sh_rest_q != nullptr && scene.sh_rest_q_bytes > 0) {
+        sh_rest_is_float_ = false;
+        sh_rest_q_.upload(dev, scene.sh_rest_q, scene.sh_rest_q_bytes);
+    } else {
+        sh_rest_is_float_ = false;
+        // Allocate dummy zero buffer so shader bindings are always valid.
+        const size_t min_bytes = ((P + 31u) / 32u) * 32u * IGS_SH_REST_ROWS;
+        sh_rest_q_.resize(dev, min_bytes);
+        std::memset(sh_rest_q_.data(), 0, min_bytes);
+    }
+
+    projected_.reserve(dev, P * sizeof(Mean2DConicOpacity));
+    rgb_opacity_.reserve(dev, P * sizeof(RGBOpacity));
+    tiles_touched_.reserve(dev, P * sizeof(uint32_t));
+    point_offsets_.reserve(dev, P * sizeof(uint32_t));
+}
+
+void MetalRasterizer::encode_exclusive_scan(
+    void* cmd_buf,
+    const MetalBuffer& input,
+    MetalBuffer& output,
+    uint32_t count,
+    uint32_t level,
+    bool write_total) {
+    if (count == 0u) {
+        if (write_total) {
+            total_pairs_buf_.data_as<uint32_t>()[0] = 0u;
+        }
+        return;
+    }
+    if (level >= 4u) {
+        throw std::runtime_error("exclusive_scan hierarchy exceeded 4 levels");
+    }
+
+    void* dev = ctx_.mtl_device();
+    const uint32_t num_blocks = div_up(count, IGS_SCAN_BLOCK_ITEMS);
+    scan_sums_[level].reserve(dev, static_cast<size_t>(num_blocks) * sizeof(uint32_t));
+
+    ScanUniforms u{count, num_blocks, 0u, 0u};
+    ctx_.dispatch_compute(
+        cmd_buf,
+        "scan_block_exclusive",
+        {{input.mtl_buffer(), 0}, {output.mtl_buffer(), 0}, {scan_sums_[level].mtl_buffer(), 0}},
+        {{&u, sizeof(u)}},
+        num_blocks * IGS_SCAN_THREADS, 1, 1,
+        IGS_SCAN_THREADS, 1, 1);
+
+    if (num_blocks > 1u) {
+        scan_sums_scanned_[level].reserve(dev, static_cast<size_t>(num_blocks) * sizeof(uint32_t));
+        encode_exclusive_scan(cmd_buf, scan_sums_[level], scan_sums_scanned_[level], num_blocks, level + 1u, false);
+        ctx_.dispatch_compute(
+            cmd_buf,
+            "scan_add_block_offsets",
+            {{output.mtl_buffer(), 0}, {scan_sums_scanned_[level].mtl_buffer(), 0}},
+            {{&u, sizeof(u)}},
+            num_blocks * IGS_SCAN_THREADS, 1, 1,
+            IGS_SCAN_THREADS, 1, 1);
+    }
+
+    if (write_total) {
+        ctx_.dispatch_compute(
+            cmd_buf,
+            "scan_write_total",
+            {{input.mtl_buffer(), 0}, {output.mtl_buffer(), 0}, {total_pairs_buf_.mtl_buffer(), 0}},
+            {{&count, sizeof(count)}},
+            1, 1, 1,
+            1, 1, 1);
+    }
+}
+
+uint32_t MetalRasterizer::exclusive_scan(
+    MetalBuffer& input, MetalBuffer& output, uint32_t count, void* cmd_buf) {
+    if (count == 0u) return 0u;
+    output.resize(ctx_.mtl_device(), static_cast<size_t>(count) * sizeof(uint32_t));
+    if (cmd_buf) {
+        encode_exclusive_scan(cmd_buf, input, output, count, 0u, true);
+        return 0u;
+    }
+    void* cb = ctx_.begin_command_buffer();
+    encode_exclusive_scan(cb, input, output, count, 0u, true);
+    MetalContext::commit_and_wait(cb);
+    return total_pairs_buf_.data_as<uint32_t>()[0];
+}
+
+uint32_t MetalRasterizer::encode_radix_sort(
+    void* cmd_buf,
+    uint32_t count,
+    uint32_t active_bits,
+    MetalBuffer*& sorted_keys,
+    MetalBuffer*& sorted_vals) {
+    if (count <= 1u) {
+        sorted_keys = &keys_a_;
+        sorted_vals = &vals_a_;
+        return 0u;
+    }
+
+    const uint32_t num_passes = std::max(1u, div_up(active_bits, IGS_RADIX_BITS));
+    const uint32_t num_blocks = div_up(count, IGS_RADIX_BLOCK_ITEMS);
+    const uint32_t hist_count = IGS_RADIX_BINS * num_blocks;
+
+    void* dev = ctx_.mtl_device();
+    histograms_.reserve(dev, static_cast<size_t>(hist_count) * sizeof(uint32_t));
+    histograms_scanned_.reserve(dev, static_cast<size_t>(hist_count) * sizeof(uint32_t));
+
+    MetalBuffer* src_k = &keys_a_;
+    MetalBuffer* src_v = &vals_a_;
+    MetalBuffer* dst_k = &keys_b_;
+    MetalBuffer* dst_v = &vals_b_;
+
+    for (uint32_t pass = 0; pass < num_passes; ++pass) {
+        RadixUniforms ru{count, num_blocks, pass * IGS_RADIX_BITS, 0u};
+        ctx_.dispatch_compute(
+            cmd_buf,
+            "radix_histogram",
+            {{src_k->mtl_buffer(), 0}, {histograms_.mtl_buffer(), 0}},
+            {{&ru, sizeof(ru)}},
+            num_blocks * IGS_RADIX_THREADS, 1, 1,
+            IGS_RADIX_THREADS, 1, 1);
+
+        encode_exclusive_scan(cmd_buf, histograms_, histograms_scanned_, hist_count, 0u, false);
+
+        ctx_.dispatch_compute(
+            cmd_buf,
+            "radix_scatter",
+            {{src_k->mtl_buffer(), 0}, {src_v->mtl_buffer(), 0},
+             {dst_k->mtl_buffer(), 0}, {dst_v->mtl_buffer(), 0},
+             {histograms_scanned_.mtl_buffer(), 0}},
+            {{&ru, sizeof(ru)}},
+            num_blocks * IGS_RADIX_THREADS, 1, 1,
+            IGS_RADIX_THREADS, 1, 1);
+
+        std::swap(src_k, dst_k);
+        std::swap(src_v, dst_v);
+    }
+
+    sorted_keys = src_k;
+    sorted_vals = src_v;
+    return num_passes;
+}
+
+void MetalRasterizer::radix_sort_pairs(
+    MetalBuffer& keys_in, MetalBuffer& vals_in,
+    uint32_t count, uint32_t active_bits,
+    MetalBuffer** out_keys, MetalBuffer** out_vals,
+    void* cmd_buf) {
+    if (count == 0u) {
+        *out_keys = &keys_in;
+        *out_vals = &vals_in;
+        return;
+    }
+    void* dev = ctx_.mtl_device();
+    ensure_pair_capacity(count);
+    std::memcpy(keys_a_.data(), keys_in.data(), static_cast<size_t>(count) * sizeof(uint64_t));
+    std::memcpy(vals_a_.data(), vals_in.data(), static_cast<size_t>(count) * sizeof(uint32_t));
+    MetalBuffer* sk = nullptr;
+    MetalBuffer* sv = nullptr;
+    if (cmd_buf) {
+        encode_radix_sort(cmd_buf, count, active_bits, sk, sv);
+    } else {
+        void* cb = ctx_.begin_command_buffer();
+        encode_radix_sort(cb, count, active_bits, sk, sv);
+        MetalContext::commit_and_wait(cb);
+    }
+    *out_keys = sk;
+    *out_vals = sv;
+    (void)dev;
+}
+
+void MetalRasterizer::ensure_pair_capacity(uint32_t pairs) {
+    void* dev = ctx_.mtl_device();
+    const size_t k_bytes = static_cast<size_t>(pairs) * sizeof(uint64_t);
+    const size_t v_bytes = static_cast<size_t>(pairs) * sizeof(uint32_t);
+    if (keys_a_.capacity_bytes() < k_bytes) {
+        // Grow with headroom to avoid frequent reallocations when camera moves.
+        const size_t grown_pairs = std::max<size_t>(pairs, keys_a_.capacity_bytes() / sizeof(uint64_t) * 3u / 2u);
+        keys_a_.reserve(dev, grown_pairs * sizeof(uint64_t));
+        keys_b_.reserve(dev, grown_pairs * sizeof(uint64_t));
+        vals_a_.reserve(dev, grown_pairs * sizeof(uint32_t));
+        vals_b_.reserve(dev, grown_pairs * sizeof(uint32_t));
+    }
+    (void)v_bytes;
+}
+
+void MetalRasterizer::prepare_and_count(
+    void* cmd_buf,
+    const CameraParams& cam,
+    uint32_t width, uint32_t height,
+    float scale_modifier,
+    uint32_t& grid_x, uint32_t& grid_y, uint32_t& num_tiles) {
+    grid_x = div_up(width, IGS_BLOCK_X);
+    grid_y = div_up(height, IGS_BLOCK_Y);
+    num_tiles = grid_x * grid_y;
+    tile_ranges_.reserve(ctx_.mtl_device(), static_cast<size_t>(num_tiles) * sizeof(TileRange));
+
+    PreprocessUniforms pu = make_preprocess_uniforms(
+        cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
+        sh_rest_is_float_, grid_x, grid_y);
+
+    void* sh_q = sh_rest_q_.mtl_buffer() ? sh_rest_q_.mtl_buffer() : sh_dc_.mtl_buffer();
+    void* sh_f = sh_rest_f_.mtl_buffer() ? sh_rest_f_.mtl_buffer() : sh_dc_.mtl_buffer();
+
+    ctx_.dispatch_compute(
+        cmd_buf,
+        "preprocess_gaussians",
+        {{means3D_.mtl_buffer(), 0},
+         {scales_raw_.mtl_buffer(), 0},
+         {rotations_.mtl_buffer(), 0},
+         {opacities_.mtl_buffer(), 0},
+         {sh_dc_.mtl_buffer(), 0},
+         {sh_q, 0},
+         {sh_f, 0},
+         {projected_.mtl_buffer(), 0},
+         {rgb_opacity_.mtl_buffer(), 0},
+         {tiles_touched_.mtl_buffer(), 0}},
+        {{&pu, sizeof(pu)}},
+        count_, 1, 1,
+        128, 1, 1);
+}
+
+RenderTimings MetalRasterizer::render_to_buffer(
+    const CameraParams& cam,
+    uint32_t width, uint32_t height,
+    const std::array<float, 3>& bg,
+    float scale_modifier,
+    std::vector<float>& out_chw,
+    bool profile_stages) {
+    RenderTimings timings{};
+    const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+    const size_t out_floats = pixels * 3u;
+    out_chw_buf_.resize(ctx_.mtl_device(), out_floats * sizeof(float));
+    out_chw.resize(out_floats);
+
+    RenderUniforms ru{};
+    ru.width = width;
+    ru.height = height;
+    ru.grid_x = div_up(width, IGS_BLOCK_X);
+    ru.grid_y = div_up(height, IGS_BLOCK_Y);
+    ru.bg_r = bg[0];
+    ru.bg_g = bg[1];
+    ru.bg_b = bg[2];
+
+    if (count_ == 0u) {
+        void* cb = ctx_.begin_command_buffer();
+        ctx_.dispatch_compute(cb, "fill_background_buffer",
+                              {{out_chw_buf_.mtl_buffer(), 0}},
+                              {{&ru, sizeof(ru)}},
+                              width, height, 1, 16, 8, 1);
+        timings.forward_ms = MetalContext::commit_and_wait(cb);
+        timings.total_ms = timings.forward_ms;
+        last_pairs_ = 0u;
+        std::memcpy(out_chw.data(), out_chw_buf_.data(), out_floats * sizeof(float));
+        return timings;
+    }
+
+    uint32_t grid_x = 0, grid_y = 0, num_tiles = 0;
+    if (profile_stages) {
+        void* cb_pre = ctx_.begin_command_buffer();
+        prepare_and_count(cb_pre, cam, width, height, scale_modifier, grid_x, grid_y, num_tiles);
+        timings.preprocess_ms = MetalContext::commit_and_wait(cb_pre);
+
+        void* cb_scan = ctx_.begin_command_buffer();
+        encode_exclusive_scan(cb_scan, tiles_touched_, point_offsets_, count_, 0u, true);
+        timings.scan_ms = MetalContext::commit_and_wait(cb_scan);
+    } else {
+        void* cb1 = ctx_.begin_command_buffer();
+        prepare_and_count(cb1, cam, width, height, scale_modifier, grid_x, grid_y, num_tiles);
+        encode_exclusive_scan(cb1, tiles_touched_, point_offsets_, count_, 0u, true);
+        timings.preprocess_ms = MetalContext::commit_and_wait(cb1);
+    }
+
+    const uint32_t total_pairs = total_pairs_buf_.data_as<uint32_t>()[0];
+    timings.total_pairs = total_pairs;
+    last_pairs_ = total_pairs;
+
+    if (total_pairs == 0u) {
+        void* cb = ctx_.begin_command_buffer();
+        ctx_.dispatch_compute(cb, "fill_background_buffer",
+                              {{out_chw_buf_.mtl_buffer(), 0}},
+                              {{&ru, sizeof(ru)}},
+                              width, height, 1, 16, 8, 1);
+        timings.forward_ms = MetalContext::commit_and_wait(cb);
+        timings.total_ms = timings.preprocess_ms + timings.scan_ms + timings.forward_ms;
+        std::memcpy(out_chw.data(), out_chw_buf_.data(), out_floats * sizeof(float));
+        return timings;
+    }
+
+    ensure_pair_capacity(total_pairs);
+    BinningUniforms bu{};
+    bu.num_gaussians = count_;
+    bu.num_tiles = num_tiles;
+    bu.num_pairs = total_pairs;
+    bu.grid_x = grid_x;
+    bu.grid_y = grid_y;
+    bu.compact_box_mult = compact_box_mult_;
+    bu.last_pixel_x = static_cast<float>(width - 1u);
+    bu.last_pixel_y = static_cast<float>(height - 1u);
+
+    const uint32_t active_bits = active_bits_for_tiles(num_tiles);
+    MetalBuffer* sorted_keys = &keys_a_;
+    MetalBuffer* sorted_vals = &vals_a_;
+
+    if (profile_stages) {
+        void* cb_dup = ctx_.begin_command_buffer();
+        ctx_.dispatch_compute(cb_dup, "duplicate_with_keys",
+                              {{projected_.mtl_buffer(), 0},
+                               {tiles_touched_.mtl_buffer(), 0},
+                               {point_offsets_.mtl_buffer(), 0},
+                               {keys_a_.mtl_buffer(), 0},
+                               {vals_a_.mtl_buffer(), 0}},
+                              {{&bu, sizeof(bu)}},
+                              count_, 1, 1, 128, 1, 1);
+        timings.duplicate_ms = MetalContext::commit_and_wait(cb_dup);
+
+        void* cb_sort = ctx_.begin_command_buffer();
+        timings.sort_passes = encode_radix_sort(cb_sort, total_pairs, active_bits, sorted_keys, sorted_vals);
+        timings.sort_ms = MetalContext::commit_and_wait(cb_sort);
+
+        void* cb_rng = ctx_.begin_command_buffer();
+        ctx_.dispatch_compute(cb_rng, "clear_tile_ranges",
+                              {{tile_ranges_.mtl_buffer(), 0}},
+                              {{&num_tiles, sizeof(num_tiles)}},
+                              num_tiles, 1, 1, 256, 1, 1);
+        ctx_.dispatch_compute(cb_rng, "identify_tile_ranges",
+                              {{sorted_keys->mtl_buffer(), 0}, {tile_ranges_.mtl_buffer(), 0}},
+                              {{&bu, sizeof(bu)}},
+                              total_pairs, 1, 1, 256, 1, 1);
+        timings.ranges_ms = MetalContext::commit_and_wait(cb_rng);
+
+        void* cb_fwd = ctx_.begin_command_buffer();
+        ctx_.dispatch_compute(cb_fwd, "render_forward_buffer",
+                              {{tile_ranges_.mtl_buffer(), 0},
+                               {sorted_vals->mtl_buffer(), 0},
+                               {projected_.mtl_buffer(), 0},
+                               {rgb_opacity_.mtl_buffer(), 0},
+                               {out_chw_buf_.mtl_buffer(), 0}},
+                              {{&ru, sizeof(ru)}},
+                              grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
+                              IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+        timings.forward_ms = MetalContext::commit_and_wait(cb_fwd);
+    } else {
+        void* cb2 = ctx_.begin_command_buffer();
+        ctx_.dispatch_compute(cb2, "duplicate_with_keys",
+                              {{projected_.mtl_buffer(), 0},
+                               {tiles_touched_.mtl_buffer(), 0},
+                               {point_offsets_.mtl_buffer(), 0},
+                               {keys_a_.mtl_buffer(), 0},
+                               {vals_a_.mtl_buffer(), 0}},
+                              {{&bu, sizeof(bu)}},
+                              count_, 1, 1, 128, 1, 1);
+        timings.sort_passes = encode_radix_sort(cb2, total_pairs, active_bits, sorted_keys, sorted_vals);
+        ctx_.dispatch_compute(cb2, "clear_tile_ranges",
+                              {{tile_ranges_.mtl_buffer(), 0}},
+                              {{&num_tiles, sizeof(num_tiles)}},
+                              num_tiles, 1, 1, 256, 1, 1);
+        ctx_.dispatch_compute(cb2, "identify_tile_ranges",
+                              {{sorted_keys->mtl_buffer(), 0}, {tile_ranges_.mtl_buffer(), 0}},
+                              {{&bu, sizeof(bu)}},
+                              total_pairs, 1, 1, 256, 1, 1);
+        ctx_.dispatch_compute(cb2, "render_forward_buffer",
+                              {{tile_ranges_.mtl_buffer(), 0},
+                               {sorted_vals->mtl_buffer(), 0},
+                               {projected_.mtl_buffer(), 0},
+                               {rgb_opacity_.mtl_buffer(), 0},
+                               {out_chw_buf_.mtl_buffer(), 0}},
+                              {{&ru, sizeof(ru)}},
+                              grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
+                              IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+        timings.forward_ms = MetalContext::commit_and_wait(cb2);
+    }
+
+    timings.total_ms = timings.preprocess_ms + timings.scan_ms + timings.duplicate_ms
+                     + timings.sort_ms + timings.ranges_ms + timings.forward_ms;
+    std::memcpy(out_chw.data(), out_chw_buf_.data(), out_floats * sizeof(float));
+    return timings;
+}
+
+RenderTimings MetalRasterizer::render_to_texture(
+    const CameraParams& cam,
+    uint32_t width, uint32_t height,
+    const std::array<float, 3>& bg,
+    float scale_modifier,
+    void* mtl_texture,
+    void* external_cmd_buf) {
+    RenderTimings timings{};
+    id<MTLTexture> tex = (__bridge id<MTLTexture>)mtl_texture;
+
+    RenderUniforms ru{};
+    ru.width = width;
+    ru.height = height;
+    ru.grid_x = div_up(width, IGS_BLOCK_X);
+    ru.grid_y = div_up(height, IGS_BLOCK_Y);
+    ru.bg_r = bg[0];
+    ru.bg_g = bg[1];
+    ru.bg_b = bg[2];
+
+    auto encode_fill_bg = [&](id<MTLCommandBuffer> cb) {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)
+            ctx_.compute_pipeline("fill_background_texture");
+        [enc setComputePipelineState:pso];
+        [enc setTexture:tex atIndex:0];
+        [enc setBytes:&ru length:sizeof(ru) atIndex:0];
+        MTLSize tg = MTLSizeMake(16, 8, 1);
+        MTLSize groups = MTLSizeMake(div_up(width, 16u), div_up(height, 8u), 1);
+        [enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
+        [enc endEncoding];
+    };
+
+    if (count_ == 0u) {
+        last_pairs_ = 0u;
+        if (external_cmd_buf) {
+            encode_fill_bg((__bridge id<MTLCommandBuffer>)external_cmd_buf);
+        } else {
+            void* cb = ctx_.begin_command_buffer();
+            encode_fill_bg((__bridge id<MTLCommandBuffer>)cb);
+            timings.total_ms = MetalContext::commit_and_wait(cb);
+        }
+        return timings;
+    }
+
+    // Phase 1: preprocess + prefix scan (commit & wait to read total_pairs from unified memory).
+    uint32_t grid_x = 0, grid_y = 0, num_tiles = 0;
+    void* cb1 = ctx_.begin_command_buffer();
+    prepare_and_count(cb1, cam, width, height, scale_modifier, grid_x, grid_y, num_tiles);
+    encode_exclusive_scan(cb1, tiles_touched_, point_offsets_, count_, 0u, true);
+    timings.preprocess_ms = MetalContext::commit_and_wait(cb1);
+
+    const uint32_t total_pairs = total_pairs_buf_.data_as<uint32_t>()[0];
+    timings.total_pairs = total_pairs;
+    last_pairs_ = total_pairs;
+
+    if (total_pairs == 0u) {
+        if (external_cmd_buf) {
+            encode_fill_bg((__bridge id<MTLCommandBuffer>)external_cmd_buf);
+            timings.total_ms = timings.preprocess_ms;
+        } else {
+            void* cb = ctx_.begin_command_buffer();
+            encode_fill_bg((__bridge id<MTLCommandBuffer>)cb);
+            timings.forward_ms = MetalContext::commit_and_wait(cb);
+            timings.total_ms = timings.preprocess_ms + timings.forward_ms;
+        }
+        return timings;
+    }
+
+    ensure_pair_capacity(total_pairs);
+    BinningUniforms bu{};
+    bu.num_gaussians = count_;
+    bu.num_tiles = num_tiles;
+    bu.num_pairs = total_pairs;
+    bu.grid_x = grid_x;
+    bu.grid_y = grid_y;
+    bu.compact_box_mult = compact_box_mult_;
+    bu.last_pixel_x = static_cast<float>(width - 1u);
+    bu.last_pixel_y = static_cast<float>(height - 1u);
+
+    const uint32_t active_bits = active_bits_for_tiles(num_tiles);
+    void* target_cb = external_cmd_buf ? external_cmd_buf : ctx_.begin_command_buffer();
+    MetalBuffer* sorted_keys = &keys_a_;
+    MetalBuffer* sorted_vals = &vals_a_;
+
+    ctx_.dispatch_compute(target_cb, "duplicate_with_keys",
+                          {{projected_.mtl_buffer(), 0},
+                           {tiles_touched_.mtl_buffer(), 0},
+                           {point_offsets_.mtl_buffer(), 0},
+                           {keys_a_.mtl_buffer(), 0},
+                           {vals_a_.mtl_buffer(), 0}},
+                          {{&bu, sizeof(bu)}},
+                          count_, 1, 1, 128, 1, 1);
+    timings.sort_passes = encode_radix_sort(target_cb, total_pairs, active_bits, sorted_keys, sorted_vals);
+    ctx_.dispatch_compute(target_cb, "clear_tile_ranges",
+                          {{tile_ranges_.mtl_buffer(), 0}},
+                          {{&num_tiles, sizeof(num_tiles)}},
+                          num_tiles, 1, 1, 256, 1, 1);
+    ctx_.dispatch_compute(target_cb, "identify_tile_ranges",
+                          {{sorted_keys->mtl_buffer(), 0}, {tile_ranges_.mtl_buffer(), 0}},
+                          {{&bu, sizeof(bu)}},
+                          total_pairs, 1, 1, 256, 1, 1);
+
+    id<MTLCommandBuffer> cb2 = (__bridge id<MTLCommandBuffer>)target_cb;
+    id<MTLComputeCommandEncoder> enc = [cb2 computeCommandEncoder];
+    id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)
+        ctx_.compute_pipeline("render_forward_texture");
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:(__bridge id<MTLBuffer>)tile_ranges_.mtl_buffer() offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)sorted_vals->mtl_buffer() offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)projected_.mtl_buffer() offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)rgb_opacity_.mtl_buffer() offset:0 atIndex:3];
+    [enc setTexture:tex atIndex:0];
+    [enc setBytes:&ru length:sizeof(ru) atIndex:4];
+    MTLSize tg = MTLSizeMake(IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+    MTLSize groups = MTLSizeMake(grid_x, grid_y, 1);
+    [enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
+    [enc endEncoding];
+
+    if (!external_cmd_buf) {
+        timings.forward_ms = MetalContext::commit_and_wait(target_cb);
+        timings.total_ms = timings.preprocess_ms + timings.forward_ms;
+    } else {
+        timings.total_ms = timings.preprocess_ms;
+    }
+    return timings;
+}
+
+void MetalRasterizer::decode_sh_rest(
+    const int8_t* sh_rest_q, size_t bytes, uint32_t count, std::vector<float>& out_rgb) {
+    out_rgb.resize(static_cast<size_t>(count) * IGS_SH_REST_COEFFS * 3u);
+    if (count == 0u) return;
+    MetalBuffer in_buf = ctx_.make_buffer(bytes);
+    std::memcpy(in_buf.data(), sh_rest_q, bytes);
+    MetalBuffer out_buf = ctx_.make_buffer(out_rgb.size() * sizeof(float));
+
+    void* cb = ctx_.begin_command_buffer();
+    ctx_.dispatch_compute(cb, "decode_sh_rest_test",
+                          {{in_buf.mtl_buffer(), 0}, {out_buf.mtl_buffer(), 0}},
+                          {{&count, sizeof(count)}},
+                          count, 1, 1, 128, 1, 1);
+    MetalContext::commit_and_wait(cb);
+    std::memcpy(out_rgb.data(), out_buf.data(), out_rgb.size() * sizeof(float));
+}
+
+}  // namespace igs_metal
