@@ -1,14 +1,14 @@
 name: macOS Apple Silicon Metal CI
 
+# Automatic push/pull_request triggers are disabled because GitHub's hosted
+# macOS arm64 runner pool currently times out before acquiring a VM.
+# Run manually via Actions -> "Run workflow" when runner capacity is available.
 on:
-  push:
-    branches:
-      - main
-      - apple-silicon-metal
-  pull_request:
-    branches:
-      - main
   workflow_dispatch:
+
+concurrency:
+  group: metal-macos-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-and-test:
