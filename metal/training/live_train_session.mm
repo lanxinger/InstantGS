@@ -113,6 +113,17 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         B = std::min<uint32_t>(B, static_cast<uint32_t>(scene_.train_views.size()));
         last_lvl_ = lvl;
         last_bs_ = B;
+        if (progressive_ && lvl < 2 && !st_maps_[2].empty()) {
+            st_maps_[2].clear(); st_maps_[2].shrink_to_fit();
+        }
+        if (progressive_ && lvl < 1 && !st_maps_[1].empty()) {
+            st_maps_[1].clear(); st_maps_[1].shrink_to_fit();
+        }
+        if (iter > cfg_.densify_until_iter) {
+            for (auto& st : st_maps_) {
+                if (!st.empty()) { st.clear(); st.shrink_to_fit(); }
+            }
+        }
 
         AdamConfig ac{};
         ac.lr_xyz = exp_lr_decay(iter, cfg_.iterations, cfg_.position_lr_init, cfg_.position_lr_final)

@@ -190,6 +190,8 @@ kernel void preprocess_gaussians(
         conic_scale * (cov_xx * det_inv));
 
     const float sigmoid_op = 1.0f / (1.0f + exp(-opacities_raw[idx]));
+    if (u.min_opacity_cutoff > 0.0f && sigmoid_op < u.min_opacity_cutoff) return;
+    if (u.max_scale_cutoff > 0.0f && max(scale.x, max(scale.y, scale.z)) > u.max_scale_cutoff) return;
     const float filter_factor = sqrt(det_unfiltered * det_inv);
     const float opacity = sigmoid_op * filter_factor;
     if (!(opacity >= (1.0f / IGS_INV_MIN_ALPHA))) return;

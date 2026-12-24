@@ -26,7 +26,7 @@ struct ColmapView {
     double fx = 0.0;
     double fy = 0.0;
     CameraParams camera{};
-    MetalBuffer image_chw;              // float32 [3, height, width] in [0, 1]
+    MetalBuffer image_chw;              // uint8_t [3, height, width] in [0, 255]
     MetalBuffer image_chw_half;         // optional 1/2-res mip for progressive training
     MetalBuffer image_chw_quarter;      // optional 1/4-res mip for progressive training
 };

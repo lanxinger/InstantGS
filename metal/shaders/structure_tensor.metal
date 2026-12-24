@@ -241,3 +241,13 @@ kernel void st_multiscale_blend(
     const float lambda_max = 0.5f * ((Txx + Tyy) + sqrt(max(0.0f, disc)));
     out_map[p] = sqrt(max(0.0f, lambda_max));
 }
+
+kernel void st_u8_to_f32(
+    device const uchar* src    [[buffer(0)]],
+    device float* dst          [[buffer(1)]],
+    constant uint32_t& count   [[buffer(2)]],
+    uint gid                   [[thread_position_in_grid]])
+{
+    if (gid >= count) return;
+    dst[gid] = float(src[gid]) * (1.0f / 255.0f);
+}

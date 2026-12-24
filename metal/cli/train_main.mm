@@ -215,6 +215,8 @@ int main(int argc, char** argv) {
 
         const uint32_t quarter_end = cfg.iterations * 4u / 10u;
         const uint32_t half_end = cfg.iterations * 6u / 10u;
+        int prev_lvl = -1;
+        bool released_q = false, released_h = false, released_st = false;
 
         for (uint32_t iter = 1; iter <= cfg.iterations; ++iter) {
             rast.set_sh_degree(igs_metal::sh_degree_at_iter(iter, cfg));
@@ -232,6 +234,23 @@ int main(int argc, char** argv) {
                     lvl = 0;
                     if (!batch_size_explicit) B = 1u;
                 }
+            }
+            if (prev_lvl != -1 && prev_lvl != lvl) {
+                st_maps[prev_lvl].clear();
+                st_maps[prev_lvl].shrink_to_fit();
+            }
+            prev_lvl = lvl;
+            if (progressive && !released_q && iter > quarter_end) {
+                for (auto& v : scene.train_views) v.image_chw_quarter = {};
+                released_q = true;
+            }
+            if (progressive && !released_h && iter > half_end) {
+                for (auto& v : scene.train_views) v.image_chw_half = {};
+                released_h = true;
+            }
+            if (!released_st && iter > cfg.densify_until_iter) {
+                for (auto& st : st_maps) { st.clear(); st.shrink_to_fit(); }
+                released_st = true;
             }
             B = std::min<uint32_t>(B, static_cast<uint32_t>(scene.train_views.size()));
 

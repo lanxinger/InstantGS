@@ -117,8 +117,20 @@ void compute_structure_tensor_map(
     keep_alive.reserve(24);
 
     void* cb = ctx.begin_command_buffer();
+    // Auto-expand uint8_t CHW images to temporary FP32 on GPU.
+    MetalBuffer f32_input;
+    const MetalBuffer* img_src = &img_chw;
+    if (img_chw.size_bytes() == static_cast<size_t>(width) * height * 3u) {
+        const uint32_t n_elems = width * height * 3u;
+        f32_input.resize(dev, static_cast<size_t>(n_elems) * sizeof(float));
+        ctx.dispatch_compute(cb, "st_u8_to_f32",
+                             {img_chw.binding(), f32_input.binding()},
+                             {{&n_elems, sizeof(n_elems)}},
+                             n_elems, 1, 1, 256, 1, 1);
+        img_src = &f32_input;
+    }
     // Pre-smooth with sigma=1.0 and compute base Sobel structure tensor.
-    encode_blur(ctx, cb, img_chw, tmp_rgb, presmooth, width, height, 3u, 1.0);
+    encode_blur(ctx, cb, *img_src, tmp_rgb, presmooth, width, height, 3u, 1.0);
     StBlurUniforms sb{width, height, 3u, 1};
     ctx.dispatch_compute(cb, "st_sobel_tensor",
                          {{presmooth.mtl_buffer(), 0}, {base_tensor.mtl_buffer(), 0}, {max_trace.mtl_buffer(), 0}},
@@ -236,7 +248,7 @@ void compute_structure_tensor_map(
     }
 
     ctx.dispatch_compute(cb, "st_multiscale_blend",
-                         {{img_chw.mtl_buffer(), 0},
+                         {img_src->binding(),
                           {presmooth.mtl_buffer(), 0},
                           {st_levels[0].mtl_buffer(), 0},
                           {st_levels[1].mtl_buffer(), 0},

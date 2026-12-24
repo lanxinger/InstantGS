@@ -302,25 +302,26 @@ std::string resolve_image_path(const fs::path& folder, const std::string& name) 
 }
 
 void downsample_2x_box_chw(
-    const float* src, uint32_t sw, uint32_t sh,
+    const uint8_t* src, uint32_t sw, uint32_t sh,
     MetalContext& ctx, MetalBuffer& dst_buf, uint32_t& dw, uint32_t& dh) {
     dw = std::max(1u, sw / 2u);
     dh = std::max(1u, sh / 2u);
     const size_t s_plane = static_cast<size_t>(sw) * sh;
     const size_t d_plane = static_cast<size_t>(dw) * dh;
-    dst_buf.resize(ctx.mtl_device(), d_plane * 3u * sizeof(float));
-    float* dst = dst_buf.data_as<float>();
+    dst_buf.resize(ctx.mtl_device(), d_plane * 3u);
+    uint8_t* dst = dst_buf.data_as<uint8_t>();
     for (uint32_t c = 0; c < 3u; ++c) {
-        const float* sc = src + c * s_plane;
-        float* dc = dst + c * d_plane;
+        const uint8_t* sc = src + c * s_plane;
+        uint8_t* dc = dst + c * d_plane;
         for (uint32_t y = 0; y < dh; ++y) {
             const uint32_t sy0 = std::min(sh - 1u, y * 2u);
             const uint32_t sy1 = std::min(sh - 1u, sy0 + 1u);
             for (uint32_t x = 0; x < dw; ++x) {
                 const uint32_t sx0 = std::min(sw - 1u, x * 2u);
                 const uint32_t sx1 = std::min(sw - 1u, sx0 + 1u);
-                dc[y * dw + x] = 0.25f * (sc[sy0 * sw + sx0] + sc[sy0 * sw + sx1] +
-                                          sc[sy1 * sw + sx0] + sc[sy1 * sw + sx1]);
+                const uint32_t sum = uint32_t(sc[sy0 * sw + sx0]) + uint32_t(sc[sy0 * sw + sx1])
+                                   + uint32_t(sc[sy1 * sw + sx0]) + uint32_t(sc[sy1 * sw + sx1]);
+                dc[y * dw + x] = static_cast<uint8_t>((sum + 2u) >> 2u);
             }
         }
     }
@@ -363,13 +364,12 @@ void decode_image_chw(
         CGImageRelease(img);
 
         const size_t plane = static_cast<size_t>(target_w) * target_h;
-        out_buf.resize(ctx.mtl_device(), plane * 3u * sizeof(float));
-        float* dst = out_buf.data_as<float>();
-        constexpr float inv255 = 1.0f / 255.0f;
+        out_buf.resize(ctx.mtl_device(), plane * 3u);
+        uint8_t* dst = out_buf.data_as<uint8_t>();
         for (size_t i = 0; i < plane; ++i) {
-            dst[i] = static_cast<float>(rgba[4u * i + 0u]) * inv255;
-            dst[plane + i] = static_cast<float>(rgba[4u * i + 1u]) * inv255;
-            dst[2u * plane + i] = static_cast<float>(rgba[4u * i + 2u]) * inv255;
+            dst[i] = rgba[4u * i + 0u];
+            dst[plane + i] = rgba[4u * i + 1u];
+            dst[2u * plane + i] = rgba[4u * i + 2u];
         }
     }
 }
@@ -514,9 +514,9 @@ ColmapScene load_colmap_scene(
             scene.test_views.push_back(std::move(all_views[i]));
         } else {
             ColmapView tv = std::move(all_views[i]);
-            downsample_2x_box_chw(tv.image_chw.data_as<float>(), tv.width, tv.height,
+            downsample_2x_box_chw(tv.image_chw.data_as<uint8_t>(), tv.width, tv.height,
                                   ctx, tv.image_chw_half, tv.width_half, tv.height_half);
-            downsample_2x_box_chw(tv.image_chw_half.data_as<float>(), tv.width_half, tv.height_half,
+            downsample_2x_box_chw(tv.image_chw_half.data_as<uint8_t>(), tv.width_half, tv.height_half,
                                   ctx, tv.image_chw_quarter, tv.width_quarter, tv.height_quarter);
             scene.train_views.push_back(std::move(tv));
         }

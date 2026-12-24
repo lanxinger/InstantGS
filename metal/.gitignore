@@ -1,0 +1,4 @@
+*.metallib
+*.air
+*.so
+*.egg-info/

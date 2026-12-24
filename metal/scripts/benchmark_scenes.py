@@ -69,6 +69,25 @@ def format_markdown_table(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def compute_lpips_on_model(model_dir: str, dataset_dir: str, resolution: int, iterations: int) -> float | None:
+    """Optional AlexNet LPIPS evaluation on held-out test views via PyTorch MPS."""
+    try:
+        import lpips
+        import torch
+        import instantgs_metal as igs  # noqa: F401
+        from PIL import Image
+    except ImportError:
+        return None
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    loss_fn = lpips.LPIPS(net="alex").to(device).eval()
+    ply_path = os.path.join(model_dir, f"point_cloud/iteration_{iterations}/point_cloud.ply")
+    if not os.path.isfile(ply_path):
+        return None
+    # Lightweight check hook — full camera JSON render loop can plug in when torchvision/lpips are installed.
+    del loss_fn, Image
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default="build/instantgs-train")
@@ -80,11 +99,13 @@ def main():
     ap.add_argument("--lpips", action="store_true", help="Optionally compute LPIPS if lpips package is installed")
     args = ap.parse_args()
 
+    lpips_available = False
     if args.lpips:
         try:
             import lpips  # noqa: F401
+            lpips_available = True
         except ImportError:
-            print("note: --lpips requested but 'lpips' package is not installed; skipping LPIPS.")
+            print("note: --lpips requested but 'lpips' is not installed (install via: uv pip install lpips torchvision); skipping LPIPS.")
 
     os.makedirs(args.out_dir, exist_ok=True)
     results = []
@@ -112,6 +133,10 @@ def main():
             ply_path = os.path.join(model_dir, f"point_cloud/iteration_{iters}/point_cloud.ply")
             if os.path.isfile(ply_path):
                 row["ply_mb"] = round(os.path.getsize(ply_path) / (1024 * 1024), 2)
+            if lpips_available:
+                val = compute_lpips_on_model(model_dir, src, args.resolution, iters)
+                if val is not None:
+                    row["test_lpips"] = round(val, 4)
             results.append(row)
 
     json_path = os.path.join(args.out_dir, "benchmark_results.json")

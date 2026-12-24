@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68", "pybind11>=2.11", "numpy"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "instantgs-metal"
+version = "0.1.0"
+description = "Apple Silicon (Metal 3.1) rasterizer and zero-copy PyTorch MPS bindings for InstantGS"
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+
+[project.optional-dependencies]
+mps = ["torch>=2.2"]
+lpips = ["torch>=2.2", "lpips", "torchvision"]
+
+[tool.setuptools]
+packages = ["instantgs_metal"]
+package-dir = {"" = "."}
+
+[tool.setuptools.package-data]
+instantgs_metal = ["*.so", "*.metallib"]

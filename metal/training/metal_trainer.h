@@ -233,6 +233,9 @@ private:
     MetalBuffer m_opacities_, v_opacities_;
     MetalBuffer m_sh_dc_, v_sh_dc_;
     MetalBuffer m_sh_rest_, v_sh_rest_;
+
+    // Persistent multi-view batch gradient accumulators (avoids per-iter GPU allocations).
+    MetalBuffer acc_xyz_, acc_sc_, acc_rot_, acc_op_, acc_dc_, acc_rest_;
 };
 
 }  // namespace igs_metal

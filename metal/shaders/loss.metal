@@ -410,3 +410,217 @@ kernel void eval_ssim_11x11(
         }
     }
 }
+
+// --- uint8_t target variants (4x smaller unified-memory footprint for training images) ---
+
+kernel void loss_fused_l1_ssim_u8(
+    device const float* pred           [[buffer(0)]],
+    device const uchar* target         [[buffer(1)]],
+    device float* dL_dpixels           [[buffer(2)]],
+    device atomic<float>* loss_mse_out [[buffer(3)]],
+    constant LossUniforms& u           [[buffer(4)]],
+    uint3 gid                          [[thread_position_in_grid]],
+    uint3 tg_id                        [[threadgroup_position_in_grid]],
+    uint3 local_xy                     [[thread_position_in_threadgroup]],
+    uint local_rank                    [[thread_index_in_threadgroup]],
+    uint sg_id                         [[simdgroup_index_in_threadgroup]],
+    uint lane                          [[thread_index_in_simdgroup]])
+{
+    threadgroup float s_pred[12][20];
+    threadgroup float s_targ[12][20];
+    threadgroup float s_mu1[10][18];
+    threadgroup float s_s11[10][18];
+    threadgroup float s_s12[10][18];
+    threadgroup float s_ssim[8][16];
+    threadgroup float sg_loss[4];
+    threadgroup float sg_mse[4];
+
+    constexpr float kInv255 = 1.0f / 255.0f;
+    const int W = int(u.width);
+    const int H = int(u.height);
+    const int tile_x = int(tg_id.x * IGS_BLOCK_X);
+    const int tile_y = int(tg_id.y * IGS_BLOCK_Y);
+    const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
+    const uint64_t c_base = uint64_t(gid.z) * plane;
+    const bool valid_ch = (gid.z < u.channels);
+
+    for (uint32_t i = local_rank; i < 240u; i += IGS_BLOCK_SIZE) {
+        const int ly = int(i / 20u);
+        const int lx = int(i - uint32_t(ly) * 20u);
+        const int gx = tile_x + lx - 2;
+        const int gy = tile_y + ly - 2;
+        float pv = 0.0f, tv = 0.0f;
+        if (valid_ch && gx >= 0 && gx < W && gy >= 0 && gy < H) {
+            const uint64_t idx = c_base + uint64_t(gy) * uint64_t(W) + uint64_t(gx);
+            pv = pred[idx];
+            tv = float(target[idx]) * kInv255;
+        }
+        s_pred[ly][lx] = pv;
+        s_targ[ly][lx] = tv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint32_t i = local_rank; i < 180u; i += IGS_BLOCK_SIZE) {
+        const int my = int(i / 18u);
+        const int mx = int(i - uint32_t(my) * 18u);
+        const int gx = tile_x + mx - 1;
+        const int gy = tile_y + my - 1;
+        if (!valid_ch || gx < 0 || gx >= W || gy < 0 || gy >= H) {
+            s_mu1[my][mx] = 0.0f;
+            s_s11[my][mx] = 0.0f;
+            s_s12[my][mx] = 0.0f;
+            if (mx >= 1 && mx <= 16 && my >= 1 && my <= 8) s_ssim[my - 1][mx - 1] = 0.0f;
+        } else {
+            float mu1 = 0.0f, mu2 = 0.0f, s11 = 0.0f, s22 = 0.0f, s12 = 0.0f;
+            for (int dy = -1; dy <= 1; ++dy) {
+                const float wy = ssim_weight_1d(dy);
+                const int sy = my + 1 + dy;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const float w = wy * ssim_weight_1d(dx);
+                    const int sx = mx + 1 + dx;
+                    const float p = s_pred[sy][sx];
+                    const float t = s_targ[sy][sx];
+                    mu1 += w * p; mu2 += w * t;
+                    s11 += w * p * p; s22 += w * t * t; s12 += w * p * t;
+                }
+            }
+            const float sigma1_sq = s11 - mu1 * mu1;
+            const float sigma2_sq = s22 - mu2 * mu2;
+            const float sigma12 = s12 - mu1 * mu2;
+            const float C = 2.0f * mu1 * mu2 + u.C1;
+            const float D = 2.0f * sigma12 + u.C2;
+            const float A = mu1 * mu1 + mu2 * mu2 + u.C1;
+            const float B = sigma1_sq + sigma2_sq + u.C2;
+            const float inv_ab = 1.0f / (A * B);
+            const float cd_ab2 = (C * D) * inv_ab * inv_ab;
+            s_s11[my][mx] = -cd_ab2 * A;
+            s_s12[my][mx] = 2.0f * C * inv_ab;
+            s_mu1[my][mx] = 2.0f * mu2 * (D - C) * inv_ab + 2.0f * mu1 * (A - B) * cd_ab2;
+            if (mx >= 1 && mx <= 16 && my >= 1 && my <= 8) s_ssim[my - 1][mx - 1] = (C * D) * inv_ab;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int cx = tile_x + int(local_xy.x);
+    const int cy = tile_y + int(local_xy.y);
+    float pix_loss = 0.0f, pix_mse = 0.0f;
+
+    if (valid_ch && cx < W && cy < H) {
+        float f_mu1 = 0.0f, f_s11 = 0.0f, f_s12 = 0.0f;
+        for (int dy = -1; dy <= 1; ++dy) {
+            const float wy = ssim_weight_1d(dy);
+            const int my = int(local_xy.y) + 1 + dy;
+            for (int dx = -1; dx <= 1; ++dx) {
+                const float w = wy * ssim_weight_1d(dx);
+                const int mx = int(local_xy.x) + 1 + dx;
+                f_mu1 += w * s_mu1[my][mx];
+                f_s11 += w * s_s11[my][mx];
+                f_s12 += w * s_s12[my][mx];
+            }
+        }
+        const float ssim = s_ssim[local_xy.y][local_xy.x];
+        const float p = s_pred[local_xy.y + 2u][local_xy.x + 2u];
+        const float t = s_targ[local_xy.y + 2u][local_xy.x + 2u];
+        const float diff = p - t;
+        const float sign_diff = (diff > 0.0f ? 1.0f : 0.0f) - (diff < 0.0f ? 1.0f : 0.0f);
+        const float d_ssim_dp = f_mu1 + 2.0f * p * f_s11 + t * f_s12;
+        const uint64_t p_idx = c_base + uint64_t(cy) * uint64_t(W) + uint64_t(cx);
+        dL_dpixels[p_idx] = u.inv_count * (
+            u.lambda_l1 * sign_diff - u.lambda_dssim * d_ssim_dp + 2.0f * u.lambda_l2 * diff);
+        pix_loss = u.lambda_l1 * fabs(diff) + u.lambda_dssim * (1.0f - ssim) + u.lambda_l2 * (diff * diff);
+        pix_mse = diff * diff;
+    }
+
+    const float sl = simd_sum(pix_loss);
+    const float sm = simd_sum(pix_mse);
+    if (lane == 0u) { sg_loss[sg_id] = sl; sg_mse[sg_id] = sm; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (local_rank == 0u) {
+        const float total_loss = (sg_loss[0] + sg_loss[1]) + (sg_loss[2] + sg_loss[3]);
+        const float total_mse = (sg_mse[0] + sg_mse[1]) + (sg_mse[2] + sg_mse[3]);
+        if (total_loss != 0.0f) atomic_fetch_add_explicit(&loss_mse_out[0], total_loss * u.inv_count, memory_order_relaxed);
+        if (total_mse != 0.0f) atomic_fetch_add_explicit(&loss_mse_out[1], total_mse * u.inv_count, memory_order_relaxed);
+    }
+}
+
+kernel void eval_ssim_11x11_u8(
+    device const float* pred        [[buffer(0)]],
+    device const uchar* target      [[buffer(1)]],
+    device atomic<float>* out_accum [[buffer(2)]],
+    constant LossUniforms& u        [[buffer(3)]],
+    uint3 gid                       [[thread_position_in_grid]],
+    uint3 tg_id                     [[threadgroup_position_in_grid]],
+    uint3 local_xy                  [[thread_position_in_threadgroup]],
+    uint local_rank                 [[thread_index_in_threadgroup]],
+    uint sg_id                      [[simdgroup_index_in_threadgroup]],
+    uint lane                       [[thread_index_in_simdgroup]])
+{
+    threadgroup float s_pred[18][26];
+    threadgroup float s_targ[18][26];
+    threadgroup float sg_ssim[4];
+    threadgroup float sg_mse[4];
+
+    constexpr float kInv255 = 1.0f / 255.0f;
+    const int W = int(u.width);
+    const int H = int(u.height);
+    const int tile_x = int(tg_id.x * IGS_BLOCK_X);
+    const int tile_y = int(tg_id.y * IGS_BLOCK_Y);
+    const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
+    const uint64_t c_base = uint64_t(gid.z) * plane;
+    const bool valid_ch = (gid.z < u.channels);
+
+    for (uint32_t i = local_rank; i < 468u; i += IGS_BLOCK_SIZE) {
+        const int ly = int(i / 26u);
+        const int lx = int(i - uint32_t(ly) * 26u);
+        const int gx = tile_x + lx - 5;
+        const int gy = tile_y + ly - 5;
+        float pv = 0.0f, tv = 0.0f;
+        if (valid_ch && gx >= 0 && gx < W && gy >= 0 && gy < H) {
+            const uint64_t idx = c_base + uint64_t(gy) * uint64_t(W) + uint64_t(gx);
+            pv = pred[idx];
+            tv = float(target[idx]) * kInv255;
+        }
+        s_pred[ly][lx] = pv;
+        s_targ[ly][lx] = tv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int cx = tile_x + int(local_xy.x);
+    const int cy = tile_y + int(local_xy.y);
+    float pix_ssim = 0.0f, pix_mse = 0.0f;
+
+    if (valid_ch && cx < W && cy < H) {
+        float mu1 = 0.0f, mu2 = 0.0f, s11 = 0.0f, s22 = 0.0f, s12 = 0.0f;
+        for (int dy = 0; dy < 11; ++dy) {
+            const float wy = kSsim11W[dy];
+            const int sy = int(local_xy.y) + dy;
+            for (int dx = 0; dx < 11; ++dx) {
+                const float w = wy * kSsim11W[dx];
+                const int sx = int(local_xy.x) + dx;
+                const float p = s_pred[sy][sx];
+                const float t = s_targ[sy][sx];
+                mu1 += w * p; mu2 += w * t;
+                s11 += w * p * p; s22 += w * t * t; s12 += w * p * t;
+            }
+        }
+        const float sigma1_sq = s11 - mu1 * mu1;
+        const float sigma2_sq = s22 - mu2 * mu2;
+        const float sigma12 = s12 - mu1 * mu2;
+        const float num = (2.0f * mu1 * mu2 + u.C1) * (2.0f * sigma12 + u.C2);
+        const float den = (mu1 * mu1 + mu2 * mu2 + u.C1) * (sigma1_sq + sigma2_sq + u.C2);
+        pix_ssim = num / den;
+        const float d = s_pred[local_xy.y + 5u][local_xy.x + 5u] - s_targ[local_xy.y + 5u][local_xy.x + 5u];
+        pix_mse = d * d;
+    }
+
+    const float ss = simd_sum(pix_ssim);
+    const float sm = simd_sum(pix_mse);
+    if (lane == 0u) { sg_ssim[sg_id] = ss; sg_mse[sg_id] = sm; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (local_rank == 0u) {
+        const float total_ssim = (sg_ssim[0] + sg_ssim[1]) + (sg_ssim[2] + sg_ssim[3]);
+        const float total_mse = (sg_mse[0] + sg_mse[1]) + (sg_mse[2] + sg_mse[3]);
+        if (total_ssim != 0.0f) atomic_fetch_add_explicit(&out_accum[0], total_ssim * u.inv_count, memory_order_relaxed);
+        if (total_mse != 0.0f) atomic_fetch_add_explicit(&out_accum[1], total_mse * u.inv_count, memory_order_relaxed);
+    }
+}

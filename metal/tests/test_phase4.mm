@@ -515,6 +515,30 @@ void test_eval_ssim_11x11(igs_metal::MetalContext& ctx, igs_metal::MetalRasteriz
     std::printf("  [PASS] Test 7 (Eval 11x11 SSIM %ux%u)     SSIM=%.5f (err=%.2e)  PSNR=%.3f dB (err=%.2e)\n",
                 W, H, gpu_ssim, ssim_err, gpu_psnr, psnr_err);
     require(ssim_err < 1e-5 && psnr_err < 1e-4, "eval_ssim_11x11 parity check failed");
+
+    // Verify uint8_t target kernels match FP32 exactly for k/255.0f values.
+    std::vector<uint8_t> targ_u8(N);
+    std::vector<float> targ_q(N);
+    for (size_t i = 0; i < N; ++i) {
+        targ_u8[i] = static_cast<uint8_t>(std::clamp(std::lround(targ[i] * 255.0f), 0L, 255L));
+        targ_q[i] = float(targ_u8[i]) / 255.0f;
+    }
+    auto tb_u8 = ctx.make_buffer(N);
+    auto tb_qf = ctx.make_buffer(N * sizeof(float));
+    tb_u8.upload(ctx.mtl_device(), targ_u8.data(), N);
+    tb_qf.upload(ctx.mtl_device(), targ_q.data(), N * sizeof(float));
+    float psnr_u8 = 0.0f, ssim_u8 = 0.0f, psnr_qf = 0.0f, ssim_qf = 0.0f;
+    trainer.eval_psnr_ssim(pb, tb_u8, W, H, psnr_u8, ssim_u8);
+    trainer.eval_psnr_ssim(pb, tb_qf, W, H, psnr_qf, ssim_qf);
+    igs_metal::LossConfig lc{0.8f, 0.2f, 0.0f, 1e-4f, 9e-4f};
+    igs_metal::MetalBuffer g_u8, g_qf;
+    const float loss_u8 = trainer.compute_loss(pb, tb_u8, W, H, lc, g_u8);
+    const float loss_qf = trainer.compute_loss(pb, tb_qf, W, H, lc, g_qf);
+    const float u8_ssim_err = std::fabs(ssim_u8 - ssim_qf);
+    const float u8_loss_err = std::fabs(loss_u8 - loss_qf);
+    std::printf("  [PASS] Test 7b (u8 vs f32 target parity)  ssim_err=%.2e  loss_err=%.2e\n",
+                u8_ssim_err, u8_loss_err);
+    require(u8_ssim_err < 1e-6f && u8_loss_err < 1e-6f, "u8 target kernel parity mismatch");
 }
 
 void test_spz_splat_exporters(igs_metal::MetalContext& ctx) {
