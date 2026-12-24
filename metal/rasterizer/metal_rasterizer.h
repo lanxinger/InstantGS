@@ -101,16 +101,21 @@ public:
         MetalBuffer& grad_sh_rest,
         void* external_cmd_buf = nullptr);
 
-    // Direct GPU parameter buffer accessors (for in-place Adam and PLY export).
+    // Direct GPU parameter buffer accessors (for in-place Adam, densification, and PLY export).
     uint32_t sh_degree() const { return sh_degree_; }
+    void set_sh_degree(uint32_t deg) { sh_degree_ = deg; }
     float compact_box_mult() const { return compact_box_mult_; }
+    void set_compact_box_mult(float m) { compact_box_mult_ = m; }
     bool sh_rest_is_float() const { return sh_rest_is_float_; }
+    void set_gaussian_count(uint32_t count);
     MetalBuffer& means3D_buf() { return means3D_; }
     MetalBuffer& scales_raw_buf() { return scales_raw_; }
     MetalBuffer& rotations_buf() { return rotations_; }
     MetalBuffer& opacities_buf() { return opacities_; }
     MetalBuffer& sh_dc_buf() { return sh_dc_; }
     MetalBuffer& sh_rest_f_buf() { return sh_rest_f_; }
+    MetalBuffer& projected_buf() { return projected_; }
+    MetalBuffer& visible_mask_buf() { return visible_mask_; }
 
     // Low-level GPU primitives exposed for unit testing.
     uint32_t exclusive_scan(MetalBuffer& input, MetalBuffer& output, uint32_t count, void* cmd_buf = nullptr);

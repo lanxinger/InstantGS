@@ -204,6 +204,106 @@ TrainStepResult MetalTrainer::train_step(
     return res;
 }
 
+void MetalTrainer::resize_grad_buffers(uint32_t count) {
+    if (count == 0u) return;
+    void* dev = ctx_.mtl_device();
+    const size_t P = static_cast<size_t>(count);
+    projected_grads_.resize(dev, P * IGS_PROJ_GRAD_FIELDS * sizeof(float));
+    grad_means3D_.resize(dev, P * 3u * sizeof(float));
+    grad_scales_.resize(dev, P * 3u * sizeof(float));
+    grad_rotations_.resize(dev, P * 4u * sizeof(float));
+    grad_opacities_.resize(dev, P * sizeof(float));
+    grad_sh_dc_.resize(dev, P * 3u * sizeof(float));
+    grad_sh_rest_.resize(dev, P * IGS_SH_REST_VALUES * sizeof(float));
+}
+
+TrainStepResult MetalTrainer::train_batch_multi(
+    const std::vector<CameraParams>& cams,
+    const std::vector<const MetalBuffer*>& targets,
+    uint32_t width, uint32_t height,
+    const std::array<float, 3>& bg,
+    const LossConfig& loss_cfg,
+    const AdamConfig& adam_cfg,
+    const std::function<void(uint32_t, uint32_t, uint32_t)>& per_view_stats,
+    float scale_modifier) {
+    TrainStepResult res{};
+    const uint32_t B = static_cast<uint32_t>(cams.size());
+    const uint32_t P = rast_.gaussian_count();
+    if (B == 0u || P == 0u) return res;
+
+    void* dev = ctx_.mtl_device();
+    const uint32_t c3 = P * 3u, c4 = P * 4u, c1 = P, c45 = P * IGS_SH_REST_VALUES;
+    MetalBuffer acc_xyz = ctx_.make_buffer(size_t(c3) * sizeof(float));
+    MetalBuffer acc_sc = ctx_.make_buffer(size_t(c3) * sizeof(float));
+    MetalBuffer acc_rot = ctx_.make_buffer(size_t(c4) * sizeof(float));
+    MetalBuffer acc_op = ctx_.make_buffer(size_t(c1) * sizeof(float));
+    MetalBuffer acc_dc = ctx_.make_buffer(size_t(c3) * sizeof(float));
+    MetalBuffer acc_rest = ctx_.make_buffer(size_t(c45) * sizeof(float));
+
+    const float inv_B = 1.0f / float(B);
+    double loss_sum = 0.0;
+
+    for (uint32_t v = 0; v < B; ++v) {
+        const auto ft = rast_.forward_training(cams[v], width, height, bg, scale_modifier, pred_chw_, false);
+        res.forward_ms += ft.total_ms;
+        res.pairs += ft.total_pairs;
+
+        double lms = 0.0;
+        loss_sum += compute_loss(pred_chw_, *targets[v], width, height, loss_cfg, dL_dpixels_, &lms);
+        res.loss_ms += lms;
+
+        void* cb = ctx_.begin_command_buffer();
+        rast_.backward_render(width, height, bg, dL_dpixels_, projected_grads_, cb);
+        if (v == 0u) {
+            rast_.backward_preprocess(cams[v], width, height, scale_modifier, projected_grads_,
+                                      acc_xyz, acc_sc, acc_rot, acc_op, acc_dc, acc_rest, cb);
+        } else {
+            rast_.backward_preprocess(cams[v], width, height, scale_modifier, projected_grads_,
+                                      grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
+                                      grad_sh_dc_, grad_sh_rest_, cb);
+            auto accum = [&](MetalBuffer& dst, MetalBuffer& src, uint32_t n) {
+                ctx_.dispatch_compute(cb, "accumulate_float_buffer",
+                                      {{dst.mtl_buffer(), 0}, {src.mtl_buffer(), 0}},
+                                      {{&n, sizeof(n)}}, n, 1, 1, 256, 1, 1);
+            };
+            accum(acc_xyz, grad_means3D_, c3);
+            accum(acc_sc, grad_scales_, c3);
+            accum(acc_rot, grad_rotations_, c4);
+            accum(acc_op, grad_opacities_, c1);
+            accum(acc_dc, grad_sh_dc_, c3);
+            accum(acc_rest, grad_sh_rest_, c45);
+        }
+        res.backward_render_ms += MetalContext::commit_and_wait(cb);
+        if (per_view_stats) per_view_stats(v, width, height);
+    }
+
+    // Scale accumulated gradients by 1 / B and run Adam.
+    void* cb_step = ctx_.begin_command_buffer();
+    auto scale_g = [&](MetalBuffer& buf, uint32_t n) {
+        ctx_.dispatch_compute(cb_step, "scale_float_buffer",
+                              {{buf.mtl_buffer(), 0}},
+                              {{&inv_B, sizeof(inv_B)}, {&n, sizeof(n)}},
+                              n, 1, 1, 256, 1, 1);
+    };
+    scale_g(acc_xyz, c3); scale_g(acc_sc, c3); scale_g(acc_rot, c4);
+    scale_g(acc_op, c1);  scale_g(acc_dc, c3); scale_g(acc_rest, c45);
+
+    std::swap(grad_means3D_, acc_xyz);
+    std::swap(grad_scales_, acc_sc);
+    std::swap(grad_rotations_, acc_rot);
+    std::swap(grad_opacities_, acc_op);
+    std::swap(grad_sh_dc_, acc_dc);
+    std::swap(grad_sh_rest_, acc_rest);
+
+    apply_adam_all(adam_cfg, cb_step);
+    res.adam_ms = MetalContext::commit_and_wait(cb_step);
+
+    res.loss = static_cast<float>(loss_sum * double(inv_B));
+    res.total_ms = res.forward_ms + res.loss_ms + res.backward_render_ms + res.adam_ms;
+    (void)dev;
+    return res;
+}
+
 void MetalTrainer::export_ply(const std::string& path) const {
     const uint32_t P = rast_.gaussian_count();
     const auto parent = std::filesystem::path(path).parent_path();

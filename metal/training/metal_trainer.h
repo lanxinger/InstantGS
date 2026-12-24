@@ -2,7 +2,9 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <vector>
 
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
@@ -50,6 +52,7 @@ public:
 
     // Allocates/zeros gradient and Adam moment buffers for the currently uploaded Gaussian count.
     void reset_optimizer();
+    void resize_grad_buffers(uint32_t count);
     uint32_t step() const { return step_; }
 
     // Runs fused L1 + 3x3 D-SSIM + L2 loss & gradient. Returns scalar loss.
@@ -71,6 +74,66 @@ public:
         const AdamConfig& adam_cfg,
         float scale_modifier = 1.0f,
         bool profile_stages = false);
+
+    // Executes one mini-batch iteration: accumulates gradients across views, optionally invokes
+    // per_view_stats(view_idx, width, height) after each backward pass, then applies one Adam step.
+    template <typename StatsFn>
+    TrainStepResult train_batch_step(
+        const std::vector<CameraParams>& cams,
+        const std::vector<const MetalBuffer*>& targets,
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        const LossConfig& loss_cfg,
+        const AdamConfig& adam_cfg,
+        StatsFn&& per_view_stats,
+        float scale_modifier = 1.0f) {
+        TrainStepResult out{};
+        const uint32_t B = static_cast<uint32_t>(cams.size());
+        if (B == 0u) return out;
+        if (B == 1u) {
+            const auto fwd_t = rast_.forward_training(cams[0], width, height, bg, scale_modifier, pred_chw_, false);
+            out.forward_ms = fwd_t.total_ms;
+            out.pairs = fwd_t.total_pairs;
+            out.loss = compute_loss(pred_chw_, *targets[0], width, height, loss_cfg, dL_dpixels_, &out.loss_ms);
+            void* cb = ctx_.begin_command_buffer();
+            rast_.backward_render(width, height, bg, dL_dpixels_, projected_grads_, cb);
+            rast_.backward_preprocess(cams[0], width, height, scale_modifier, projected_grads_,
+                                      grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
+                                      grad_sh_dc_, grad_sh_rest_, cb);
+            MetalContext::commit_and_wait(cb);
+            per_view_stats(0u, width, height);
+            out.adam_ms = apply_adam_all(adam_cfg, nullptr);
+            out.total_ms = out.forward_ms + out.loss_ms + out.adam_ms;
+            return out;
+        }
+        return train_batch_multi(cams, targets, width, height, bg, loss_cfg, adam_cfg,
+                                 [&](uint32_t v, uint32_t w, uint32_t h) { per_view_stats(v, w, h); },
+                                 scale_modifier);
+    }
+
+    TrainStepResult train_batch_multi(
+        const std::vector<CameraParams>& cams,
+        const std::vector<const MetalBuffer*>& targets,
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        const LossConfig& loss_cfg,
+        const AdamConfig& adam_cfg,
+        const std::function<void(uint32_t, uint32_t, uint32_t)>& per_view_stats,
+        float scale_modifier = 1.0f);
+
+    // Direct Adam moment buffer accessors (for compaction & Morton reorder).
+    MetalBuffer& m_means3D_buf() { return m_means3D_; }
+    MetalBuffer& v_means3D_buf() { return v_means3D_; }
+    MetalBuffer& m_scales_buf() { return m_scales_; }
+    MetalBuffer& v_scales_buf() { return v_scales_; }
+    MetalBuffer& m_rotations_buf() { return m_rotations_; }
+    MetalBuffer& v_rotations_buf() { return v_rotations_; }
+    MetalBuffer& m_opacities_buf() { return m_opacities_; }
+    MetalBuffer& v_opacities_buf() { return v_opacities_; }
+    MetalBuffer& m_sh_dc_buf() { return m_sh_dc_; }
+    MetalBuffer& v_sh_dc_buf() { return v_sh_dc_; }
+    MetalBuffer& m_sh_rest_buf() { return m_sh_rest_; }
+    MetalBuffer& v_sh_rest_buf() { return v_sh_rest_; }
 
     // Writes the current trained Gaussians as a binary little-endian InstantGS PLY file.
     void export_ply(const std::string& path) const;

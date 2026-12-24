@@ -256,3 +256,110 @@ struct EllipsoidInstance {
     float qw, qx, qy, qz;
 };
 IGS_STATIC_ASSERT(sizeof(EllipsoidInstance) == 52, "EllipsoidInstance size");
+
+// --- Phase 3: Densification, Frequency Statistics & Morton Reorder ---
+
+struct DensificationStats {
+    float grad_accum;
+    float grad_abs_accum;
+    uint32_t denom;
+    uint32_t ever_visible;
+};
+IGS_STATIC_ASSERT(sizeof(DensificationStats) == 16, "DensificationStats size");
+
+struct FreqStats {
+    uint32_t accum_view_count;
+    uint32_t eta_high_count;
+    uint32_t eta_low_count;
+    uint32_t split_k_packed;  // byte 0=kx, byte 1=ky, byte 2=kz (each 1..4)
+};
+IGS_STATIC_ASSERT(sizeof(FreqStats) == 16, "FreqStats size");
+
+struct DensityStatsUniforms {
+    uint32_t count;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pad;
+};
+IGS_STATIC_ASSERT(sizeof(DensityStatsUniforms) == 16, "DensityStatsUniforms size");
+
+struct FreqStatsUniforms {
+    float viewmatrix[16];
+    float focal_x;
+    float focal_y;
+    float cx;
+    float cy;
+    float limx;
+    float limy;
+    uint32_t width;
+    uint32_t height;
+    uint32_t count;
+    uint32_t seed;
+    float opacity_threshold;
+    float grad_threshold;
+    float eta_high_threshold;
+    float eta_low_threshold;
+    float scale_modifier;
+    float pad;
+};
+IGS_STATIC_ASSERT(sizeof(FreqStatsUniforms) == 128, "FreqStatsUniforms size");
+
+struct LongAxisSelectUniforms {
+    uint32_t count;
+    uint32_t opacity_gate;
+    float grad_threshold;
+    float child_opacity_scale;
+    float prune_min_opacity;
+    float score_base;
+    float score_weight;
+    float ratio_eps;
+};
+IGS_STATIC_ASSERT(sizeof(LongAxisSelectUniforms) == 32, "LongAxisSelectUniforms size");
+
+struct LongAxisSplitUniforms {
+    uint32_t old_count;
+    uint32_t max_capacity;
+    float log_long_axis_scale;
+    float log_other_axis_scale;
+    float child_opacity_scale;
+    float child_offset;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+IGS_STATIC_ASSERT(sizeof(LongAxisSplitUniforms) == 32, "LongAxisSplitUniforms size");
+
+struct StructureSelectUniforms {
+    uint32_t count;
+    float split_ratio_grad_threshold;
+    float split_ratio_threshold;
+    float prune_ratio_threshold;
+    float structure_grad_threshold;
+    float structure_grad_abs_threshold;
+    float dense_extent_threshold;
+    float importance_score_threshold;
+    float prune_min_opacity;
+    float prune_max_scale;
+    uint32_t max_scale_gate;
+    uint32_t pad;
+};
+IGS_STATIC_ASSERT(sizeof(StructureSelectUniforms) == 48, "StructureSelectUniforms size");
+
+struct StructureApplyUniforms {
+    uint32_t old_count;
+    uint32_t clone_count;
+    uint32_t max_capacity;
+    float child_opacity_scale;
+    float child_scale_power;
+    float pad0;
+    float pad1;
+    float pad2;
+};
+IGS_STATIC_ASSERT(sizeof(StructureApplyUniforms) == 32, "StructureApplyUniforms size");
+
+struct MortonUniforms {
+    float min_x, min_y, min_z;
+    uint32_t count;
+    float max_x, max_y, max_z;
+    uint32_t pad;
+};
+IGS_STATIC_ASSERT(sizeof(MortonUniforms) == 32, "MortonUniforms size");

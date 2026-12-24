@@ -23,6 +23,9 @@ set(METAL_SHADER_SOURCES
     "${METAL_SHADER_DIR}/backward.metal"
     "${METAL_SHADER_DIR}/backward_step.metal"
     "${METAL_SHADER_DIR}/adam.metal"
+    "${METAL_SHADER_DIR}/knn.metal"
+    "${METAL_SHADER_DIR}/structure_tensor.metal"
+    "${METAL_SHADER_DIR}/densification.metal"
     "${METAL_SHADER_DIR}/viewer_overlays.metal"
 )
 
@@ -51,11 +54,14 @@ add_custom_command(
 )
 add_custom_target(instantgs_metallib ALL DEPENDS "${METALLIB_OUTPUT}")
 
-# Shared Metal runtime + forward/backward rasterizer + trainer static library.
+# Shared Metal runtime + forward/backward rasterizer + trainer/densification static library.
 add_library(instantgs_metal STATIC
     metal/runtime/metal_context.mm
     metal/rasterizer/metal_rasterizer.mm
     metal/training/metal_trainer.mm
+    metal/training/metal_knn.mm
+    metal/training/metal_structure_tensor.mm
+    metal/training/metal_densification.mm
 )
 add_dependencies(instantgs_metal instantgs_metallib)
 target_include_directories(instantgs_metal PUBLIC
@@ -84,6 +90,28 @@ add_executable(instantgs-metal-train-test
 )
 target_compile_options(instantgs-metal-train-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(instantgs-metal-train-test PRIVATE instantgs_metal)
+
+# Phase 3 densification, KNN, structure tensor & dynamic training test executable.
+add_executable(instantgs-metal-phase3-test
+    metal/tests/test_densification.mm
+)
+target_compile_options(instantgs-metal-phase3-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(instantgs-metal-phase3-test PRIVATE instantgs_metal)
+
+# Standalone native Apple Silicon training CLI (COLMAP binary -> InstantGS checkpoint).
+add_executable(instantgs-train
+    metal/cli/colmap_loader.mm
+    metal/cli/train_main.mm
+)
+add_dependencies(instantgs-train instantgs_metallib)
+target_include_directories(instantgs-train PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(instantgs-train PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(instantgs-train PRIVATE
+    instantgs_metal
+    "-framework ImageIO"
+    "-framework CoreGraphics"
+    "-framework UniformTypeIdentifiers"
+)
 
 # Native Metal viewer executable (reuses pure-C++ InstantGS model/camera + ImGui Metal backend).
 set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/viewer/third_party/imgui")

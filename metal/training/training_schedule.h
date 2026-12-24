@@ -1,0 +1,97 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace igs_metal {
+
+// Mirrors arguments/__init__.py defaults for InstantGS Apple Silicon training.
+struct TrainConfig {
+    uint32_t iterations = 1000;
+    std::array<uint32_t, 3> sh_degree_iterations = {150, 350, 550};
+    uint32_t max_sh_degree = 3;
+
+    // Learning rates (position, scaling, rotation use exponential decay).
+    float position_lr_init = 0.00016f;
+    float position_lr_final = 5.0e-6f;
+    float feature_lr = 0.0025f;
+    float feature_rest_lr = 0.00065f;
+    float opacity_lr = 0.05f;
+    float scaling_lr_init = 0.04f;
+    float scaling_lr_final = 0.01f;
+    float rotation_lr_init = 0.004f;
+    float rotation_lr_final = 0.002f;
+
+    // Adam.
+    float adam_beta1 = 0.6f;
+    float adam_beta2 = 0.9985f;
+    float adam_eps = 1.0e-8f;
+    float lambda_scale_reg = 1.0e-7f;
+
+    // Loss.
+    float lambda_l1 = 0.8f;
+    float lambda_dssim = 0.2f;
+    float lambda_l2 = 0.0f;
+
+    // Densification & pruning.
+    uint32_t densify_from_iter = 60;
+    uint32_t densify_until_iter = 700;
+    uint32_t densification_interval = 40;
+    uint32_t structure_densification_interval = 200;
+    uint32_t opacity_reset_after_structure_densify = 50;
+    float opacity_reset_decay = 0.9f;
+
+    float densify_grad_abs_threshold = 0.0005f;
+    float densify_grad_consistency_mult = 1.5f;
+    float densify_prune_min_opacity = 0.005f;
+    float densify_child_shrink = 0.45f;
+    float densify_child_offset = 1.0f;
+    float densify_child_opacity_scale = 0.8f;
+
+    float structure_grad_threshold = 0.0002f;
+    float structure_grad_abs_threshold = 0.0002f;
+    float percent_dense = 0.001f;
+    float importance_score_threshold = 0.5f;
+    float split_ratio_threshold = 0.8f;
+    float split_ratio_grad_threshold = 1.0e-5f;
+    float structure_child_scale_power = 1.0f;
+    float structure_child_opacity_scale = 1.0f;
+
+    float prune_ratio_threshold = 0.8f;
+    float prune_min_opacity = 0.05f;
+    float prune_max_scale = 0.0f;
+    std::vector<uint32_t> prune_iterations = {500, 750};
+
+    // Frequency stats.
+    uint32_t freq_stats_interval = 20;
+    float freq_opacity_threshold = 0.4f;
+    float freq_grad_threshold = 0.0f;
+    float eta_high_threshold = 0.75f;
+    float eta_low_threshold = 0.1f;
+
+    // Scene settings.
+    float compact_box_mult = 0.25f;
+    float pcd_init_opacity = 0.2f;
+    uint32_t max_gaussians = 2000000;
+    bool white_background = false;
+    uint32_t batch_size = 1;
+};
+
+inline float exp_lr_decay(uint32_t step, uint32_t max_steps, float lr_init, float lr_final) {
+    if (lr_init <= 0.0f || lr_final <= 0.0f || max_steps == 0u) return lr_init;
+    const float t = std::clamp(static_cast<float>(step) / static_cast<float>(max_steps), 0.0f, 1.0f);
+    return std::exp(std::log(lr_init) * (1.0f - t) + std::log(lr_final) * t);
+}
+
+inline uint32_t sh_degree_at_iter(uint32_t iter, const TrainConfig& cfg) {
+    uint32_t deg = 0u;
+    for (uint32_t d = 0; d < 3u && d < cfg.max_sh_degree; ++d) {
+        if (iter >= cfg.sh_degree_iterations[d]) deg = d + 1u;
+    }
+    return deg;
+}
+
+}  // namespace igs_metal

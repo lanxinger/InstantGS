@@ -64,6 +64,20 @@ MetalRasterizer::MetalRasterizer(MetalContext& ctx) : ctx_(ctx) {
     total_pairs_buf_ = ctx_.make_buffer(sizeof(uint32_t));
 }
 
+void MetalRasterizer::set_gaussian_count(uint32_t count) {
+    count_ = count;
+    if (count == 0u) return;
+    void* dev = ctx_.mtl_device();
+    const size_t P = static_cast<size_t>(count);
+    projected_.reserve(dev, P * sizeof(Mean2DConicOpacity));
+    rgb_opacity_.reserve(dev, P * sizeof(RGBOpacity));
+    tiles_touched_.reserve(dev, P * sizeof(uint32_t));
+    point_offsets_.reserve(dev, P * sizeof(uint32_t));
+    clamped_mask_.reserve(dev, P * sizeof(uint8_t));
+    visible_mask_.reserve(dev, P * sizeof(uint8_t));
+    last_sorted_vals_ = nullptr;
+}
+
 void MetalRasterizer::upload_gaussians(const GaussianScene& scene) {
     count_ = scene.count;
     sh_degree_ = scene.sh_degree;
