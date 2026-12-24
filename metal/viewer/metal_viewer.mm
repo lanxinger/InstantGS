@@ -18,10 +18,12 @@
 
 #include "camera.h"
 #include "model.h"
+#include "metal/cli/colmap_loader.h"
 #include "metal/common/sh_rest_codes.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
 #include "metal/shaders/shader_types.h"
+#include "metal/training/live_train_session.h"
 
 #include <algorithm>
 #include <charconv>
@@ -40,11 +42,16 @@ namespace {
 
 constexpr const char* kUsage =
     "instantgs-viewer -m MODEL [--iteration N] [--headless-png PATH] [--width W] [--height H] "
-    "[--mode splats|points|ellipsoids] [--cameras] [--scale S]";
+    "[--mode splats|points|ellipsoids] [--cameras] [--scale S]\n"
+    "Live training: instantgs-viewer --train -s SOURCE_PATH [-m OUT_MODEL] [-i images] [-r RES] "
+    "[--iterations N] [--steps-per-frame K] [--eval] [--white_background] [--progressive|--no_progressive] [--fp32_sh_moments]";
 
 enum class ViewMode { Splats, Points, Ellipsoids };
 enum class CameraMode { Free, Follow };
-enum class UiAction { None, ToggleCamera, TogglePause, Snap, Previous, Next, Jump };
+enum class UiAction {
+    None, ToggleCamera, TogglePause, Snap, Previous, Next, Jump,
+    ToggleTrainPause, TrainSingleStep, SaveCheckpoint, CycleStepsPerFrame
+};
 
 struct PanelState {
     CameraMode camera = CameraMode::Free;
@@ -63,6 +70,17 @@ struct PanelState {
     double frame_ms = 0.0;
     uint32_t pairs = 0;
     int64_t gaussians = 0;
+    // Live training state.
+    bool live_training = false;
+    bool train_paused = false;
+    bool train_finished = false;
+    uint32_t train_iter = 0;
+    uint32_t train_max_iters = 0;
+    uint32_t train_sh_deg = 0;
+    uint32_t steps_per_frame = 2;
+    float train_loss = 0.0f;
+    double train_elapsed_s = 0.0;
+    std::string save_status;
 };
 
 struct OverlayFonts {
@@ -250,6 +268,37 @@ public:
 
     id<MTLTexture> depth_texture() const { return depth_tex_; }
 
+    void rebuild_ellipsoids_from_rasterizer(igs_metal::MetalRasterizer& rast) {
+        const uint32_t P = rast.gaussian_count();
+        if (P == 0u) {
+            ellipsoid_buf_ = nil;
+            ellipsoid_count_ = 0;
+            return;
+        }
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx_.mtl_device();
+        const float* xyz = rast.means3D_buf().data_as<float>();
+        const float* dc = rast.sh_dc_buf().data_as<float>();
+        const float* sc = rast.scales_raw_buf().data_as<float>();
+        const float* rot = rast.rotations_buf().data_as<float>();
+        std::vector<EllipsoidInstance> insts(static_cast<size_t>(P));
+        for (uint32_t i = 0; i < P; ++i) {
+            auto& e = insts[i];
+            e.x = xyz[3 * i + 0]; e.y = xyz[3 * i + 1]; e.z = xyz[3 * i + 2];
+            e.r = std::clamp(0.5f + 0.282094792f * dc[3 * i + 0], 0.0f, 1.0f);
+            e.g = std::clamp(0.5f + 0.282094792f * dc[3 * i + 1], 0.0f, 1.0f);
+            e.b = std::clamp(0.5f + 0.282094792f * dc[3 * i + 2], 0.0f, 1.0f);
+            e.rx = std::exp(sc[3 * i + 0]); e.ry = std::exp(sc[3 * i + 1]); e.rz = std::exp(sc[3 * i + 2]);
+            const float* q = rot + 4 * i;
+            const float n = std::sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
+            if (n > 0.0f) { e.qw = q[0] / n; e.qx = q[1] / n; e.qy = q[2] / n; e.qz = q[3] / n; }
+            else { e.qw = 1.0f; e.qx = e.qy = e.qz = 0.0f; }
+        }
+        ellipsoid_buf_ = [dev newBufferWithBytes:insts.data()
+                                          length:insts.size() * sizeof(EllipsoidInstance)
+                                         options:MTLResourceStorageModeShared];
+        ellipsoid_count_ = P;
+    }
+
     void encode_scene(id<MTLRenderCommandEncoder> enc,
                       id<MTLTexture> splat_tex,
                       const IgsCamera& cam,
@@ -284,13 +333,14 @@ public:
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
                     vertexStart:0 vertexCount:4 instanceCount:points_.size()];
         }
-        if (mode == ViewMode::Ellipsoids && ellipsoid_buf_ && ply_.count > 0) {
+        const NSUInteger ell_count = ellipsoid_count_ > 0 ? ellipsoid_count_ : static_cast<NSUInteger>(ply_.count);
+        if (mode == ViewMode::Ellipsoids && ellipsoid_buf_ && ell_count > 0) {
             [enc setRenderPipelineState:ellipsoid_pso_];
             [enc setVertexBuffer:ellipsoid_buf_ offset:0 atIndex:0];
             [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
             [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                    vertexStart:0 vertexCount:4 instanceCount:static_cast<NSUInteger>(ply_.count)];
+                    vertexStart:0 vertexCount:4 instanceCount:ell_count];
         }
         if (show_cameras && cameras_buf_ && !model_.train_cameras.empty()) {
             [enc setRenderPipelineState:camera_pso_];
@@ -315,6 +365,7 @@ private:
     id<MTLTexture> depth_tex_ = nil;
     id<MTLBuffer> points_buf_ = nil;
     id<MTLBuffer> ellipsoid_buf_ = nil;
+    NSUInteger ellipsoid_count_ = 0;
     id<MTLBuffer> cameras_buf_ = nil;
 };
 
@@ -327,7 +378,8 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
     constexpr ImU32 soft = IM_COL32(255, 255, 255, 19);
 
     const bool follow = p.camera == CameraMode::Follow;
-    const float h = !p.expanded ? 107.0f : p.help ? 435.0f : follow ? 365.0f : 306.0f;
+    const float train_extra = (p.live_training && p.expanded && !p.help) ? 106.0f : 0.0f;
+    const float h = (!p.expanded ? 107.0f : p.help ? 470.0f : follow ? 365.0f : 306.0f) + train_extra;
     const auto screen = GetIO().DisplaySize;
     const float k = std::min({1.0f, screen.x / 246.0f, screen.y / (h + 32.0f)});
     const float x = screen.x - 230.0f * k, y = 16.0f * k;
@@ -399,8 +451,8 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
         constexpr const char* rows[][2] = {
             {"Move", "W A S D"}, {"Down / up", "Q   E"}, {"Look", "RMB + drag"}, {"Speed", "RMB + wheel"},
             {"Faster", "Shift"}, {"Roll", "U   O"}, {"Free / Follow", "V"}, {"Pause follow", "Space"},
-            {"Step camera", "Left / Right"}, {"Snap nearest", "P"}, {"Toggle cameras", "C"}, {"Hide UI", "H"},
-            {"Fullscreen", "F11"}, {"Quit", "Esc"}
+            {"Step camera", "Left / Right"}, {"Snap nearest", "P"}, {"Toggle cameras", "C"}, {"Train pause", "T"},
+            {"Save PLY", "K"}, {"Hide UI", "H"}, {"Fullscreen", "F11"}, {"Quit", "Esc"}
         };
         float row = 152;
         for (const auto& pair : rows) {
@@ -408,8 +460,8 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
             text(200, row, pair[1], 12, white, 2, true);
             row += 18;
         }
-        text(14, 415, "Back to settings", 12, mint);
-        if (button("back", 10, 402, 192, 26)) p.help = false;
+        text(14, h - 20, "Back to settings", 12, mint);
+        if (button("back", 10, h - 33, 192, 26)) p.help = false;
     } else if (p.expanded) {
         text(14, 133, "Mode", 13, grey);
         box(73, 118, 128, 30, 6, soft);
@@ -483,6 +535,46 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
             const float frac = p.camera_count > 1 ? float(p.camera_index) / (p.camera_count - 1) : 0.0f;
             track(307, frac);
         }
+        if (p.live_training) {
+            const float ty = follow ? 324.0f : 276.0f;
+            stroke(14, ty, 200, ty, line, 1);
+            char hdr[64];
+            std::snprintf(hdr, sizeof(hdr), "Live Train  %u / %u", p.train_iter, p.train_max_iters);
+            text(14, ty + 16, hdr, 12, mint, 0, true);
+            char st[32];
+            std::snprintf(st, sizeof(st), "SH %u", p.train_sh_deg);
+            text(200, ty + 16, p.train_finished ? "Done" : st, 12, grey, 2);
+
+            const float frac = p.train_max_iters > 0 ? float(p.train_iter) / float(p.train_max_iters) : 0.0f;
+            box(14, ty + 29, 186, 4, 2.0f, line);
+            box(14, ty + 29, 186 * std::clamp(frac, 0.0f, 1.0f), 4, 2.0f, mint);
+
+            char meta[64];
+            std::snprintf(meta, sizeof(meta), "loss %.4f   %.1fs", p.train_loss, p.train_elapsed_s);
+            text(14, ty + 45, meta, 11, grey);
+
+            box(13, ty + 58, 62, 24, 6, soft);
+            text(44, ty + 70, p.train_finished ? "Done" : (p.train_paused ? "Resume" : "Pause"), 11, white, 1, true);
+            if (button("tr_pause", 13, ty + 58, 62, 24) && !p.train_finished) action = UiAction::ToggleTrainPause;
+
+            box(79, ty + 58, 42, 24, 6, soft);
+            text(100, ty + 70, "+1", 11, white, 1, true);
+            if (button("tr_step", 79, ty + 58, 42, 24) && !p.train_finished) action = UiAction::TrainSingleStep;
+
+            char ipf[16];
+            std::snprintf(ipf, sizeof(ipf), "%u/f", p.steps_per_frame);
+            box(125, ty + 58, 36, 24, 6, soft);
+            text(143, ty + 70, ipf, 11, white, 1, true);
+            if (button("tr_ipf", 125, ty + 58, 36, 24)) action = UiAction::CycleStepsPerFrame;
+
+            box(165, ty + 58, 36, 24, 6, soft);
+            text(183, ty + 70, "Save", 11, mint, 1, true);
+            if (button("tr_save", 165, ty + 58, 36, 24)) action = UiAction::SaveCheckpoint;
+
+            if (!p.save_status.empty()) {
+                text(14, ty + 90, p.save_status, 10, mint);
+            }
+        }
         text(14, h - 20, "Controls", 13, mint);
         text(200, h - 20, "?", 13, grey, 2, true);
         if (button("controls", 10, h - 33, 192, 26)) p.help = true;
@@ -514,36 +606,66 @@ int parse_int(const std::string& opt, const std::string& text) {
 int main(int argc, char** argv) {
     try {
         std::string model_path;
+        std::string source_path;
+        std::string images_dir = "images";
         std::string headless_png;
         int iteration = -1;
+        int resolution = -1;
         int req_w = 0, req_h = 0;
+        bool live_train = false;
+        bool eval_split = false;
+        int progressive_override = -1;
+        bool fp16_sh = true;
+        uint32_t steps_per_frame = 2;
+        igs_metal::TrainConfig tcfg{};
         ViewMode initial_mode = ViewMode::Splats;
         bool initial_cameras = false;
         float initial_scale = 1.0f;
 
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
+            auto next = [&]() -> std::string {
+                if (++i >= argc) throw std::runtime_error("Missing value for " + arg);
+                return argv[i];
+            };
             if (arg == "-h" || arg == "--help") {
                 std::cout << kUsage << "\n";
                 return 0;
+            } else if (arg == "--train") {
+                live_train = true;
+            } else if (arg == "-s" || arg == "--source_path") {
+                source_path = next();
+                live_train = true;
+            } else if (arg == "-i" || arg == "--images") {
+                images_dir = next();
+            } else if (arg == "-r" || arg == "--resolution") {
+                resolution = std::stoi(next());
+            } else if (arg == "--iterations") {
+                tcfg.iterations = static_cast<uint32_t>(std::max(1, std::stoi(next())));
+            } else if (arg == "--steps-per-frame") {
+                steps_per_frame = static_cast<uint32_t>(std::clamp(std::stoi(next()), 1, 16));
+            } else if (arg == "--eval") {
+                eval_split = true;
+            } else if (arg == "--white_background" || arg == "-w") {
+                tcfg.white_background = true;
+            } else if (arg == "--progressive") {
+                progressive_override = 1;
+            } else if (arg == "--no_progressive") {
+                progressive_override = 0;
+            } else if (arg == "--fp32_sh_moments") {
+                fp16_sh = false;
             } else if (arg == "-m" || arg == "--model_path") {
-                if (++i >= argc) throw std::runtime_error("Missing value for " + arg);
-                model_path = argv[i];
+                model_path = next();
             } else if (arg == "--iteration") {
-                if (++i >= argc) throw std::runtime_error("Missing value for --iteration");
-                iteration = parse_int("--iteration", argv[i]);
+                iteration = parse_int("--iteration", next());
             } else if (arg == "--headless-png") {
-                if (++i >= argc) throw std::runtime_error("Missing value for --headless-png");
-                headless_png = argv[i];
+                headless_png = next();
             } else if (arg == "--width") {
-                if (++i >= argc) throw std::runtime_error("Missing value for --width");
-                req_w = parse_int("--width", argv[i]);
+                req_w = parse_int("--width", next());
             } else if (arg == "--height") {
-                if (++i >= argc) throw std::runtime_error("Missing value for --height");
-                req_h = parse_int("--height", argv[i]);
+                req_h = parse_int("--height", next());
             } else if (arg == "--mode") {
-                if (++i >= argc) throw std::runtime_error("Missing value for --mode");
-                const std::string m = argv[i];
+                const std::string m = next();
                 if (m == "splats") initial_mode = ViewMode::Splats;
                 else if (m == "points") initial_mode = ViewMode::Points;
                 else if (m == "ellipsoids") initial_mode = ViewMode::Ellipsoids;
@@ -551,52 +673,112 @@ int main(int argc, char** argv) {
             } else if (arg == "--cameras") {
                 initial_cameras = true;
             } else if (arg == "--scale") {
-                if (++i >= argc) throw std::runtime_error("Missing value for --scale");
-                initial_scale = std::max(0.01f, std::stof(argv[i]));
+                initial_scale = std::max(0.01f, std::stof(next()));
             } else {
                 throw std::runtime_error("Unrecognized argument: " + arg);
             }
         }
-        if (model_path.empty()) {
+        if (live_train && source_path.empty()) {
+            std::cerr << kUsage << "\n";
+            return 2;
+        }
+        if (!live_train && model_path.empty()) {
             std::cerr << kUsage << "\n";
             return 2;
         }
 
-        const auto model = igs::load_model_folder(model_path, iteration);
-        const auto ply = igs::load_ply(model.ply_path);
+        igs_metal::MetalContext ctx;
+        igs_metal::MetalRasterizer rasterizer(ctx);
+
+        igs::ModelFolder model{};
+        igs::PlyGaussians ply{};
         std::vector<igs::Point> sfm_points;
-        const auto input_ply = std::filesystem::path(model.model_path) / "input.ply";
-        if (std::filesystem::is_regular_file(input_ply)) {
-            sfm_points = igs::load_points(input_ply.string());
-        }
+        std::unique_ptr<igs_metal::LiveTrainSession> live_session;
 
         int win_w = 1280, win_h = 720;
+        if (req_w > 0) win_w = req_w;
+        if (req_h > 0) win_h = req_h;
+
+        if (live_train) {
+            const bool progressive = (progressive_override == 1) ||
+                                     (progressive_override == -1 && tcfg.iterations >= 800u);
+            auto colmap = igs_metal::load_colmap_scene(ctx, source_path, images_dir, resolution, eval_split);
+            live_session = std::make_unique<igs_metal::LiveTrainSession>(
+                ctx, rasterizer, std::move(colmap), tcfg, progressive, fp16_sh, eval_split);
+
+            const auto& cs = live_session->scene();
+            model.model_path = model_path.empty() ? "./live_checkpoint" : model_path;
+            model.compact_box_mult = tcfg.compact_box_mult;
+            model.background = live_session->background();
+            model.cameras_extent = cs.cameras_extent;
+            auto append_cam = [&](const igs_metal::ColmapView& v) {
+                igs::CameraEntry e{};
+                e.id = static_cast<int>(model.train_cameras.size());
+                e.width = static_cast<int>(v.width);
+                e.height = static_cast<int>(v.height);
+                e.position = v.position;
+                e.rotation = v.rotation;
+                e.fx = v.fx;
+                e.fy = v.fy;
+                model.train_cameras.push_back(e);
+            };
+            for (const auto& v : cs.test_views) append_cam(v);
+            for (const auto& v : cs.train_views) append_cam(v);
+
+            const size_t n_pts = cs.points_xyz.size() / 3u;
+            sfm_points.resize(n_pts);
+            for (size_t i = 0; i < n_pts; ++i) {
+                for (int k = 0; k < 3; ++k) {
+                    sfm_points[i].xyz[k] = cs.points_xyz[3 * i + k];
+                    sfm_points[i].rgb[k] = std::clamp(cs.points_rgb[3 * i + k], 0.0f, 1.0f);
+                }
+            }
+            std::cout << "InstantGS Metal Live Viewer initialized with " << n_pts
+                      << " SfM points, " << cs.train_views.size() << " train views on "
+                      << ctx.device_name() << "\n";
+        } else {
+            model = igs::load_model_folder(model_path, iteration);
+            ply = igs::load_ply(model.ply_path);
+            const auto input_ply = std::filesystem::path(model.model_path) / "input.ply";
+            if (std::filesystem::is_regular_file(input_ply)) {
+                sfm_points = igs::load_points(input_ply.string());
+            }
+
+            const size_t P = static_cast<size_t>(ply.count);
+            const std::vector<int8_t> sh_q = igs_metal::quantize_sh_rest(ply.f_rest.data(), P);
+            igs_metal::GaussianScene scene{};
+            scene.count = static_cast<uint32_t>(P);
+            scene.sh_degree = static_cast<uint32_t>(ply.sh_degree);
+            scene.compact_box_mult = static_cast<float>(model.compact_box_mult);
+            scene.means3D = ply.xyz.data();
+            scene.scales_raw = ply.scale.data();
+            scene.rotations = ply.rotation.data();
+            scene.opacities = ply.opacity.data();
+            scene.sh_dc = ply.f_dc.data();
+            scene.sh_rest_q = sh_q.data();
+            scene.sh_rest_q_bytes = sh_q.size();
+            rasterizer.upload_gaussians(scene);
+
+            std::cout << "InstantGS Metal Viewer loaded " << P << " Gaussians on " << ctx.device_name() << "\n";
+        }
+
         const auto first_cam = igs::camera_from_entry(model.train_cameras.front(), win_w, win_h);
         if (req_w > 0) win_w = req_w;
         if (req_h > 0) win_h = req_h;
 
-        igs_metal::MetalContext ctx;
-        igs_metal::MetalRasterizer rasterizer(ctx);
-
-        const size_t P = static_cast<size_t>(ply.count);
-        const std::vector<int8_t> sh_q = igs_metal::quantize_sh_rest(ply.f_rest.data(), P);
-        igs_metal::GaussianScene scene{};
-        scene.count = static_cast<uint32_t>(P);
-        scene.sh_degree = static_cast<uint32_t>(ply.sh_degree);
-        scene.compact_box_mult = static_cast<float>(model.compact_box_mult);
-        scene.means3D = ply.xyz.data();
-        scene.scales_raw = ply.scale.data();
-        scene.rotations = ply.rotation.data();
-        scene.opacities = ply.opacity.data();
-        scene.sh_dc = ply.f_dc.data();
-        scene.sh_rest_q = sh_q.data();
-        scene.sh_rest_q_bytes = sh_q.size();
-        rasterizer.upload_gaussians(scene);
-
-        std::cout << "InstantGS Metal Viewer loaded " << P << " Gaussians on " << ctx.device_name() << "\n";
-
         // Headless PNG export path (renders offscreen with zero windowing dependency).
         if (!headless_png.empty()) {
+            if (live_session) {
+                while (live_session->step(steps_per_frame)) {}
+                std::cout << "Live training complete: iter=" << live_session->iteration()
+                          << " gaussians=" << live_session->gaussian_count()
+                          << " loss=" << live_session->last_loss()
+                          << " train_s=" << live_session->train_elapsed_s() << "\n";
+                if (!model_path.empty()) {
+                    live_session->save_checkpoint(model_path);
+                    std::cout << "Saved checkpoint to " << model_path << "\n";
+                }
+            }
             @autoreleasepool {
                 id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device();
                 MTLTextureDescriptor* td = [MTLTextureDescriptor
@@ -615,6 +797,9 @@ int main(int argc, char** argv) {
                 const IgsCamera cam = igs::camera_of(cam_ctrl.pose, win_w, win_h);
 
                 OverlayRenderer overlays(ctx, MTLPixelFormatRGBA8Unorm, model, ply, sfm_points);
+                if (live_session && initial_mode == ViewMode::Ellipsoids) {
+                    overlays.rebuild_ellipsoids_from_rasterizer(rasterizer);
+                }
                 overlays.ensure_depth(win_w, win_h);
 
                 igs_metal::RenderTimings t{};
@@ -723,7 +908,13 @@ int main(int argc, char** argv) {
         panel.points_available = !sfm_points.empty();
         panel.scale = initial_scale;
         panel.camera_count = model.train_cameras.size();
-        panel.gaussians = ply.count;
+        panel.gaussians = live_session ? live_session->gaussian_count() : ply.count;
+        if (live_session) {
+            panel.live_training = true;
+            panel.train_max_iters = live_session->max_iterations();
+            panel.steps_per_frame = steps_per_frame;
+        }
+        uint32_t last_ell_iter = 0xFFFFFFFFu;
 
         id<MTLTexture> splat_tex = nil;
         bool looking = false;
@@ -777,6 +968,26 @@ int main(int argc, char** argv) {
                         case UiAction::Jump:
                             follow_cam.jump_to(panel.camera_index);
                             break;
+                        case UiAction::ToggleTrainPause:
+                            if (live_session && !live_session->is_finished()) panel.train_paused = !panel.train_paused;
+                            break;
+                        case UiAction::TrainSingleStep:
+                            if (live_session && !live_session->is_finished()) {
+                                live_session->step(1);
+                                panel.train_paused = true;
+                            }
+                            break;
+                        case UiAction::CycleStepsPerFrame:
+                            panel.steps_per_frame = (panel.steps_per_frame == 1u) ? 2u :
+                                                    (panel.steps_per_frame == 2u) ? 4u :
+                                                    (panel.steps_per_frame == 4u) ? 8u : 1u;
+                            break;
+                        case UiAction::SaveCheckpoint:
+                            if (live_session) {
+                                live_session->save_checkpoint(model.model_path);
+                                panel.save_status = "Saved iter " + std::to_string(live_session->iteration());
+                            }
+                            break;
                         default: break;
                     }
                 };
@@ -791,11 +1002,30 @@ int main(int argc, char** argv) {
                     else if (key == GLFW_KEY_C) panel.show_cameras = !panel.show_cameras;
                     else if (key == GLFW_KEY_V) apply_action(UiAction::ToggleCamera);
                     else if (key == GLFW_KEY_SPACE) apply_action(UiAction::TogglePause);
+                    else if (key == GLFW_KEY_T) apply_action(UiAction::ToggleTrainPause);
+                    else if (key == GLFW_KEY_K) apply_action(UiAction::SaveCheckpoint);
                     else if (key == GLFW_KEY_P) apply_action(UiAction::Snap);
                     else if (key == GLFW_KEY_LEFT) apply_action(UiAction::Previous);
                     else if (key == GLFW_KEY_RIGHT) apply_action(UiAction::Next);
                 }
                 input.keys.clear();
+
+                // Advance live training directly on unified memory (zero GPU->CPU copy!).
+                if (live_session) {
+                    if (!panel.train_paused && !live_session->is_finished()) {
+                        live_session->step(panel.steps_per_frame);
+                    }
+                    panel.gaussians = live_session->gaussian_count();
+                    panel.train_iter = live_session->iteration();
+                    panel.train_sh_deg = live_session->sh_degree();
+                    panel.train_loss = live_session->last_loss();
+                    panel.train_elapsed_s = live_session->train_elapsed_s();
+                    panel.train_finished = live_session->is_finished();
+                    if (panel.mode == ViewMode::Ellipsoids && last_ell_iter != panel.train_iter) {
+                        overlays.rebuild_ellipsoids_from_rasterizer(rasterizer);
+                        last_ell_iter = panel.train_iter;
+                    }
+                }
 
                 // Mouse look & WASD movement.
                 const bool rmb = glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;

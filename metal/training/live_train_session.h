@@ -1,0 +1,79 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "metal/cli/colmap_loader.h"
+#include "metal/rasterizer/metal_rasterizer.h"
+#include "metal/runtime/metal_context.h"
+#include "metal/training/metal_densification.h"
+#include "metal/training/metal_trainer.h"
+#include "metal/training/training_schedule.h"
+
+namespace igs_metal {
+
+// Encapsulates a zero-copy unified-memory training session shared directly with
+// MetalRasterizer so instantgs-viewer can render live progress with zero copies.
+class LiveTrainSession {
+public:
+    LiveTrainSession(
+        MetalContext& ctx,
+        MetalRasterizer& rast,
+        ColmapScene&& scene,
+        const TrainConfig& cfg,
+        bool progressive = true,
+        bool fp16_sh_moments = true,
+        bool eval_split = false,
+        bool batch_size_explicit = false);
+
+    // Advances up to num_steps iterations. Returns true if more iterations remain.
+    bool step(uint32_t num_steps = 1);
+
+    // Saves InstantGS-compatible metadata + PLY checkpoint to model_dir.
+    void save_checkpoint(const std::string& model_dir) const;
+
+    const ColmapScene& scene() const { return scene_; }
+    const TrainConfig& config() const { return cfg_; }
+    const std::array<float, 3>& background() const { return bg_; }
+    uint32_t iteration() const { return iter_; }
+    uint32_t max_iterations() const { return cfg_.iterations; }
+    uint32_t gaussian_count() const { return rast_.gaussian_count(); }
+    uint32_t sh_degree() const { return rast_.sh_degree(); }
+    int last_level() const { return last_lvl_; }
+    uint32_t last_batch_size() const { return last_bs_; }
+    float last_loss() const { return last_loss_; }
+    double train_elapsed_s() const { return train_elapsed_s_; }
+    bool is_finished() const { return iter_ >= cfg_.iterations; }
+    MetalTrainer& trainer() { return *trainer_; }
+
+private:
+    void ensure_st_level(int lvl);
+
+    MetalContext& ctx_;
+    MetalRasterizer& rast_;
+    ColmapScene scene_;
+    TrainConfig cfg_;
+    bool progressive_ = true;
+    bool eval_split_ = false;
+    bool batch_size_explicit_ = false;
+
+    std::array<float, 3> bg_{0.0f, 0.0f, 0.0f};
+    LossConfig loss_cfg_{};
+    std::unique_ptr<MetalTrainer> trainer_;
+    std::unique_ptr<DensityManager> density_;
+    std::array<std::vector<MetalBuffer>, 3> st_maps_;
+    std::mt19937 rng_;
+    std::uniform_int_distribution<size_t> view_dist_;
+
+    uint32_t iter_ = 0;
+    int last_lvl_ = 0;
+    uint32_t last_bs_ = 1;
+    float last_loss_ = 0.0f;
+    double train_elapsed_s_ = 0.0;
+};
+
+}  // namespace igs_metal

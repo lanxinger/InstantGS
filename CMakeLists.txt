@@ -62,6 +62,7 @@ add_library(instantgs_metal STATIC
     metal/training/metal_knn.mm
     metal/training/metal_structure_tensor.mm
     metal/training/metal_densification.mm
+    metal/training/live_train_session.mm
     metal/cli/colmap_loader.mm
 )
 add_dependencies(instantgs_metal instantgs_metallib)
