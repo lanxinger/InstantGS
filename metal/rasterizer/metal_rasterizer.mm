@@ -1004,4 +1004,16 @@ void MetalRasterizer::quantize_sh_rest_gpu(MetalBuffer& out_q) {
     MetalContext::commit_and_wait(cb);
 }
 
+void MetalRasterizer::switch_to_quantized_sh_rest() {
+    if (!sh_rest_is_float_ || count_ == 0u || !sh_rest_f_.valid()) return;
+    quantize_sh_rest_gpu(sh_rest_q_);
+    sh_rest_is_float_ = false;
+}
+
+void MetalRasterizer::switch_to_float_sh_rest() {
+    if (sh_rest_f_.valid()) {
+        sh_rest_is_float_ = true;
+    }
+}
+
 }  // namespace igs_metal

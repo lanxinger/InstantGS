@@ -28,8 +28,9 @@ kernel void backward_render(
 {
     constexpr uint32_t kSubBatch = 32u;
 
-    threadgroup Mean2DConicOpacity shared_geom[IGS_BLOCK_SIZE];
-    threadgroup RGBOpacity shared_rgb[IGS_BLOCK_SIZE];
+    threadgroup float2 shared_xy[IGS_BLOCK_SIZE];
+    threadgroup packed_float3 shared_conic[IGS_BLOCK_SIZE];
+    threadgroup half4 shared_rgb[IGS_BLOCK_SIZE];
     threadgroup uint32_t shared_gid[IGS_BLOCK_SIZE];
     threadgroup float red[kSubBatch][4][IGS_PROJ_GRAD_FIELDS];  // 32 * 4 * 11 * 4B = 5,632 B
     threadgroup uint32_t sg_touch_mask[4];
@@ -64,9 +65,12 @@ kernel void backward_render(
         if (local_rank < batch_count) {
             const uint32_t s_idx = range.start + uint32_t(batch_end - 1 - int(local_rank));
             const uint32_t gid = point_list[s_idx];
+            const Mean2DConicOpacity pg = proj[gid];
+            const RGBOpacity pc = rgb_opacity[gid];
             shared_gid[local_rank] = gid;
-            shared_geom[local_rank] = proj[gid];
-            shared_rgb[local_rank] = rgb_opacity[gid];
+            shared_xy[local_rank] = float2(pg.x, pg.y);
+            shared_conic[local_rank] = packed_float3(pg.conic_a, pg.conic_b, pg.conic_c);
+            shared_rgb[local_rank] = half4(pc.r, pc.g, pc.b, pc.opacity_exp);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -86,12 +90,13 @@ kernel void backward_render(
                 float g_amx = 0.0f, g_amy = 0.0f;
 
                 if (inside && splat_rank < last_c) {
-                    const Mean2DConicOpacity g = shared_geom[j];
-                    const RGBOpacity c = shared_rgb[j];
-                    const float dx = pixf.x - g.x;
-                    const float dy = pixf.y - g.y;
-                    const float power = c.opacity_exp
-                        - (g.conic_a * dx * dx + g.conic_c * dy * dy + 2.0f * g.conic_b * dx * dy);
+                    const float2 xy = shared_xy[j];
+                    const float3 con = float3(shared_conic[j]);
+                    const float4 c = float4(shared_rgb[j]);
+                    const float dx = pixf.x - xy.x;
+                    const float dy = pixf.y - xy.y;
+                    const float power = c.w
+                        - (con.x * dx * dx + con.z * dy * dy + 2.0f * con.y * dx * dy);
                     if (power >= IGS_MIN_ALPHA_LOG2) {
                         hit = true;
                         const float raw_alpha = exp2(power);
@@ -103,15 +108,15 @@ kernel void backward_render(
                         g_cg = dch_dc * dL_dpix.y;
                         g_cb_col = dch_dc * dL_dpix.z;
 
-                        const float delta = dot(float3(c.r, c.g, c.b), dL_dpix) - accum_rec;
+                        const float delta = dot(c.xyz, dL_dpix) - accum_rec;
                         accum_rec += alpha * delta;
                         T = T_before;
 
                         if (raw_alpha < IGS_MAX_ALPHA) {
                             const float d_G = dch_dc * delta;
                             // Factor constant scalars (inv_conic_scale, -0.5, -1.0) to flush time.
-                            g_mx = d_G * (g.conic_a * dx + g.conic_b * dy);
-                            g_my = d_G * (g.conic_b * dx + g.conic_c * dy);
+                            g_mx = d_G * (con.x * dx + con.y * dy);
+                            g_my = d_G * (con.y * dx + con.z * dy);
                             g_amx = fabs(g_mx);
                             g_amy = fabs(g_my);
                             g_ca = d_G * dx * dx;

@@ -109,18 +109,19 @@ Measured on **Apple M4 Pro (24 GB unified memory)**, macOS arm64:
 ### Synthetic Kernel & Throughput Benchmarks
 | Benchmark | Result |
 | --- | ---: |
-| Inference `P=100k @ 1280×720` (`477,623` pairs) | **`1.056 ms`** (**`946.6 FPS`**) |
-| Inference `P=1M @ 1280×720` (`1,914,471` pairs) | **`4.086 ms`** (**`244.7 FPS`**) |
-| Training `P=100k @ 800×600` (`279,592` pairs) | **`2.867 ms/iter`** (**`348.8 it/s`**) — fwd `0.788`, loss `0.194`, bwd_r `1.652`, bwd_p `0.090`, adam `0.155` ms |
-| Training `P=100k @ 1280×720` (`362,307` pairs) | **`3.802 ms/iter`** (**`263.0 it/s`**) — fwd `0.975`, loss `0.364`, bwd_r `2.220`, bwd_p `0.088`, adam `0.155` ms |
-| GPU `sh_rest` packer (`P=10,013`) | `0 / 470,752` byte mismatches, `0.394–0.542 ms` |
-| FP16 `sh_rest` Adam (SH deg 3) | `43.68 dB` (`16 KB`) vs FP32 `43.72 dB` (`33 KB`) — **50% memory savings** |
+| Inference `P=100k @ 1280×720` (`477,623` pairs) | **`0.973 ms`** (**`1,027.5 FPS`**) |
+| Inference `P=1M @ 1280×720` (`1,914,471` pairs) | **`4.047 ms`** (**`247.1 FPS`**) |
+| Training `P=100k @ 800×600` (`279,591` pairs) | **`2.849 ms/iter`** (**`351.0 it/s`**) — fwd `0.730`, loss `0.194`, bwd_r `1.633`, bwd_p `0.094`, adam `0.161` ms |
+| Training `P=100k @ 1280×720` (`362,309` pairs) | **`3.704 ms/iter`** (**`270.0 it/s`**) — fwd `0.905`, loss `0.364`, bwd_r `2.156`, bwd_p `0.087`, adam `0.159` ms |
+| GPU `sh_rest` packer (`P=10,013`) | `0 / 470,752` byte mismatches, `0.391 ms` |
+| Quantized SH inference switch (`P=2,048`) | `70.78 dB`, **`3.83x`** smaller, bit-exact FP32 restore (`0.00e+00`) |
+| FP16 `sh_rest` Adam (SH deg 3) | `43.62 dB` (`16 KB`) vs FP32 `43.73 dB` (`33 KB`) — **50% memory savings** |
 
 ### Real-World Scene: Tanks & Temples `truck`
-251 real photos (`219` train / `32` held-out test, `-r 2` → `978×545`, `136,029` initial SfM points → `583,158` final Gaussians, SH degree `3`, `1,000` iterations, progressive + FP16 SH moments):
-- **Load**: `2.08 s` | **Init (GPU 3-NN KNN)**: `0.05 s` | **Train**: **`17.30 s`** (`57.8 it/s`) | **Total**: `20.34 s`
-- **Peak Unified Memory (RSS)**: `3,817.8 MB`
-- **Train PSNR**: **`24.20 dB`** (219 views) | **Test PSNR**: **`23.67 dB`** (32 held-out views)
+251 real photos (`219` train / `32` held-out test, `-r 2` → `978×545`, `136,029` initial SfM points → `581,345` final Gaussians, SH degree `3`, `1,000` iterations, progressive + FP16 SH moments):
+- **Load**: `1.70 s` | **Init (GPU 3-NN KNN)**: `0.02 s` | **Train**: **`16.60 s`** (`60.3 it/s`) | **Total**: `19.18 s`
+- **Train PSNR**: **`24.20 dB`** (219 views) | **Test PSNR (FP32)**: **`23.64 dB`** (32 held-out views)
+- **Quantized SH Test PSNR**: **`23.64 dB`** (`99.8 MB -> 26.1 MB`, **`3.83x`** compression, `0.00 dB` drop)
 - **Viewer render (`979×546`)**: **`7.43 ms`** (**`134 FPS`**)
 
 ### Running Verification Suites

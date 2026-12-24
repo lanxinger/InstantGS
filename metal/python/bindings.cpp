@@ -294,6 +294,9 @@ PYBIND11_MODULE(_instantgs_metal, m) {
              py::arg("bg"), py::arg("dL_dpixels"),
              py::arg("scale_modifier") = 1.0f)
         .def("quantize_sh_rest", &PyRasterizer::quantize_sh_rest)
+        .def("switch_to_quantized_sh_rest", [](PyRasterizer& r) { r.rast.switch_to_quantized_sh_rest(); })
+        .def("switch_to_float_sh_rest", [](PyRasterizer& r) { r.rast.switch_to_float_sh_rest(); })
+        .def("sh_rest_is_float", [](const PyRasterizer& r) { return r.rast.sh_rest_is_float(); })
         .def("gaussian_count", [](const PyRasterizer& r) { return r.rast.gaussian_count(); })
         .def("sh_degree", [](const PyRasterizer& r) { return r.rast.sh_degree(); })
         .def("set_sh_degree", [](PyRasterizer& r, uint32_t d) { r.rast.set_sh_degree(d); })

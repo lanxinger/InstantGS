@@ -30,8 +30,9 @@ inline float3 evaluate_tile_pixel(
     device const Mean2DConicOpacity* projected,
     device const RGBOpacity* rgb_opacity,
     constant RenderUniforms& u,
-    threadgroup Mean2DConicOpacity* shared_geom,
-    threadgroup RGBOpacity* shared_rgb,
+    threadgroup float2* shared_xy,
+    threadgroup packed_float3* shared_conic,
+    threadgroup half4* shared_rgb,
     threadgroup uint32_t* sg_active,
     uint2 tg_id,
     uint2 local_xy,
@@ -58,30 +59,34 @@ inline float3 evaluate_tile_pixel(
             const uint32_t base_offset = r * IGS_BLOCK_SIZE;
             if (base_offset + local_rank < num_splats) {
                 const uint32_t g = point_list[range.start + base_offset + local_rank];
-                shared_geom[local_rank] = projected[g];
-                shared_rgb[local_rank] = rgb_opacity[g];
+                const Mean2DConicOpacity pg = projected[g];
+                const RGBOpacity pc = rgb_opacity[g];
+                shared_xy[local_rank] = float2(pg.x, pg.y);
+                shared_conic[local_rank] = packed_float3(pg.conic_a, pg.conic_b, pg.conic_c);
+                shared_rgb[local_rank] = half4(pc.r, pc.g, pc.b, pc.opacity_exp);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (!done) {
                 const uint32_t batch_count = min(IGS_BLOCK_SIZE, num_splats - base_offset);
                 for (uint32_t j = 0; j < batch_count; ++j) {
-                    const Mean2DConicOpacity g = shared_geom[j];
-                    const RGBOpacity c = shared_rgb[j];
-                    const float dx = pixf.x - g.x;
-                    const float dy = pixf.y - g.y;
+                    const float2 xy = shared_xy[j];
+                    const float3 con = float3(shared_conic[j]);
+                    const float4 c = float4(shared_rgb[j]);
+                    const float dx = pixf.x - xy.x;
+                    const float dy = pixf.y - xy.y;
                     // conic_a, conic_b, conic_c already include +0.5 * log2(e).
-                    const float power = c.opacity_exp
-                        - (g.conic_a * dx * dx + g.conic_c * dy * dy + 2.0f * g.conic_b * dx * dy);
+                    const float power = c.w
+                        - (con.x * dx * dx + con.z * dy * dy + 2.0f * con.y * dx * dy);
                     if (power < IGS_MIN_ALPHA_LOG2) {
                         continue;
                     }
                     const float alpha = min(IGS_MAX_ALPHA, exp2(power));
                     const float next_T = T * (1.0f - alpha);
                     const float w = T * alpha;
-                    C.x += w * c.r;
-                    C.y += w * c.g;
-                    C.z += w * c.b;
+                    C.x += w * c.x;
+                    C.y += w * c.y;
+                    C.z += w * c.z;
                     T = next_T;
                     if (!(T > IGS_STOP_TRANSMITTANCE)) {
                         done = true;
@@ -118,13 +123,14 @@ kernel void render_forward_buffer(
     uint sg_id                               [[simdgroup_index_in_threadgroup]],
     uint lane                                [[thread_index_in_simdgroup]])
 {
-    threadgroup Mean2DConicOpacity shared_geom[IGS_BLOCK_SIZE];
-    threadgroup RGBOpacity shared_rgb[IGS_BLOCK_SIZE];
+    threadgroup float2 shared_xy[IGS_BLOCK_SIZE];
+    threadgroup packed_float3 shared_conic[IGS_BLOCK_SIZE];
+    threadgroup half4 shared_rgb[IGS_BLOCK_SIZE];
     threadgroup uint32_t sg_active[4];
 
     const float3 color = evaluate_tile_pixel(
         ranges, point_list, proj, rgb_opacity, u,
-        shared_geom, shared_rgb, sg_active, tg_id, local_xy, local_rank, sg_id, lane);
+        shared_xy, shared_conic, shared_rgb, sg_active, tg_id, local_xy, local_rank, sg_id, lane);
 
     const uint32_t pix_x = tg_id.x * IGS_BLOCK_X + local_xy.x;
     const uint32_t pix_y = tg_id.y * IGS_BLOCK_Y + local_xy.y;
@@ -150,13 +156,14 @@ kernel void render_forward_texture(
     uint sg_id                               [[simdgroup_index_in_threadgroup]],
     uint lane                                [[thread_index_in_simdgroup]])
 {
-    threadgroup Mean2DConicOpacity shared_geom[IGS_BLOCK_SIZE];
-    threadgroup RGBOpacity shared_rgb[IGS_BLOCK_SIZE];
+    threadgroup float2 shared_xy[IGS_BLOCK_SIZE];
+    threadgroup packed_float3 shared_conic[IGS_BLOCK_SIZE];
+    threadgroup half4 shared_rgb[IGS_BLOCK_SIZE];
     threadgroup uint32_t sg_active[4];
 
     const float3 color = evaluate_tile_pixel(
         ranges, point_list, proj, rgb_opacity, u,
-        shared_geom, shared_rgb, sg_active, tg_id, local_xy, local_rank, sg_id, lane);
+        shared_xy, shared_conic, shared_rgb, sg_active, tg_id, local_xy, local_rank, sg_id, lane);
 
     const uint32_t pix_x = tg_id.x * IGS_BLOCK_X + local_xy.x;
     const uint32_t pix_y = tg_id.y * IGS_BLOCK_Y + local_xy.y;
@@ -165,7 +172,7 @@ kernel void render_forward_texture(
     }
 }
 
-// Training forward pass: stores n_contrib, final_T, and per-tile max_contrib for exact backward traversal.
+// Training forward pass: compact FP32 tile cache (drops dead opacity/depth/pad fields, -25% TG mem).
 kernel void render_forward_training(
     device const TileRange* ranges           [[buffer(0)]],
     device const uint32_t* point_list        [[buffer(1)]],
@@ -182,8 +189,9 @@ kernel void render_forward_training(
     uint sg_id                               [[simdgroup_index_in_threadgroup]],
     uint lane                                [[thread_index_in_simdgroup]])
 {
-    threadgroup Mean2DConicOpacity shared_geom[IGS_BLOCK_SIZE];
-    threadgroup RGBOpacity shared_rgb[IGS_BLOCK_SIZE];
+    threadgroup float2 shared_xy[IGS_BLOCK_SIZE];
+    threadgroup packed_float3 shared_conic[IGS_BLOCK_SIZE];
+    threadgroup float4 shared_rgb[IGS_BLOCK_SIZE];
     threadgroup uint32_t sg_active[4];
     threadgroup uint32_t sg_max[4];  // 128 / 32 = 4 SIMD groups
 
@@ -207,28 +215,32 @@ kernel void render_forward_training(
             const uint32_t base_offset = r * IGS_BLOCK_SIZE;
             if (base_offset + local_rank < num_splats) {
                 const uint32_t g = point_list[range.start + base_offset + local_rank];
-                shared_geom[local_rank] = proj[g];
-                shared_rgb[local_rank] = rgb_opacity[g];
+                const Mean2DConicOpacity pg = proj[g];
+                const RGBOpacity pc = rgb_opacity[g];
+                shared_xy[local_rank] = float2(pg.x, pg.y);
+                shared_conic[local_rank] = packed_float3(pg.conic_a, pg.conic_b, pg.conic_c);
+                shared_rgb[local_rank] = float4(pc.r, pc.g, pc.b, pc.opacity_exp);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (!done) {
                 const uint32_t batch_count = min(IGS_BLOCK_SIZE, num_splats - base_offset);
                 for (uint32_t j = 0; j < batch_count; ++j) {
-                    const Mean2DConicOpacity g = shared_geom[j];
-                    const RGBOpacity c = shared_rgb[j];
-                    const float dx = pixf.x - g.x;
-                    const float dy = pixf.y - g.y;
-                    const float power = c.opacity_exp
-                        - (g.conic_a * dx * dx + g.conic_c * dy * dy + 2.0f * g.conic_b * dx * dy);
+                    const float2 xy = shared_xy[j];
+                    const float3 con = float3(shared_conic[j]);
+                    const float4 c = shared_rgb[j];
+                    const float dx = pixf.x - xy.x;
+                    const float dy = pixf.y - xy.y;
+                    const float power = c.w
+                        - (con.x * dx * dx + con.z * dy * dy + 2.0f * con.y * dx * dy);
                     if (power < IGS_MIN_ALPHA_LOG2) {
                         continue;
                     }
                     const float alpha = min(IGS_MAX_ALPHA, exp2(power));
                     const float w = T * alpha;
-                    C.x += w * c.r;
-                    C.y += w * c.g;
-                    C.z += w * c.b;
+                    C.x += w * c.x;
+                    C.y += w * c.y;
+                    C.z += w * c.z;
                     T *= (1.0f - alpha);
                     last_contrib = base_offset + j + 1u;
                     if (!(T > IGS_STOP_TRANSMITTANCE)) {

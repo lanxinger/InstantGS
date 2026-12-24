@@ -329,6 +329,15 @@ int main(int argc, char** argv) {
         std::printf("  Train PSNR: %.2f dB (%zu views)\n", train_psnr, scene.train_views.size());
         if (!scene.test_views.empty()) {
             std::printf("  Test  PSNR: %.2f dB (%zu views)\n", test_psnr, scene.test_views.size());
+            if (rast.sh_degree() > 0u && rast.sh_rest_is_float()) {
+                rast.switch_to_quantized_sh_rest();
+                const float q_test_psnr = eval_views_psnr(rast, trainer, scene.test_views, bg);
+                const double fp32_mb = double(rast.gaussian_count()) * 180.0 / (1024.0 * 1024.0);
+                const double q_mb = double(rast.sh_rest_q_bytes()) / (1024.0 * 1024.0);
+                std::printf("  Quant SH  : %.2f dB test PSNR  (%.1f MB -> %.1f MB, %.2fx)\n",
+                            q_test_psnr, fp32_mb, q_mb, q_mb > 0.0 ? fp32_mb / q_mb : 0.0);
+                rast.switch_to_float_sh_rest();
+            }
         }
 
         igs_metal::save_instantgs_metadata(model_path, scene, cfg.compact_box_mult, cfg.white_background, eval_split);

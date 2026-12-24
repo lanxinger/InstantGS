@@ -399,6 +399,52 @@ void test_colmap_txt_mixed_res(igs_metal::MetalContext& ctx) {
     std::printf("  [PASS] Test 5 (COLMAP .txt + mixed-res)   4 views (64x48 & 48x64)  loss=%.4f\n", last_loss);
 }
 
+void test_quantized_sh_switch(igs_metal::MetalContext& ctx) {
+    constexpr uint32_t P = 2048, W = 160, H = 120;
+    std::mt19937 rng(5150);
+    std::uniform_real_distribution<float> pxy(-1.5f, 1.5f), shd(-0.15f, 0.15f), dcd(-0.8f, 0.8f);
+    std::vector<float> xyz(3u * P), sc(3u * P, std::log(0.12f)), rot(4u * P, 0.0f),
+                       op(P, 2.0f), dc(3u * P), rest(size_t(P) * 45u);
+    for (uint32_t i = 0; i < P; ++i) {
+        xyz[3u * i] = pxy(rng); xyz[3u * i + 1] = pxy(rng); xyz[3u * i + 2] = pxy(rng);
+        rot[4u * i] = 1.0f;
+        dc[3u * i] = dcd(rng); dc[3u * i + 1] = dcd(rng); dc[3u * i + 2] = dcd(rng);
+        for (uint32_t k = 0; k < 45u; ++k) rest[size_t(i) * 45u + k] = shd(rng);
+    }
+
+    igs_metal::MetalRasterizer rast(ctx);
+    igs_metal::GaussianScene gs{P, 3u, 0.5f, xyz.data(), sc.data(), rot.data(),
+                                op.data(), dc.data(), nullptr, 0, rest.data()};
+    rast.upload_gaussians(gs);
+    const auto cam = make_orbit_camera(15.0f, 4.2f, -0.3f, 0.6f);
+    const std::array<float, 3> bg = {0.0f, 0.0f, 0.0f};
+
+    std::vector<float> img_f32, img_q, img_restored;
+    rast.render_to_buffer(cam, W, H, bg, 1.0f, img_f32);
+    rast.switch_to_quantized_sh_rest();
+    require(!rast.sh_rest_is_float(), "Expected quantized mode");
+    const size_t expected_q_bytes = igs_metal::whole_exponent_blocks(P) * static_cast<size_t>(igs_metal::kShRestRows);
+    require(rast.sh_rest_q_bytes() == expected_q_bytes, "Quantized SH byte count mismatch");
+    rast.render_to_buffer(cam, W, H, bg, 1.0f, img_q);
+    rast.switch_to_float_sh_rest();
+    require(rast.sh_rest_is_float(), "Expected float mode restored");
+    rast.render_to_buffer(cam, W, H, bg, 1.0f, img_restored);
+
+    double mse = 0.0;
+    float max_restore = 0.0f;
+    for (size_t i = 0; i < img_f32.size(); ++i) {
+        const double d = double(img_f32[i]) - double(img_q[i]);
+        mse += d * d;
+        max_restore = std::max(max_restore, std::fabs(img_f32[i] - img_restored[i]));
+    }
+    mse /= double(img_f32.size());
+    const double psnr = mse > 0.0 ? -10.0 * std::log10(mse) : 99.0;
+    const double ratio = (double(P) * 45.0 * sizeof(float)) / double(rast.sh_rest_q_bytes());
+    std::printf("  [PASS] Test 6 (Quantized SH switch, P=%u)  PSNR=%.2f dB  ratio=%.2fx  restore_err=%.2e\n",
+                P, psnr, ratio, max_restore);
+    require(psnr > 48.0 && max_restore == 0.0f, "Quantized SH switch verification failed");
+}
+
 void bench_all(igs_metal::MetalContext& ctx) {
     const std::array<float, 3> bg = {0.0f, 0.0f, 0.0f};
     const auto cam = make_orbit_camera(0.0f, 6.0f, 0.0f, 0.6f);
@@ -471,6 +517,7 @@ int main() {
     test_fused_loss(ctx, rast);
     test_fp16_sh_adam(ctx);
     test_colmap_txt_mixed_res(ctx);
+    test_quantized_sh_switch(ctx);
     bench_all(ctx);
 
     std::printf("\nALL PHASE 4 TESTS PASSED.\n");

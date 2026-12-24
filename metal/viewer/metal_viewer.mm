@@ -778,6 +778,11 @@ int main(int argc, char** argv) {
                     live_session->save_checkpoint(model_path);
                     std::cout << "Saved checkpoint to " << model_path << "\n";
                 }
+                if (rasterizer.sh_degree() > 0u) {
+                    rasterizer.switch_to_quantized_sh_rest();
+                    std::cout << "Switched live render to quantized sh_rest (sh_mode=quantized, "
+                              << rasterizer.sh_rest_q_bytes() << " bytes)\n";
+                }
             }
             @autoreleasepool {
                 id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device();
@@ -969,10 +974,16 @@ int main(int argc, char** argv) {
                             follow_cam.jump_to(panel.camera_index);
                             break;
                         case UiAction::ToggleTrainPause:
-                            if (live_session && !live_session->is_finished()) panel.train_paused = !panel.train_paused;
+                            if (live_session && !live_session->is_finished()) {
+                                panel.train_paused = !panel.train_paused;
+                                if (panel.train_paused && rasterizer.sh_degree() > 0u) {
+                                    rasterizer.switch_to_quantized_sh_rest();
+                                }
+                            }
                             break;
                         case UiAction::TrainSingleStep:
                             if (live_session && !live_session->is_finished()) {
+                                rasterizer.switch_to_float_sh_rest();
                                 live_session->step(1);
                                 panel.train_paused = true;
                             }
@@ -984,7 +995,10 @@ int main(int argc, char** argv) {
                             break;
                         case UiAction::SaveCheckpoint:
                             if (live_session) {
+                                const bool was_q = !rasterizer.sh_rest_is_float();
+                                rasterizer.switch_to_float_sh_rest();
                                 live_session->save_checkpoint(model.model_path);
+                                if (was_q) rasterizer.switch_to_quantized_sh_rest();
                                 panel.save_status = "Saved iter " + std::to_string(live_session->iteration());
                             }
                             break;
@@ -1013,7 +1027,11 @@ int main(int argc, char** argv) {
                 // Advance live training directly on unified memory (zero GPU->CPU copy!).
                 if (live_session) {
                     if (!panel.train_paused && !live_session->is_finished()) {
+                        rasterizer.switch_to_float_sh_rest();
                         live_session->step(panel.steps_per_frame);
+                        if (live_session->is_finished() && rasterizer.sh_degree() > 0u) {
+                            rasterizer.switch_to_quantized_sh_rest();
+                        }
                     }
                     panel.gaussians = live_session->gaussian_count();
                     panel.train_iter = live_session->iteration();

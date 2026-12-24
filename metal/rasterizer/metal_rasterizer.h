@@ -119,6 +119,9 @@ public:
 
     // Packs FP32 sh_rest_f_ on GPU into InstantGS quantized int8 blocks.
     void quantize_sh_rest_gpu(MetalBuffer& out_q);
+    void switch_to_quantized_sh_rest();
+    void switch_to_float_sh_rest();
+    size_t sh_rest_q_bytes() const { return sh_rest_q_.size_bytes(); }
 
     double backward_render(
         uint32_t width, uint32_t height,
