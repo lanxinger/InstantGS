@@ -19,6 +19,10 @@ set(METAL_SHADER_SOURCES
     "${METAL_SHADER_DIR}/preprocess.metal"
     "${METAL_SHADER_DIR}/binning.metal"
     "${METAL_SHADER_DIR}/forward.metal"
+    "${METAL_SHADER_DIR}/loss.metal"
+    "${METAL_SHADER_DIR}/backward.metal"
+    "${METAL_SHADER_DIR}/backward_step.metal"
+    "${METAL_SHADER_DIR}/adam.metal"
     "${METAL_SHADER_DIR}/viewer_overlays.metal"
 )
 
@@ -47,10 +51,11 @@ add_custom_command(
 )
 add_custom_target(instantgs_metallib ALL DEPENDS "${METALLIB_OUTPUT}")
 
-# Shared Metal runtime + forward rasterizer static library.
+# Shared Metal runtime + forward/backward rasterizer + trainer static library.
 add_library(instantgs_metal STATIC
     metal/runtime/metal_context.mm
     metal/rasterizer/metal_rasterizer.mm
+    metal/training/metal_trainer.mm
 )
 add_dependencies(instantgs_metal instantgs_metallib)
 target_include_directories(instantgs_metal PUBLIC
@@ -72,6 +77,13 @@ add_executable(instantgs-metal-test
 )
 target_compile_options(instantgs-metal-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(instantgs-metal-test PRIVATE instantgs_metal)
+
+# Phase 2 training & gradient verification executable.
+add_executable(instantgs-metal-train-test
+    metal/tests/test_training.mm
+)
+target_compile_options(instantgs-metal-train-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(instantgs-metal-train-test PRIVATE instantgs_metal)
 
 # Native Metal viewer executable (reuses pure-C++ InstantGS model/camera + ImGui Metal backend).
 set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/viewer/third_party/imgui")

@@ -72,6 +72,46 @@ public:
         void* mtl_texture,
         void* external_cmd_buf = nullptr);
 
+    // Training-mode forward/backward API (reuses all binning/sort buffers on GPU).
+    RenderTimings forward_training(
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        float scale_modifier,
+        MetalBuffer& out_chw_buf,
+        bool profile_stages = false);
+
+    double backward_render(
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        const MetalBuffer& dL_dpixels_buf,
+        MetalBuffer& projected_grads_buf,
+        void* external_cmd_buf = nullptr);
+
+    double backward_preprocess(
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        float scale_modifier,
+        const MetalBuffer& projected_grads_buf,
+        MetalBuffer& grad_means3D,
+        MetalBuffer& grad_scales_raw,
+        MetalBuffer& grad_rotations,
+        MetalBuffer& grad_opacities,
+        MetalBuffer& grad_sh_dc,
+        MetalBuffer& grad_sh_rest,
+        void* external_cmd_buf = nullptr);
+
+    // Direct GPU parameter buffer accessors (for in-place Adam and PLY export).
+    uint32_t sh_degree() const { return sh_degree_; }
+    float compact_box_mult() const { return compact_box_mult_; }
+    bool sh_rest_is_float() const { return sh_rest_is_float_; }
+    MetalBuffer& means3D_buf() { return means3D_; }
+    MetalBuffer& scales_raw_buf() { return scales_raw_; }
+    MetalBuffer& rotations_buf() { return rotations_; }
+    MetalBuffer& opacities_buf() { return opacities_; }
+    MetalBuffer& sh_dc_buf() { return sh_dc_; }
+    MetalBuffer& sh_rest_f_buf() { return sh_rest_f_; }
+
     // Low-level GPU primitives exposed for unit testing.
     uint32_t exclusive_scan(MetalBuffer& input, MetalBuffer& output, uint32_t count, void* cmd_buf = nullptr);
     void radix_sort_pairs(
@@ -146,6 +186,14 @@ private:
 
     // Output CHW buffer for render_to_buffer.
     MetalBuffer out_chw_buf_;
+
+    // Training-mode auxiliary buffers.
+    MetalBuffer clamped_mask_;
+    MetalBuffer visible_mask_;
+    MetalBuffer n_contrib_;
+    MetalBuffer final_T_;
+    MetalBuffer tile_max_contrib_;
+    MetalBuffer* last_sorted_vals_ = nullptr;
 
     uint32_t last_pairs_ = 0;
 };

@@ -162,3 +162,114 @@ kernel void render_forward_texture(
         out_tex.write(float4(clamp(color, 0.0f, 1.0f), 1.0f), uint2(pix_x, pix_y));
     }
 }
+
+// Training forward pass: stores n_contrib, final_T, and per-tile max_contrib for exact backward traversal.
+kernel void render_forward_training(
+    device const TileRange* ranges           [[buffer(0)]],
+    device const uint32_t* point_list        [[buffer(1)]],
+    device const Mean2DConicOpacity* proj    [[buffer(2)]],
+    device const RGBOpacity* rgb_opacity     [[buffer(3)]],
+    device float* out_chw                    [[buffer(4)]],
+    device uint32_t* n_contrib               [[buffer(5)]],
+    device float* final_T                    [[buffer(6)]],
+    device uint32_t* tile_max_contrib        [[buffer(7)]],
+    constant RenderUniforms& u               [[buffer(8)]],
+    uint2 tg_id                              [[threadgroup_position_in_grid]],
+    uint2 local_xy                           [[thread_position_in_threadgroup]],
+    uint local_rank                          [[thread_index_in_threadgroup]],
+    uint sg_id                               [[simdgroup_index_in_threadgroup]],
+    uint lane                                [[thread_index_in_simdgroup]])
+{
+    threadgroup Mean2DConicOpacity shared_geom[IGS_BLOCK_SIZE];
+    threadgroup RGBOpacity shared_rgb[IGS_BLOCK_SIZE];
+    threadgroup atomic_uint shared_active;
+    threadgroup uint32_t sg_max[4];  // 128 / 32 = 4 SIMD groups
+
+    const uint32_t tile_id = tg_id.y * u.grid_x + tg_id.x;
+    const uint32_t pix_x = tg_id.x * IGS_BLOCK_X + local_xy.x;
+    const uint32_t pix_y = tg_id.y * IGS_BLOCK_Y + local_xy.y;
+    const bool inside = (pix_x < u.width && pix_y < u.height);
+    const float2 pixf = float2(float(pix_x), float(pix_y));
+
+    const TileRange range = ranges[tile_id];
+    const uint32_t num_splats = (range.end > range.start) ? (range.end - range.start) : 0u;
+
+    bool done = !inside;
+    float T = 1.0f;
+    float3 C = float3(0.0f);
+    uint32_t last_contrib = 0u;
+
+    const uint32_t rounds = (num_splats + IGS_BLOCK_SIZE - 1u) / IGS_BLOCK_SIZE;
+    for (uint32_t r = 0; r < rounds; ++r) {
+        if (local_rank == 0u) {
+            atomic_store_explicit(&shared_active, 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (!done) {
+            atomic_store_explicit(&shared_active, 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (atomic_load_explicit(&shared_active, memory_order_relaxed) == 0u) {
+            break;
+        }
+
+        const uint32_t base_offset = r * IGS_BLOCK_SIZE;
+        const uint32_t load_idx = range.start + base_offset + local_rank;
+        if (base_offset + local_rank < num_splats) {
+            const uint32_t g = point_list[load_idx];
+            shared_geom[local_rank] = proj[g];
+            shared_rgb[local_rank] = rgb_opacity[g];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (!done) {
+            const uint32_t batch_count = min(IGS_BLOCK_SIZE, num_splats - base_offset);
+            for (uint32_t j = 0; j < batch_count; ++j) {
+                const Mean2DConicOpacity g = shared_geom[j];
+                const RGBOpacity c = shared_rgb[j];
+                const float dx = pixf.x - g.x;
+                const float dy = pixf.y - g.y;
+                const float power = c.opacity_exp
+                    - (g.conic_a * dx * dx + g.conic_c * dy * dy + 2.0f * g.conic_b * dx * dy);
+                if (power < IGS_MIN_ALPHA_LOG2) {
+                    continue;
+                }
+                const float alpha = min(IGS_MAX_ALPHA, exp2(power));
+                const float w = T * alpha;
+                C.x += w * c.r;
+                C.y += w * c.g;
+                C.z += w * c.b;
+                T *= (1.0f - alpha);
+                last_contrib = base_offset + j + 1u;
+                if (!(T > IGS_STOP_TRANSMITTANCE)) {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint32_t smax = simd_max(inside ? last_contrib : 0u);
+    if (lane == 0u) {
+        sg_max[sg_id] = smax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (local_rank == 0u) {
+        const uint32_t tmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+        tile_max_contrib[tile_id] = tmax;
+    }
+
+    if (inside) {
+        const float3 color = C + T * float3(u.bg_r, u.bg_g, u.bg_b);
+        const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
+        const uint64_t p = uint64_t(pix_y) * uint64_t(u.width) + uint64_t(pix_x);
+        out_chw[p] = color.x;
+        out_chw[plane + p] = color.y;
+        out_chw[2u * plane + p] = color.z;
+        n_contrib[p] = last_contrib;
+        final_T[p] = T;
+    }
+}

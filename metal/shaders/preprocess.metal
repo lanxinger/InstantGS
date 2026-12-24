@@ -190,7 +190,8 @@ kernel void preprocess_gaussians(
         conic_scale * (cov_xx * det_inv));
 
     const float sigmoid_op = 1.0f / (1.0f + exp(-opacities_raw[idx]));
-    const float opacity = sigmoid_op * sqrt(det_unfiltered * det_inv);
+    const float filter_factor = sqrt(det_unfiltered * det_inv);
+    const float opacity = sigmoid_op * filter_factor;
     if (!(opacity >= (1.0f / IGS_INV_MIN_ALPHA))) return;
 
     const float2 last_pixel = float2(u.last_pixel_x, u.last_pixel_y);
@@ -209,7 +210,7 @@ kernel void preprocess_gaussians(
     out_geom.conic_c = con.z;
     out_geom.opacity = opacity;
     out_geom.depth = pz;
-    out_geom.pad = 0.0f;
+    out_geom.filter_factor = filter_factor;
     projected[idx] = out_geom;
 
     const float3 campos = float3(u.cam_pos[0], u.cam_pos[1], u.cam_pos[2]);
@@ -224,6 +225,162 @@ kernel void preprocess_gaussians(
     rgb_opacity[idx] = out_rgb;
 
     tiles_touched[idx] = touched;
+}
+
+// Training-mode preprocess kernel: additionally records per-Gaussian visibility and SH clamp flags.
+kernel void preprocess_gaussians_training(
+    device const float* means3D              [[buffer(0)]],
+    device const float* scales_raw           [[buffer(1)]],
+    device const float* rotations_raw        [[buffer(2)]],
+    device const float* opacities_raw        [[buffer(3)]],
+    device const float* sh_dc                [[buffer(4)]],
+    device const int8_t* sh_rest_q           [[buffer(5)]],
+    device const float* sh_rest_f            [[buffer(6)]],
+    device Mean2DConicOpacity* projected     [[buffer(7)]],
+    device RGBOpacity* rgb_opacity           [[buffer(8)]],
+    device uint32_t* tiles_touched           [[buffer(9)]],
+    device uint8_t* clamped_mask             [[buffer(10)]],
+    device uint8_t* visible_mask             [[buffer(11)]],
+    constant PreprocessUniforms& u           [[buffer(12)]],
+    uint idx                                 [[thread_position_in_grid]])
+{
+    if (idx >= u.num_gaussians) return;
+    tiles_touched[idx] = 0u;
+    clamped_mask[idx] = 0u;
+    visible_mask[idx] = 0u;
+
+    const float3 p_orig = float3(means3D[idx * 3u], means3D[idx * 3u + 1u], means3D[idx * 3u + 2u]);
+    const float pz = u.viewmatrix[2] * p_orig.x + u.viewmatrix[6] * p_orig.y + u.viewmatrix[10] * p_orig.z + u.viewmatrix[14];
+    if (!(pz > IGS_NEAR_PLANE)) return;
+    const float px = u.viewmatrix[0] * p_orig.x + u.viewmatrix[4] * p_orig.y + u.viewmatrix[8] * p_orig.z + u.viewmatrix[12];
+    const float py = u.viewmatrix[1] * p_orig.x + u.viewmatrix[5] * p_orig.y + u.viewmatrix[9] * p_orig.z + u.viewmatrix[13];
+
+    const float inv_z = 1.0f / pz;
+    const float2 point_image = float2(
+        fma(u.focal_x * px, inv_z, u.image_centre_x),
+        fma(u.focal_y * py, inv_z, u.image_centre_y));
+
+    const float3 scale = float3(
+        exp(scales_raw[idx * 3u]) * u.scale_modifier,
+        exp(scales_raw[idx * 3u + 1u]) * u.scale_modifier,
+        exp(scales_raw[idx * 3u + 2u]) * u.scale_modifier);
+
+    const float4 q = float4(
+        rotations_raw[idx * 4u],
+        rotations_raw[idx * 4u + 1u],
+        rotations_raw[idx * 4u + 2u],
+        rotations_raw[idx * 4u + 3u]);
+    float3 R0, R1, R2;
+    quat_to_rot_cols(q, R0, R1, R2);
+
+    const float rx = clamp(px * inv_z, -u.limx, u.limx);
+    const float ry = clamp(py * inv_z, -u.limy, u.limy);
+    const float tx = rx * pz;
+    const float ty = ry * pz;
+
+    const float J00 = u.focal_x * inv_z;
+    const float J02 = -(u.focal_x * tx) * (inv_z * inv_z);
+    const float J11 = u.focal_y * inv_z;
+    const float J12 = -(u.focal_y * ty) * (inv_z * inv_z);
+
+    const float3 T0 = float3(
+        u.viewmatrix[0] * J00 + u.viewmatrix[2] * J02,
+        u.viewmatrix[4] * J00 + u.viewmatrix[6] * J02,
+        u.viewmatrix[8] * J00 + u.viewmatrix[10] * J02);
+    const float3 T1 = float3(
+        u.viewmatrix[1] * J11 + u.viewmatrix[2] * J12,
+        u.viewmatrix[5] * J11 + u.viewmatrix[6] * J12,
+        u.viewmatrix[9] * J11 + u.viewmatrix[10] * J12);
+
+    const float3 u0 = scale * (R0 * T0.x + R1 * T0.y + R2 * T0.z);
+    const float3 u1 = scale * (R0 * T1.x + R1 * T1.y + R2 * T1.z);
+
+    const float cov_xx_raw = dot(u0, u0);
+    const float cov_xy = dot(u0, u1);
+    const float cov_yy_raw = dot(u1, u1);
+    const float det_unfiltered = max(IGS_DETERMINANT_FLOOR, cov_xx_raw * cov_yy_raw - cov_xy * cov_xy);
+
+    const float cov_xx = cov_xx_raw + IGS_FILTER_VARIANCE;
+    const float cov_yy = cov_yy_raw + IGS_FILTER_VARIANCE;
+    const float det = cov_xx * cov_yy - cov_xy * cov_xy;
+    if (!(det > 0.0f) || !isfinite(det)) return;
+
+    const float det_inv = 1.0f / det;
+    const float conic_scale = -IGS_CONIC_LOG2_SCALE;
+    const float3 con = float3(
+        conic_scale * (cov_yy * det_inv),
+        conic_scale * (-cov_xy * det_inv),
+        conic_scale * (cov_xx * det_inv));
+
+    const float sigmoid_op = 1.0f / (1.0f + exp(-opacities_raw[idx]));
+    const float filter_factor = sqrt(det_unfiltered * det_inv);
+    const float opacity = sigmoid_op * filter_factor;
+    if (!(opacity >= (1.0f / IGS_INV_MIN_ALPHA))) return;
+
+    const float2 last_pixel = float2(u.last_pixel_x, u.last_pixel_y);
+    const TileWalkGeometry geom = igs_prepare_tile_walk(
+        point_image, con, opacity, u.grid_x, u.grid_y, u.compact_box_mult, last_pixel);
+    if (!geom.valid) return;
+
+    const uint32_t touched = igs_count_tiles(geom, con, point_image);
+    if (touched == 0u) return;
+
+    Mean2DConicOpacity out_geom;
+    out_geom.x = point_image.x;
+    out_geom.y = point_image.y;
+    out_geom.conic_a = con.x;
+    out_geom.conic_b = con.y;
+    out_geom.conic_c = con.z;
+    out_geom.opacity = opacity;
+    out_geom.depth = pz;
+    out_geom.filter_factor = filter_factor;
+    projected[idx] = out_geom;
+
+    const float3 campos = float3(u.cam_pos[0], u.cam_pos[1], u.cam_pos[2]);
+    const bool is_float = u.sh_rest_is_float != 0u;
+    float3 raw_color = SH_C0 * float3(sh_dc[idx * 3u], sh_dc[idx * 3u + 1u], sh_dc[idx * 3u + 2u]);
+    if (u.sh_degree > 0u) {
+        const float3 d = normalize(p_orig - campos);
+        const float x = d.x, y = d.y, z = d.z;
+        const float xx = x * x, yy = y * y, zz = z * z;
+        const float xy = x * y, yz = y * z, xz = x * z;
+        raw_color += SH_C1 * (
+            -y * load_sh_rest(sh_rest_q, sh_rest_f, is_float, idx, 0)
+            + z * load_sh_rest(sh_rest_q, sh_rest_f, is_float, idx, 1)
+            - x * load_sh_rest(sh_rest_q, sh_rest_f, is_float, idx, 2));
+        if (u.sh_degree > 1u) {
+            raw_color += SH_C2[0] * xy * load_sh_rest(sh_rest_q, sh_rest_f, is_float, idx, 3)
+                       + SH_C2[1] * yz * load_sh_rest(sh_rest_q, sh_rest_f, is_float, idx, 4)
+                       + SH_C2[2] * (2.0f * zz - xx - yy) * load_sh_rest(sh_rest_q, sh_rest_f, is_float, idx, 5)
+                       + SH_C2[3] * xz * load_sh_rest(sh_rest_q, sh_rest_f, is_float, idx, 6)
+                       + SH_C2[4] * (xx - yy) * load_sh_rest(sh_rest_q, sh_rest_f, is_float, idx, 7);
+            if (u.sh_degree > 2u) {
+                raw_color += SH_C3[0] * y * (3.0f * xx - yy) * load_sh_rest(sh_rest_q, sh_rest_f, is_float, idx, 8)
+                           + SH_C3[1] * xy * z * load_sh_rest(sh_rest_q, sh_rest_f, is_float, idx, 9)
+                           + SH_C3[2] * y * (4.0f * zz - xx - yy) * load_sh_rest(sh_rest_q, sh_rest_f, is_float, idx, 10)
+                           + SH_C3[3] * z * (2.0f * zz - 3.0f * xx - 3.0f * yy) * load_sh_rest(sh_rest_q, sh_rest_f, is_float, idx, 11)
+                           + SH_C3[4] * x * (4.0f * zz - xx - yy) * load_sh_rest(sh_rest_q, sh_rest_f, is_float, idx, 12)
+                           + SH_C3[5] * z * (xx - yy) * load_sh_rest(sh_rest_q, sh_rest_f, is_float, idx, 13)
+                           + SH_C3[6] * x * (xx - 3.0f * yy) * load_sh_rest(sh_rest_q, sh_rest_f, is_float, idx, 14);
+            }
+        }
+    }
+    raw_color += 0.5f;
+    const uint8_t cm = (raw_color.x < 0.0f ? 1u : 0u)
+                     | (raw_color.y < 0.0f ? 2u : 0u)
+                     | (raw_color.z < 0.0f ? 4u : 0u);
+    clamped_mask[idx] = cm;
+    const float3 color = max(raw_color, 0.0f);
+
+    RGBOpacity out_rgb;
+    out_rgb.r = color.x;
+    out_rgb.g = color.y;
+    out_rgb.b = color.z;
+    out_rgb.opacity_exp = log2(min(opacity, IGS_MAX_ALPHA));
+    rgb_opacity[idx] = out_rgb;
+
+    tiles_touched[idx] = touched;
+    visible_mask[idx] = 1u;
 }
 
 // Standalone helper kernel for verifying quantized sh_rest decoding on GPU vs CPU.

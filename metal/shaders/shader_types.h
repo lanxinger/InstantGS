@@ -95,18 +95,90 @@ struct PreprocessUniforms {
 };
 IGS_STATIC_ASSERT(sizeof(PreprocessUniforms) == 160, "PreprocessUniforms size");
 
-// Per-projected Gaussian geometry & conic (FP32 for exact parity in Phase 1).
+// Per-projected Gaussian geometry & conic (FP32 for exact parity).
 struct Mean2DConicOpacity {
     float x;
     float y;
-    float conic_a;  // positive (negated conic * kConicLog2Scale)
-    float conic_b;  // signed   (negated conic * kConicLog2Scale)
-    float conic_c;  // positive (negated conic * kConicLog2Scale)
-    float opacity;  // filtered sigmoid opacity in [0, 1]
-    float depth;    // view-space z > 0
-    float pad;
+    float conic_a;        // positive (negated conic * kConicLog2Scale)
+    float conic_b;        // signed   (negated conic * kConicLog2Scale)
+    float conic_c;        // positive (negated conic * kConicLog2Scale)
+    float opacity;        // filtered sigmoid opacity in [0, 1]
+    float depth;          // view-space z > 0
+    float filter_factor;  // sqrt(det_unfiltered / det_filtered)
 };
 IGS_STATIC_ASSERT(sizeof(Mean2DConicOpacity) == 32, "Mean2DConicOpacity size");
+
+// SoA projected gradient buffer fields (total floats = IGS_PROJ_GRAD_FIELDS * P).
+IGS_CONST uint32_t IGS_PROJ_GRAD_FIELDS = 11;
+IGS_CONST uint32_t IGS_GRAD_MEAN_X = 0;
+IGS_CONST uint32_t IGS_GRAD_MEAN_Y = 1;
+IGS_CONST uint32_t IGS_GRAD_CONIC_A = 2;
+IGS_CONST uint32_t IGS_GRAD_CONIC_B = 3;
+IGS_CONST uint32_t IGS_GRAD_CONIC_C = 4;
+IGS_CONST uint32_t IGS_GRAD_COLOR_R = 5;
+IGS_CONST uint32_t IGS_GRAD_COLOR_G = 6;
+IGS_CONST uint32_t IGS_GRAD_COLOR_B = 7;
+IGS_CONST uint32_t IGS_GRAD_OPACITY_W = 8;
+IGS_CONST uint32_t IGS_GRAD_ABS_MEAN_X = 9;
+IGS_CONST uint32_t IGS_GRAD_ABS_MEAN_Y = 10;
+
+struct LossUniforms {
+    uint32_t width;
+    uint32_t height;
+    uint32_t channels;
+    uint32_t pad;
+    float lambda_l1;
+    float lambda_dssim;
+    float lambda_l2;
+    float C1;
+    float C2;
+    float inv_count;
+    float pad0;
+    float pad1;
+};
+IGS_STATIC_ASSERT(sizeof(LossUniforms) == 48, "LossUniforms size");
+
+struct BackwardRenderUniforms {
+    uint32_t width;
+    uint32_t height;
+    uint32_t grid_x;
+    uint32_t grid_y;
+    float bg_r;
+    float bg_g;
+    float bg_b;
+    uint32_t num_gaussians;
+};
+IGS_STATIC_ASSERT(sizeof(BackwardRenderUniforms) == 32, "BackwardRenderUniforms size");
+
+struct BackwardPreprocessUniforms {
+    float viewmatrix[16];     // world_view_transform = W2C^T stored row-major
+    float cam_pos[4];         // xyz + pad
+    float limx;
+    float limy;
+    float focal_x;
+    float focal_y;
+    float scale_modifier;
+    uint32_t num_gaussians;
+    uint32_t sh_degree;
+    uint32_t sh_rest_is_float;
+};
+IGS_STATIC_ASSERT(sizeof(BackwardPreprocessUniforms) == 112, "BackwardPreprocessUniforms size");
+
+struct AdamUniforms {
+    uint32_t count;
+    uint32_t step;
+    float lr;
+    float beta1;
+    float beta2;
+    float eps;
+    float inv_bc1;
+    float inv_bc2_sqrt;
+    float weight_decay;
+    float scale_reg;
+    float pad0;
+    float pad1;
+};
+IGS_STATIC_ASSERT(sizeof(AdamUniforms) == 48, "AdamUniforms size");
 
 struct RGBOpacity {
     float r;
