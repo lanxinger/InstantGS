@@ -14,6 +14,7 @@ struct BufferBinding {
 };
 
 // Grow-only unified-memory (MTLResourceStorageModeShared) buffer wrapper.
+// Can also wrap an external id<MTLBuffer> (e.g. PyTorch MPS storage) with a byte offset for zero-copy interop.
 class MetalBuffer {
 public:
     MetalBuffer() = default;
@@ -29,13 +30,19 @@ public:
     void resize(void* mtl_device, size_t bytes);
     void upload(void* mtl_device, const void* src, size_t bytes);
 
+    // Retains and wraps an external id<MTLBuffer> slice without copying.
+    void wrap_external(void* mtl_buffer, size_t byte_offset, size_t size_bytes, void* expected_device = nullptr);
+
     void* data() const;
     template <typename T>
     T* data_as() const { return static_cast<T*>(data()); }
 
     size_t capacity_bytes() const { return capacity_; }
     size_t size_bytes() const { return size_; }
+    size_t byte_offset() const { return offset_; }
+    bool is_external() const { return external_; }
     void* mtl_buffer() const { return buffer_; }
+    BufferBinding binding(size_t extra_offset = 0) const { return {buffer_, offset_ + extra_offset}; }
     bool valid() const { return buffer_ != nullptr; }
 
 private:
@@ -44,6 +51,8 @@ private:
     void* buffer_ = nullptr;  // CFBridgingRetain(id<MTLBuffer>)
     size_t capacity_ = 0;
     size_t size_ = 0;
+    size_t offset_ = 0;
+    bool external_ = false;
 };
 
 // Manages the Metal device, command queue, compiled metallib, and pipeline cache.

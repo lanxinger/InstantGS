@@ -45,6 +45,23 @@ def make_camera_params(viewmatrix, campos, tan_fovx: float, tan_fovy: float) -> 
 try:
     import torch as _torch
 
+    def _mps_contiguous_f32(t):
+        t = t.detach()
+        if t.dtype != _torch.float32:
+            t = t.to(dtype=_torch.float32)
+        if not t.is_contiguous():
+            t = t.contiguous()
+        return t
+
+    def _mps_buf_tuple(t) -> tuple[int, int, int]:
+        # In PyTorch MPS, untyped_storage().data_ptr() IS the raw id<MTLBuffer>;
+        # NEVER use t.data_ptr() because slices add storage_offset*element_size to the Obj-C pointer.
+        return (
+            int(t.untyped_storage().data_ptr()),
+            int(t.storage_offset()) * int(t.element_size()),
+            int(t.numel()) * int(t.element_size()),
+        )
+
     class _MetalRasterizeFn(_torch.autograd.Function):
         @staticmethod
         def forward(
@@ -63,6 +80,8 @@ try:
             sh_degree: int,
             compact_box_mult: float,
             scale_modifier: float,
+            owner,
+            force_cpu_staging: bool,
         ):
             device = means3D.device
             dtype = means3D.dtype
@@ -75,6 +94,58 @@ try:
             ctx.orig_device = device
             ctx.orig_dtype = dtype
             ctx.has_sh_rest = sh_rest is not None
+            ctx.num_gaussians = int(means3D.shape[0])
+            ctx.means3D_shape = tuple(means3D.shape)
+            ctx.scales_shape = tuple(scales.shape)
+            ctx.rotations_shape = tuple(rotations.shape)
+            ctx.opacities_shape = tuple(opacities.shape)
+            ctx.sh_dc_shape = tuple(sh_dc.shape)
+            ctx.sh_rest_shape = tuple(sh_rest.shape) if sh_rest is not None else None
+
+            use_zero_copy = (
+                not force_cpu_staging
+                and device.type == "mps"
+                and scales.device.type == "mps"
+                and rotations.device.type == "mps"
+                and opacities.device.type == "mps"
+                and sh_dc.device.type == "mps"
+                and (sh_rest is None or sh_rest.device.type == "mps")
+            )
+            ctx.zero_copy = use_zero_copy
+            if owner is not None:
+                owner.last_zero_copy = use_zero_copy
+
+            if use_zero_copy:
+                m_c = _mps_contiguous_f32(means3D)
+                sc_c = _mps_contiguous_f32(scales)
+                rot_c = _mps_contiguous_f32(rotations)
+                op_c = _mps_contiguous_f32(opacities)
+                dc_c = _mps_contiguous_f32(sh_dc)
+                sr_c = _mps_contiguous_f32(sh_rest) if sh_rest is not None else None
+                out = _torch.empty((3, int(height), int(width)), device=device, dtype=_torch.float32)
+
+                # Wait for PyTorch's MPSStream to finish writing input tensors before Metal reads them.
+                _torch.mps.synchronize()
+                rast.bind_mps_gaussians(
+                    ctx.num_gaussians,
+                    int(sh_degree),
+                    float(compact_box_mult),
+                    _mps_buf_tuple(m_c),
+                    _mps_buf_tuple(sc_c),
+                    _mps_buf_tuple(rot_c),
+                    _mps_buf_tuple(op_c),
+                    _mps_buf_tuple(dc_c),
+                    _mps_buf_tuple(sr_c) if sr_c is not None else None,
+                )
+                rast.forward_training_mps(
+                    camera, int(width), int(height), ctx.bg, float(scale_modifier),
+                    _mps_buf_tuple(out),
+                )
+                if sr_c is not None:
+                    ctx.save_for_backward(m_c, sc_c, rot_c, op_c, dc_c, sr_c)
+                else:
+                    ctx.save_for_backward(m_c, sc_c, rot_c, op_c, dc_c)
+                return out if dtype == _torch.float32 else out.to(dtype=dtype)
 
             rast.upload_gaussians(
                 _to_numpy_f32(means3D),
@@ -93,12 +164,48 @@ try:
 
         @staticmethod
         def backward(ctx, grad_output):
+            dev = ctx.orig_device
+            dt = ctx.orig_dtype
+            if ctx.zero_copy:
+                g_out_c = _mps_contiguous_f32(grad_output)
+                g_xyz = _torch.empty(ctx.means3D_shape, device=dev, dtype=_torch.float32)
+                g_sc = _torch.empty(ctx.scales_shape, device=dev, dtype=_torch.float32)
+                g_rot = _torch.empty(ctx.rotations_shape, device=dev, dtype=_torch.float32)
+                g_op = _torch.empty(ctx.opacities_shape, device=dev, dtype=_torch.float32)
+                g_dc = _torch.empty(ctx.sh_dc_shape, device=dev, dtype=_torch.float32)
+                g_rest = (
+                    _torch.empty(ctx.sh_rest_shape, device=dev, dtype=_torch.float32)
+                    if ctx.has_sh_rest
+                    else None
+                )
+                _torch.mps.synchronize()
+                ctx.rast.backward_mps(
+                    ctx.camera, ctx.width, ctx.height, ctx.bg, ctx.scale_modifier,
+                    _mps_buf_tuple(g_out_c),
+                    _mps_buf_tuple(g_xyz),
+                    _mps_buf_tuple(g_sc),
+                    _mps_buf_tuple(g_rot),
+                    _mps_buf_tuple(g_op),
+                    _mps_buf_tuple(g_dc),
+                    _mps_buf_tuple(g_rest) if g_rest is not None else None,
+                )
+                if dt != _torch.float32:
+                    g_xyz = g_xyz.to(dtype=dt)
+                    g_sc = g_sc.to(dtype=dt)
+                    g_rot = g_rot.to(dtype=dt)
+                    g_op = g_op.to(dtype=dt)
+                    g_dc = g_dc.to(dtype=dt)
+                    if g_rest is not None:
+                        g_rest = g_rest.to(dtype=dt)
+                return (
+                    None, g_xyz, g_sc, g_rot, g_op, g_dc, g_rest,
+                    None, None, None, None, None, None, None, None, None,
+                )
+
             dL_np = _to_numpy_f32(grad_output)
             grads = ctx.rast.backward(
                 ctx.camera, ctx.width, ctx.height, ctx.bg, dL_np, ctx.scale_modifier
             )
-            dev = ctx.orig_device
-            dt = ctx.orig_dtype
             g_xyz = _torch.from_numpy(grads["means3D"]).to(device=dev, dtype=dt)
             g_sc = _torch.from_numpy(grads["scales"]).to(device=dev, dtype=dt)
             g_rot = _torch.from_numpy(grads["rotations"]).to(device=dev, dtype=dt)
@@ -111,17 +218,19 @@ try:
             )
             return (
                 None, g_xyz, g_sc, g_rot, g_op, g_dc, g_rest,
-                None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None,
             )
 
     class MetalGaussianRasterizer(_torch.nn.Module):
-        """Drop-in PyTorch autograd rasterizer backed by InstantGS Metal 3.1."""
+        """Drop-in PyTorch autograd rasterizer backed by InstantGS Metal 3.1 (zero-copy MPS)."""
 
-        def __init__(self, metallib_path: str | None = None):
+        def __init__(self, metallib_path: str | None = None, force_cpu_staging: bool = False):
             super().__init__()
             path = metallib_path if metallib_path is not None else _default_metallib_path()
             self.metal_ctx = MetalContext(path)
             self.rasterizer = MetalRasterizer(self.metal_ctx)
+            self.force_cpu_staging = force_cpu_staging
+            self.last_zero_copy = False
 
         def forward(
             self,
@@ -154,6 +263,8 @@ try:
                 sh_degree,
                 compact_box_mult,
                 scale_modifier,
+                self,
+                self.force_cpu_staging,
             )
 
     __all__.append("MetalGaussianRasterizer")
