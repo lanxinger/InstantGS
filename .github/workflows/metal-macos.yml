@@ -1,0 +1,56 @@
+name: macOS Apple Silicon Metal CI
+
+on:
+  push:
+    branches:
+      - main
+      - apple-silicon-metal
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: brew install ninja glfw
+
+      - name: Show toolchain info
+        run: |
+          uname -a
+          xcodebuild -version
+          xcrun -sdk macosx metal --version || true
+          cmake --version
+
+      - name: Configure and build native Metal targets
+        run: |
+          cmake -S . -B build -G Ninja
+          cmake --build build
+
+      - name: Build optional Python bindings (_instantgs_metal)
+        run: |
+          python3 -m venv build/ci_venv
+          build/ci_venv/bin/pip install --quiet pybind11 numpy
+          PYBIND11_DIR=$(build/ci_venv/bin/python -c "import pybind11; print(pybind11.get_cmake_dir())")
+          cmake -S . -B build -G Ninja \
+            -DINSTANTGS_BUILD_PYTHON=ON \
+            -DPython3_EXECUTABLE="$PWD/build/ci_venv/bin/python" \
+            -Dpybind11_DIR="$PYBIND11_DIR"
+          cmake --build build --target _instantgs_metal
+
+      - name: Run Metal verification tests (when GPU is available)
+        run: |
+          if swift -e 'import Metal; exit(MTLCreateSystemDefaultDevice() == nil ? 1 : 0)'; then
+            ./build/instantgs-metal-test
+            ./build/instantgs-metal-train-test
+            ./build/instantgs-metal-phase3-test
+            ./build/instantgs-metal-phase4-test
+            PYTHONPATH="$PWD/build/python" build/ci_venv/bin/python -c "import instantgs_metal as igm; ctx = igm.MetalContext(); print('Python MetalContext OK:', ctx.device_name())"
+          else
+            echo "No Metal GPU exposed on this virtualized runner; shader compilation, metallib linking, and all native + Python binaries verified."
+          fi

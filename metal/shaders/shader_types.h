@@ -1,0 +1,387 @@
+#pragma once
+
+#ifdef __METAL_VERSION__
+#include <metal_stdlib>
+using namespace metal;
+#define IGS_STATIC_ASSERT static_assert
+#define IGS_CONST constant constexpr
+#else
+#include <cstdint>
+#define IGS_STATIC_ASSERT static_assert
+#define IGS_CONST constexpr
+#endif
+
+// Tile dimensions matching InstantGS (BLOCK_X=16, BLOCK_Y=8, BLOCK_SIZE=128).
+IGS_CONST uint32_t IGS_BLOCK_X = 16;
+IGS_CONST uint32_t IGS_BLOCK_Y = 8;
+IGS_CONST uint32_t IGS_BLOCK_SIZE = IGS_BLOCK_X * IGS_BLOCK_Y;
+
+// Scan / radix sort constants.
+IGS_CONST uint32_t IGS_SCAN_THREADS = 256;
+IGS_CONST uint32_t IGS_SCAN_ITEMS_PER_THREAD = 2;
+IGS_CONST uint32_t IGS_SCAN_BLOCK_ITEMS = IGS_SCAN_THREADS * IGS_SCAN_ITEMS_PER_THREAD;  // 512
+
+IGS_CONST uint32_t IGS_RADIX_THREADS = 256;
+IGS_CONST uint32_t IGS_RADIX_BITS = 8;
+IGS_CONST uint32_t IGS_RADIX_BINS = 1u << IGS_RADIX_BITS;  // 256
+IGS_CONST uint32_t IGS_RADIX_ITEMS_PER_THREAD = 8;
+IGS_CONST uint32_t IGS_RADIX_BLOCK_ITEMS = IGS_RADIX_THREADS * IGS_RADIX_ITEMS_PER_THREAD;  // 2048
+
+// InstantGS rasterizer constants (verified from kernels.h, projection.cuh, formats.h).
+IGS_CONST float IGS_NEAR_PLANE = 0.2f;
+IGS_CONST float IGS_FRUSTUM_GUARD = 1.3f;
+IGS_CONST float IGS_FILTER_VARIANCE = 0.1f;
+IGS_CONST float IGS_DETERMINANT_FLOOR = 1e-6f;
+IGS_CONST float IGS_LOG2E = 1.4426950408889634f;
+IGS_CONST float IGS_CONIC_LOG2_SCALE = -0.5f * IGS_LOG2E;
+IGS_CONST int IGS_MIN_ALPHA_EXPONENT = 8;
+IGS_CONST float IGS_MIN_ALPHA_LOG2 = -8.0f;
+IGS_CONST float IGS_INV_MIN_ALPHA = 256.0f;
+IGS_CONST float IGS_MAX_ALPHA = 255.0f / 256.0f;
+// Real transmittance stop threshold (InstantGS uses kHalfColorScale/8192 = 1/64 on 128-scaled T -> 1/8192 real T).
+IGS_CONST float IGS_STOP_TRANSMITTANCE = 1.0f / 8192.0f;
+IGS_CONST float IGS_CUTOFF_MARGIN_BASE = 0.0625f;
+IGS_CONST float IGS_CUTOFF_MARGIN_TERMS = 1.0f / 262144.0f;
+
+// SH layout constants (matches instantgs/common/formats.h).
+IGS_CONST int IGS_SH_REST_COEFFS = 15;
+IGS_CONST int IGS_SH_REST_VALUES = 45;
+IGS_CONST int IGS_SH_REST_ROWS = 47;
+IGS_CONST int IGS_SH_BLOCK_GAUSSIANS = 32;
+IGS_CONST int IGS_SH_BLUE_OFFSET = 64;
+
+// Note: NEVER put MSL float3 in shared C++/MSL structs (MSL float3 is 16-byte aligned).
+// Always use scalar floats or float[N].
+
+struct ScanUniforms {
+    uint32_t count;
+    uint32_t num_blocks;
+    uint32_t write_total;
+    uint32_t pad;
+};
+IGS_STATIC_ASSERT(sizeof(ScanUniforms) == 16, "ScanUniforms size");
+
+struct RadixUniforms {
+    uint32_t count;
+    uint32_t num_blocks;
+    uint32_t bit_shift;
+    uint32_t pad;
+};
+IGS_STATIC_ASSERT(sizeof(RadixUniforms) == 16, "RadixUniforms size");
+
+struct PreprocessUniforms {
+    float viewmatrix[16];     // world_view_transform = W2C^T stored row-major (same as InstantGS)
+    float cam_pos[4];         // xyz + pad
+    float limx;
+    float limy;
+    float focal_x;
+    float focal_y;
+    float image_centre_x;
+    float image_centre_y;
+    float last_pixel_x;
+    float last_pixel_y;
+    float compact_box_mult;
+    float scale_modifier;
+    uint32_t num_gaussians;
+    uint32_t sh_degree;
+    uint32_t grid_x;
+    uint32_t grid_y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t sh_rest_is_float;  // 0 = InstantGS quantized int8 blocks, 1 = raw float [P, 3, 15]
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+IGS_STATIC_ASSERT(sizeof(PreprocessUniforms) == 160, "PreprocessUniforms size");
+
+// Per-projected Gaussian geometry & conic (FP32 for exact parity).
+struct Mean2DConicOpacity {
+    float x;
+    float y;
+    float conic_a;        // positive (negated conic * kConicLog2Scale)
+    float conic_b;        // signed   (negated conic * kConicLog2Scale)
+    float conic_c;        // positive (negated conic * kConicLog2Scale)
+    float opacity;        // filtered sigmoid opacity in [0, 1]
+    float depth;          // view-space z > 0
+    float filter_factor;  // sqrt(det_unfiltered / det_filtered)
+};
+IGS_STATIC_ASSERT(sizeof(Mean2DConicOpacity) == 32, "Mean2DConicOpacity size");
+
+// SoA projected gradient buffer fields (total floats = IGS_PROJ_GRAD_FIELDS * P).
+IGS_CONST uint32_t IGS_PROJ_GRAD_FIELDS = 11;
+IGS_CONST uint32_t IGS_GRAD_MEAN_X = 0;
+IGS_CONST uint32_t IGS_GRAD_MEAN_Y = 1;
+IGS_CONST uint32_t IGS_GRAD_CONIC_A = 2;
+IGS_CONST uint32_t IGS_GRAD_CONIC_B = 3;
+IGS_CONST uint32_t IGS_GRAD_CONIC_C = 4;
+IGS_CONST uint32_t IGS_GRAD_COLOR_R = 5;
+IGS_CONST uint32_t IGS_GRAD_COLOR_G = 6;
+IGS_CONST uint32_t IGS_GRAD_COLOR_B = 7;
+IGS_CONST uint32_t IGS_GRAD_OPACITY_W = 8;
+IGS_CONST uint32_t IGS_GRAD_ABS_MEAN_X = 9;
+IGS_CONST uint32_t IGS_GRAD_ABS_MEAN_Y = 10;
+
+struct LossUniforms {
+    uint32_t width;
+    uint32_t height;
+    uint32_t channels;
+    uint32_t pad;
+    float lambda_l1;
+    float lambda_dssim;
+    float lambda_l2;
+    float C1;
+    float C2;
+    float inv_count;
+    float pad0;
+    float pad1;
+};
+IGS_STATIC_ASSERT(sizeof(LossUniforms) == 48, "LossUniforms size");
+
+struct BackwardRenderUniforms {
+    uint32_t width;
+    uint32_t height;
+    uint32_t grid_x;
+    uint32_t grid_y;
+    float bg_r;
+    float bg_g;
+    float bg_b;
+    uint32_t num_gaussians;
+};
+IGS_STATIC_ASSERT(sizeof(BackwardRenderUniforms) == 32, "BackwardRenderUniforms size");
+
+struct BackwardPreprocessUniforms {
+    float viewmatrix[16];     // world_view_transform = W2C^T stored row-major
+    float cam_pos[4];         // xyz + pad
+    float limx;
+    float limy;
+    float focal_x;
+    float focal_y;
+    float scale_modifier;
+    uint32_t num_gaussians;
+    uint32_t sh_degree;
+    uint32_t sh_rest_is_float;
+};
+IGS_STATIC_ASSERT(sizeof(BackwardPreprocessUniforms) == 112, "BackwardPreprocessUniforms size");
+
+struct AdamUniforms {
+    uint32_t count;
+    uint32_t step;
+    float lr;
+    float beta1;
+    float beta2;
+    float eps;
+    float inv_bc1;
+    float inv_bc2_sqrt;
+    float weight_decay;
+    float scale_reg;
+    float pad0;
+    float pad1;
+};
+IGS_STATIC_ASSERT(sizeof(AdamUniforms) == 48, "AdamUniforms size");
+
+struct RGBOpacity {
+    float r;
+    float g;
+    float b;
+    float opacity_exp;  // log2(min(opacity, kMaxAlpha))
+};
+IGS_STATIC_ASSERT(sizeof(RGBOpacity) == 16, "RGBOpacity size");
+
+struct TileRect {
+    uint32_t min_x;
+    uint32_t max_x;
+    uint32_t min_y;
+    uint32_t max_y;
+};
+IGS_STATIC_ASSERT(sizeof(TileRect) == 16, "TileRect size");
+
+struct BinningUniforms {
+    uint32_t num_gaussians;
+    uint32_t num_tiles;
+    uint32_t num_pairs;
+    uint32_t grid_x;
+    uint32_t grid_y;
+    float compact_box_mult;
+    float last_pixel_x;
+    float last_pixel_y;
+};
+IGS_STATIC_ASSERT(sizeof(BinningUniforms) == 32, "BinningUniforms size");
+
+struct RenderUniforms {
+    uint32_t width;
+    uint32_t height;
+    uint32_t grid_x;
+    uint32_t grid_y;
+    float bg_r;
+    float bg_g;
+    float bg_b;
+    uint32_t pad;
+};
+IGS_STATIC_ASSERT(sizeof(RenderUniforms) == 32, "RenderUniforms size");
+
+struct TileRange {
+    uint32_t start;
+    uint32_t end;
+};
+IGS_STATIC_ASSERT(sizeof(TileRange) == 8, "TileRange size");
+
+struct ViewerOverlayUniforms {
+    float view[16];
+    float proj_x;
+    float proj_y;
+    float proj_z;
+    float proj_w;
+    float pixel_x;
+    float pixel_y;
+    float point_size;
+    float ellipsoid_scale;
+    float camera_scale;
+    float pad0;
+    float pad1;
+    float pad2;
+};
+IGS_STATIC_ASSERT(sizeof(ViewerOverlayUniforms) == 112, "ViewerOverlayUniforms size");
+
+struct OverlayVertex {
+    float x, y, z;
+    float r, g, b;
+};
+IGS_STATIC_ASSERT(sizeof(OverlayVertex) == 24, "OverlayVertex size");
+
+struct EllipsoidInstance {
+    float x, y, z;
+    float r, g, b;
+    float rx, ry, rz;
+    float qw, qx, qy, qz;
+};
+IGS_STATIC_ASSERT(sizeof(EllipsoidInstance) == 52, "EllipsoidInstance size");
+
+// --- Phase 3: Densification, Frequency Statistics & Morton Reorder ---
+
+struct DensificationStats {
+    float grad_accum;
+    float grad_abs_accum;
+    uint32_t denom;
+    uint32_t ever_visible;
+};
+IGS_STATIC_ASSERT(sizeof(DensificationStats) == 16, "DensificationStats size");
+
+struct FreqStats {
+    uint32_t accum_view_count;
+    uint32_t eta_high_count;
+    uint32_t eta_low_count;
+    uint32_t split_k_packed;  // byte 0=kx, byte 1=ky, byte 2=kz (each 1..4)
+};
+IGS_STATIC_ASSERT(sizeof(FreqStats) == 16, "FreqStats size");
+
+struct DensityStatsUniforms {
+    uint32_t count;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pad;
+};
+IGS_STATIC_ASSERT(sizeof(DensityStatsUniforms) == 16, "DensityStatsUniforms size");
+
+struct FreqStatsUniforms {
+    float viewmatrix[16];
+    float focal_x;
+    float focal_y;
+    float cx;
+    float cy;
+    float limx;
+    float limy;
+    uint32_t width;
+    uint32_t height;
+    uint32_t count;
+    uint32_t seed;
+    float opacity_threshold;
+    float grad_threshold;
+    float eta_high_threshold;
+    float eta_low_threshold;
+    float scale_modifier;
+    float pad;
+};
+IGS_STATIC_ASSERT(sizeof(FreqStatsUniforms) == 128, "FreqStatsUniforms size");
+
+struct LongAxisSelectUniforms {
+    uint32_t count;
+    uint32_t opacity_gate;
+    float grad_threshold;
+    float child_opacity_scale;
+    float prune_min_opacity;
+    float score_base;
+    float score_weight;
+    float ratio_eps;
+};
+IGS_STATIC_ASSERT(sizeof(LongAxisSelectUniforms) == 32, "LongAxisSelectUniforms size");
+
+struct LongAxisSplitUniforms {
+    uint32_t old_count;
+    uint32_t max_capacity;
+    float log_long_axis_scale;
+    float log_other_axis_scale;
+    float child_opacity_scale;
+    float child_offset;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+IGS_STATIC_ASSERT(sizeof(LongAxisSplitUniforms) == 32, "LongAxisSplitUniforms size");
+
+struct StructureSelectUniforms {
+    uint32_t count;
+    float split_ratio_grad_threshold;
+    float split_ratio_threshold;
+    float prune_ratio_threshold;
+    float structure_grad_threshold;
+    float structure_grad_abs_threshold;
+    float dense_extent_threshold;
+    float importance_score_threshold;
+    float prune_min_opacity;
+    float prune_max_scale;
+    uint32_t max_scale_gate;
+    uint32_t pad;
+};
+IGS_STATIC_ASSERT(sizeof(StructureSelectUniforms) == 48, "StructureSelectUniforms size");
+
+struct StructureApplyUniforms {
+    uint32_t old_count;
+    uint32_t clone_count;
+    uint32_t max_capacity;
+    float child_opacity_scale;
+    float child_scale_power;
+    float pad0;
+    float pad1;
+    float pad2;
+};
+IGS_STATIC_ASSERT(sizeof(StructureApplyUniforms) == 32, "StructureApplyUniforms size");
+
+struct MortonUniforms {
+    float min_x, min_y, min_z;
+    uint32_t count;
+    float max_x, max_y, max_z;
+    uint32_t pad;
+};
+IGS_STATIC_ASSERT(sizeof(MortonUniforms) == 32, "MortonUniforms size");
+
+// --- Phase 4: Fused Geometry+DC Adam & FP16 Scaled SH-Rest Moments ---
+
+struct FusedAdamGeomUniforms {
+    uint32_t count;
+    uint32_t step;
+    float beta1;
+    float beta2;
+    float eps;
+    float inv_bc1;
+    float inv_bc2_sqrt;
+    float scale_reg;
+    float lr_xyz;
+    float lr_scales;
+    float lr_rotations;
+    float lr_opacities;
+    float lr_sh_dc;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+IGS_STATIC_ASSERT(sizeof(FusedAdamGeomUniforms) == 64, "FusedAdamGeomUniforms size");

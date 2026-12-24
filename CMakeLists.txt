@@ -1,0 +1,198 @@
+cmake_minimum_required(VERSION 3.22)
+project(InstantGS_Metal LANGUAGES C CXX OBJCXX)
+
+if(NOT APPLE)
+    message(FATAL_ERROR "This CMakeLists.txt builds the Apple Silicon Metal port on macOS.")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_OBJCXX_STANDARD 20)
+set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+
+find_package(glfw3 3.3 REQUIRED HINTS /opt/homebrew/opt/glfw /usr/local/opt/glfw)
+
+# Compile Metal shaders into a single metallib placed alongside executables.
+set(METAL_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders")
+set(METAL_SHADER_SOURCES
+    "${METAL_SHADER_DIR}/scan_and_sort.metal"
+    "${METAL_SHADER_DIR}/preprocess.metal"
+    "${METAL_SHADER_DIR}/binning.metal"
+    "${METAL_SHADER_DIR}/forward.metal"
+    "${METAL_SHADER_DIR}/loss.metal"
+    "${METAL_SHADER_DIR}/backward.metal"
+    "${METAL_SHADER_DIR}/backward_step.metal"
+    "${METAL_SHADER_DIR}/adam.metal"
+    "${METAL_SHADER_DIR}/knn.metal"
+    "${METAL_SHADER_DIR}/structure_tensor.metal"
+    "${METAL_SHADER_DIR}/densification.metal"
+    "${METAL_SHADER_DIR}/viewer_overlays.metal"
+)
+
+set(METAL_AIR_FILES "")
+foreach(shader ${METAL_SHADER_SOURCES})
+    get_filename_component(name ${shader} NAME_WE)
+    set(air_file "${CMAKE_CURRENT_BINARY_DIR}/metal_air/${name}.air")
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/metal_air")
+    add_custom_command(
+        OUTPUT "${air_file}"
+        COMMAND xcrun -sdk macosx metal -std=metal3.1 -O2 -I "${METAL_SHADER_DIR}" -c "${shader}" -o "${air_file}"
+        DEPENDS "${shader}" "${METAL_SHADER_DIR}/shader_types.h"
+        COMMENT "Compiling Metal shader ${name}.metal"
+        VERBATIM
+    )
+    list(APPEND METAL_AIR_FILES "${air_file}")
+endforeach()
+
+set(METALLIB_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/instantgs_metal.metallib")
+add_custom_command(
+    OUTPUT "${METALLIB_OUTPUT}"
+    COMMAND xcrun -sdk macosx metallib ${METAL_AIR_FILES} -o "${METALLIB_OUTPUT}"
+    DEPENDS ${METAL_AIR_FILES}
+    COMMENT "Linking instantgs_metal.metallib"
+    VERBATIM
+)
+add_custom_target(instantgs_metallib ALL DEPENDS "${METALLIB_OUTPUT}")
+
+# Shared Metal runtime + forward/backward rasterizer + trainer/densification static library.
+add_library(instantgs_metal STATIC
+    metal/runtime/metal_context.mm
+    metal/rasterizer/metal_rasterizer.mm
+    metal/training/metal_trainer.mm
+    metal/training/metal_knn.mm
+    metal/training/metal_structure_tensor.mm
+    metal/training/metal_densification.mm
+    metal/training/live_train_session.mm
+    metal/cli/colmap_loader.mm
+)
+add_dependencies(instantgs_metal instantgs_metallib)
+target_include_directories(instantgs_metal PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders"
+)
+target_compile_options(instantgs_metal PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(instantgs_metal PUBLIC
+    "-framework Metal"
+    "-framework QuartzCore"
+    "-framework Foundation"
+    "-framework Cocoa"
+    "-framework IOKit"
+    "-framework ImageIO"
+    "-framework CoreGraphics"
+    "-framework UniformTypeIdentifiers"
+)
+
+# Verification & benchmark executable.
+add_executable(instantgs-metal-test
+    metal/tests/test_main.mm
+)
+target_compile_options(instantgs-metal-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(instantgs-metal-test PRIVATE instantgs_metal)
+
+# Phase 2 training & gradient verification executable.
+add_executable(instantgs-metal-train-test
+    metal/tests/test_training.mm
+)
+target_compile_options(instantgs-metal-train-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(instantgs-metal-train-test PRIVATE instantgs_metal)
+
+# Phase 3 densification, KNN, structure tensor & dynamic training test executable.
+add_executable(instantgs-metal-phase3-test
+    metal/tests/test_densification.mm
+)
+target_compile_options(instantgs-metal-phase3-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(instantgs-metal-phase3-test PRIVATE instantgs_metal)
+
+# Phase 4 Apple Silicon optimization verification & benchmark executable.
+add_executable(instantgs-metal-phase4-test
+    metal/tests/test_phase4.mm
+)
+target_compile_options(instantgs-metal-phase4-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(instantgs-metal-phase4-test PRIVATE instantgs_metal)
+
+# Standalone native Apple Silicon training CLI (COLMAP binary -> InstantGS checkpoint).
+add_executable(instantgs-train
+    metal/cli/train_main.mm
+)
+add_dependencies(instantgs-train instantgs_metallib)
+target_include_directories(instantgs-train PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(instantgs-train PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(instantgs-train PRIVATE
+    instantgs_metal
+    "-framework ImageIO"
+    "-framework CoreGraphics"
+    "-framework UniformTypeIdentifiers"
+)
+
+# Native Metal viewer executable (reuses pure-C++ InstantGS model/camera + ImGui Metal backend).
+set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/viewer/third_party/imgui")
+add_library(imgui_metal STATIC
+    "${IMGUI_DIR}/imgui.cpp"
+    "${IMGUI_DIR}/imgui_draw.cpp"
+    "${IMGUI_DIR}/imgui_tables.cpp"
+    "${IMGUI_DIR}/imgui_widgets.cpp"
+    "${IMGUI_DIR}/backends/imgui_impl_glfw.cpp"
+    "${IMGUI_DIR}/backends/imgui_impl_metal.mm"
+)
+target_include_directories(imgui_metal PUBLIC "${IMGUI_DIR}" "${IMGUI_DIR}/backends")
+target_compile_options(imgui_metal PRIVATE -O2)
+set_source_files_properties("${IMGUI_DIR}/backends/imgui_impl_metal.mm" PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+target_link_libraries(imgui_metal PUBLIC
+    glfw
+    "-framework Metal"
+    "-framework MetalKit"
+    "-framework QuartzCore"
+    "-framework Cocoa"
+    "-framework IOKit"
+    "-framework CoreVideo"
+)
+
+add_executable(instantgs-viewer
+    viewer/model.cpp
+    viewer/camera.cpp
+    metal/viewer/metal_viewer.mm
+)
+add_dependencies(instantgs-viewer instantgs_metallib)
+target_include_directories(instantgs-viewer PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/viewer"
+)
+target_compile_options(instantgs-viewer PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(instantgs-viewer PRIVATE
+    instantgs_metal
+    imgui_metal
+    "-framework ImageIO"
+    "-framework CoreGraphics"
+    "-framework UniformTypeIdentifiers"
+)
+
+# Copy fonts next to the viewer binary.
+add_custom_command(TARGET instantgs-viewer POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/viewer/third_party/inter"
+        "${CMAKE_CURRENT_BINARY_DIR}/fonts"
+    COMMENT "Copying viewer fonts"
+)
+
+# Optional pybind11 Python bindings (_instantgs_metal + PyTorch MPS autograd wrapper).
+option(INSTANTGS_BUILD_PYTHON "Build pybind11 Python bindings (_instantgs_metal)" OFF)
+if(INSTANTGS_BUILD_PYTHON)
+    find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)
+    find_package(pybind11 CONFIG REQUIRED)
+    pybind11_add_module(_instantgs_metal MODULE metal/python/bindings.cpp)
+    add_dependencies(_instantgs_metal instantgs_metallib)
+    target_compile_options(_instantgs_metal PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(_instantgs_metal PRIVATE instantgs_metal)
+    set_target_properties(_instantgs_metal PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/python/instantgs_metal"
+    )
+    add_custom_command(TARGET _instantgs_metal POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/metal/python/instantgs_metal/__init__.py"
+            "${CMAKE_CURRENT_BINARY_DIR}/python/instantgs_metal/__init__.py"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${METALLIB_OUTPUT}"
+            "${CMAKE_CURRENT_BINARY_DIR}/python/instantgs_metal/instantgs_metal.metallib"
+        COMMENT "Staging instantgs_metal Python package"
+    )
+endif()

@@ -1,0 +1,263 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "metal/runtime/metal_context.h"
+
+namespace igs_metal {
+
+struct CameraParams {
+    float viewmatrix[16];  // W2C^T stored row-major (matches InstantGS camera_from_pose)
+    float campos[3];
+    float tan_fovx;
+    float tan_fovy;
+};
+
+struct GaussianScene {
+    uint32_t count = 0;
+    uint32_t sh_degree = 3;
+    float compact_box_mult = 0.25f;
+    // Flat row-major host arrays:
+    const float* means3D = nullptr;     // [count * 3]
+    const float* scales_raw = nullptr;  // [count * 3] (log scale)
+    const float* rotations = nullptr;   // [count * 4] (w, x, y, z)
+    const float* opacities = nullptr;   // [count]     (logit opacity)
+    const float* sh_dc = nullptr;       // [count * 3]
+    // Provide EITHER quantized sh_rest_q (InstantGS int8 blocks) OR float sh_rest_f ([count, 3, 15]).
+    const int8_t* sh_rest_q = nullptr;
+    size_t sh_rest_q_bytes = 0;
+    const float* sh_rest_f = nullptr;   // [count * 45]
+};
+
+struct RenderTimings {
+    double preprocess_ms = 0.0;
+    double scan_ms = 0.0;
+    double duplicate_ms = 0.0;
+    double sort_ms = 0.0;
+    double ranges_ms = 0.0;
+    double forward_ms = 0.0;
+    double total_ms = 0.0;
+    uint32_t total_pairs = 0;
+    uint32_t sort_passes = 0;
+};
+
+class MetalRasterizer {
+public:
+    explicit MetalRasterizer(MetalContext& ctx);
+    ~MetalRasterizer() = default;
+
+    void upload_gaussians(const GaussianScene& scene);
+    uint32_t gaussian_count() const { return count_; }
+
+    // Renders CHW float32 image into out_chw (size 3 * width * height).
+    // Optionally fills detailed per-stage GPU timings (slightly slower due to per-stage waits).
+    RenderTimings render_to_buffer(
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        float scale_modifier,
+        std::vector<float>& out_chw,
+        bool profile_stages = false);
+
+    // Renders RGBA/BGRA float-writable MTLTexture.
+    // If cmd_buf is non-null, encodes the final render pass onto cmd_buf (after scan readback);
+    // otherwise commits and waits synchronously.
+    RenderTimings render_to_texture(
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        float scale_modifier,
+        void* mtl_texture,
+        void* external_cmd_buf = nullptr);
+
+    // Training-mode forward/backward API (reuses all binning/sort buffers on GPU).
+    RenderTimings forward_training(
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        float scale_modifier,
+        MetalBuffer& out_chw_buf,
+        bool profile_stages = false);
+
+    // Split forward training API for single-encoder fused train steps.
+    uint32_t forward_training_prepare(
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        float scale_modifier,
+        MetalBuffer& out_chw_buf,
+        RenderTimings* timings = nullptr,
+        bool profile_stages = false);
+
+    void encode_forward_training_render(
+        void* encoder,
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        MetalBuffer& out_chw_buf,
+        RenderTimings* timings = nullptr);
+
+    void encode_backward_render(
+        void* encoder,
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        const MetalBuffer& dL_dpixels_buf,
+        MetalBuffer& projected_grads_buf);
+
+    void encode_backward_preprocess(
+        void* encoder,
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        float scale_modifier,
+        const MetalBuffer& projected_grads_buf,
+        MetalBuffer& grad_means3D,
+        MetalBuffer& grad_scales_raw,
+        MetalBuffer& grad_rotations,
+        MetalBuffer& grad_opacities,
+        MetalBuffer& grad_sh_dc,
+        MetalBuffer& grad_sh_rest);
+
+    // Packs FP32 sh_rest_f_ on GPU into InstantGS quantized int8 blocks.
+    void quantize_sh_rest_gpu(MetalBuffer& out_q);
+    void switch_to_quantized_sh_rest();
+    void switch_to_float_sh_rest();
+    size_t sh_rest_q_bytes() const { return sh_rest_q_.size_bytes(); }
+
+    double backward_render(
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        const MetalBuffer& dL_dpixels_buf,
+        MetalBuffer& projected_grads_buf,
+        void* external_cmd_buf = nullptr);
+
+    double backward_preprocess(
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        float scale_modifier,
+        const MetalBuffer& projected_grads_buf,
+        MetalBuffer& grad_means3D,
+        MetalBuffer& grad_scales_raw,
+        MetalBuffer& grad_rotations,
+        MetalBuffer& grad_opacities,
+        MetalBuffer& grad_sh_dc,
+        MetalBuffer& grad_sh_rest,
+        void* external_cmd_buf = nullptr);
+
+    // Direct GPU parameter buffer accessors (for in-place Adam, densification, and PLY export).
+    uint32_t sh_degree() const { return sh_degree_; }
+    void set_sh_degree(uint32_t deg) { sh_degree_ = deg; }
+    float compact_box_mult() const { return compact_box_mult_; }
+    void set_compact_box_mult(float m) { compact_box_mult_ = m; }
+    bool sh_rest_is_float() const { return sh_rest_is_float_; }
+    void set_gaussian_count(uint32_t count);
+    MetalBuffer& means3D_buf() { return means3D_; }
+    MetalBuffer& scales_raw_buf() { return scales_raw_; }
+    MetalBuffer& rotations_buf() { return rotations_; }
+    MetalBuffer& opacities_buf() { return opacities_; }
+    MetalBuffer& sh_dc_buf() { return sh_dc_; }
+    MetalBuffer& sh_rest_f_buf() { return sh_rest_f_; }
+    MetalBuffer& projected_buf() { return projected_; }
+    MetalBuffer& visible_mask_buf() { return visible_mask_; }
+
+    // Low-level GPU primitives exposed for unit testing.
+    uint32_t exclusive_scan(MetalBuffer& input, MetalBuffer& output, uint32_t count, void* cmd_buf = nullptr);
+    void radix_sort_pairs(
+        MetalBuffer& keys_in, MetalBuffer& vals_in,
+        uint32_t count, uint32_t active_bits,
+        MetalBuffer** out_keys, MetalBuffer** out_vals,
+        void* cmd_buf = nullptr);
+    void decode_sh_rest(const int8_t* sh_rest_q, size_t bytes, uint32_t count, std::vector<float>& out_rgb);
+
+    // Last rendered pair count (for diagnostics).
+    uint32_t last_pair_count() const { return last_pairs_; }
+
+private:
+    void encode_exclusive_scan_on_encoder(
+        void* encoder,
+        const MetalBuffer& input,
+        MetalBuffer& output,
+        uint32_t count,
+        uint32_t level,
+        bool write_total);
+
+    uint32_t encode_radix_sort_on_encoder(
+        void* encoder,
+        uint32_t count,
+        uint32_t active_bits,
+        MetalBuffer*& sorted_keys,
+        MetalBuffer*& sorted_vals);
+
+    void encode_exclusive_scan(
+        void* cmd_buf,
+        const MetalBuffer& input,
+        MetalBuffer& output,
+        uint32_t count,
+        uint32_t level,
+        bool write_total);
+
+    uint32_t encode_radix_sort(
+        void* cmd_buf,
+        uint32_t count,
+        uint32_t active_bits,
+        MetalBuffer*& sorted_keys,
+        MetalBuffer*& sorted_vals);
+
+    void prepare_and_count(
+        void* cmd_buf,
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        float scale_modifier,
+        uint32_t& grid_x, uint32_t& grid_y, uint32_t& num_tiles);
+
+    void ensure_pair_capacity(uint32_t pairs);
+
+    MetalContext& ctx_;
+
+    // Uploaded Gaussian scene buffers.
+    uint32_t count_ = 0;
+    uint32_t sh_degree_ = 3;
+    float compact_box_mult_ = 0.25f;
+    bool sh_rest_is_float_ = false;
+    MetalBuffer means3D_;
+    MetalBuffer scales_raw_;
+    MetalBuffer rotations_;
+    MetalBuffer opacities_;
+    MetalBuffer sh_dc_;
+    MetalBuffer sh_rest_q_;
+    MetalBuffer sh_rest_f_;
+
+    // Per-Gaussian intermediate buffers.
+    MetalBuffer projected_;
+    MetalBuffer rgb_opacity_;
+    MetalBuffer tiles_touched_;
+    MetalBuffer point_offsets_;
+    MetalBuffer total_pairs_buf_;
+
+    // Scan hierarchy scratch buffers (up to 4 levels = >64B elements).
+    MetalBuffer scan_sums_[4];
+    MetalBuffer scan_sums_scanned_[4];
+
+    // Radix sort & binning buffers.
+    MetalBuffer keys_a_;
+    MetalBuffer keys_b_;
+    MetalBuffer vals_a_;
+    MetalBuffer vals_b_;
+    MetalBuffer histograms_;
+    MetalBuffer histograms_scanned_;
+    MetalBuffer tile_ranges_;
+
+    // Output CHW buffer for render_to_buffer.
+    MetalBuffer out_chw_buf_;
+
+    // Training-mode auxiliary buffers.
+    MetalBuffer clamped_mask_;
+    MetalBuffer visible_mask_;
+    MetalBuffer n_contrib_;
+    MetalBuffer final_T_;
+    MetalBuffer tile_max_contrib_;
+    MetalBuffer* last_sorted_vals_ = nullptr;
+
+    uint32_t last_pairs_ = 0;
+};
+
+}  // namespace igs_metal
