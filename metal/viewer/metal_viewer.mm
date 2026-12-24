@@ -2068,8 +2068,9 @@ int main(int argc, char** argv) {
                 io.DisplayFramebufferScale = ImVec2(float(fbw) / w, float(fbh) / h);
                 io.DeltaTime = float(dt);
                 ImGui::NewFrame();
+                UiAction ui_action = UiAction::None;
                 if (!panel.hidden) {
-                    apply_action(draw_overlay_ui(fonts, panel, fbw, fbh));
+                    ui_action = draw_overlay_ui(fonts, panel, fbw, fbh);
                 }
                 if (active_split_gt && gt_tex) {
                     auto* bg = ImGui::GetBackgroundDrawList();
@@ -2090,6 +2091,10 @@ int main(int argc, char** argv) {
 
                 [cb presentDrawable:drawable];
                 [cb commit];
+                if (ui_action != UiAction::None) {
+                    [cb waitUntilCompleted];
+                    apply_action(ui_action);
+                }
             }
         }
 
