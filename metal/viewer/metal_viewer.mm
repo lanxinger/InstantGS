@@ -1251,6 +1251,8 @@ int main(int argc, char** argv) {
                     "-y", "-loglevel", "error",
                     "-framerate", std::to_string(video_fps),
                     "-i", (std::filesystem::path(frames_dir) / "frame_%04d.png").string(),
+                    "-frames:v", std::to_string(num_frames),
+                    "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
                     export_video_path,
                 };

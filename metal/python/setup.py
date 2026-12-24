@@ -114,22 +114,45 @@ class CMakeBuild(build_ext):
         if not metallib.is_file():
             raise RuntimeError(f"instantgs_metal.metallib not found at {metallib}")
 
-        # Copy into the package directory for editable installs or into build_lib for wheels/sdists.
-        if self.inplace:
-            dest_dirs = [pkg_dir / "instantgs_metal"]
-        else:
-            dest_dirs = [Path(self.build_lib) / "instantgs_metal"]
-        for dst in dest_dirs:
-            dst.mkdir(parents=True, exist_ok=True)
-            for so in so_files:
-                shutil.copy2(so, dst / so.name)
-            shutil.copy2(metallib, dst / metallib.name)
+        # Always stage into build_lib; setuptools temporarily sets self.inplace=False inside
+        # build_ext.run() and calls copy_extensions_to_source() afterward for editable installs.
+        build_pkg = Path(self.build_lib) / "instantgs_metal"
+        build_pkg.mkdir(parents=True, exist_ok=True)
+        for so in so_files:
+            shutil.copy2(so, build_pkg / so.name)
+        shutil.copy2(metallib, build_pkg / metallib.name)
 
         # Ensure setuptools' expected ext_fullpath also holds the module when non-inplace.
         ext_fullpath = Path(self.get_ext_fullpath(ext.name))
-        if not self.inplace and ext_fullpath.parent != Path(self.build_lib) / "instantgs_metal":
+        if ext_fullpath.parent != build_pkg:
             ext_fullpath.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(so_files[0], ext_fullpath)
+
+    def copy_extensions_to_source(self) -> None:
+        super().copy_extensions_to_source()
+        src_metallib = Path(self.build_lib) / "instantgs_metal" / "instantgs_metal.metallib"
+        if src_metallib.is_file():
+            build_py = self.get_finalized_command("build_py")
+            pkg_dir = Path(build_py.get_package_dir("instantgs_metal"))
+            pkg_dir.mkdir(parents=True, exist_ok=True)
+            self.copy_file(str(src_metallib), str(pkg_dir / "instantgs_metal.metallib"), level=self.verbose)
+
+    def get_output_mapping(self) -> dict[str, str]:
+        mapping = dict(super().get_output_mapping())
+        if self.inplace:
+            src_metallib = Path(self.build_lib) / "instantgs_metal" / "instantgs_metal.metallib"
+            if src_metallib.is_file():
+                build_py = self.get_finalized_command("build_py")
+                dst_metallib = Path(build_py.get_package_dir("instantgs_metal")) / "instantgs_metal.metallib"
+                mapping[str(src_metallib)] = str(dst_metallib)
+        return mapping
+
+    def get_outputs(self) -> list[str]:
+        outputs = list(super().get_outputs())
+        src_metallib = Path(self.build_lib) / "instantgs_metal" / "instantgs_metal.metallib"
+        if src_metallib.is_file() and str(src_metallib) not in outputs:
+            outputs.append(str(src_metallib))
+        return outputs
 
 
 setup(
