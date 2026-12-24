@@ -19,6 +19,7 @@
 #include "camera.h"
 #include "model.h"
 #include "metal/cli/colmap_loader.h"
+#include "metal/common/exporters.h"
 #include "metal/common/sh_rest_codes.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
@@ -26,6 +27,7 @@
 #include "metal/training/live_train_session.h"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -41,8 +43,9 @@
 namespace {
 
 constexpr const char* kUsage =
-    "instantgs-viewer -m MODEL [--iteration N] [--headless-png PATH] [--width W] [--height H] "
+    "instantgs-viewer [-m MODEL_OR_FILE | FILE] [--iteration N] [--headless-png PATH] [--width W] [--height H] "
     "[--mode splats|points|ellipsoids] [--cameras] [--scale S]\n"
+    "  FILE may be a model directory, .spz, .splat, or standalone .ply\n"
     "Live training: instantgs-viewer --train -s SOURCE_PATH [-m OUT_MODEL] [-i images] [-r RES] "
     "[--iterations N] [--steps-per-frame K] [--split-gt RATIO] [--eval] [--white_background] [--progressive|--no_progressive] [--fp32_sh_moments]";
 
@@ -169,6 +172,92 @@ id<MTLTexture> upload_gt_texture(id<MTLDevice> dev, const igs_metal::ColmapView&
              withBytes:rgba.data()
            bytesPerRow:static_cast<NSUInteger>(W) * 4u];
     return tex;
+}
+
+std::string lower_ext(const std::string& path) {
+    std::string ext = std::filesystem::path(path).extension().string();
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return ext;
+}
+
+void build_orbit_cameras_from_points(
+    const float* xyz, uint32_t P, int w, int h, igs::ModelFolder& model) {
+    model.train_cameras.clear();
+    model.compact_box_mult = 0.25;
+    model.background = {0.0f, 0.0f, 0.0f};
+    if (P == 0u || !xyz) {
+        model.cameras_extent = 4.0;
+        igs::CameraEntry e{};
+        e.id = 0; e.width = w; e.height = h;
+        e.position = {0.0, 0.0, -4.0};
+        e.rotation = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        e.fx = e.fy = 0.9 * double(w);
+        model.train_cameras.push_back(e);
+        return;
+    }
+
+    // Subsample up to 20k points for robust interquartile (25th-75th) hero framing.
+    const uint32_t stride = std::max(1u, P / 20000u);
+    std::vector<float> xs, ys, zs;
+    xs.reserve(P / stride + 1);
+    ys.reserve(P / stride + 1);
+    zs.reserve(P / stride + 1);
+    for (uint32_t i = 0; i < P; i += stride) {
+        xs.push_back(xyz[3u * i + 0u]);
+        ys.push_back(xyz[3u * i + 1u]);
+        zs.push_back(xyz[3u * i + 2u]);
+    }
+    auto pct = [](std::vector<float>& v, double q) -> double {
+        const size_t idx = std::min(v.size() - 1, static_cast<size_t>(q * double(v.size() - 1)));
+        std::nth_element(v.begin(), v.begin() + idx, v.end());
+        return static_cast<double>(v[idx]);
+    };
+    const double x25 = pct(xs, 0.25), x75 = pct(xs, 0.75);
+    const double y25 = pct(ys, 0.25), y75 = pct(ys, 0.75);
+    const double z25 = pct(zs, 0.25), z75 = pct(zs, 0.75);
+    const std::array<double, 3> center = {0.5 * (x25 + x75), 0.5 * (y25 + y75), 0.5 * (z25 + z75)};
+    const double dx = x75 - x25, dy = y75 - y25, dz = z75 - z25;
+    const double radius = std::max(0.5 * std::sqrt(dx * dx + dy * dy + dz * dz), 0.5);
+    model.cameras_extent = radius * 2.0;
+
+    auto norm3 = [](std::array<double, 3> a) {
+        const double n = std::sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
+        if (n > 0.0) { a[0] /= n; a[1] /= n; a[2] /= n; }
+        return a;
+    };
+    auto cross3 = [](const std::array<double, 3>& a, const std::array<double, 3>& b) {
+        return std::array<double, 3>{
+            a[1]*b[2] - a[2]*b[1],
+            a[2]*b[0] - a[0]*b[2],
+            a[0]*b[1] - a[1]*b[0]};
+    };
+
+    constexpr int kNumCams = 24;
+    const double dist = 1.25 * radius;
+    const double elev = -0.10 * radius;
+    const std::array<double, 3> down_ref = {0.0, 1.0, 0.0};  // InstantGS +Y is down
+    for (int i = 0; i < kNumCams; ++i) {
+        const double th = (2.0 * M_PI * double(i)) / double(kNumCams);
+        const std::array<double, 3> pos = {
+            center[0] + dist * std::sin(th),
+            center[1] + elev,
+            center[2] - dist * std::cos(th)};
+        const auto fwd = norm3({center[0] - pos[0], center[1] - pos[1], center[2] - pos[2]});
+        const auto right = norm3(cross3(down_ref, fwd));
+        const auto down = cross3(fwd, right);
+
+        igs::CameraEntry e{};
+        e.id = i;
+        e.width = w;
+        e.height = h;
+        e.position = pos;
+        e.rotation = {
+            right[0], down[0], fwd[0],
+            right[1], down[1], fwd[1],
+            right[2], down[2], fwd[2]};
+        e.fx = e.fy = 0.9 * double(w);
+        model.train_cameras.push_back(e);
+    }
 }
 
 void build_frustum(OverlayVertex* out, const igs::CameraEntry& camera) {
@@ -778,6 +867,8 @@ int main(int argc, char** argv) {
                 initial_cameras = true;
             } else if (arg == "--scale") {
                 initial_scale = std::max(0.01f, std::stof(next()));
+            } else if (!arg.empty() && arg[0] != '-' && model_path.empty()) {
+                model_path = arg;
             } else {
                 throw std::runtime_error("Unrecognized argument: " + arg);
             }
@@ -848,29 +939,85 @@ int main(int argc, char** argv) {
                       << " SfM points, " << cs.train_views.size() << " train views on "
                       << ctx.device_name() << "\n";
         } else {
-            model = igs::load_model_folder(model_path, iteration);
-            ply = igs::load_ply(model.ply_path);
-            const auto input_ply = std::filesystem::path(model.model_path) / "input.ply";
-            if (std::filesystem::is_regular_file(input_ply)) {
-                sfm_points = igs::load_points(input_ply.string());
+            const std::string ext = std::filesystem::is_regular_file(model_path) ? lower_ext(model_path) : "";
+            if (ext == ".spz" || ext == ".splat") {
+                igs_metal::OwnedGaussianData owned;
+                if (ext == ".spz") igs_metal::load_spz(model_path, owned);
+                else igs_metal::load_splat(model_path, owned);
+
+                igs_metal::GaussianScene scene{};
+                scene.count = owned.count;
+                scene.sh_degree = owned.sh_degree;
+                scene.compact_box_mult = 0.25f;
+                scene.means3D = owned.means3D.data();
+                scene.scales_raw = owned.scales_raw.data();
+                scene.rotations = owned.rotations.data();
+                scene.opacities = owned.opacities.data();
+                scene.sh_dc = owned.sh_dc.data();
+                scene.sh_rest_f = (owned.sh_degree > 0u && !owned.sh_rest_f.empty())
+                                ? owned.sh_rest_f.data() : nullptr;
+                rasterizer.upload_gaussians(scene);
+
+                ply.count = static_cast<int64_t>(owned.count);
+                ply.sh_degree = static_cast<int>(owned.sh_degree);
+                ply.xyz = std::move(owned.means3D);
+                ply.scale = std::move(owned.scales_raw);
+                ply.rotation = std::move(owned.rotations);
+                ply.opacity = std::move(owned.opacities);
+                ply.f_dc = std::move(owned.sh_dc);
+
+                model.model_path = model_path;
+                build_orbit_cameras_from_points(ply.xyz.data(), static_cast<uint32_t>(ply.count), win_w, win_h, model);
+                std::cout << "InstantGS Metal Viewer loaded " << ply.count << " Gaussians from "
+                          << model_path << " (SH deg " << ply.sh_degree << ") on "
+                          << ctx.device_name() << "\n";
+            } else if (ext == ".ply") {
+                ply = igs::load_ply(model_path);
+                model.model_path = model_path;
+                build_orbit_cameras_from_points(ply.xyz.data(), static_cast<uint32_t>(ply.count), win_w, win_h, model);
+
+                const size_t P = static_cast<size_t>(ply.count);
+                const std::vector<int8_t> sh_q = igs_metal::quantize_sh_rest(ply.f_rest.data(), P);
+                igs_metal::GaussianScene scene{};
+                scene.count = static_cast<uint32_t>(P);
+                scene.sh_degree = static_cast<uint32_t>(ply.sh_degree);
+                scene.compact_box_mult = static_cast<float>(model.compact_box_mult);
+                scene.means3D = ply.xyz.data();
+                scene.scales_raw = ply.scale.data();
+                scene.rotations = ply.rotation.data();
+                scene.opacities = ply.opacity.data();
+                scene.sh_dc = ply.f_dc.data();
+                scene.sh_rest_q = sh_q.data();
+                scene.sh_rest_q_bytes = sh_q.size();
+                rasterizer.upload_gaussians(scene);
+
+                std::cout << "InstantGS Metal Viewer loaded " << P << " Gaussians from standalone PLY "
+                          << model_path << " on " << ctx.device_name() << "\n";
+            } else {
+                model = igs::load_model_folder(model_path, iteration);
+                ply = igs::load_ply(model.ply_path);
+                const auto input_ply = std::filesystem::path(model.model_path) / "input.ply";
+                if (std::filesystem::is_regular_file(input_ply)) {
+                    sfm_points = igs::load_points(input_ply.string());
+                }
+
+                const size_t P = static_cast<size_t>(ply.count);
+                const std::vector<int8_t> sh_q = igs_metal::quantize_sh_rest(ply.f_rest.data(), P);
+                igs_metal::GaussianScene scene{};
+                scene.count = static_cast<uint32_t>(P);
+                scene.sh_degree = static_cast<uint32_t>(ply.sh_degree);
+                scene.compact_box_mult = static_cast<float>(model.compact_box_mult);
+                scene.means3D = ply.xyz.data();
+                scene.scales_raw = ply.scale.data();
+                scene.rotations = ply.rotation.data();
+                scene.opacities = ply.opacity.data();
+                scene.sh_dc = ply.f_dc.data();
+                scene.sh_rest_q = sh_q.data();
+                scene.sh_rest_q_bytes = sh_q.size();
+                rasterizer.upload_gaussians(scene);
+
+                std::cout << "InstantGS Metal Viewer loaded " << P << " Gaussians on " << ctx.device_name() << "\n";
             }
-
-            const size_t P = static_cast<size_t>(ply.count);
-            const std::vector<int8_t> sh_q = igs_metal::quantize_sh_rest(ply.f_rest.data(), P);
-            igs_metal::GaussianScene scene{};
-            scene.count = static_cast<uint32_t>(P);
-            scene.sh_degree = static_cast<uint32_t>(ply.sh_degree);
-            scene.compact_box_mult = static_cast<float>(model.compact_box_mult);
-            scene.means3D = ply.xyz.data();
-            scene.scales_raw = ply.scale.data();
-            scene.rotations = ply.rotation.data();
-            scene.opacities = ply.opacity.data();
-            scene.sh_dc = ply.f_dc.data();
-            scene.sh_rest_q = sh_q.data();
-            scene.sh_rest_q_bytes = sh_q.size();
-            rasterizer.upload_gaussians(scene);
-
-            std::cout << "InstantGS Metal Viewer loaded " << P << " Gaussians on " << ctx.device_name() << "\n";
         }
 
         const auto first_cam = igs::camera_from_entry(model.train_cameras.front(), win_w, win_h);

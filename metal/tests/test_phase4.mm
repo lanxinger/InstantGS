@@ -585,6 +585,26 @@ void test_spz_splat_exporters(igs_metal::MetalContext& ctx) {
     std::printf("  [PASS] Test 8 (SPZ/SPLAT export, P=%u)  PLY=%zu KB  SPLAT=%zu KB (%.2fx)  SPZ=%zu KB (%.2fx)  RT_PSNR=%.2f dB\n",
                 P, ply_b / 1024u, splat_b / 1024u, splat_ratio, spz_b / 1024u, spz_ratio, psnr);
     require(psnr > 32.0 && spz_ratio > 4.0, "SPZ round-trip quality or compression check failed");
+
+    // Test 9: .splat load round-trip.
+    igs_metal::OwnedGaussianData splat_dec;
+    igs_metal::load_splat(splat_p, splat_dec);
+    require(splat_dec.count == P && splat_dec.sh_degree == 0u, "load_splat header mismatch");
+    igs_metal::GaussianScene gs_splat{splat_dec.count, splat_dec.sh_degree, 0.5f,
+                                      splat_dec.means3D.data(), splat_dec.scales_raw.data(),
+                                      splat_dec.rotations.data(), splat_dec.opacities.data(),
+                                      splat_dec.sh_dc.data(), nullptr, 0, nullptr};
+    rast.upload_gaussians(gs_splat);
+    std::vector<float> img_splat;
+    rast.render_to_buffer(cam, W, H, bg, 1.0f, img_splat);
+    double sum_abs = 0.0;
+    for (float v : img_splat) {
+        require(std::isfinite(v), "Non-finite pixel in load_splat render");
+        sum_abs += std::fabs(double(v));
+    }
+    require(sum_abs > 10.0, "load_splat render appears empty");
+    std::printf("  [PASS] Test 9 (load_splat round-trip)      P=%u  mean_val=%.4f\n",
+                splat_dec.count, sum_abs / double(img_splat.size()));
 }
 
 void bench_all(igs_metal::MetalContext& ctx) {
