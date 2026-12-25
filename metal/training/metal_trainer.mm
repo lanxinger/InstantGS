@@ -34,6 +34,7 @@ MetalTrainer::MetalTrainer(MetalContext& ctx, MetalRasterizer& rasterizer)
     : ctx_(ctx), rast_(rasterizer) {
     loss_accum_ = ctx_.make_buffer(2u * sizeof(float));
     depth_stats_buf_ = ctx_.make_buffer(sizeof(DepthPearsonStats));
+    normal_valid_count_ = ctx_.make_buffer(sizeof(uint32_t));
     dummy_mask_buf_ = ctx_.make_buffer(4u);
     std::memset(dummy_mask_buf_.data(), 255, 4u);
     reset_optimizer();
@@ -57,9 +58,21 @@ uint32_t MetalTrainer::replay_indirect_b1_sync(const PendingIndirectStep& st, do
         void* cb = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb);
         rast_.encode_training_prepare_and_bin_indirect(enc, st.cam, st.width, st.height, st.scale_modifier, pred_chw_);
-        rast_.encode_forward_training_render_indirect(enc, st.width, st.height, st.bg, pred_chw_,
-                                                      st.use_depth ? &pred_depth_ : nullptr);
-        if (st.use_app) {
+        if (st.use_normal) {
+            rast_.encode_compute_projected_normals(enc, st.cam, st.width, st.height, st.scale_modifier);
+            rast_.encode_forward_training_render_indirect(enc, st.width, st.height, st.bg, pred_chw_,
+                                                          &pred_depth_, &pred_normal_);
+        } else {
+            rast_.encode_forward_training_render_indirect(enc, st.width, st.height, st.bg, pred_chw_,
+                                                          st.use_depth ? &pred_depth_ : nullptr);
+        }
+        if (st.use_bilagrid) {
+            encode_bilagrid_forward(enc, st.view_id, st.width, st.height, pred_chw_, pred_app_chw_);
+            encode_loss(enc, pred_app_chw_, *st.target, st.width, st.height, st.loss_cfg,
+                        dL_dapp_, st.mask, st.valid_pixels);
+            encode_bilagrid_backward(enc, st.view_id, st.width, st.height, st.adam_cfg.bilagrid_tv,
+                                     pred_chw_, dL_dapp_, dL_dpixels_);
+        } else if (st.use_app) {
             encode_appearance_forward(enc, st.view_id, st.width, st.height, pred_chw_, pred_app_chw_);
             encode_loss(enc, pred_app_chw_, *st.target, st.width, st.height, st.loss_cfg,
                         dL_dapp_, st.mask, st.valid_pixels);
@@ -71,6 +84,21 @@ uint32_t MetalTrainer::replay_indirect_b1_sync(const PendingIndirectStep& st, do
         if (st.use_depth) {
             encode_depth_loss(enc, pred_depth_, *st.depth, rast_.final_T_buf(), st.width, st.height,
                               st.depth_cfg, dL_ddepth_, st.mask);
+        }
+        if (st.use_normal) {
+            encode_normal_consistency_loss(enc, pred_normal_, pred_depth_, rast_.final_T_buf(), st.cam,
+                                           st.width, st.height, st.lambda_normal, st.use_depth,
+                                           dL_dnormal_, dL_ddepth_, st.mask);
+            rast_.encode_backward_render_depth_normal(enc, st.width, st.height, st.bg, dL_dpixels_, dL_ddepth_,
+                                                      pred_depth_, dL_dnormal_, projected_grads_,
+                                                      grad_depth_proj_, grad_normal_proj_, true);
+            rast_.encode_backward_preprocess_indirect(enc, st.cam, st.width, st.height, st.scale_modifier,
+                                                      projected_grads_, grad_means3D_, grad_scales_,
+                                                      grad_rotations_, grad_opacities_, grad_sh_dc_,
+                                                      grad_sh_rest_, &grad_depth_proj_);
+            rast_.encode_backward_add_normal_grad(enc, st.cam, st.width, st.height, st.scale_modifier,
+                                                  grad_normal_proj_, grad_rotations_, true);
+        } else if (st.use_depth) {
             rast_.encode_backward_render_depth(enc, st.width, st.height, st.bg, dL_dpixels_, dL_ddepth_,
                                                pred_depth_, projected_grads_, grad_depth_proj_, true);
             rast_.encode_backward_preprocess_indirect(enc, st.cam, st.width, st.height, st.scale_modifier,
@@ -90,7 +118,8 @@ uint32_t MetalTrainer::replay_indirect_b1_sync(const PendingIndirectStep& st, do
             active_indirect_state_ = nullptr;
         }
         apply_adam_on_encoder(enc, st.adam_cfg, &rast_.indirect_state_buf(), true);
-        if (st.use_app) encode_appearance_adam(enc, st.view_id, st.adam_cfg, &rast_.indirect_state_buf(), false);
+        if (st.use_bilagrid) encode_bilagrid_adam(enc, st.view_id, st.adam_cfg, &rast_.indirect_state_buf(), false);
+        else if (st.use_app) encode_appearance_adam(enc, st.view_id, st.adam_cfg, &rast_.indirect_state_buf(), false);
         MetalContext::end_compute_encoder(enc);
 
         out_ms = MetalContext::commit_and_wait(cb);
@@ -103,6 +132,9 @@ uint32_t MetalTrainer::replay_indirect_b1_sync(const PendingIndirectStep& st, do
         if (st.use_app && st.view_id < app_steps_.size() && app_steps_[st.view_id] > 0u) {
             --app_steps_[st.view_id];
         }
+        if (st.use_bilagrid && st.view_id < bilagrid_steps_.size() && bilagrid_steps_[st.view_id] > 0u) {
+            --bilagrid_steps_[st.view_id];
+        }
         rast_.ensure_indirect_pair_capacity(
             std::max(total_pairs * 3u / 2u, rast_.indirect_pair_capacity() * 2u));
     }
@@ -114,11 +146,13 @@ void MetalTrainer::flush_async_impl(bool allow_replay) const {
     void* cb = pending_cb2_;
     const bool was_indirect = pending_was_indirect_;
     const uint32_t app_view = pending_app_view_;
+    const uint32_t bg_view = pending_bg_view_;
     PendingIndirectStep retry = std::move(pending_retry_);
     pending_retry_ = PendingIndirectStep{};
     pending_cb2_ = nullptr;
     pending_was_indirect_ = false;
     pending_app_view_ = 0xFFFFFFFFu;
+    pending_bg_view_ = 0xFFFFFFFFu;
     last_completed_cb2_ms_ = MetalContext::wait_completed(cb);
     if (was_indirect) {
         uint32_t total_pairs = 0u;
@@ -128,6 +162,9 @@ void MetalTrainer::flush_async_impl(bool allow_replay) const {
             if (step_ > 0u) --step_;
             if (app_view < app_steps_.size() && app_steps_[app_view] > 0u) {
                 --app_steps_[app_view];
+            }
+            if (bg_view < bilagrid_steps_.size() && bilagrid_steps_[bg_view] > 0u) {
+                --bilagrid_steps_[bg_view];
             }
             rast_.ensure_indirect_pair_capacity(
                 std::max(total_pairs * 3u / 2u, rast_.indirect_pair_capacity() * 2u));
@@ -167,6 +204,191 @@ void MetalTrainer::release_batch_accumulators() {
     acc_op_ = MetalBuffer{};
     acc_dc_ = MetalBuffer{};
     acc_rest_ = MetalBuffer{};
+}
+
+void MetalTrainer::init_bilagrid(uint32_t num_views) {
+    flush_async();
+    bilagrid_views_ = num_views;
+    if (num_views == 0u) {
+        bilagrid_grids_ = MetalBuffer{};
+        bilagrid_m_ = MetalBuffer{};
+        bilagrid_v_ = MetalBuffer{};
+        bilagrid_grad_ = MetalBuffer{};
+        bilagrid_steps_.clear();
+        return;
+    }
+    void* dev = ctx_.mtl_device();
+    const size_t total_elems = size_t(num_views) * size_t(IGS_BILAGRID_ELEMS);
+    const size_t bytes = total_elems * sizeof(float);
+    zero_buffer(dev, bilagrid_grids_, bytes);
+    zero_buffer(dev, bilagrid_m_, bytes);
+    zero_buffer(dev, bilagrid_v_, bytes);
+    zero_buffer(dev, bilagrid_grad_, size_t(IGS_BILAGRID_ELEMS) * sizeof(float));
+    float* p = bilagrid_grids_.data_as<float>();
+    const size_t verts = size_t(num_views) * IGS_BILAGRID_W * IGS_BILAGRID_H * IGS_BILAGRID_L;
+    for (size_t i = 0; i < verts; ++i) {
+        p[i * 12u + 0u] = 1.0f;
+        p[i * 12u + 5u] = 1.0f;
+        p[i * 12u + 10u] = 1.0f;
+    }
+    bilagrid_steps_.assign(num_views, 0u);
+}
+
+void MetalTrainer::encode_bilagrid_forward(
+    void* encoder, uint32_t view_idx, uint32_t width, uint32_t height,
+    const MetalBuffer& pred_raw, MetalBuffer& pred_out) {
+    pred_out.resize(ctx_.mtl_device(), size_t(width) * height * 3u * sizeof(float));
+    BilaGridUniforms u{width, height, view_idx, IGS_BILAGRID_W, IGS_BILAGRID_H, IGS_BILAGRID_L, 0.0f, 0.0f};
+    ctx_.encode_compute(encoder, "bilagrid_forward",
+                        {bilagrid_grids_.binding(), pred_raw.binding(), pred_out.binding()},
+                        {{&u, sizeof(u)}},
+                        width, height, 1, IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+}
+
+void MetalTrainer::encode_bilagrid_backward(
+    void* encoder, uint32_t view_idx, uint32_t width, uint32_t height,
+    float tv_weight, const MetalBuffer& pred_raw, const MetalBuffer& dL_dout,
+    MetalBuffer& dL_draw) {
+    dL_draw.resize(ctx_.mtl_device(), size_t(width) * height * 3u * sizeof(float));
+    ctx_.encode_fill_buffer(encoder, bilagrid_grad_.binding(), size_t(IGS_BILAGRID_ELEMS) * sizeof(float), 0u, true);
+    BilaGridUniforms u{width, height, view_idx, IGS_BILAGRID_W, IGS_BILAGRID_H, IGS_BILAGRID_L, tv_weight, 0.0f};
+    ctx_.encode_compute(encoder, "bilagrid_backward",
+                        {bilagrid_grids_.binding(), pred_raw.binding(), dL_dout.binding(),
+                         dL_draw.binding(), bilagrid_grad_.binding()},
+                        {{&u, sizeof(u)}},
+                        width, height, 1, IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+    if (tv_weight > 0.0f) {
+        ctx_.encode_compute(encoder, "bilagrid_tv_grad",
+                            {bilagrid_grids_.binding(), bilagrid_grad_.binding()},
+                            {{&u, sizeof(u)}},
+                            IGS_BILAGRID_ELEMS, 1, 1, 256, 1, 1, true);
+    }
+}
+
+void MetalTrainer::encode_bilagrid_adam(
+    void* encoder, uint32_t view_idx, const AdamConfig& cfg,
+    const MetalBuffer* indirect_state, bool barrier_before) {
+    if (view_idx >= bilagrid_views_ || cfg.bilagrid_lr <= 0.0f) return;
+    const uint32_t st = ++bilagrid_steps_[view_idx];
+    const double bc1 = 1.0 - std::pow(static_cast<double>(cfg.beta1), static_cast<double>(st));
+    const double bc2 = 1.0 - std::pow(static_cast<double>(cfg.beta2), static_cast<double>(st));
+    AdamUniforms u{};
+    u.count = IGS_BILAGRID_ELEMS;
+    u.step = st;
+    u.lr = cfg.bilagrid_lr;
+    u.beta1 = cfg.beta1;
+    u.beta2 = cfg.beta2;
+    u.eps = cfg.eps;
+    u.inv_bc1 = static_cast<float>(1.0 / std::max(bc1, 1.0e-12));
+    u.inv_bc2_sqrt = static_cast<float>(1.0 / std::sqrt(std::max(bc2, 1.0e-12)));
+    const size_t off = size_t(view_idx) * size_t(IGS_BILAGRID_ELEMS) * sizeof(float);
+    if (indirect_state && indirect_state->valid()) {
+        ctx_.encode_compute_indirect(encoder, "bilagrid_adam_step",
+                                     {bilagrid_grids_.binding(off), bilagrid_m_.binding(off),
+                                      bilagrid_v_.binding(off), bilagrid_grad_.binding()},
+                                     {{&u, sizeof(u)}},
+                                     indirect_state->binding(offsetof(IndirectPipelineState, args_bilagrid)),
+                                     256, 1, 1, barrier_before);
+    } else {
+        ctx_.encode_compute(encoder, "bilagrid_adam_step",
+                            {bilagrid_grids_.binding(off), bilagrid_m_.binding(off),
+                             bilagrid_v_.binding(off), bilagrid_grad_.binding()},
+                            {{&u, sizeof(u)}},
+                            IGS_BILAGRID_ELEMS, 1, 1, 256, 1, 1, barrier_before);
+    }
+}
+
+void MetalTrainer::apply_bilagrid_forward(
+    const MetalBuffer& pred_raw_chw, uint32_t view_idx, uint32_t width, uint32_t height,
+    MetalBuffer& pred_out) {
+    flush_async();
+    void* cb = ctx_.begin_command_buffer();
+    void* enc = ctx_.begin_compute_encoder(cb);
+    encode_bilagrid_forward(enc, view_idx, width, height, pred_raw_chw, pred_out);
+    MetalContext::end_compute_encoder(enc);
+    MetalContext::commit_and_wait(cb);
+}
+
+void MetalTrainer::apply_bilagrid_backward(
+    const MetalBuffer& pred_raw_chw, const MetalBuffer& dL_dout_chw, uint32_t view_idx,
+    uint32_t width, uint32_t height, float tv_weight, MetalBuffer& dL_draw_out,
+    MetalBuffer& grid_grad_out) {
+    flush_async();
+    void* cb = ctx_.begin_command_buffer();
+    void* enc = ctx_.begin_compute_encoder(cb);
+    encode_bilagrid_backward(enc, view_idx, width, height, tv_weight, pred_raw_chw, dL_dout_chw, dL_draw_out);
+    MetalContext::end_compute_encoder(enc);
+    MetalContext::commit_and_wait(cb);
+    grid_grad_out.upload(ctx_.mtl_device(), bilagrid_grad_.data(), size_t(IGS_BILAGRID_ELEMS) * sizeof(float));
+}
+
+void MetalTrainer::encode_normal_consistency_loss(
+    void* encoder,
+    const MetalBuffer& rendered_normal,
+    const MetalBuffer& rendered_depth,
+    const MetalBuffer& final_T,
+    const CameraParams& cam,
+    uint32_t width, uint32_t height,
+    float lambda_normal,
+    bool accum_depth,
+    MetalBuffer& dL_dnormal_out,
+    MetalBuffer& dL_ddepth_out,
+    const MetalBuffer* mask_u8) {
+    const size_t pixels = size_t(width) * height;
+    dL_dnormal_out.resize(ctx_.mtl_device(), pixels * 3u * sizeof(float));
+    dL_ddepth_out.resize(ctx_.mtl_device(), pixels * sizeof(float));
+    if (!accum_depth) {
+        ctx_.encode_fill_buffer(encoder, dL_ddepth_out.binding(), pixels * sizeof(float), 0u, true);
+    }
+    if (width < 3u || height < 3u || lambda_normal <= 0.0f) {
+        ctx_.encode_fill_buffer(encoder, dL_dnormal_out.binding(), pixels * 3u * sizeof(float), 0u, false);
+        return;
+    }
+    ctx_.encode_fill_buffer(encoder, normal_valid_count_.binding(), sizeof(uint32_t), 0u, false);
+    const bool has_mask = (mask_u8 != nullptr && mask_u8->valid());
+    BufferBinding mask_b = has_mask ? mask_u8->binding() : dummy_mask_buf_.binding();
+    NormalLossUniforms nu{};
+    nu.width = width;
+    nu.height = height;
+    nu.focal_x = float(width) / (2.0f * cam.tan_fovx);
+    nu.focal_y = float(height) / (2.0f * cam.tan_fovy);
+    nu.cx = 0.5f * float(width);
+    nu.cy = 0.5f * float(height);
+    nu.lambda_normal = lambda_normal;
+    nu.has_mask = has_mask ? 1u : 0u;
+    nu.accum_depth = accum_depth ? 1u : 0u;
+    ctx_.encode_compute(encoder, "normal_count_valid",
+                        {rendered_depth.binding(), final_T.binding(), mask_b, normal_valid_count_.binding()},
+                        {{&nu, sizeof(nu)}},
+                        width, height, 1, IGS_BLOCK_X, IGS_BLOCK_Y, 1, true);
+    ctx_.encode_compute(encoder, "loss_normal_consistency",
+                        {rendered_normal.binding(), rendered_depth.binding(), final_T.binding(),
+                         mask_b, normal_valid_count_.binding(), dL_dnormal_out.binding(),
+                         dL_ddepth_out.binding(), loss_accum_.binding()},
+                        {{&nu, sizeof(nu)}},
+                        width, height, 1, IGS_BLOCK_X, IGS_BLOCK_Y, 1, true);
+}
+
+float MetalTrainer::compute_normal_consistency_loss(
+    const MetalBuffer& rendered_normal,
+    const MetalBuffer& rendered_depth,
+    const MetalBuffer& final_T,
+    const CameraParams& cam,
+    uint32_t width, uint32_t height,
+    float lambda_normal,
+    MetalBuffer& dL_dnormal_out,
+    MetalBuffer& dL_ddepth_out,
+    const MetalBuffer* mask_u8) {
+    flush_async();
+    void* cb = ctx_.begin_command_buffer();
+    void* enc = ctx_.begin_compute_encoder(cb);
+    ctx_.encode_fill_buffer(enc, loss_accum_.binding(), 2u * sizeof(float), 0u, false);
+    encode_normal_consistency_loss(enc, rendered_normal, rendered_depth, final_T, cam,
+                                   width, height, lambda_normal, false,
+                                   dL_dnormal_out, dL_ddepth_out, mask_u8);
+    MetalContext::end_compute_encoder(enc);
+    MetalContext::commit_and_wait(cb);
+    return loss_accum_.data_as<float>()[0];
 }
 
 void MetalTrainer::init_appearance(uint32_t num_views) {
@@ -701,7 +923,8 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
     const uint32_t P = rast_.gaussian_count();
     if (B == 0u || P == 0u) return res;
 
-    const bool use_app = appearance_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
+    const bool use_bg = bilagrid_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
+    const bool use_app = !use_bg && appearance_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
 
     if (B == 1u) {
         if (acc_rest_.valid()) {
@@ -712,8 +935,9 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         const MetalBuffer* mask_ptr = (opts.masks && opts.masks->size() == 1u) ? (*opts.masks)[0] : nullptr;
         const MetalBuffer* depth_ptr = (opts.depths && opts.depths->size() == 1u) ? (*opts.depths)[0] : nullptr;
         const bool use_depth = (depth_ptr != nullptr && depth_ptr->valid() && opts.depth_cfg.lambda_depth > 0.0f);
+        const bool use_normal = (opts.lambda_normal > 0.0f);
         const uint32_t vp = (opts.valid_pixels && opts.valid_pixels->size() == 1u) ? (*opts.valid_pixels)[0] : 0u;
-        const uint32_t view_id = use_app ? (*opts.view_ids)[0] : 0u;
+        const uint32_t view_id = (use_bg || use_app) ? (*opts.view_ids)[0] : 0u;
         const bool can_fuse_all = opts.fuse_single_view && !opts.post_view_stats;
         const bool use_async = opts.async_pipeline && can_fuse_all;
 
@@ -728,8 +952,17 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                 void* cb = ctx_.begin_command_buffer();
                 void* enc = ctx_.begin_compute_encoder(cb);
                 rast_.encode_training_prepare_and_bin_indirect(enc, cams[0], vw, vh, opts.scale_modifier, pred_chw_);
-                rast_.encode_forward_training_render_indirect(enc, vw, vh, bg, pred_chw_, use_depth ? &pred_depth_ : nullptr);
-                if (use_app) {
+                if (use_normal) {
+                    rast_.encode_compute_projected_normals(enc, cams[0], vw, vh, opts.scale_modifier);
+                    rast_.encode_forward_training_render_indirect(enc, vw, vh, bg, pred_chw_, &pred_depth_, &pred_normal_);
+                } else {
+                    rast_.encode_forward_training_render_indirect(enc, vw, vh, bg, pred_chw_, use_depth ? &pred_depth_ : nullptr);
+                }
+                if (use_bg) {
+                    encode_bilagrid_forward(enc, view_id, vw, vh, pred_chw_, pred_app_chw_);
+                    encode_loss(enc, pred_app_chw_, *targets[0], vw, vh, loss_cfg, dL_dapp_, mask_ptr, vp);
+                    encode_bilagrid_backward(enc, view_id, vw, vh, adam_cfg.bilagrid_tv, pred_chw_, dL_dapp_, dL_dpixels_);
+                } else if (use_app) {
                     encode_appearance_forward(enc, view_id, vw, vh, pred_chw_, pred_app_chw_);
                     encode_loss(enc, pred_app_chw_, *targets[0], vw, vh, loss_cfg, dL_dapp_, mask_ptr, vp);
                     encode_appearance_backward(enc, view_id, vw, vh, pred_chw_, dL_dapp_, dL_dpixels_);
@@ -739,6 +972,21 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                 if (use_depth) {
                     encode_depth_loss(enc, pred_depth_, *depth_ptr, rast_.final_T_buf(), vw, vh,
                                       opts.depth_cfg, dL_ddepth_, mask_ptr);
+                }
+                if (use_normal) {
+                    encode_normal_consistency_loss(enc, pred_normal_, pred_depth_, rast_.final_T_buf(), cams[0],
+                                                   vw, vh, opts.lambda_normal, use_depth,
+                                                   dL_dnormal_, dL_ddepth_, mask_ptr);
+                    rast_.encode_backward_render_depth_normal(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
+                                                              pred_depth_, dL_dnormal_, projected_grads_,
+                                                              grad_depth_proj_, grad_normal_proj_, true);
+                    rast_.encode_backward_preprocess_indirect(enc, cams[0], vw, vh, opts.scale_modifier,
+                                                              projected_grads_, grad_means3D_, grad_scales_,
+                                                              grad_rotations_, grad_opacities_, grad_sh_dc_,
+                                                              grad_sh_rest_, &grad_depth_proj_);
+                    rast_.encode_backward_add_normal_grad(enc, cams[0], vw, vh, opts.scale_modifier,
+                                                          grad_normal_proj_, grad_rotations_, true);
+                } else if (use_depth) {
                     rast_.encode_backward_render_depth(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
                                                        pred_depth_, projected_grads_, grad_depth_proj_, true);
                     rast_.encode_backward_preprocess_indirect(enc, cams[0], vw, vh, opts.scale_modifier,
@@ -758,7 +1006,8 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     active_indirect_state_ = nullptr;
                 }
                 apply_adam_on_encoder(enc, adam_cfg, &rast_.indirect_state_buf(), true);
-                if (use_app) encode_appearance_adam(enc, view_id, adam_cfg, &rast_.indirect_state_buf(), false);
+                if (use_bg) encode_bilagrid_adam(enc, view_id, adam_cfg, &rast_.indirect_state_buf(), false);
+                else if (use_app) encode_appearance_adam(enc, view_id, adam_cfg, &rast_.indirect_state_buf(), false);
                 MetalContext::end_compute_encoder(enc);
 
                 if (use_async) {
@@ -766,6 +1015,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     pending_cb2_ = cb;
                     pending_was_indirect_ = true;
                     pending_app_view_ = use_app ? view_id : 0xFFFFFFFFu;
+                    pending_bg_view_ = use_bg ? view_id : 0xFFFFFFFFu;
                     pending_retry_.valid = true;
                     pending_retry_.cam = cams[0];
                     pending_retry_.target = targets[0];
@@ -780,7 +1030,10 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     pending_retry_.depth_cfg = opts.depth_cfg;
                     pending_retry_.scale_modifier = opts.scale_modifier;
                     pending_retry_.use_app = use_app;
+                    pending_retry_.use_bilagrid = use_bg;
                     pending_retry_.use_depth = use_depth;
+                    pending_retry_.use_normal = use_normal;
+                    pending_retry_.lambda_normal = opts.lambda_normal;
                     pending_retry_.view_id = view_id;
                     pending_retry_.encode_step_stats = opts.encode_step_stats;
                     pending_handles_ = std::move(const_cast<BatchOptions&>(opts).pinned_handles);
@@ -800,6 +1053,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                 if (overflow) {
                     if (step_ > 0u) --step_;
                     if (use_app && view_id < app_steps_.size() && app_steps_[view_id] > 0u) --app_steps_[view_id];
+                    if (use_bg && view_id < bilagrid_steps_.size() && bilagrid_steps_[view_id] > 0u) --bilagrid_steps_[view_id];
                     rast_.ensure_indirect_pair_capacity(
                         std::max(total_pairs * 3u / 2u, rast_.indirect_pair_capacity() * 2u));
                     continue;
@@ -831,12 +1085,19 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
 
         void* cb = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb);
-        if (use_depth) {
+        if (use_normal) {
+            rast_.encode_compute_projected_normals(enc, cams[0], vw, vh, opts.scale_modifier);
+            rast_.encode_forward_training_render_depth_normal(enc, vw, vh, bg, pred_chw_, pred_depth_, pred_normal_, &ft);
+        } else if (use_depth) {
             rast_.encode_forward_training_render_depth(enc, vw, vh, bg, pred_chw_, pred_depth_, &ft);
         } else {
             rast_.encode_forward_training_render(enc, vw, vh, bg, pred_chw_, &ft);
         }
-        if (use_app) {
+        if (use_bg) {
+            encode_bilagrid_forward(enc, view_id, vw, vh, pred_chw_, pred_app_chw_);
+            encode_loss(enc, pred_app_chw_, *targets[0], vw, vh, loss_cfg, dL_dapp_, mask_ptr, vp);
+            encode_bilagrid_backward(enc, view_id, vw, vh, adam_cfg.bilagrid_tv, pred_chw_, dL_dapp_, dL_dpixels_);
+        } else if (use_app) {
             encode_appearance_forward(enc, view_id, vw, vh, pred_chw_, pred_app_chw_);
             encode_loss(enc, pred_app_chw_, *targets[0], vw, vh, loss_cfg, dL_dapp_, mask_ptr, vp);
             encode_appearance_backward(enc, view_id, vw, vh, pred_chw_, dL_dapp_, dL_dpixels_);
@@ -846,6 +1107,20 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         if (use_depth) {
             encode_depth_loss(enc, pred_depth_, *depth_ptr, rast_.final_T_buf(), vw, vh,
                               opts.depth_cfg, dL_ddepth_, mask_ptr);
+        }
+        if (use_normal) {
+            encode_normal_consistency_loss(enc, pred_normal_, pred_depth_, rast_.final_T_buf(), cams[0],
+                                           vw, vh, opts.lambda_normal, use_depth,
+                                           dL_dnormal_, dL_ddepth_, mask_ptr);
+            rast_.encode_backward_render_depth_normal(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
+                                                      pred_depth_, dL_dnormal_, projected_grads_,
+                                                      grad_depth_proj_, grad_normal_proj_);
+            rast_.encode_backward_preprocess(enc, cams[0], vw, vh, opts.scale_modifier, projected_grads_,
+                                             grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
+                                             grad_sh_dc_, grad_sh_rest_, &grad_depth_proj_);
+            rast_.encode_backward_add_normal_grad(enc, cams[0], vw, vh, opts.scale_modifier,
+                                                  grad_normal_proj_, grad_rotations_, false);
+        } else if (use_depth) {
             rast_.encode_backward_render_depth(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
                                                pred_depth_, projected_grads_, grad_depth_proj_);
             rast_.encode_backward_preprocess(enc, cams[0], vw, vh, opts.scale_modifier, projected_grads_,
@@ -860,7 +1135,8 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         if (opts.encode_step_stats) opts.encode_step_stats(enc, 0u, vw, vh);
         if (can_fuse_all) {
             apply_adam_on_encoder(enc, adam_cfg);
-            if (use_app) encode_appearance_adam(enc, view_id, adam_cfg);
+            if (use_bg) encode_bilagrid_adam(enc, view_id, adam_cfg);
+            else if (use_app) encode_appearance_adam(enc, view_id, adam_cfg);
         }
         MetalContext::end_compute_encoder(enc);
 
@@ -889,7 +1165,8 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
             void* cb_a = ctx_.begin_command_buffer();
             void* enc_a = ctx_.begin_compute_encoder(cb_a);
             apply_adam_on_encoder(enc_a, adam_cfg);
-            if (use_app) encode_appearance_adam(enc_a, view_id, adam_cfg);
+            if (use_bg) encode_bilagrid_adam(enc_a, view_id, adam_cfg);
+            else if (use_app) encode_appearance_adam(enc_a, view_id, adam_cfg);
             MetalContext::end_compute_encoder(enc_a);
             res.adam_ms = MetalContext::commit_and_wait(cb_a);
         }
@@ -917,8 +1194,9 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         const MetalBuffer* mask_ptr = (opts.masks && opts.masks->size() == B) ? (*opts.masks)[v] : nullptr;
         const MetalBuffer* depth_ptr = (opts.depths && opts.depths->size() == B) ? (*opts.depths)[v] : nullptr;
         const bool use_depth = (depth_ptr != nullptr && depth_ptr->valid() && opts.depth_cfg.lambda_depth > 0.0f);
+        const bool use_normal = (opts.lambda_normal > 0.0f);
         const uint32_t vp = (opts.valid_pixels && opts.valid_pixels->size() == B) ? (*opts.valid_pixels)[v] : 0u;
-        const uint32_t view_id = use_app ? (*opts.view_ids)[v] : 0u;
+        const uint32_t view_id = (use_bg || use_app) ? (*opts.view_ids)[v] : 0u;
 
         RenderTimings ft{};
         rast_.forward_training_prepare(cams[v], vw, vh, opts.scale_modifier, pred_chw_, &ft, false);
@@ -926,12 +1204,19 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
 
         void* cb = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb);
-        if (use_depth) {
+        if (use_normal) {
+            rast_.encode_compute_projected_normals(enc, cams[v], vw, vh, opts.scale_modifier);
+            rast_.encode_forward_training_render_depth_normal(enc, vw, vh, bg, pred_chw_, pred_depth_, pred_normal_, &ft);
+        } else if (use_depth) {
             rast_.encode_forward_training_render_depth(enc, vw, vh, bg, pred_chw_, pred_depth_, &ft);
         } else {
             rast_.encode_forward_training_render(enc, vw, vh, bg, pred_chw_, &ft);
         }
-        if (use_app) {
+        if (use_bg) {
+            encode_bilagrid_forward(enc, view_id, vw, vh, pred_chw_, pred_app_chw_);
+            encode_loss(enc, pred_app_chw_, *targets[v], vw, vh, loss_cfg, dL_dapp_, mask_ptr, vp);
+            encode_bilagrid_backward(enc, view_id, vw, vh, adam_cfg.bilagrid_tv, pred_chw_, dL_dapp_, dL_dpixels_);
+        } else if (use_app) {
             encode_appearance_forward(enc, view_id, vw, vh, pred_chw_, pred_app_chw_);
             encode_loss(enc, pred_app_chw_, *targets[v], vw, vh, loss_cfg, dL_dapp_, mask_ptr, vp);
             encode_appearance_backward(enc, view_id, vw, vh, pred_chw_, dL_dapp_, dL_dpixels_);
@@ -941,19 +1226,36 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         if (use_depth) {
             encode_depth_loss(enc, pred_depth_, *depth_ptr, rast_.final_T_buf(), vw, vh,
                               opts.depth_cfg, dL_ddepth_, mask_ptr);
+        }
+        if (use_normal) {
+            encode_normal_consistency_loss(enc, pred_normal_, pred_depth_, rast_.final_T_buf(), cams[v],
+                                           vw, vh, opts.lambda_normal, use_depth,
+                                           dL_dnormal_, dL_ddepth_, mask_ptr);
+            rast_.encode_backward_render_depth_normal(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
+                                                      pred_depth_, dL_dnormal_, projected_grads_,
+                                                      grad_depth_proj_, grad_normal_proj_);
+        } else if (use_depth) {
             rast_.encode_backward_render_depth(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
                                                pred_depth_, projected_grads_, grad_depth_proj_);
         } else {
             rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_);
         }
-        const MetalBuffer* dg_ptr = use_depth ? &grad_depth_proj_ : nullptr;
+        const MetalBuffer* dg_ptr = (use_depth || use_normal) ? &grad_depth_proj_ : nullptr;
         if (v == 0u) {
             rast_.encode_backward_preprocess(enc, cams[v], vw, vh, opts.scale_modifier, projected_grads_,
                                              acc_xyz_, acc_sc_, acc_rot_, acc_op_, acc_dc_, acc_rest_, dg_ptr);
+            if (use_normal) {
+                rast_.encode_backward_add_normal_grad(enc, cams[v], vw, vh, opts.scale_modifier,
+                                                      grad_normal_proj_, acc_rot_, false);
+            }
         } else {
             rast_.encode_backward_preprocess(enc, cams[v], vw, vh, opts.scale_modifier, projected_grads_,
                                              grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
                                              grad_sh_dc_, grad_sh_rest_, dg_ptr);
+            if (use_normal) {
+                rast_.encode_backward_add_normal_grad(enc, cams[v], vw, vh, opts.scale_modifier,
+                                                      grad_normal_proj_, grad_rotations_, false);
+            }
             auto accum = [&](MetalBuffer& dst, MetalBuffer& src, uint32_t n, bool bar) {
                 ctx_.encode_compute(enc, "accumulate_float_buffer",
                                     {dst.binding(), src.binding()},
@@ -967,7 +1269,8 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
             accum(acc_rest_, grad_sh_rest_, c45, false);
         }
         if (opts.encode_step_stats) opts.encode_step_stats(enc, v, vw, vh);
-        if (use_app) encode_appearance_adam(enc, view_id, adam_cfg);
+        if (use_bg) encode_bilagrid_adam(enc, view_id, adam_cfg);
+        else if (use_app) encode_appearance_adam(enc, view_id, adam_cfg);
         MetalContext::end_compute_encoder(enc);
         res.backward_render_ms += ft.preprocess_ms + MetalContext::commit_and_wait(cb);
         loss_sum += static_cast<double>(loss_accum_.data_as<float>()[0]);

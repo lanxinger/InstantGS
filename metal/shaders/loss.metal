@@ -1451,3 +1451,123 @@ kernel void depth_pearson_grad(
         dL_ddepth[p] = dL_dx;
     }
 }
+
+// --- Wave 8: Depth-Normal Consistency Loss (2DGS / surface regularization) ---
+
+inline bool nc_pix_valid(uint32_t x, uint32_t y, uint32_t W, uint32_t H,
+                         device const float* depth, device const float* final_T,
+                         device const uchar* mask_u8, uint32_t has_mask) {
+    if (x >= W || y >= H) return false;
+    const uint64_t p = uint64_t(y) * uint64_t(W) + uint64_t(x);
+    if (has_mask != 0u && mask_u8[p] == 0u) return false;
+    return (1.0f - final_T[p] > 0.5f) && (depth[p] > IGS_NEAR_PLANE);
+}
+
+kernel void normal_count_valid(
+    device const float* depth          [[buffer(0)]],
+    device const float* final_T        [[buffer(1)]],
+    device const uchar* mask_u8        [[buffer(2)]],
+    device atomic<uint>* valid_count   [[buffer(3)]],
+    constant NormalLossUniforms& u     [[buffer(4)]],
+    uint2 gid                          [[thread_position_in_grid]])
+{
+    if (gid.x == 0u || gid.y == 0u || gid.x + 1u >= u.width || gid.y + 1u >= u.height) return;
+    if (nc_pix_valid(gid.x, gid.y, u.width, u.height, depth, final_T, mask_u8, u.has_mask) &&
+        nc_pix_valid(gid.x - 1u, gid.y, u.width, u.height, depth, final_T, mask_u8, u.has_mask) &&
+        nc_pix_valid(gid.x + 1u, gid.y, u.width, u.height, depth, final_T, mask_u8, u.has_mask) &&
+        nc_pix_valid(gid.x, gid.y - 1u, u.width, u.height, depth, final_T, mask_u8, u.has_mask) &&
+        nc_pix_valid(gid.x, gid.y + 1u, u.width, u.height, depth, final_T, mask_u8, u.has_mask)) {
+        atomic_fetch_add_explicit(valid_count, 1u, memory_order_relaxed);
+    }
+}
+
+kernel void loss_normal_consistency(
+    device const float* rendered_normal [[buffer(0)]],
+    device const float* rendered_depth  [[buffer(1)]],
+    device const float* final_T         [[buffer(2)]],
+    device const uchar* mask_u8         [[buffer(3)]],
+    device const uint* valid_count_buf  [[buffer(4)]],
+    device float* dL_dnormal            [[buffer(5)]],
+    device atomic<float>* dL_ddepth     [[buffer(6)]],
+    device atomic<float>* loss_accum    [[buffer(7)]],
+    constant NormalLossUniforms& u      [[buffer(8)]],
+    uint2 gid                           [[thread_position_in_grid]])
+{
+    if (gid.x >= u.width || gid.y >= u.height) return;
+    const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
+    const uint64_t p = uint64_t(gid.y) * uint64_t(u.width) + uint64_t(gid.x);
+    dL_dnormal[p] = 0.0f;
+    dL_dnormal[plane + p] = 0.0f;
+    dL_dnormal[2u * plane + p] = 0.0f;
+
+    const uint32_t vc = valid_count_buf[0];
+    if (vc == 0u || u.lambda_normal <= 0.0f) return;
+    if (gid.x == 0u || gid.y == 0u || gid.x + 1u >= u.width || gid.y + 1u >= u.height) return;
+    if (!nc_pix_valid(gid.x, gid.y, u.width, u.height, rendered_depth, final_T, mask_u8, u.has_mask) ||
+        !nc_pix_valid(gid.x - 1u, gid.y, u.width, u.height, rendered_depth, final_T, mask_u8, u.has_mask) ||
+        !nc_pix_valid(gid.x + 1u, gid.y, u.width, u.height, rendered_depth, final_T, mask_u8, u.has_mask) ||
+        !nc_pix_valid(gid.x, gid.y - 1u, u.width, u.height, rendered_depth, final_T, mask_u8, u.has_mask) ||
+        !nc_pix_valid(gid.x, gid.y + 1u, u.width, u.height, rendered_depth, final_T, mask_u8, u.has_mask)) {
+        return;
+    }
+
+    const float3 n_raw = float3(rendered_normal[p], rendered_normal[plane + p], rendered_normal[2u * plane + p]);
+    const float n_len2 = dot(n_raw, n_raw);
+    if (n_len2 < 1.0e-10f) return;
+    const float inv_nlen = rsqrt(n_len2);
+    const float3 n_pix = n_raw * inv_nlen;
+
+    const float inv_fx = 1.0f / u.focal_x;
+    const float inv_fy = 1.0f / u.focal_y;
+    const float3 ray_l = float3((float(gid.x - 1u) - u.cx) * inv_fx, (float(gid.y) - u.cy) * inv_fy, 1.0f);
+    const float3 ray_r = float3((float(gid.x + 1u) - u.cx) * inv_fx, (float(gid.y) - u.cy) * inv_fy, 1.0f);
+    const float3 ray_u = float3((float(gid.x) - u.cx) * inv_fx, (float(gid.y - 1u) - u.cy) * inv_fy, 1.0f);
+    const float3 ray_d = float3((float(gid.x) - u.cx) * inv_fx, (float(gid.y + 1u) - u.cy) * inv_fy, 1.0f);
+
+    const uint64_t pl = p - 1u;
+    const uint64_t pr = p + 1u;
+    const uint64_t pu = p - uint64_t(u.width);
+    const uint64_t pd = p + uint64_t(u.width);
+
+    const float3 P_l = ray_l * rendered_depth[pl];
+    const float3 P_r = ray_r * rendered_depth[pr];
+    const float3 P_u = ray_u * rendered_depth[pu];
+    const float3 P_d = ray_d * rendered_depth[pd];
+
+    // OpenCV (+x right, +y down, +z forward): cross(dP/dy, dP/dx) points toward camera (-z).
+    const float3 v = P_d - P_u;
+    const float3 h = P_r - P_l;
+    const float3 c = cross(v, h);
+    const float c_len2 = dot(c, c);
+    if (c_len2 < 1.0e-12f) return;
+    const float inv_clen = rsqrt(c_len2);
+    const float3 n_depth = c * inv_clen;
+
+    const float w = u.lambda_normal / float(vc);
+    const float loss_val = w * (1.0f - dot(n_pix, n_depth));
+    if (loss_val != 0.0f) {
+        atomic_fetch_add_explicit(&loss_accum[0], loss_val, memory_order_relaxed);
+    }
+
+    // dL/dn_raw = (I - n_pix * n_pix^T) / ||n_raw|| * (-w * n_depth)
+    const float3 g_npix = -w * n_depth;
+    const float3 g_nraw = (g_npix - n_pix * dot(g_npix, n_pix)) * inv_nlen;
+    dL_dnormal[p] = g_nraw.x;
+    dL_dnormal[plane + p] = g_nraw.y;
+    dL_dnormal[2u * plane + p] = g_nraw.z;
+
+    // dL/dc = (I - n_depth * n_depth^T) / ||c|| * (-w * n_pix)
+    const float3 g_ndepth = -w * n_pix;
+    const float3 g_c = (g_ndepth - n_depth * dot(g_ndepth, n_depth)) * inv_clen;
+    const float3 g_v = cross(h, g_c);
+    const float3 g_h = cross(g_c, v);
+
+    const float gd_d = dot(g_v, ray_d);
+    const float gd_u = -dot(g_v, ray_u);
+    const float gd_r = dot(g_h, ray_r);
+    const float gd_l = -dot(g_h, ray_l);
+    if (gd_d != 0.0f) atomic_fetch_add_explicit(&dL_ddepth[pd], gd_d, memory_order_relaxed);
+    if (gd_u != 0.0f) atomic_fetch_add_explicit(&dL_ddepth[pu], gd_u, memory_order_relaxed);
+    if (gd_r != 0.0f) atomic_fetch_add_explicit(&dL_ddepth[pr], gd_r, memory_order_relaxed);
+    if (gd_l != 0.0f) atomic_fetch_add_explicit(&dL_ddepth[pl], gd_l, memory_order_relaxed);
+}

@@ -39,7 +39,8 @@ inline PreprocessUniforms make_preprocess_uniforms(
     bool sh_rest_is_float,
     uint32_t grid_x, uint32_t grid_y,
     bool has_filter_3d,
-    float filter_2d_var) {
+    float filter_2d_var,
+    bool is_2dgs = false) {
     PreprocessUniforms u{};
     std::memcpy(u.viewmatrix, cam.viewmatrix, sizeof(u.viewmatrix));
     u.cam_pos[0] = cam.campos[0];
@@ -64,6 +65,9 @@ inline PreprocessUniforms make_preprocess_uniforms(
     u.sh_rest_is_float = sh_rest_is_float ? 1u : 0u;
     u.has_filter_3d = has_filter_3d ? 1u : 0u;
     u.filter_2d_var = filter_2d_var;
+    u.is_2dgs = is_2dgs ? 1u : 0u;
+    u.jitter_x = 0.0f;
+    u.jitter_y = 0.0f;
     return u;
 }
 
@@ -709,7 +713,8 @@ void MetalRasterizer::encode_training_prepare_and_bin_indirect(
 
     PreprocessUniforms pu = make_preprocess_uniforms(
         cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
-        sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_);
+        sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
+    pu.is_2dgs = is_2dgs_ ? 1u : 0u;
     BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
     BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
     BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
@@ -724,12 +729,35 @@ void MetalRasterizer::encode_training_prepare_and_bin_indirect(
     encode_binning_and_sort_indirect_on_encoder(encoder, width, height, true);
 }
 
+void MetalRasterizer::encode_compute_projected_normals(
+    void* encoder,
+    const CameraParams& cam,
+    uint32_t width, uint32_t height,
+    float scale_modifier) {
+    if (count_ == 0u) return;
+    void* dev = ctx_.mtl_device();
+    projected_normals_.resize(dev, static_cast<size_t>(count_) * 3u * sizeof(float));
+    normal_meta_.resize(dev, static_cast<size_t>(count_) * sizeof(uint8_t));
+    const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
+    const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
+    PreprocessUniforms pu = make_preprocess_uniforms(
+        cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
+        sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
+    pu.is_2dgs = is_2dgs_ ? 1u : 0u;
+    ctx_.encode_compute(encoder, "compute_projected_normals",
+                        {means3D_.binding(), scales_raw_.binding(), rotations_.binding(),
+                         visible_mask_.binding(), projected_normals_.binding(), normal_meta_.binding()},
+                        {{&pu, sizeof(pu)}},
+                        count_, 1, 1, 128, 1, 1, true);
+}
+
 void MetalRasterizer::encode_forward_training_render_indirect(
     void* encoder,
     uint32_t width, uint32_t height,
     const std::array<float, 3>& bg,
     MetalBuffer& out_chw_buf,
-    MetalBuffer* out_depth_buf) {
+    MetalBuffer* out_depth_buf,
+    MetalBuffer* out_normal_buf) {
     const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
     const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
     RenderUniforms ru{};
@@ -741,7 +769,19 @@ void MetalRasterizer::encode_forward_training_render_indirect(
     ru.bg_g = bg[1];
     ru.bg_b = bg[2];
 
-    if (out_depth_buf) {
+    if (out_depth_buf && out_normal_buf) {
+        const size_t pixels = static_cast<size_t>(width) * height;
+        out_depth_buf->resize(ctx_.mtl_device(), pixels * sizeof(float));
+        out_normal_buf->resize(ctx_.mtl_device(), pixels * 3u * sizeof(float));
+        ctx_.encode_compute(encoder, "render_forward_training_depth_normal",
+                            {tile_ranges_.binding(), vals_a_.binding(), projected_.binding(),
+                             rgb_opacity_.binding(), projected_normals_.binding(),
+                             out_chw_buf.binding(), n_contrib_.binding(), final_T_.binding(),
+                             tile_max_contrib_.binding(), out_depth_buf->binding(), out_normal_buf->binding()},
+                            {{&ru, sizeof(ru)}},
+                            grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
+                            IGS_BLOCK_X, IGS_BLOCK_Y, 1, true);
+    } else if (out_depth_buf) {
         out_depth_buf->resize(ctx_.mtl_device(), static_cast<size_t>(width) * height * sizeof(float));
         ctx_.encode_compute(encoder, "render_forward_training_depth",
                             {tile_ranges_.binding(), vals_a_.binding(), projected_.binding(),
@@ -802,6 +842,7 @@ void MetalRasterizer::encode_backward_preprocess_indirect(
     bpu.filter_2d_var = filter_2d_var_;
     bpu.has_filter_3d = has_filter_3d_ ? 1u : 0u;
     bpu.has_depth_grad = has_dg ? 1u : 0u;
+    bpu.flags = is_2dgs_ ? 1u : 0u;
 
     BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
     BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
@@ -923,7 +964,7 @@ void MetalRasterizer::prepare_and_count(
 
     PreprocessUniforms pu = make_preprocess_uniforms(
         cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
-        sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_);
+        sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
     pu.min_opacity_cutoff = min_opacity_cutoff_;
     pu.max_scale_cutoff = max_scale_cutoff_;
 
@@ -1002,7 +1043,7 @@ RenderTimings MetalRasterizer::render_to_buffer(
 
             PreprocessUniforms pu = make_preprocess_uniforms(
                 cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
-                sh_rest_is_float_, grid_x_ind, grid_y_ind, has_filter_3d_, filter_2d_var_);
+                sh_rest_is_float_, grid_x_ind, grid_y_ind, has_filter_3d_, filter_2d_var_, is_2dgs_);
             pu.min_opacity_cutoff = min_opacity_cutoff_;
             pu.max_scale_cutoff = max_scale_cutoff_;
             BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
@@ -1253,7 +1294,7 @@ RenderTimings MetalRasterizer::render_to_texture(
 
         PreprocessUniforms pu = make_preprocess_uniforms(
             cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
-            sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_);
+            sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
         pu.min_opacity_cutoff = min_opacity_cutoff_;
         pu.max_scale_cutoff = max_scale_cutoff_;
         BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
@@ -1396,7 +1437,7 @@ RenderTimings MetalRasterizer::render_depth_to_texture(
 
         PreprocessUniforms pu = make_preprocess_uniforms(
             cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
-            sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_);
+            sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
         pu.min_opacity_cutoff = min_opacity_cutoff_;
         pu.max_scale_cutoff = max_scale_cutoff_;
         BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
@@ -1469,7 +1510,7 @@ void* MetalRasterizer::forward_training_prepare_submit_async(
     const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
     PreprocessUniforms pu = make_preprocess_uniforms(
         cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
-        sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_);
+        sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
     BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
     BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
     BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
@@ -1568,7 +1609,7 @@ uint32_t MetalRasterizer::forward_training_prepare(
 
     PreprocessUniforms pu = make_preprocess_uniforms(
         cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
-        sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_);
+        sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
     BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
     BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
     BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
@@ -1732,6 +1773,318 @@ void MetalRasterizer::encode_forward_training_render_depth(
                         grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
                         IGS_BLOCK_X, IGS_BLOCK_Y, 1);
     last_sorted_vals_ = sorted_vals;
+}
+
+void MetalRasterizer::encode_forward_training_render_depth_normal(
+    void* encoder,
+    uint32_t width, uint32_t height,
+    const std::array<float, 3>& bg,
+    MetalBuffer& out_chw_buf,
+    MetalBuffer& out_depth_buf,
+    MetalBuffer& out_normal_buf,
+    RenderTimings* timings) {
+    const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
+    const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
+    const uint32_t num_tiles = grid_x * grid_y;
+    const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+    out_depth_buf.resize(ctx_.mtl_device(), pixels * sizeof(float));
+    out_normal_buf.resize(ctx_.mtl_device(), pixels * 3u * sizeof(float));
+
+    RenderUniforms ru{};
+    ru.width = width;
+    ru.height = height;
+    ru.grid_x = grid_x;
+    ru.grid_y = grid_y;
+    ru.bg_r = bg[0];
+    ru.bg_g = bg[1];
+    ru.bg_b = bg[2];
+
+    if (count_ == 0u || last_pairs_ == 0u) {
+        last_sorted_vals_ = nullptr;
+        final_T_.resize(ctx_.mtl_device(), pixels * sizeof(float));
+        std::memset(n_contrib_.data(), 0, pixels * sizeof(uint32_t));
+        std::memset(tile_max_contrib_.data(), 0, static_cast<size_t>(num_tiles) * sizeof(uint32_t));
+        std::memset(out_depth_buf.data(), 0, pixels * sizeof(float));
+        std::memset(out_normal_buf.data(), 0, pixels * 3u * sizeof(float));
+        std::fill_n(final_T_.data_as<float>(), pixels, 1.0f);
+        ctx_.encode_compute(encoder, "fill_background_buffer",
+                            {out_chw_buf.binding()},
+                            {{&ru, sizeof(ru)}},
+                            width, height, 1, 16, 8, 1);
+        return;
+    }
+
+    BinningUniforms bu{};
+    bu.num_gaussians = count_;
+    bu.num_tiles = num_tiles;
+    bu.num_pairs = last_pairs_;
+    bu.grid_x = grid_x;
+    bu.grid_y = grid_y;
+    bu.compact_box_mult = compact_box_mult_;
+    bu.last_pixel_x = static_cast<float>(width - 1u);
+    bu.last_pixel_y = static_cast<float>(height - 1u);
+
+    MetalBuffer* sorted_keys = &keys_a_;
+    MetalBuffer* sorted_vals = &vals_a_;
+    uint32_t passes = 0u;
+    encode_binning_and_sort_on_encoder(encoder, bu, sorted_keys, sorted_vals, passes);
+    if (timings) timings->sort_passes = passes;
+    ctx_.encode_compute(encoder, "render_forward_training_depth_normal",
+                        {tile_ranges_.binding(),
+                         sorted_vals->binding(),
+                         projected_.binding(),
+                         rgb_opacity_.binding(),
+                         projected_normals_.binding(),
+                         out_chw_buf.binding(),
+                         n_contrib_.binding(),
+                         final_T_.binding(),
+                         tile_max_contrib_.binding(),
+                         out_depth_buf.binding(),
+                         out_normal_buf.binding()},
+                        {{&ru, sizeof(ru)}},
+                        grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
+                        IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+    last_sorted_vals_ = sorted_vals;
+}
+
+void MetalRasterizer::encode_backward_render_depth_normal(
+    void* encoder,
+    uint32_t width, uint32_t height,
+    const std::array<float, 3>& bg,
+    const MetalBuffer& dL_dpixels_buf,
+    const MetalBuffer& dL_ddepth_buf,
+    const MetalBuffer& rendered_depth_buf,
+    const MetalBuffer& dL_dnormal_buf,
+    MetalBuffer& projected_grads_buf,
+    MetalBuffer& grad_depth_proj_buf,
+    MetalBuffer& grad_normal_proj_buf,
+    bool force_encode) {
+    if (count_ == 0u) return;
+    void* dev = ctx_.mtl_device();
+    const size_t grad_bytes = static_cast<size_t>(count_) * IGS_PROJ_GRAD_FIELDS * sizeof(float);
+    const size_t d_bytes = static_cast<size_t>(count_) * sizeof(float);
+    const size_t n_bytes = static_cast<size_t>(count_) * 3u * sizeof(float);
+    projected_grads_buf.resize(dev, grad_bytes);
+    grad_depth_proj_buf.resize(dev, d_bytes);
+    grad_normal_proj_buf.resize(dev, n_bytes);
+    ctx_.encode_fill_buffer(encoder, projected_grads_buf.binding(), grad_bytes, 0u, true);
+    ctx_.encode_fill_buffer(encoder, grad_depth_proj_buf.binding(), d_bytes, 0u, false);
+    ctx_.encode_fill_buffer(encoder, grad_normal_proj_buf.binding(), n_bytes, 0u, false);
+
+    if (force_encode || (last_pairs_ > 0u && last_sorted_vals_ != nullptr)) {
+        const MetalBuffer* sv = last_sorted_vals_ ? last_sorted_vals_ : &vals_a_;
+        const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
+        const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
+        BackwardRenderUniforms bru{};
+        bru.width = width; bru.height = height;
+        bru.grid_x = grid_x; bru.grid_y = grid_y;
+        bru.bg_r = bg[0]; bru.bg_g = bg[1]; bru.bg_b = bg[2];
+        bru.num_gaussians = count_;
+        ctx_.encode_compute(encoder, "backward_render_depth_normal",
+                            {tile_ranges_.binding(), sv->binding(), projected_.binding(),
+                             rgb_opacity_.binding(), projected_normals_.binding(),
+                             n_contrib_.binding(), final_T_.binding(), tile_max_contrib_.binding(),
+                             dL_dpixels_buf.binding(), projected_grads_buf.binding(),
+                             dL_ddepth_buf.binding(), rendered_depth_buf.binding(),
+                             grad_depth_proj_buf.binding(), dL_dnormal_buf.binding(),
+                             grad_normal_proj_buf.binding()},
+                            {{&bru, sizeof(bru)}},
+                            grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
+                            IGS_BLOCK_X, IGS_BLOCK_Y, 1, true);
+    }
+}
+
+void MetalRasterizer::encode_backward_add_normal_grad(
+    void* encoder,
+    const CameraParams& cam,
+    uint32_t width, uint32_t height,
+    float scale_modifier,
+    const MetalBuffer& grad_normal_proj_buf,
+    MetalBuffer& grad_rotations,
+    bool indirect) {
+    if (count_ == 0u || !normal_meta_.valid() || !grad_normal_proj_buf.valid()) return;
+    BackwardPreprocessUniforms bpu{};
+    std::memcpy(bpu.viewmatrix, cam.viewmatrix, sizeof(bpu.viewmatrix));
+    bpu.cam_pos[0] = cam.campos[0];
+    bpu.cam_pos[1] = cam.campos[1];
+    bpu.cam_pos[2] = cam.campos[2];
+    bpu.focal_x = static_cast<float>(width) / (2.0f * cam.tan_fovx);
+    bpu.focal_y = static_cast<float>(height) / (2.0f * cam.tan_fovy);
+    bpu.scale_modifier = scale_modifier;
+    bpu.num_gaussians = count_;
+    bpu.flags = (is_2dgs_ ? 1u : 0u) | 2u;
+    if (indirect) {
+        ctx_.encode_compute_indirect(encoder, "backward_add_normal_grad",
+                                     {rotations_.binding(), visible_mask_.binding(),
+                                      normal_meta_.binding(), grad_normal_proj_buf.binding(),
+                                      grad_rotations.binding()},
+                                     {{&bpu, sizeof(bpu)}},
+                                     indirect_state_.binding(offsetof(IndirectPipelineState, args_bwd_prep)),
+                                     128, 1, 1, true);
+    } else {
+        ctx_.encode_compute(encoder, "backward_add_normal_grad",
+                            {rotations_.binding(), visible_mask_.binding(),
+                             normal_meta_.binding(), grad_normal_proj_buf.binding(),
+                             grad_rotations.binding()},
+                            {{&bpu, sizeof(bpu)}},
+                            count_, 1, 1, 128, 1, 1, true);
+    }
+}
+
+RenderTimings MetalRasterizer::render_temporal_to_textures(
+    const CameraParams& cam,
+    const float cur_c2w[16],
+    const float prev_w2c[16],
+    const CameraParams& prev_cam,
+    uint32_t width, uint32_t height,
+    float near_z, float far_z,
+    float jitter_x, float jitter_y,
+    const std::array<float, 3>& bg,
+    float scale_modifier,
+    void* out_color_tex,
+    void* out_depth_tex,
+    void* out_motion_tex,
+    uint64_t* out_signal_value) {
+    flush_pending_texture();
+    RenderTimings timings{};
+    const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
+    const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
+    const uint32_t num_tiles = grid_x * grid_y;
+
+    TemporalRenderUniforms tu{};
+    tu.width = width; tu.height = height;
+    tu.grid_x = grid_x; tu.grid_y = grid_y;
+    tu.bg_r = bg[0]; tu.bg_g = bg[1]; tu.bg_b = bg[2];
+    tu.near_z = std::max(near_z, 1.0e-3f);
+    tu.far_z = std::max(far_z, tu.near_z + 1.0f);
+    tu.focal_x = static_cast<float>(width) / (2.0f * cam.tan_fovx);
+    tu.focal_y = static_cast<float>(height) / (2.0f * cam.tan_fovy);
+    tu.cx = 0.5f * static_cast<float>(width - 1u);
+    tu.cy = 0.5f * static_cast<float>(height - 1u);
+    tu.prev_focal_x = static_cast<float>(width) / (2.0f * prev_cam.tan_fovx);
+    tu.prev_focal_y = static_cast<float>(height) / (2.0f * prev_cam.tan_fovy);
+    tu.prev_cx = tu.cx; tu.prev_cy = tu.cy;
+    tu.jitter_x = jitter_x; tu.jitter_y = jitter_y;
+    std::memcpy(tu.cur_c2w, cur_c2w, sizeof(tu.cur_c2w));
+    std::memcpy(tu.prev_w2c, prev_w2c, sizeof(tu.prev_w2c));
+
+    if (count_ == 0u) {
+        void* cb = ctx_.begin_command_buffer();
+        void* enc = ctx_.begin_compute_encoder(cb);
+        ctx_.encode_compute_texture(enc, "fill_temporal_background", {},
+                                    {out_color_tex, out_depth_tex, out_motion_tex},
+                                    {{&tu, sizeof(tu)}}, width, height, 1, 16, 8, 1, false);
+        MetalContext::end_compute_encoder(enc);
+        if (out_signal_value) {
+            *out_signal_value = MetalContext::commit_async_signal(cb);
+            pending_tex_cb_ = cb;
+        } else {
+            timings.total_ms = MetalContext::commit_and_wait(cb);
+        }
+        return timings;
+    }
+
+    // 5K/6K fallback: 64-bit tile-depth sort when num_tiles > 65535.
+    if (num_tiles > 65535u) {
+        uint32_t gx = 0, gy = 0, nt = 0;
+        void* cb1 = ctx_.begin_command_buffer();
+        prepare_and_count(cb1, cam, width, height, scale_modifier, gx, gy, nt);
+        encode_exclusive_scan(cb1, tiles_touched_, point_offsets_, count_, 0u, true);
+        timings.preprocess_ms = MetalContext::commit_and_wait(cb1);
+        const uint32_t total_pairs = total_pairs_buf_.data_as<uint32_t>()[0];
+        timings.total_pairs = total_pairs;
+        last_pairs_ = total_pairs;
+        void* cb2 = ctx_.begin_command_buffer();
+        void* enc = ctx_.begin_compute_encoder(cb2);
+        if (total_pairs == 0u) {
+            ctx_.encode_compute_texture(enc, "fill_temporal_background", {},
+                                        {out_color_tex, out_depth_tex, out_motion_tex},
+                                        {{&tu, sizeof(tu)}}, width, height, 1, 16, 8, 1, false);
+        } else {
+            ensure_pair_capacity(total_pairs);
+            BinningUniforms bu{};
+            bu.num_gaussians = count_; bu.num_tiles = nt; bu.num_pairs = total_pairs;
+            bu.grid_x = gx; bu.grid_y = gy; bu.compact_box_mult = compact_box_mult_;
+            bu.last_pixel_x = static_cast<float>(width - 1u);
+            bu.last_pixel_y = static_cast<float>(height - 1u);
+            MetalBuffer* sk = &keys_a_; MetalBuffer* sv = &vals_a_;
+            encode_binning_and_sort_on_encoder(enc, bu, sk, sv, timings.sort_passes);
+            ctx_.encode_compute_texture(enc, "render_forward_temporal_gbuffer",
+                                        {tile_ranges_.binding(), sv->binding(), projected_.binding(), rgb_opacity_.binding()},
+                                        {out_color_tex, out_depth_tex, out_motion_tex},
+                                        {{&tu, sizeof(tu)}},
+                                        gx * IGS_BLOCK_X, gy * IGS_BLOCK_Y, 1, IGS_BLOCK_X, IGS_BLOCK_Y, 1, true);
+        }
+        MetalContext::end_compute_encoder(enc);
+        if (out_signal_value) {
+            *out_signal_value = MetalContext::commit_async_signal(cb2);
+            pending_tex_cb_ = cb2;
+        } else {
+            timings.forward_ms = MetalContext::commit_and_wait(cb2);
+            timings.total_ms = timings.preprocess_ms + timings.forward_ms;
+        }
+        return timings;
+    }
+
+    const int max_attempts = out_signal_value ? 1 : 2;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        if (!indirect_cap_forced_) {
+            const uint32_t hint = std::max(last_indirect_total_ * 3u / 2u, std::max(count_ * 4u, 512u * 1024u));
+            ensure_indirect_pair_capacity(hint);
+        } else {
+            indirect_state_.resize(ctx_.mtl_device(), sizeof(IndirectPipelineState));
+        }
+        tile_ranges_.reserve(ctx_.mtl_device(), static_cast<size_t>(num_tiles) * sizeof(TileRange));
+
+        PreprocessUniforms pu = make_preprocess_uniforms(
+            cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
+            sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
+        pu.is_2dgs = is_2dgs_ ? 1u : 0u;
+        pu.jitter_x = jitter_x;
+        pu.jitter_y = jitter_y;
+        pu.min_opacity_cutoff = min_opacity_cutoff_;
+        pu.max_scale_cutoff = max_scale_cutoff_;
+        BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
+        BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
+        BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
+
+        void* cb = ctx_.begin_command_buffer();
+        void* enc = ctx_.begin_compute_encoder(cb);
+        ctx_.encode_compute(enc, "preprocess_gaussians",
+                            {means3D_.binding(), scales_raw_.binding(), rotations_.binding(),
+                             opacities_.binding(), sh_dc_.binding(), sh_q, sh_f,
+                             projected_.binding(), rgb_opacity_.binding(), tiles_touched_.binding(), f3d},
+                            {{&pu, sizeof(pu)}},
+                            count_, 1, 1, 128, 1, 1, true);
+        encode_exclusive_scan_on_encoder(enc, tiles_touched_, point_offsets_, count_, 0u, true);
+        encode_binning_and_sort_indirect_on_encoder(enc, width, height, false);
+        ctx_.encode_compute_texture(enc, "render_forward_temporal_gbuffer",
+                                    {tile_ranges_.binding(), vals_a_.binding(),
+                                     projected_.binding(), rgb_opacity_.binding()},
+                                    {out_color_tex, out_depth_tex, out_motion_tex},
+                                    {{&tu, sizeof(tu)}},
+                                    grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
+                                    IGS_BLOCK_X, IGS_BLOCK_Y, 1, true);
+        MetalContext::end_compute_encoder(enc);
+        timings.sort_passes = 4u;
+
+        if (out_signal_value) {
+            *out_signal_value = MetalContext::commit_async_signal(cb);
+            pending_tex_cb_ = cb;
+            timings.total_pairs = last_indirect_total_;
+            return timings;
+        }
+        timings.total_ms = MetalContext::commit_and_wait(cb);
+        timings.forward_ms = timings.total_ms;
+        uint32_t total_pairs = 0u;
+        const bool overflow = read_indirect_overflow(total_pairs);
+        timings.total_pairs = total_pairs;
+        record_indirect_pairs(total_pairs);
+        if (!overflow) return timings;
+        indirect_cap_forced_ = false;
+        ensure_indirect_pair_capacity(std::max(total_pairs * 3u / 2u, indirect_pair_capacity_ * 2u));
+    }
+    return timings;
 }
 
 RenderTimings MetalRasterizer::forward_training(
@@ -1907,6 +2260,7 @@ void MetalRasterizer::encode_backward_preprocess(
     bpu.filter_2d_var = filter_2d_var_;
     bpu.has_filter_3d = has_filter_3d_ ? 1u : 0u;
     bpu.has_depth_grad = has_dg ? 1u : 0u;
+    bpu.flags = is_2dgs_ ? 1u : 0u;
 
     BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
     BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();

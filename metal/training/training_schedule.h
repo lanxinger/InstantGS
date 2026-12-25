@@ -54,6 +54,14 @@ struct TrainConfig {
 
     bool async_pipeline = true;
 
+    // Wave 8: Bilateral grid, 2DGS & depth-normal consistency.
+    bool use_bilagrid = false;
+    float bilagrid_lr = 2.0e-3f;
+    float bilagrid_tv = 1.0e-3f;
+    bool use_2dgs = false;
+    float lambda_normal = 0.0f;
+    uint32_t normal_from_iter = 300;
+
     // Densification & pruning.
     uint32_t densify_from_iter = 60;
     uint32_t densify_until_iter = 700;

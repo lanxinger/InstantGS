@@ -66,6 +66,7 @@ LiveTrainSession::LiveTrainSession(
     gs.sh_dc = dc.data();
     gs.sh_rest_f = rest.data();
     rast_.set_filter_2d_var(cfg_.filter_2d_var);
+    rast_.set_2dgs(cfg_.use_2dgs);
     rast_.upload_gaussians(gs);
 
     all_train_cams_.reserve(scene_.train_views.size());
@@ -80,7 +81,9 @@ LiveTrainSession::LiveTrainSession(
 
     trainer_ = std::make_unique<MetalTrainer>(ctx_, rast_);
     trainer_->set_fp16_sh_moments(fp16_sh_moments);
-    if (cfg_.use_appearance) {
+    if (cfg_.use_bilagrid) {
+        trainer_->init_bilagrid(static_cast<uint32_t>(scene_.train_views.size()));
+    } else if (cfg_.use_appearance) {
         trainer_->init_appearance(static_cast<uint32_t>(scene_.train_views.size()));
     }
     density_ = std::make_unique<DensityManager>(ctx_, rast_, *trainer_);
@@ -174,6 +177,8 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         ac.opacity_reg = cfg_.lambda_opacity_reg;
         ac.appearance_lr = cfg_.appearance_lr;
         ac.appearance_reg = cfg_.appearance_reg;
+        ac.bilagrid_lr = cfg_.bilagrid_lr;
+        ac.bilagrid_tv = cfg_.bilagrid_tv;
 
         std::vector<size_t> batch_ids;
         std::vector<uint32_t> view_ids_u32;
@@ -237,7 +242,8 @@ bool LiveTrainSession::step(uint32_t num_steps) {
             opts.depth_cfg.min_depth = cfg_.depth_min;
         }
         opts.valid_pixels = &batch_vp;
-        opts.view_ids = cfg_.use_appearance ? &view_ids_u32 : nullptr;
+        opts.view_ids = (cfg_.use_bilagrid || cfg_.use_appearance) ? &view_ids_u32 : nullptr;
+        opts.lambda_normal = (cfg_.lambda_normal > 0.0f && iter >= cfg_.normal_from_iter) ? cfg_.lambda_normal : 0.0f;
         opts.fuse_single_view = !record_freq;
         opts.async_pipeline = cfg_.async_pipeline && !record_freq;
         if (opts.async_pipeline) opts.pinned_handles = std::move(batch_handles);
