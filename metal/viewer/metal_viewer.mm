@@ -1212,6 +1212,7 @@ int main(int argc, char** argv) {
         uint32_t steps_per_frame = 2;
         bool initial_split_gt = false;
         float initial_split_x = 0.5f;
+        bool lambda_depth_explicit = false;
         igs_metal::SceneLoadOptions load_opts{};
         igs_metal::TrainConfig tcfg{};
         ViewMode initial_mode = ViewMode::Splats;
@@ -1260,7 +1261,6 @@ int main(int argc, char** argv) {
                 tcfg.filter_2d_var = std::max(0.0f, std::stof(next()));
             } else if (arg == "--depths") {
                 load_opts.depths_dir = next();
-                if (load_opts.depths_dir != "none" && tcfg.lambda_depth <= 0.0f) tcfg.lambda_depth = 0.1f;
             } else if (arg == "--depth_mode") {
                 const std::string dm = next();
                 if (dm == "inv") tcfg.depth_mode = 0u;
@@ -1270,6 +1270,7 @@ int main(int argc, char** argv) {
                 else throw std::runtime_error("Unknown --depth_mode: " + dm);
             } else if (arg == "--lambda_depth") {
                 tcfg.lambda_depth = std::max(0.0f, std::stof(next()));
+                lambda_depth_explicit = true;
             } else if (arg == "--depth_decay") {
                 tcfg.depth_decay = std::clamp(std::stof(next()), 0.0f, 1.0f);
             } else if (arg == "--depth_scale") {
@@ -1364,6 +1365,9 @@ int main(int argc, char** argv) {
         if (req_h > 0) win_h = req_h;
 
         if (live_train) {
+            if (!lambda_depth_explicit && !load_opts.depths_dir.empty() && load_opts.depths_dir != "none") {
+                tcfg.lambda_depth = 0.1f;
+            }
             if (tcfg.lambda_depth <= 0.0f && load_opts.depths_dir.empty()) {
                 load_opts.depths_dir = "none";
             }

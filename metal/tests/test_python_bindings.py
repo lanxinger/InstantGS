@@ -371,7 +371,27 @@ def test_mip_and_depth_loss():
 
     li0, gi0 = trainer.compute_depth_loss(pd, gd, mode="inv", mask=mask)
     assert li0 > 0.0 and np.max(np.abs(gi0[mask == 0])) == 0.0
-    print(f"  [PASS] Test 9 (Python Mip-3D + depth loss)  pearson={lp0:.2e}  inv={li0:.4f}")
+
+    # Regression: rebinding the same MPS scene preserves computed 3D Mip filter variances.
+    device = torch.device("mps")
+    m_rast = igs.MetalGaussianRasterizer()
+    Pm = 16
+    xyz_t = torch.nn.Parameter(torch.empty((Pm, 3), device=device).uniform_(-0.5, 0.5))
+    sc_t = torch.nn.Parameter(torch.full((Pm, 3), -2.0, device=device))
+    rot_t = torch.nn.Parameter(torch.zeros((Pm, 4), device=device))
+    with torch.no_grad():
+        rot_t[:, 0] = 1.0
+    op_t = torch.nn.Parameter(torch.full((Pm, 1), 0.5, device=device))
+    dc_t = torch.nn.Parameter(torch.full((Pm, 3), 0.3, device=device))
+    rest_t = torch.nn.Parameter(torch.zeros((Pm, 3, 15), device=device))
+    img_no_f3d = m_rast(xyz_t, sc_t, rot_t, op_t, dc_t, rest_t, cam, W, H, sh_degree=0).detach().clone()
+    m_rast.rasterizer.compute_3d_filter([cam], [W], [H], filter_size=1.0)
+    img_f3d_1 = m_rast(xyz_t, sc_t, rot_t, op_t, dc_t, rest_t, cam, W, H, sh_degree=0).detach().clone()
+    assert m_rast.rasterizer.has_filter_3d()
+    assert (img_f3d_1 - img_no_f3d).abs().max().item() > 1e-3, "3D filter was wiped on same-scene rebind"
+    img_f3d_2 = m_rast(xyz_t, sc_t, rot_t, op_t, dc_t, rest_t, cam, W, H, sh_degree=0).detach().clone()
+    assert (img_f3d_2 - img_f3d_1).abs().max().item() < 1e-6
+    print(f"  [PASS] Test 9 (Python Mip-3D + depth loss)  pearson={lp0:.2e}  inv={li0:.4f}  rebind_keep=ok")
 
 
 if __name__ == "__main__":

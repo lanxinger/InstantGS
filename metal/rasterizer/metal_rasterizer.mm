@@ -200,12 +200,25 @@ void MetalRasterizer::bind_external_gaussians(
     compact_box_mult_ = compact_box_mult;
     if (count == 0u) {
         count_ = 0u;
+        has_filter_3d_ = false;
         sh_rest_f_ = MetalBuffer{};
         sh_rest_q_ = MetalBuffer{};
         sh_rest_is_float_ = false;
         last_sorted_vals_ = nullptr;
         return;
     }
+
+    const bool same_scene = (count == count_)
+        && (means3D_.mtl_buffer() == reinterpret_cast<void*>(means3D.mtl_buffer_ptr))
+        && (means3D_.byte_offset() == means3D.byte_offset)
+        && (scales_raw_.mtl_buffer() == reinterpret_cast<void*>(scales_raw.mtl_buffer_ptr))
+        && (scales_raw_.byte_offset() == scales_raw.byte_offset)
+        && (rotations_.mtl_buffer() == reinterpret_cast<void*>(rotations.mtl_buffer_ptr))
+        && (rotations_.byte_offset() == rotations.byte_offset)
+        && (opacities_.mtl_buffer() == reinterpret_cast<void*>(opacities.mtl_buffer_ptr))
+        && (opacities_.byte_offset() == opacities.byte_offset)
+        && (sh_dc_.mtl_buffer() == reinterpret_cast<void*>(sh_dc.mtl_buffer_ptr))
+        && (sh_dc_.byte_offset() == sh_dc.byte_offset);
 
     void* dev = ctx_.mtl_device();
     const size_t P = static_cast<size_t>(count);
@@ -239,7 +252,12 @@ void MetalRasterizer::bind_external_gaussians(
         if (sh_rest_q_.data()) std::memset(sh_rest_q_.data(), 0, min_bytes);
     }
 
-    set_gaussian_count(count);
+    if (same_scene) {
+        count_ = count;
+        last_sorted_vals_ = nullptr;
+    } else {
+        set_gaussian_count(count);
+    }
 }
 
 void MetalRasterizer::encode_exclusive_scan_on_encoder(

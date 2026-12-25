@@ -107,7 +107,7 @@ Example:
 | `--depths DIR\|none` | off | Depth map directory (16-bit PNG/TIFF, `.npy`, `.pfm`) or `transforms.json` `depth_file_path` |
 | `--depth_mode` | `inv` | Depth loss mode: `inv`, `metric`, `pearson`, or `pearson_disp` |
 | `--lambda_depth` | `0.0` | Initial depth loss weight (decays exponentially via `--depth_decay`) |
-| `--depth_decay` | `1.0` | Exponential decay multiplier per iteration for `--lambda_depth` |
+| `--depth_decay` | `0.1` | Final-to-initial weight ratio for exponential decay toward `lambda_depth * depth_decay` over the run |
 | `--depth_scale` | `0` (auto) | Divisor converting raw depth values to scene units (e.g. `1000` for mm→m; `0` uses JSON `depth_unit_scale_factor` or defaults) |
 | `--async_pipeline` / `--no_async_pipeline` | on | Double-buffer `B=1` GPU training steps in flight (`--no_async_pipeline` forces sync) |
 | `--low_vram` / `--image_cache_mb N` | off (`0`) | Stream full-res images via bounded LRU cache (`--low_vram` = `384 MB`) |
