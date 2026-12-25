@@ -251,3 +251,125 @@ kernel void st_u8_to_f32(
     if (gid >= count) return;
     dst[gid] = float(src[gid]) * (1.0f / 255.0f);
 }
+
+// --- Wave 5: Mask-aware normalized-convolution structure tensor helpers ---
+
+kernel void st_init_masked_u8(
+    device const uchar* src    [[buffer(0)]],
+    device const uchar* mask   [[buffer(1)]],
+    device float* dst_rgb      [[buffer(2)]],
+    device float* dst_w        [[buffer(3)]],
+    constant StBlurUniforms& u [[buffer(4)]],
+    uint2 gid                  [[thread_position_in_grid]])
+{
+    if (gid.x >= u.width || gid.y >= u.height) return;
+    const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
+    const uint64_t p = uint64_t(gid.y) * uint64_t(u.width) + uint64_t(gid.x);
+    const bool valid = (mask[p] != 0u);
+    dst_w[p] = valid ? 1.0f : 0.0f;
+    for (uint32_t c = 0; c < u.channels; ++c) {
+        dst_rgb[uint64_t(c) * plane + p] = valid ? (float(src[uint64_t(c) * plane + p]) * (1.0f / 255.0f)) : 0.0f;
+    }
+}
+
+kernel void st_init_masked_f32(
+    device const float* src    [[buffer(0)]],
+    device const uchar* mask   [[buffer(1)]],
+    device float* dst_rgb      [[buffer(2)]],
+    device float* dst_w        [[buffer(3)]],
+    constant StBlurUniforms& u [[buffer(4)]],
+    uint2 gid                  [[thread_position_in_grid]])
+{
+    if (gid.x >= u.width || gid.y >= u.height) return;
+    const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
+    const uint64_t p = uint64_t(gid.y) * uint64_t(u.width) + uint64_t(gid.x);
+    const bool valid = (mask[p] != 0u);
+    dst_w[p] = valid ? 1.0f : 0.0f;
+    for (uint32_t c = 0; c < u.channels; ++c) {
+        dst_rgb[uint64_t(c) * plane + p] = valid ? src[uint64_t(c) * plane + p] : 0.0f;
+    }
+}
+
+kernel void st_normalize_masked(
+    device float* rgb            [[buffer(0)]],
+    device const float* w_blur   [[buffer(1)]],
+    device const float* gate_w   [[buffer(2)]],
+    constant StBlurUniforms& u   [[buffer(3)]],
+    uint2 gid                    [[thread_position_in_grid]])
+{
+    if (gid.x >= u.width || gid.y >= u.height) return;
+    const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
+    const uint64_t p = uint64_t(gid.y) * uint64_t(u.width) + uint64_t(gid.x);
+    const float gw = gate_w[p];
+    const float wb = w_blur[p];
+    const float inv = (gw > 0.0f && wb > 1.0e-6f) ? (1.0f / wb) : 0.0f;
+    for (uint32_t c = 0; c < u.channels; ++c) {
+        rgb[uint64_t(c) * plane + p] *= inv;
+    }
+}
+
+kernel void st_sobel_tensor_masked(
+    device const float* smooth       [[buffer(0)]],
+    device const float* mask_w       [[buffer(1)]],
+    device float* tensor_out         [[buffer(2)]],
+    device float* valid_out          [[buffer(3)]],
+    device atomic_uint* max_trace_u  [[buffer(4)]],
+    constant StBlurUniforms& u       [[buffer(5)]],
+    uint2 gid                        [[thread_position_in_grid]])
+{
+    if (gid.x >= u.width || gid.y >= u.height) return;
+    const int W = int(u.width), H = int(u.height);
+    const uint64_t plane = uint64_t(W) * uint64_t(H);
+    const int cx = int(gid.x), cy = int(gid.y);
+    const uint64_t p = uint64_t(cy) * uint64_t(W) + uint32_t(cx);
+
+    bool all_valid = true;
+    for (int dy = -1; dy <= 1; ++dy) {
+        const int yy = cy + dy;
+        if (yy < 0 || yy >= H) continue;
+        for (int dx = -1; dx <= 1; ++dx) {
+            const int xx = cx + dx;
+            if (xx < 0 || xx >= W) continue;
+            if (mask_w[uint64_t(yy) * uint64_t(W) + uint32_t(xx)] <= 0.0f) {
+                all_valid = false;
+            }
+        }
+    }
+    if (!all_valid) {
+        tensor_out[p] = 0.0f;
+        tensor_out[plane + p] = 0.0f;
+        tensor_out[2u * plane + p] = 0.0f;
+        valid_out[p] = 0.0f;
+        return;
+    }
+
+    float sxx = 0.0f, sxy = 0.0f, syy = 0.0f;
+    for (uint32_t c = 0; c < u.channels; ++c) {
+        const uint64_t c_base = uint64_t(c) * plane;
+        float ix = 0.0f, iy = 0.0f;
+        for (int dy = -1; dy <= 1; ++dy) {
+            const int yy = cy + dy;
+            if (yy < 0 || yy >= H) continue;
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int xx = cx + dx;
+                if (xx < 0 || xx >= W) continue;
+                const float v = smooth[c_base + uint64_t(yy) * uint64_t(W) + uint32_t(xx)];
+                ix += float(dx) * ((dy == 0) ? 2.0f : 1.0f) * v;
+                iy += float(dy) * ((dx == 0) ? 2.0f : 1.0f) * v;
+            }
+        }
+        sxx += ix * ix;
+        sxy += ix * iy;
+        syy += iy * iy;
+    }
+
+    tensor_out[p] = sxx;
+    tensor_out[plane + p] = sxy;
+    tensor_out[2u * plane + p] = syy;
+    valid_out[p] = 1.0f;
+
+    const float trace = sxx + syy;
+    if (trace > 0.0f) {
+        atomic_fetch_max_explicit(max_trace_u, as_type<uint32_t>(trace), memory_order_relaxed);
+    }
+}

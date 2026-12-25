@@ -54,7 +54,8 @@ public:
     ViewImageCache& image_cache() { return img_cache_; }
 
 private:
-    void ensure_st_view(int lvl, size_t vi, const MetalBuffer& img_buf, uint32_t vw, uint32_t vh);
+    void ensure_st_view(int lvl, size_t vi, const MetalBuffer& img_buf, uint32_t vw, uint32_t vh,
+                        const MetalBuffer* mask_buf);
 
     MetalContext& ctx_;
     MetalRasterizer& rast_;

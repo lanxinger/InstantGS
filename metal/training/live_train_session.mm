@@ -78,10 +78,11 @@ LiveTrainSession::LiveTrainSession(
     loss_cfg_ = LossConfig{cfg_.lambda_l1, cfg_.lambda_dssim, cfg_.lambda_l2, 1e-4f, 9e-4f};
 }
 
-void LiveTrainSession::ensure_st_view(int lvl, size_t vi, const MetalBuffer& img_buf, uint32_t vw, uint32_t vh) {
+void LiveTrainSession::ensure_st_view(int lvl, size_t vi, const MetalBuffer& img_buf,
+                                      uint32_t vw, uint32_t vh, const MetalBuffer* mask_buf) {
     if (st_maps_[lvl].empty()) st_maps_[lvl].resize(scene_.train_views.size());
     if (st_maps_[lvl][vi].valid()) return;
-    compute_structure_tensor_map(ctx_, img_buf, vw, vh, st_maps_[lvl][vi]);
+    compute_structure_tensor_map(ctx_, img_buf, vw, vh, st_maps_[lvl][vi], mask_buf);
 }
 
 bool LiveTrainSession::step(uint32_t num_steps) {
@@ -155,11 +156,13 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         std::vector<size_t> batch_ids;
         std::vector<uint32_t> view_ids_u32;
         std::vector<CameraParams> batch_cams;
+        std::vector<ViewImageCache::Handle> batch_handles;
         std::vector<const MetalBuffer*> batch_targets;
         std::vector<const MetalBuffer*> batch_masks;
         std::vector<uint32_t> batch_vp;
         std::vector<uint32_t> batch_w, batch_h;
         batch_ids.reserve(B); view_ids_u32.reserve(B); batch_cams.reserve(B);
+        batch_handles.reserve(B);
         batch_targets.reserve(B); batch_masks.reserve(B); batch_vp.reserve(B);
         batch_w.reserve(B); batch_h.reserve(B);
 
@@ -183,17 +186,15 @@ bool LiveTrainSession::step(uint32_t num_steps) {
                 batch_w.push_back(v.width_half);
                 batch_h.push_back(v.height_half);
             } else {
-                const MetalBuffer* img_p = nullptr;
-                const MetalBuffer* mask_p = nullptr;
-                uint32_t vp = 0u;
-                img_cache_.get_full_res(ctx_, v, img_p, mask_p, vp);
-                batch_targets.push_back(img_p);
-                batch_masks.push_back(mask_p);
-                batch_vp.push_back(vp);
+                batch_handles.push_back(img_cache_.acquire_full_res(ctx_, v));
+                const auto& h = batch_handles.back();
+                batch_targets.push_back(h.img);
+                batch_masks.push_back(h.mask);
+                batch_vp.push_back(h.valid_pixels);
                 batch_w.push_back(v.width);
                 batch_h.push_back(v.height);
             }
-            if (record_freq) ensure_st_view(lvl, vi, *batch_targets.back(), batch_w.back(), batch_h.back());
+            if (record_freq) ensure_st_view(lvl, vi, *batch_targets.back(), batch_w.back(), batch_h.back(), batch_masks.back());
         }
 
         BatchOptions opts{};

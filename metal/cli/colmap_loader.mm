@@ -954,11 +954,11 @@ ColmapScene load_colmap_impl(
             dp[0] = rc.params[4]; dp[1] = rc.params[5]; dp[2] = rc.params[6]; dp[3] = rc.params[7];
         }
 
-        const bool has_dist = has_nonzero_distortion(dp);
-        const bool do_undistort = opts.undistort && has_dist;
-        if (!opts.undistort && has_dist && !warned_distortion) {
+        const bool needs_remap = (rc.model_id == 5) || has_nonzero_distortion(dp);
+        const bool do_undistort = opts.undistort && needs_remap;
+        if (!opts.undistort && needs_remap && !warned_distortion) {
             std::fprintf(stderr,
-                         "colmap_loader: note: ignoring lens distortion params (--no_undistort) for model id %d\n",
+                         "colmap_loader: note: ignoring lens distortion/fisheye params (--no_undistort) for model id %d\n",
                          rc.model_id);
             warned_distortion = true;
         }
@@ -1053,7 +1053,8 @@ void append_views_from_transforms_json(
     const SceneLoadOptions& opts,
     std::string& out_ply_file,
     std::vector<ColmapView>& out_views,
-    std::set<std::string>& seen_stems,
+    std::set<std::string>& seen_paths,
+    std::set<std::string>& used_stems,
     size_t& masked_count,
     size_t& undistorted_count,
     bool& warned_distortion) {
@@ -1175,11 +1176,11 @@ void append_views_from_transforms_json(
                 is_fisheye ? json_num(fd, @"k4", g_dp[3]) : json_num(fd, @"p2", g_dp[3]),
             };
             const int model_id = parse_transforms_camera_model(f_model, dp);
-            const bool has_dist = has_nonzero_distortion(dp);
-            const bool do_undistort = opts.undistort && has_dist;
-            if (!opts.undistort && has_dist && !warned_distortion) {
+            const bool needs_remap = (model_id == 5) || has_nonzero_distortion(dp);
+            const bool do_undistort = opts.undistort && needs_remap;
+            if (!opts.undistort && needs_remap && !warned_distortion) {
                 std::fprintf(stderr,
-                             "colmap_loader: note: ignoring lens distortion params (--no_undistort) for transforms.json\n");
+                             "colmap_loader: note: ignoring lens distortion/fisheye params (--no_undistort) for transforms.json\n");
                 warned_distortion = true;
             }
 
@@ -1233,13 +1234,23 @@ void append_views_from_transforms_json(
                 }
             }
 
+            const std::string canon_img = fs::weakly_canonical(resolved_img).string();
+            if (!seen_paths.insert(canon_img).second) {
+                throw std::runtime_error("Duplicate image path in transforms.json: " + resolved_img);
+            }
             ColmapView v;
             v.id = static_cast<int>(out_views.size());
             v.name = fs::path(pf.file_path).filename().string();
-            v.stem = pf.stem;
-            if (!seen_stems.insert(v.stem).second) {
-                throw std::runtime_error("Duplicate image stem in transforms.json: " + v.stem);
+            std::string stem_candidate = pf.stem;
+            if (!used_stems.insert(stem_candidate).second) {
+                const std::string parent_tag = fs::path(pf.file_path).parent_path().filename().string();
+                if (!parent_tag.empty()) stem_candidate = parent_tag + "_" + pf.stem;
+                uint32_t suffix = 1u;
+                while (!used_stems.insert(stem_candidate).second) {
+                    stem_candidate = pf.stem + "_" + std::to_string(suffix++);
+                }
             }
+            v.stem = stem_candidate;
             v.image_path = resolved_img;
             v.mask_path = mask_full;
             v.dist_model_id = model_id;
@@ -1296,22 +1307,23 @@ ColmapScene load_transforms_impl(
     ColmapScene scene;
     scene.dataset_type = "transforms.json";
     std::string ply_file;
-    std::set<std::string> seen_stems;
+    std::set<std::string> seen_paths;
+    std::set<std::string> used_stems;
     bool warned_distortion = false;
     std::vector<ColmapView> train_views, test_views;
 
     if (paired_split) {
         append_views_from_transforms_json(ctx, train_json, masks_folder, opts, ply_file, train_views,
-                                          seen_stems, scene.masked_view_count, scene.undistorted_view_count,
-                                          warned_distortion);
+                                          seen_paths, used_stems, scene.masked_view_count,
+                                          scene.undistorted_view_count, warned_distortion);
         append_views_from_transforms_json(ctx, test_json, masks_folder, opts, ply_file, test_views,
-                                          seen_stems, scene.masked_view_count, scene.undistorted_view_count,
-                                          warned_distortion);
+                                          seen_paths, used_stems, scene.masked_view_count,
+                                          scene.undistorted_view_count, warned_distortion);
     } else {
         std::vector<ColmapView> all_views;
         append_views_from_transforms_json(ctx, train_json, masks_folder, opts, ply_file, all_views,
-                                          seen_stems, scene.masked_view_count, scene.undistorted_view_count,
-                                          warned_distortion);
+                                          seen_paths, used_stems, scene.masked_view_count,
+                                          scene.undistorted_view_count, warned_distortion);
         for (size_t i = 0; i < all_views.size(); ++i) {
             if (opts.eval_split && (i % 8u == 0u)) test_views.push_back(std::move(all_views[i]));
             else train_views.push_back(std::move(all_views[i]));
@@ -1370,10 +1382,45 @@ void decode_view_full_res(
 void ViewImageCache::evict_if_needed() {
     while (used_bytes_ > max_bytes_ && lru_.size() > 1u) {
         auto& back = lru_.back();
-        used_bytes_ -= back.second.bytes;
+        used_bytes_ -= back.second->bytes;
         map_.erase(back.first);
         lru_.pop_back();
     }
+}
+
+ViewImageCache::Handle ViewImageCache::acquire_full_res(MetalContext& ctx, const ColmapView& v) {
+    Handle h{};
+    if (v.image_chw.valid()) {
+        h.img = &v.image_chw;
+        h.mask = v.has_mask ? &v.mask_chw : nullptr;
+        h.valid_pixels = v.valid_pixels;
+        return h;
+    }
+
+    auto it = map_.find(&v);
+    if (it != map_.end()) {
+        lru_.splice(lru_.begin(), lru_, it->second);
+        const auto& e = it->second->second;
+        h.img = &e->img;
+        h.mask = e->has_mask ? &e->mask : nullptr;
+        h.valid_pixels = e->valid_pixels;
+        h.pin = e;
+        return h;
+    }
+
+    auto e = std::make_shared<Entry>();
+    decode_view_full_res(ctx, v, e->img, e->mask, e->valid_pixels, &e->has_mask);
+    e->bytes = e->img.size_bytes() + (e->has_mask ? e->mask.size_bytes() : 0u);
+    used_bytes_ += e->bytes;
+    lru_.emplace_front(&v, e);
+    map_[&v] = lru_.begin();
+    evict_if_needed();
+
+    h.img = &e->img;
+    h.mask = e->has_mask ? &e->mask : nullptr;
+    h.valid_pixels = e->valid_pixels;
+    h.pin = std::move(e);
+    return h;
 }
 
 void ViewImageCache::get_full_res(
@@ -1382,35 +1429,10 @@ void ViewImageCache::get_full_res(
     const MetalBuffer*& out_img,
     const MetalBuffer*& out_mask,
     uint32_t& out_valid_pixels) {
-    if (v.image_chw.valid()) {
-        out_img = &v.image_chw;
-        out_mask = v.has_mask ? &v.mask_chw : nullptr;
-        out_valid_pixels = v.valid_pixels;
-        return;
-    }
-
-    auto it = map_.find(&v);
-    if (it != map_.end()) {
-        lru_.splice(lru_.begin(), lru_, it->second);
-        const Entry& e = it->second->second;
-        out_img = &e.img;
-        out_mask = e.has_mask ? &e.mask : nullptr;
-        out_valid_pixels = e.valid_pixels;
-        return;
-    }
-
-    Entry e{};
-    decode_view_full_res(ctx, v, e.img, e.mask, e.valid_pixels, &e.has_mask);
-    e.bytes = e.img.size_bytes() + (e.has_mask ? e.mask.size_bytes() : 0u);
-    used_bytes_ += e.bytes;
-    lru_.emplace_front(&v, std::move(e));
-    map_[&v] = lru_.begin();
-    evict_if_needed();
-
-    const Entry& stored = lru_.front().second;
-    out_img = &stored.img;
-    out_mask = stored.has_mask ? &stored.mask : nullptr;
-    out_valid_pixels = stored.valid_pixels;
+    const Handle h = acquire_full_res(ctx, v);
+    out_img = h.img;
+    out_mask = h.mask;
+    out_valid_pixels = h.valid_pixels;
 }
 
 ColmapScene load_scene(

@@ -6,6 +6,7 @@
 #include "metal/cli/colmap_loader.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
+#include "metal/training/metal_structure_tensor.h"
 #include "metal/training/metal_trainer.h"
 
 #include <algorithm>
@@ -749,9 +750,114 @@ void test_8_low_vram_lru_parity(MetalContext& ctx) {
         check(std::memcmp(msk_p->data(), s_ref.train_views[i].mask_chw.data(), msk_p->size_bytes()) == 0,
               "LRU mask bytes mismatch");
     }
+    // Also verify pinned Handle lifetime across eviction for multi-view batches.
+    auto h0 = cache.acquire_full_res(ctx, s_lru.train_views[0]);
+    auto h1 = cache.acquire_full_res(ctx, s_lru.train_views[1]);
+    check(cache.entry_count() == 1u, "expected LRU cache eviction to 1 entry with pinned handles");
+    check(std::memcmp(h0.img->data(), s_ref.train_views[0].image_chw.data(), h0.img->size_bytes()) == 0,
+          "evicted pinned handle h0 img corrupted");
+    check(h0.mask && std::memcmp(h0.mask->data(), s_ref.train_views[0].mask_chw.data(), h0.mask->size_bytes()) == 0,
+          "evicted pinned handle h0 mask corrupted");
+    check(std::memcmp(h1.img->data(), s_ref.train_views[1].image_chw.data(), h1.img->size_bytes()) == 0,
+          "pinned handle h1 img corrupted");
+
     fs::remove_all(dir);
-    std::printf("  [PASS] Test 8 (Low-VRAM LRU byte-exact parity)  entries=%zu  bytes=%zu\n",
+    std::printf("  [PASS] Test 8 (Low-VRAM LRU + pinned handles)   entries=%zu  bytes=%zu\n",
                 cache.entry_count(), cache.used_bytes());
+}
+
+void test_9_codex_wave5_regressions(MetalContext& ctx) {
+    // 9a: Paired transforms_train.json + transforms_test.json sharing filename stem r_0.png.
+    {
+        const std::string dir = "/tmp/igs_wave5_paired";
+        fs::remove_all(dir);
+        fs::create_directories(dir + "/train");
+        fs::create_directories(dir + "/test");
+        const uint32_t W = 32, H = 32;
+        std::vector<uint8_t> rgb(size_t(W) * H * 3u, 120u);
+        write_png_rgb(dir + "/train/r_0.png", W, H, rgb);
+        write_png_rgb(dir + "/test/r_0.png", W, H, rgb);
+        auto write_tj = [&](const std::string& p, const std::string& fp, float tz) {
+            std::ofstream f(p);
+            f << "{\n\"w\":32,\"h\":32,\"camera_angle_x\":0.9,\"frames\":[\n"
+              << "{\"file_path\":\"" << fp << "\",\"transform_matrix\":[[1,0,0,0],[0,1,0,0],[0,0,1," << tz << "],[0,0,0,1]]}\n]}\n";
+        };
+        write_tj(dir + "/transforms_train.json", "train/r_0.png", 2.0f);
+        write_tj(dir + "/transforms_test.json", "test/r_0.png", 3.0f);
+        SceneLoadOptions opts{};
+        opts.eval_split = true;
+        auto sc = load_scene(ctx, dir, opts);
+        check(sc.train_views.size() == 1 && sc.test_views.size() == 1, "paired transforms load failed");
+        check(sc.train_views[0].stem != sc.test_views[0].stem, "paired transforms stems must be disambiguated");
+        fs::remove_all(dir);
+    }
+
+    // 9b: Zero-coefficient OPENCV_FISHEYE must still trigger fisheye->pinhole remapping.
+    {
+        const std::string dir = "/tmp/igs_wave5_fish";
+        fs::remove_all(dir);
+        fs::create_directories(dir + "/images");
+        fs::create_directories(dir + "/sparse/0");
+        const uint32_t W = 64, H = 48;
+        std::vector<uint8_t> rgb(size_t(W) * H * 3u, 180u);
+        write_png_rgb(dir + "/images/0000.png", W, H, rgb);
+        {
+            std::ofstream cf(dir + "/sparse/0/cameras.txt");
+            cf << "1 OPENCV_FISHEYE 64 48 40 40 32 24 0 0 0 0\n";
+        }
+        {
+            std::ofstream imf(dir + "/sparse/0/images.txt");
+            imf << "1 1 0 0 0 0 0 0 1 0000.png\n\n";
+        }
+        {
+            std::ofstream pf(dir + "/sparse/0/points3D.txt");
+            pf << "1 0 0 3 128 128 128 0.1 1 0\n";
+        }
+        SceneLoadOptions opts{};
+        opts.undistort = true;
+        auto sc = load_scene(ctx, dir, opts);
+        check(sc.undistorted_view_count == 1 && sc.train_views[0].needs_undistort,
+              "zero-coeff OPENCV_FISHEYE must still remap to pinhole");
+        fs::remove_all(dir);
+    }
+
+    // 9c: Mask-aware structure tensor must have zero leakage from masked RGB pixels.
+    {
+        const uint32_t W = 64, H = 48;
+        const size_t plane = size_t(W) * H;
+        std::vector<uint8_t> img_a(plane * 3u), img_b(plane * 3u), mask(plane, 255u);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const size_t p = y * W + x;
+                const uint8_t v = static_cast<uint8_t>(127 + 80.0 * std::sin(double(x) * 0.4) * std::cos(double(y) * 0.3));
+                img_a[p] = img_a[plane + p] = img_a[2 * plane + p] = v;
+                img_b[p] = img_b[plane + p] = img_b[2 * plane + p] = v;
+                if (x >= 20 && x < 44 && y >= 14 && y < 34) {
+                    mask[p] = 0u;
+                    const uint8_t noise = ((x + y) & 1) ? 255u : 0u;
+                    img_b[p] = noise;
+                    img_b[plane + p] = uint8_t(255u - noise);
+                    img_b[2 * plane + p] = noise;
+                }
+            }
+        }
+        MetalBuffer ba = ctx.make_buffer(img_a.size());
+        MetalBuffer bb = ctx.make_buffer(img_b.size());
+        MetalBuffer bm = ctx.make_buffer(mask.size());
+        std::memcpy(ba.data(), img_a.data(), img_a.size());
+        std::memcpy(bb.data(), img_b.data(), img_b.size());
+        std::memcpy(bm.data(), mask.data(), mask.size());
+        MetalBuffer sa, sb;
+        compute_structure_tensor_map(ctx, ba, W, H, sa, &bm);
+        compute_structure_tensor_map(ctx, bb, W, H, sb, &bm);
+        double max_err = 0.0;
+        for (size_t p = 0; p < plane; ++p) {
+            if (mask[p] == 0u) continue;
+            max_err = std::max(max_err, std::fabs(double(sa.data_as<float>()[p]) - double(sb.data_as<float>()[p])));
+        }
+        check(max_err < 1.0e-6, "masked RGB leaked into structure tensor map");
+        std::printf("  [PASS] Test 9 (Codex regressions: paired/fish/ST) max_st_leak=%.2e\n", max_err);
+    }
 }
 
 }  // namespace
@@ -768,6 +874,7 @@ int main() {
         test_6_appearance_fd_and_exposure(ctx);
         test_7_opacity_regularization(ctx);
         test_8_low_vram_lru_parity(ctx);
+        test_9_codex_wave5_regressions(ctx);
         std::printf("\nALL WAVE 5 TESTS PASSED.\n");
         return 0;
     } catch (const std::exception& e) {

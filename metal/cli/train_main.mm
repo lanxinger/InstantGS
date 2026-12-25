@@ -209,10 +209,11 @@ int main(int argc, char** argv) {
 
         // Lazy per-view structure tensor cache (0=full, 1=half, 2=quarter).
         std::array<std::vector<igs_metal::MetalBuffer>, 3> st_maps;
-        auto ensure_st_view = [&](int lvl, size_t vi, const igs_metal::MetalBuffer& img_buf, uint32_t vw, uint32_t vh) {
+        auto ensure_st_view = [&](int lvl, size_t vi, const igs_metal::MetalBuffer& img_buf,
+                                  uint32_t vw, uint32_t vh, const igs_metal::MetalBuffer* mask_buf) {
             if (st_maps[lvl].empty()) st_maps[lvl].resize(scene.train_views.size());
             if (st_maps[lvl][vi].valid()) return;
-            igs_metal::compute_structure_tensor_map(ctx, img_buf, vw, vh, st_maps[lvl][vi]);
+            igs_metal::compute_structure_tensor_map(ctx, img_buf, vw, vh, st_maps[lvl][vi], mask_buf);
         };
 
         std::vector<float> dist2;
@@ -326,11 +327,13 @@ int main(int argc, char** argv) {
             std::vector<size_t> batch_ids;
             std::vector<uint32_t> view_ids_u32;
             std::vector<igs_metal::CameraParams> batch_cams;
+            std::vector<igs_metal::ViewImageCache::Handle> batch_handles;
             std::vector<const igs_metal::MetalBuffer*> batch_targets;
             std::vector<const igs_metal::MetalBuffer*> batch_masks;
             std::vector<uint32_t> batch_vp;
             std::vector<uint32_t> batch_w, batch_h;
             batch_ids.reserve(B); view_ids_u32.reserve(B); batch_cams.reserve(B);
+            batch_handles.reserve(B);
             batch_targets.reserve(B); batch_masks.reserve(B); batch_vp.reserve(B);
             batch_w.reserve(B); batch_h.reserve(B);
 
@@ -354,17 +357,15 @@ int main(int argc, char** argv) {
                     batch_w.push_back(v.width_half);
                     batch_h.push_back(v.height_half);
                 } else {
-                    const igs_metal::MetalBuffer* img_p = nullptr;
-                    const igs_metal::MetalBuffer* mask_p = nullptr;
-                    uint32_t vp = 0u;
-                    img_cache.get_full_res(ctx, v, img_p, mask_p, vp);
-                    batch_targets.push_back(img_p);
-                    batch_masks.push_back(mask_p);
-                    batch_vp.push_back(vp);
+                    batch_handles.push_back(img_cache.acquire_full_res(ctx, v));
+                    const auto& h = batch_handles.back();
+                    batch_targets.push_back(h.img);
+                    batch_masks.push_back(h.mask);
+                    batch_vp.push_back(h.valid_pixels);
                     batch_w.push_back(v.width);
                     batch_h.push_back(v.height);
                 }
-                if (record_freq) ensure_st_view(lvl, vi, *batch_targets.back(), batch_w.back(), batch_h.back());
+                if (record_freq) ensure_st_view(lvl, vi, *batch_targets.back(), batch_w.back(), batch_h.back(), batch_masks.back());
             }
 
             igs_metal::BatchOptions opts{};

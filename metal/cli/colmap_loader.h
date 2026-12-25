@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -88,8 +89,25 @@ void decode_view_full_res(
     bool* out_has_mask = nullptr);
 
 // Bounded LRU cache for full-resolution training/test images when image_cache_mb > 0.
+// Callers building multi-view batches should retain the returned Handle until the batch finishes.
 class ViewImageCache {
+private:
+    struct Entry {
+        MetalBuffer img;
+        MetalBuffer mask;
+        uint32_t valid_pixels = 0;
+        bool has_mask = false;
+        size_t bytes = 0;
+    };
+
 public:
+    struct Handle {
+        const MetalBuffer* img = nullptr;
+        const MetalBuffer* mask = nullptr;
+        uint32_t valid_pixels = 0;
+        std::shared_ptr<const Entry> pin;  // keeps evicted cache entries alive for the batch
+    };
+
     explicit ViewImageCache(size_t max_bytes = 384ull * 1024ull * 1024ull)
         : max_bytes_(max_bytes) {}
 
@@ -108,6 +126,8 @@ public:
         used_bytes_ = 0;
     }
 
+    Handle acquire_full_res(MetalContext& ctx, const ColmapView& v);
+
     void get_full_res(
         MetalContext& ctx,
         const ColmapView& v,
@@ -116,20 +136,12 @@ public:
         uint32_t& out_valid_pixels);
 
 private:
-    struct Entry {
-        MetalBuffer img;
-        MetalBuffer mask;
-        uint32_t valid_pixels = 0;
-        bool has_mask = false;
-        size_t bytes = 0;
-    };
-
     void evict_if_needed();
 
     size_t max_bytes_ = 384ull * 1024ull * 1024ull;
     size_t used_bytes_ = 0;
-    std::list<std::pair<const ColmapView*, Entry>> lru_;
-    std::unordered_map<const ColmapView*, std::list<std::pair<const ColmapView*, Entry>>::iterator> map_;
+    std::list<std::pair<const ColmapView*, std::shared_ptr<Entry>>> lru_;
+    std::unordered_map<const ColmapView*, std::list<std::pair<const ColmapView*, std::shared_ptr<Entry>>>::iterator> map_;
 };
 
 // Unified loader: auto-detects COLMAP (binary/text) or Nerfstudio/Instant-NGP transforms.json,
