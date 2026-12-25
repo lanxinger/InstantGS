@@ -485,3 +485,56 @@ struct DepthPearsonStats {
     float pad0;
 };
 IGS_STATIC_ASSERT(sizeof(DepthPearsonStats) == 32, "DepthPearsonStats size");
+
+// --- Wave 7: Metal 4.1 GPU-Driven Indirect Single-CB Pipeline ---
+
+struct DispatchArgs16 {
+    uint32_t tg_x;  // Matches MTLDispatchThreadgroupsIndirectArguments (first 12 bytes)
+    uint32_t tg_y;
+    uint32_t tg_z;
+    uint32_t pad0;
+};
+IGS_STATIC_ASSERT(sizeof(DispatchArgs16) == 16, "DispatchArgs16 size");
+
+struct IndirectPrepUniforms {
+    uint32_t num_gaussians;
+    uint32_t num_tiles;
+    uint32_t grid_x;
+    uint32_t grid_y;
+    uint32_t pair_capacity;
+    uint32_t tile_bits;
+    uint32_t depth_bits;
+    uint32_t pad0;
+    float compact_box_mult;
+    float last_pixel_x;
+    float last_pixel_y;
+    float pad1;
+};
+IGS_STATIC_ASSERT(sizeof(IndirectPrepUniforms) == 48, "IndirectPrepUniforms size");
+
+struct IndirectPipelineState {
+    uint32_t overflow;
+    uint32_t total_pairs;
+    uint32_t clamped_pairs;
+    uint32_t pad0;
+
+    BinningUniforms bin_u;         // offset 16
+    RadixUniforms radix_u[4];      // offset 64
+    ScanUniforms scan_l0_u;        // offset 128
+    ScanUniforms scan_l1_u;        // offset 144
+    ScanUniforms scan_l2_u;        // offset 160
+
+    DispatchArgs16 args_dup;       // offset 176
+    DispatchArgs16 args_radix;     // offset 192
+    DispatchArgs16 args_scan_l0;   // offset 208
+    DispatchArgs16 args_scan_l1;   // offset 224
+    DispatchArgs16 args_scan_l2;   // offset 240
+    DispatchArgs16 args_scan_add1; // offset 256
+    DispatchArgs16 args_scan_add0; // offset 272
+    DispatchArgs16 args_ranges;    // offset 288
+    DispatchArgs16 args_bwd_prep;  // offset 304
+    DispatchArgs16 args_adam_g;    // offset 320
+    DispatchArgs16 args_adam_rest; // offset 336
+    DispatchArgs16 args_adam_app;  // offset 352
+};
+IGS_STATIC_ASSERT(sizeof(IndirectPipelineState) == 368, "IndirectPipelineState size");

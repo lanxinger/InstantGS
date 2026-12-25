@@ -172,3 +172,71 @@ kernel void identify_tile_ranges_u32(
         ranges[cur_tile].end = u.num_pairs;
     }
 }
+
+// Wave 7: GPU-driven indirect dispatch preparation (1 thread) eliminating cb1 -> CPU -> cb2 sync.
+kernel void prepare_indirect_dispatch(
+    device const uint32_t* total_pairs_buf [[buffer(0)]],
+    device IndirectPipelineState* out      [[buffer(1)]],
+    constant IndirectPrepUniforms& u       [[buffer(2)]],
+    uint gid                               [[thread_position_in_grid]])
+{
+    if (gid != 0u) return;
+    const uint32_t total = total_pairs_buf[0];
+    const uint32_t overflow = (total > u.pair_capacity) ? 1u : 0u;
+    const uint32_t clamped = (overflow != 0u) ? 0u : total;
+
+    out->overflow = overflow;
+    out->total_pairs = total;
+    out->clamped_pairs = clamped;
+    out->pad0 = 0u;
+
+    out->bin_u.num_gaussians = u.num_gaussians;
+    out->bin_u.num_tiles = u.num_tiles;
+    out->bin_u.num_pairs = clamped;
+    out->bin_u.grid_x = u.grid_x;
+    out->bin_u.grid_y = u.grid_y;
+    out->bin_u.compact_box_mult = u.compact_box_mult;
+    out->bin_u.last_pixel_x = u.last_pixel_x;
+    out->bin_u.last_pixel_y = u.last_pixel_y;
+    out->bin_u.tile_bits = u.tile_bits;
+    out->bin_u.depth_bits = u.depth_bits;
+    out->bin_u.pad0 = 0u;
+    out->bin_u.pad1 = 0u;
+
+    const bool do_sort = (clamped > 1u);
+    const uint32_t radix_blocks = do_sort ? ((clamped + IGS_RADIX_BLOCK_ITEMS - 1u) / IGS_RADIX_BLOCK_ITEMS) : 0u;
+    for (uint32_t p = 0u; p < 4u; ++p) {
+        out->radix_u[p].count = clamped;
+        out->radix_u[p].num_blocks = radix_blocks;
+        out->radix_u[p].bit_shift = p * IGS_RADIX_BITS;
+        out->radix_u[p].pad = 0u;
+    }
+
+    const uint32_t hist_count = do_sort ? (IGS_RADIX_BINS * radix_blocks) : 0u;
+    const uint32_t nb0 = (hist_count > 0u) ? ((hist_count + IGS_SCAN_BLOCK_ITEMS - 1u) / IGS_SCAN_BLOCK_ITEMS) : 0u;
+    const uint32_t nb1 = (nb0 > 1u) ? ((nb0 + IGS_SCAN_BLOCK_ITEMS - 1u) / IGS_SCAN_BLOCK_ITEMS) : 0u;
+    const uint32_t nb2 = (nb1 > 1u) ? ((nb1 + IGS_SCAN_BLOCK_ITEMS - 1u) / IGS_SCAN_BLOCK_ITEMS) : 0u;
+
+    out->scan_l0_u.count = hist_count; out->scan_l0_u.num_blocks = nb0; out->scan_l0_u.write_total = 0u; out->scan_l0_u.pad = 0u;
+    out->scan_l1_u.count = nb0;        out->scan_l1_u.num_blocks = nb1; out->scan_l1_u.write_total = 0u; out->scan_l1_u.pad = 0u;
+    out->scan_l2_u.count = nb1;        out->scan_l2_u.num_blocks = nb2; out->scan_l2_u.write_total = 0u; out->scan_l2_u.pad = 0u;
+
+    const uint32_t dup_tgs = (clamped > 0u) ? ((u.num_gaussians + 127u) / 128u) : 0u;
+    const uint32_t rng_tgs = (clamped > 0u) ? ((clamped + 255u) / 256u) : 0u;
+    const uint32_t g_tgs128 = (overflow == 0u) ? ((u.num_gaussians + 127u) / 128u) : 0u;
+    const uint32_t rest_elems = u.num_gaussians * IGS_SH_REST_VALUES;
+    const uint32_t rest_tgs256 = (overflow == 0u) ? ((rest_elems + 255u) / 256u) : 0u;
+
+    out->args_dup       = { dup_tgs, 1u, 1u, 0u };
+    out->args_radix     = { radix_blocks, 1u, 1u, 0u };
+    out->args_scan_l0   = { nb0, 1u, 1u, 0u };
+    out->args_scan_l1   = { nb1, 1u, 1u, 0u };
+    out->args_scan_l2   = { nb2, 1u, 1u, 0u };
+    out->args_scan_add1 = { nb1, 1u, 1u, 0u };
+    out->args_scan_add0 = { (nb0 > 1u) ? nb0 : 0u, 1u, 1u, 0u };
+    out->args_ranges    = { rng_tgs, 1u, 1u, 0u };
+    out->args_bwd_prep  = { g_tgs128, 1u, 1u, 0u };
+    out->args_adam_g    = { g_tgs128, 1u, 1u, 0u };
+    out->args_adam_rest = { rest_tgs256, 1u, 1u, 0u };
+    out->args_adam_app  = { (overflow == 0u) ? 1u : 0u, 1u, 1u, 0u };
+}

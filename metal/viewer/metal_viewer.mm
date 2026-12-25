@@ -2,6 +2,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <mach-o/dyld.h>
@@ -52,7 +53,7 @@ namespace {
 constexpr const char* kUsage =
     "instantgs-viewer [-m MODEL_OR_FILE | FILE] [--iteration N] [--headless-png PATH] [--width W] [--height H] "
     "[--mode splats|depth|points|ellipsoids] [--cameras] [--scale S] [--min-opacity A] [--max-scale S] "
-    "[--exposure EV] [--gamma G] [--keyframes PATH.json]\n"
+    "[--exposure EV] [--gamma G] [--upscale F] [--keyframes PATH.json]\n"
     "  FILE may be a model directory, .spz, .splat, or standalone .ply\n"
     "  Export: [--export-frames DIR] [--export-video PATH.mp4] [--num-frames N] [--video-fps F] [--keyframes PATH.json]\n"
     "Live training: instantgs-viewer --train -s SOURCE_PATH [-m OUT_MODEL] [-i images] [-r RES] "
@@ -118,8 +119,9 @@ struct PanelState {
     float gamma = 1.0f;
     bool resetting_exp = false;
     bool resetting_gamma = false;
-    // 2D Mip/EWA anti-aliasing filter variance.
+    // 2D Mip/EWA anti-aliasing filter variance & MetalFX spatial upscaling.
     float filter_2d_var = 0.1f;
+    float upscale = 1.0f;
     // Camera keyframe editor.
     size_t keyframe_count = 0;
     bool playing_keyframes = false;
@@ -814,7 +816,7 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
 
     const bool follow = p.camera == CameraMode::Follow;
     const float train_extra = (p.live_training && p.expanded && !p.help) ? 186.0f : 0.0f;
-    const float inspect_extra = (p.expanded && !p.help) ? 232.0f : 0.0f;
+    const float inspect_extra = (p.expanded && !p.help) ? 260.0f : 0.0f;
     const float h = (!p.expanded ? 107.0f : p.help ? 548.0f : follow ? 365.0f : 306.0f) + train_extra + inspect_extra;
     const auto screen = GetIO().DisplaySize;
     const float k = std::min({1.0f, screen.x / 246.0f, screen.y / (h + 32.0f)});
@@ -1128,8 +1130,23 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
                 if (button(bid, fopts[fi].bx, my, bw, 20)) p.filter_2d_var = fopts[fi].val;
             }
 
+            // MetalFX spatial upscaling selector.
+            const float fxy = iy + 184.0f;
+            text(14, fxy + 10, "MetalFX", 10, grey);
+            const struct { const char* lbl; float val; float bx; } uopts[3] = {
+                {"Off", 1.0f, 68.0f}, {"0.67x", 0.67f, 114.0f}, {"0.5x", 0.5f, 160.0f}};
+            for (int ui = 0; ui < 3; ++ui) {
+                const bool sel = std::fabs(p.upscale - uopts[ui].val) < 0.05f;
+                const float bw = (ui == 2) ? 41.0f : 43.0f;
+                box(uopts[ui].bx, fxy, bw, 20, 5, sel ? IM_COL32(123, 233, 205, 55) : soft);
+                text(uopts[ui].bx + bw * 0.5f, fxy + 10, uopts[ui].lbl, 9, sel ? mint : white, 1, true);
+                char bid[16];
+                std::snprintf(bid, sizeof(bid), "mfx_%d", ui);
+                if (button(bid, uopts[ui].bx, fxy, bw, 20)) p.upscale = uopts[ui].val;
+            }
+
             // Keyframe path editor.
-            const float ky = iy + 186.0f;
+            const float ky = iy + 214.0f;
             char kb[48];
             std::snprintf(kb, sizeof(kb), "Path Keys: %zu", p.keyframe_count);
             text(14, ky + 10, kb, 11, grey);
@@ -1202,6 +1219,7 @@ int main(int argc, char** argv) {
         float max_scale = 0.0f;
         float exposure_ev = 0.0f;
         float gamma = 1.0f;
+        float upscale = 1.0f;
         int iteration = -1;
         int resolution = -1;
         int req_w = 0, req_h = 0;
@@ -1319,6 +1337,8 @@ int main(int argc, char** argv) {
                 exposure_ev = std::clamp(std::stof(next()), -4.0f, 4.0f);
             } else if (arg == "--gamma") {
                 gamma = std::clamp(std::stof(next()), 0.5f, 2.5f);
+            } else if (arg == "--upscale") {
+                upscale = std::clamp(std::stof(next()), 0.5f, 1.0f);
             } else if (arg == "--keyframes") {
                 keyframes_path = next();
             } else if (arg == "--width") {
@@ -1464,13 +1484,46 @@ int main(int argc, char** argv) {
 
             @autoreleasepool {
                 id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device();
+                const bool use_fx = (upscale < 0.99f) && [MTLFXSpatialScalerDescriptor supportsDevice:dev];
+                const int rw = use_fx ? std::max(64, int(std::lround(vw * upscale))) : vw;
+                const int rh = use_fx ? std::max(64, int(std::lround(vh * upscale))) : vh;
+                id<MTLFXSpatialScaler> fx_scaler = nil;
+                if (use_fx) {
+                    MTLFXSpatialScalerDescriptor* fxd = [[MTLFXSpatialScalerDescriptor alloc] init];
+                    fxd.colorTextureFormat = MTLPixelFormatRGBA8Unorm;
+                    fxd.outputTextureFormat = MTLPixelFormatRGBA8Unorm;
+                    fxd.inputWidth = rw;
+                    fxd.inputHeight = rh;
+                    fxd.outputWidth = vw;
+                    fxd.outputHeight = vh;
+                    fxd.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+                    fx_scaler = [fxd newSpatialScalerWithDevice:dev];
+                }
+
                 MTLTextureDescriptor* td = [MTLTextureDescriptor
                     texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                  width:vw height:vh mipmapped:NO];
                 td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
                 td.storageMode = MTLStorageModeShared;
                 id<MTLTexture> target_tex = [dev newTextureWithDescriptor:td];
-                id<MTLTexture> splat_tex = [dev newTextureWithDescriptor:td];
+
+                MTLTextureDescriptor* sd = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                 width:vw height:vh mipmapped:NO];
+                sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget |
+                           (fx_scaler ? fx_scaler.outputTextureUsage : 0);
+                sd.storageMode = MTLStorageModePrivate;
+                id<MTLTexture> splat_tex = [dev newTextureWithDescriptor:sd];
+
+                id<MTLTexture> splat_low_tex = nil;
+                if (fx_scaler) {
+                    MTLTextureDescriptor* ld = [MTLTextureDescriptor
+                        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                     width:rw height:rh mipmapped:NO];
+                    ld.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fx_scaler.colorTextureUsage;
+                    ld.storageMode = MTLStorageModePrivate;
+                    splat_low_tex = [dev newTextureWithDescriptor:ld];
+                }
 
                 igs::FollowCamera path_cam;
                 path_cam.build(path_keys, model.cameras_extent);
@@ -1495,16 +1548,29 @@ int main(int argc, char** argv) {
                         path_cam.jump_to(0);
                     }
                     const IgsCamera cam = igs::camera_of(path_cam.pose(), vw, vh);
+                    const IgsCamera rcam = fx_scaler ? igs::camera_of(path_cam.pose(), rw, rh) : cam;
+                    uint64_t ev_val = 0;
+                    id<MTLTexture> rtex = fx_scaler ? splat_low_tex : splat_tex;
                     if (rmode == ViewMode::Splats) {
                         rasterizer.render_to_texture(
-                            to_metal_camera(cam), vw, vh, model.background, rscale,
-                            (__bridge void*)splat_tex, nullptr);
+                            to_metal_camera(rcam), rw, rh, model.background, rscale,
+                            (__bridge void*)rtex, &ev_val);
                     } else if (rmode == ViewMode::Depth) {
                         rasterizer.render_depth_to_texture(
-                            to_metal_camera(cam), vw, vh, d_near, d_far, rscale,
-                            (__bridge void*)splat_tex, nullptr);
+                            to_metal_camera(rcam), rw, rh, d_near, d_far, rscale,
+                            (__bridge void*)rtex, &ev_val);
                     }
                     id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    if (ev_val > 0) {
+                        [cb encodeWaitForEvent:(__bridge id<MTLEvent>)ctx.mtl_shared_event() value:ev_val];
+                    }
+                    if (fx_scaler && (rmode == ViewMode::Splats || rmode == ViewMode::Depth)) {
+                        fx_scaler.colorTexture = splat_low_tex;
+                        fx_scaler.outputTexture = splat_tex;
+                        fx_scaler.inputContentWidth = rw;
+                        fx_scaler.inputContentHeight = rh;
+                        [fx_scaler encodeToCommandBuffer:cb];
+                    }
                     MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
                     rpd.colorAttachments[0].texture = target_tex;
                     rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -1589,6 +1655,24 @@ int main(int argc, char** argv) {
             }
             @autoreleasepool {
                 id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device();
+                const bool use_fx = (upscale < 0.99f) &&
+                                    (initial_mode == ViewMode::Splats || initial_mode == ViewMode::Depth) &&
+                                    [MTLFXSpatialScalerDescriptor supportsDevice:dev];
+                const int rw = use_fx ? std::max(64, int(std::lround(win_w * upscale))) : win_w;
+                const int rh = use_fx ? std::max(64, int(std::lround(win_h * upscale))) : win_h;
+                id<MTLFXSpatialScaler> fx_scaler = nil;
+                if (use_fx) {
+                    MTLFXSpatialScalerDescriptor* fxd = [[MTLFXSpatialScalerDescriptor alloc] init];
+                    fxd.colorTextureFormat = MTLPixelFormatRGBA8Unorm;
+                    fxd.outputTextureFormat = MTLPixelFormatRGBA8Unorm;
+                    fxd.inputWidth = rw;
+                    fxd.inputHeight = rh;
+                    fxd.outputWidth = win_w;
+                    fxd.outputHeight = win_h;
+                    fxd.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+                    fx_scaler = [fxd newSpatialScalerWithDevice:dev];
+                }
+
                 MTLTextureDescriptor* td = [MTLTextureDescriptor
                     texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                  width:win_w height:win_h mipmapped:NO];
@@ -1596,13 +1680,29 @@ int main(int argc, char** argv) {
                 td.storageMode = MTLStorageModeShared;
                 id<MTLTexture> target_tex = [dev newTextureWithDescriptor:td];
                 id<MTLTexture> splat_tex = nil;
+                id<MTLTexture> splat_low_tex = nil;
                 if (initial_mode == ViewMode::Splats || initial_mode == ViewMode::Depth) {
-                    splat_tex = [dev newTextureWithDescriptor:td];
+                    MTLTextureDescriptor* sd = [MTLTextureDescriptor
+                        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                     width:win_w height:win_h mipmapped:NO];
+                    sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget |
+                               (fx_scaler ? fx_scaler.outputTextureUsage : 0);
+                    sd.storageMode = MTLStorageModePrivate;
+                    splat_tex = [dev newTextureWithDescriptor:sd];
+                    if (fx_scaler) {
+                        MTLTextureDescriptor* ld = [MTLTextureDescriptor
+                            texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                         width:rw height:rh mipmapped:NO];
+                        ld.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fx_scaler.colorTextureUsage;
+                        ld.storageMode = MTLStorageModePrivate;
+                        splat_low_tex = [dev newTextureWithDescriptor:ld];
+                    }
                 }
 
                 igs::FreeCamera cam_ctrl;
                 cam_ctrl.reset(model.train_cameras.front(), model.cameras_extent);
                 IgsCamera cam = igs::camera_of(cam_ctrl.pose, win_w, win_h);
+                IgsCamera rcam = fx_scaler ? igs::camera_of(cam_ctrl.pose, rw, rh) : cam;
 
                 OverlayRenderer overlays(ctx, MTLPixelFormatRGBA8Unorm, model, ply, sfm_points);
                 if (live_session && initial_mode == ViewMode::Ellipsoids) {
@@ -1614,25 +1714,34 @@ int main(int argc, char** argv) {
                 const bool do_split = initial_split_gt && !camera_gt_views.empty() && initial_mode == ViewMode::Splats;
                 if (do_split) {
                     apply_gt_view_fov(cam, *camera_gt_views[0]);
+                    if (fx_scaler) apply_gt_view_fov(rcam, *camera_gt_views[0]);
                     gt_tex = upload_gt_texture(dev, ctx, live_session ? &live_session->image_cache() : nullptr,
                                                *camera_gt_views[0]);
                 }
 
                 igs_metal::RenderTimings t{};
+                id<MTLTexture> rtex = fx_scaler ? splat_low_tex : splat_tex;
                 if (initial_mode == ViewMode::Splats) {
                     t = rasterizer.render_to_texture(
-                        to_metal_camera(cam), win_w, win_h, model.background, initial_scale,
-                        (__bridge void*)splat_tex, nullptr);
+                        to_metal_camera(rcam), rw, rh, model.background, initial_scale,
+                        (__bridge void*)rtex, nullptr);
                 } else if (initial_mode == ViewMode::Depth) {
                     const float d_near = std::max(0.2f, float(0.25 * model.cameras_extent));
                     const float d_far = std::max(d_near + 1.0f, float(2.0 * model.cameras_extent));
                     t = rasterizer.render_depth_to_texture(
-                        to_metal_camera(cam), win_w, win_h, d_near, d_far, initial_scale,
-                        (__bridge void*)splat_tex, nullptr);
+                        to_metal_camera(rcam), rw, rh, d_near, d_far, initial_scale,
+                        (__bridge void*)rtex, nullptr);
                 }
 
                 id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx.mtl_queue();
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
+                if (fx_scaler) {
+                    fx_scaler.colorTexture = splat_low_tex;
+                    fx_scaler.outputTexture = splat_tex;
+                    fx_scaler.inputContentWidth = rw;
+                    fx_scaler.inputContentHeight = rh;
+                    [fx_scaler encodeToCommandBuffer:cb];
+                }
                 MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
                 rpd.colorAttachments[0].texture = target_tex;
                 rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -1749,6 +1858,7 @@ int main(int argc, char** argv) {
         panel.min_opacity = min_opacity;
         panel.max_scale = max_scale;
         panel.filter_2d_var = tcfg.filter_2d_var;
+        panel.upscale = upscale;
         panel.exposure_ev = exposure_ev;
         panel.gamma = gamma;
         panel.keyframe_count = user_keyframes.size();
@@ -1760,6 +1870,10 @@ int main(int argc, char** argv) {
         uint32_t last_ell_iter = 0xFFFFFFFFu;
 
         id<MTLTexture> splat_tex = nil;
+        id<MTLTexture> splat_low_tex = nil;
+        id<MTLFXSpatialScaler> fx_scaler = nil;
+        float fx_last_scale = 1.0f;
+        int fx_last_rw = 0, fx_last_rh = 0;
         id<MTLTexture> gt_tex = nil;
         size_t gt_tex_cam = SIZE_MAX;
         bool dragging_split = false;
@@ -1781,13 +1895,45 @@ int main(int argc, char** argv) {
                 if (w <= 0 || h <= 0 || fbw <= 0 || fbh <= 0) continue;
 
                 layer.drawableSize = CGSizeMake(fbw, fbh);
-                if (!splat_tex || (int)splat_tex.width != fbw || (int)splat_tex.height != fbh) {
+                const bool want_fx = (panel.upscale < 0.99f) && [MTLFXSpatialScalerDescriptor supportsDevice:dev];
+                const int rw = want_fx ? std::max(64, int(std::lround(fbw * panel.upscale))) : fbw;
+                const int rh = want_fx ? std::max(64, int(std::lround(fbh * panel.upscale))) : fbh;
+                const bool fx_changed = (!splat_tex || (int)splat_tex.width != fbw || (int)splat_tex.height != fbh ||
+                                         std::fabs(fx_last_scale - panel.upscale) > 1e-3f ||
+                                         fx_last_rw != rw || fx_last_rh != rh);
+                if (fx_changed) {
+                    rasterizer.flush_pending_texture();
+                    fx_scaler = nil;
+                    splat_low_tex = nil;
+                    if (want_fx) {
+                        MTLFXSpatialScalerDescriptor* fxd = [[MTLFXSpatialScalerDescriptor alloc] init];
+                        fxd.colorTextureFormat = MTLPixelFormatRGBA8Unorm;
+                        fxd.outputTextureFormat = MTLPixelFormatRGBA8Unorm;
+                        fxd.inputWidth = rw;
+                        fxd.inputHeight = rh;
+                        fxd.outputWidth = fbw;
+                        fxd.outputHeight = fbh;
+                        fxd.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+                        fx_scaler = [fxd newSpatialScalerWithDevice:dev];
+                    }
                     MTLTextureDescriptor* td = [MTLTextureDescriptor
                         texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                      width:fbw height:fbh mipmapped:NO];
-                    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget |
+                               (fx_scaler ? fx_scaler.outputTextureUsage : 0);
                     td.storageMode = MTLStorageModePrivate;
                     splat_tex = [dev newTextureWithDescriptor:td];
+                    if (fx_scaler) {
+                        MTLTextureDescriptor* ld = [MTLTextureDescriptor
+                            texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                         width:rw height:rh mipmapped:NO];
+                        ld.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fx_scaler.colorTextureUsage;
+                        ld.storageMode = MTLStorageModePrivate;
+                        splat_low_tex = [dev newTextureWithDescriptor:ld];
+                    }
+                    fx_last_scale = panel.upscale;
+                    fx_last_rw = rw;
+                    fx_last_rh = rh;
                 }
                 overlays.ensure_depth(fbw, fbh);
 
@@ -2123,12 +2269,19 @@ int main(int argc, char** argv) {
 
                 id<CAMetalDrawable> drawable = [layer nextDrawable];
                 if (!drawable) continue;
-                id<MTLCommandBuffer> cb = [queue commandBuffer];
 
+                const bool use_fx_now = (fx_scaler != nil && splat_low_tex != nil &&
+                                         (panel.mode == ViewMode::Splats || panel.mode == ViewMode::Depth));
+                IgsCamera rcam = use_fx_now ? igs::camera_of(cur_pose, rw, rh) : cur_cam;
+                if (use_fx_now && active_split_gt && panel.camera_index < camera_gt_views.size()) {
+                    apply_gt_view_fov(rcam, *camera_gt_views[panel.camera_index]);
+                }
+                uint64_t ev_val = 0;
+                id<MTLTexture> rtex = use_fx_now ? splat_low_tex : splat_tex;
                 if (panel.mode == ViewMode::Splats) {
                     const auto t = rasterizer.render_to_texture(
-                        to_metal_camera(cur_cam), fbw, fbh, model.background, panel.scale,
-                        (__bridge void*)splat_tex, (__bridge void*)cb);
+                        to_metal_camera(rcam), rw, rh, model.background, panel.scale,
+                        (__bridge void*)rtex, &ev_val);
                     panel.pairs = t.total_pairs;
                     const double inst_fps = 1.0 / dt;
                     smooth_fps = smooth_fps == 0.0 ? inst_fps : (0.9 * smooth_fps + 0.1 * inst_fps);
@@ -2137,12 +2290,24 @@ int main(int argc, char** argv) {
                     const float d_near = std::max(0.2f, float(0.25 * model.cameras_extent));
                     const float d_far = std::max(d_near + 1.0f, float(2.0 * model.cameras_extent));
                     const auto t = rasterizer.render_depth_to_texture(
-                        to_metal_camera(cur_cam), fbw, fbh, d_near, d_far, panel.scale,
-                        (__bridge void*)splat_tex, (__bridge void*)cb);
+                        to_metal_camera(rcam), rw, rh, d_near, d_far, panel.scale,
+                        (__bridge void*)rtex, &ev_val);
                     panel.pairs = t.total_pairs;
                     const double inst_fps = 1.0 / dt;
                     smooth_fps = smooth_fps == 0.0 ? inst_fps : (0.9 * smooth_fps + 0.1 * inst_fps);
                     panel.fps = smooth_fps;
+                }
+
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                if (ev_val > 0) {
+                    [cb encodeWaitForEvent:(__bridge id<MTLEvent>)ctx.mtl_shared_event() value:ev_val];
+                }
+                if (use_fx_now) {
+                    fx_scaler.colorTexture = splat_low_tex;
+                    fx_scaler.outputTexture = splat_tex;
+                    fx_scaler.inputContentWidth = rw;
+                    fx_scaler.inputContentHeight = rh;
+                    [fx_scaler encodeToCommandBuffer:cb];
                 }
 
                 MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];

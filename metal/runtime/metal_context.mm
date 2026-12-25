@@ -4,13 +4,29 @@
 
 #include "metal/runtime/metal_context.h"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <vector>
 
 namespace igs_metal {
 namespace {
+
+static_assert(kStageDispatch != 0 && kStageBlit != 0);
+
+MTLStages to_mtl_stages(uint64_t mask) {
+    MTLStages s = 0;
+    if (mask & kStageDispatch) s |= MTLStageDispatch;
+    if (mask & kStageBlit) s |= MTLStageBlit;
+    return s;
+}
 
 std::filesystem::path executable_dir() {
     uint32_t size = 0;
@@ -40,14 +56,157 @@ std::string find_metallib(const std::string& explicit_path) {
     throw std::runtime_error("Could not locate instantgs_metal.metallib (set INSTANTGS_METALLIB)");
 }
 
-void check_cmd_error(id<MTLCommandBuffer> cb) {
-    if (cb.status == MTLCommandBufferStatusError) {
-        std::string msg = cb.error ? [cb.error.localizedDescription UTF8String] : "unknown Metal error";
-        throw std::runtime_error("Metal command buffer error: " + msg);
+struct CommitFeedbackState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    double gpu_ms = 0.0;
+    std::string error_msg;
+};
+
+constexpr size_t kMaxCmdSlots = 6;
+constexpr size_t kInitialUniformArenaBytes = 256u * 1024u;
+
+struct CmdSlot {
+    MetalContext* owner = nullptr;
+    id<MTL4CommandBuffer> cb = nil;
+    id<MTL4CommandAllocator> allocator = nil;
+    id<MTL4ArgumentTable> arg_table = nil;
+    id<MTLBuffer> uniform_arena = nil;
+    size_t uniform_pos = 0;
+    id<MTLResidencySet> residency = nil;
+    std::vector<id<MTLAllocation>> used_allocs;
+    std::vector<id<MTLAllocation>> committed_allocs;
+    std::vector<id<MTLBuffer>> retired_arenas;
+    std::shared_ptr<CommitFeedbackState> feedback;
+    uint64_t signal_value = 0;
+    bool in_use = false;
+    bool committed = false;
+
+    void track_alloc(void* obj_ptr) {
+        if (obj_ptr) used_allocs.push_back((__bridge id<MTLAllocation>)obj_ptr);
     }
-}
+
+    std::pair<id<MTLBuffer>, size_t> alloc_uniform_bytes(id<MTLDevice> dev, const void* src, size_t bytes) {
+        const size_t aligned_pos = (uniform_pos + 255u) & ~size_t(255u);
+        const size_t need = (bytes + 255u) & ~size_t(255u);
+        if (!uniform_arena || aligned_pos + need > uniform_arena.length) {
+            size_t new_len = uniform_arena ? uniform_arena.length * 2u : kInitialUniformArenaBytes;
+            while (new_len < need) new_len *= 2u;
+            if (uniform_arena) retired_arenas.push_back(uniform_arena);
+            uniform_arena = [dev newBufferWithLength:new_len options:MTLResourceStorageModeShared];
+            if (!uniform_arena) {
+                throw std::runtime_error("Failed to allocate Metal 4 uniform arena of " + std::to_string(new_len) + " bytes");
+            }
+            uniform_pos = 0;
+        } else {
+            uniform_pos = aligned_pos;
+        }
+        uint8_t* dst = static_cast<uint8_t*>(uniform_arena.contents) + uniform_pos;
+        if (bytes > 0 && src != nullptr) std::memcpy(dst, src, bytes);
+        const size_t off = uniform_pos;
+        uniform_pos += need;
+        track_alloc((__bridge void*)uniform_arena);
+        return {uniform_arena, off};
+    }
+
+    void sync_residency_and_commit_list() {
+        auto ptr_less = [](id<MTLAllocation> a, id<MTLAllocation> b) {
+            return (__bridge void*)a < (__bridge void*)b;
+        };
+        auto ptr_eq = [](id<MTLAllocation> a, id<MTLAllocation> b) {
+            return (__bridge void*)a == (__bridge void*)b;
+        };
+        std::sort(used_allocs.begin(), used_allocs.end(), ptr_less);
+        used_allocs.erase(std::unique(used_allocs.begin(), used_allocs.end(), ptr_eq), used_allocs.end());
+
+        bool changed = false;
+        size_t i = 0, j = 0;
+        while (i < committed_allocs.size() && j < used_allocs.size()) {
+            void* cp = (__bridge void*)committed_allocs[i];
+            void* up = (__bridge void*)used_allocs[j];
+            if (cp == up) {
+                ++i; ++j;
+            } else if (cp < up) {
+                [residency removeAllocation:committed_allocs[i]];
+                changed = true;
+                ++i;
+            } else {
+                [residency addAllocation:used_allocs[j]];
+                changed = true;
+                ++j;
+            }
+        }
+        while (i < committed_allocs.size()) {
+            [residency removeAllocation:committed_allocs[i++]];
+            changed = true;
+        }
+        while (j < used_allocs.size()) {
+            [residency addAllocation:used_allocs[j++]];
+            changed = true;
+        }
+        if (changed) {
+            [residency commit];
+            committed_allocs = used_allocs;
+        }
+    }
+
+    void reset_for_begin() {
+        uniform_pos = 0;
+        used_allocs.clear();
+        feedback.reset();
+        signal_value = 0;
+        committed = false;
+        [cb beginCommandBufferWithAllocator:allocator];
+    }
+};
+
+struct ComputeEncoderState {
+    id<MTL4ComputeCommandEncoder> enc = nil;
+    CmdSlot* slot = nullptr;
+    MTLStages dirty_stages = 0;
+};
 
 }  // namespace
+
+struct MetalContext::Impl {
+    std::vector<std::unique_ptr<CmdSlot>> slots;
+    uint64_t next_event_val = 0;
+    mutable std::mutex slot_mu;
+
+    CmdSlot* acquire_slot(MetalContext* owner, id<MTLDevice> dev, id<MTLSharedEvent> event) {
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lk(slot_mu);
+                for (auto& s : slots) {
+                    if (!s->in_use) {
+                        s->in_use = true;
+                        s->reset_for_begin();
+                        return s.get();
+                    }
+                }
+            }
+            // All slots busy: wait for the oldest committed slot to finish.
+            CmdSlot* oldest = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(slot_mu);
+                for (auto& s : slots) {
+                    if (s->in_use && s->committed) {
+                        if (!oldest || s->signal_value < oldest->signal_value) oldest = s.get();
+                    }
+                }
+            }
+            if (!oldest) {
+                throw std::runtime_error("Metal 4 command buffer slot pool exhausted (more than " +
+                                         std::to_string(kMaxCmdSlots) + " open un-committed buffers)");
+            }
+            (void)event;
+            (void)owner;
+            (void)dev;
+            MetalContext::wait_completed(oldest);
+        }
+    }
+};
 
 MetalBuffer::MetalBuffer(void* mtl_device, size_t bytes) {
     reserve(mtl_device, bytes);
@@ -137,7 +296,6 @@ void MetalBuffer::reserve(void* mtl_device, size_t bytes) {
     }
     if (bytes <= capacity_) return;
     id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device;
-    // Grow in 256-byte aligned chunks.
     const size_t alloc = (bytes + 255u) & ~size_t(255u);
     id<MTLBuffer> buf = [dev newBufferWithLength:alloc options:MTLResourceStorageModeShared];
     if (!buf) {
@@ -170,7 +328,13 @@ void* MetalBuffer::data() const {
     return static_cast<uint8_t*>([buf contents]) + offset_;
 }
 
-MetalContext::MetalContext(const std::string& metallib_path) {
+uint64_t MetalBuffer::gpu_address() const {
+    if (!buffer_) return 0;
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer_;
+    return static_cast<uint64_t>(buf.gpuAddress) + offset_;
+}
+
+MetalContext::MetalContext(const std::string& metallib_path) : impl_(new Impl()) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
@@ -178,8 +342,18 @@ MetalContext::MetalContext(const std::string& metallib_path) {
         }
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         if (!queue) {
-            throw std::runtime_error("Failed to create Metal command queue");
+            throw std::runtime_error("Failed to create legacy Metal command queue");
         }
+        id<MTL4CommandQueue> queue4 = [dev newMTL4CommandQueue];
+        if (!queue4) {
+            throw std::runtime_error("Failed to create Metal 4 command queue (requires macOS 26+)");
+        }
+        id<MTLSharedEvent> ev = [dev newSharedEvent];
+        if (!ev) {
+            throw std::runtime_error("Failed to create MTLSharedEvent");
+        }
+        ev.signaledValue = 0;
+
         const std::string lib_file = find_metallib(metallib_path);
         NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:lib_file.c_str()]];
         NSError* err = nil;
@@ -188,18 +362,63 @@ MetalContext::MetalContext(const std::string& metallib_path) {
             std::string msg = err ? [err.localizedDescription UTF8String] : "unknown error";
             throw std::runtime_error("Failed to load metallib '" + lib_file + "': " + msg);
         }
+
         device_ = (void*)CFBridgingRetain(dev);
         queue_ = (void*)CFBridgingRetain(queue);
+        queue4_ = (void*)CFBridgingRetain(queue4);
+        shared_event_ = (void*)CFBridgingRetain(ev);
         library_ = (void*)CFBridgingRetain(lib);
+
+        impl_->slots.reserve(kMaxCmdSlots);
+        for (size_t i = 0; i < kMaxCmdSlots; ++i) {
+            auto s = std::make_unique<CmdSlot>();
+            s->owner = this;
+            s->cb = [dev newCommandBuffer];
+            s->allocator = [dev newCommandAllocator];
+            MTL4ArgumentTableDescriptor* atd = [[MTL4ArgumentTableDescriptor alloc] init];
+            atd.maxBufferBindCount = 31;
+            atd.maxTextureBindCount = 16;
+            atd.maxSamplerStateBindCount = 4;
+            atd.initializeBindings = YES;
+            NSError* at_err = nil;
+            s->arg_table = [dev newArgumentTableWithDescriptor:atd error:&at_err];
+            if (!s->cb || !s->allocator || !s->arg_table) {
+                std::string msg = at_err ? [at_err.localizedDescription UTF8String] : "unknown error";
+                throw std::runtime_error("Failed to create Metal 4 command slot: " + msg);
+            }
+            s->uniform_arena = [dev newBufferWithLength:kInitialUniformArenaBytes
+                                                options:MTLResourceStorageModeShared];
+            MTLResidencySetDescriptor* rsd = [[MTLResidencySetDescriptor alloc] init];
+            rsd.initialCapacity = 64;
+            NSError* rs_err = nil;
+            s->residency = [dev newResidencySetWithDescriptor:rsd error:&rs_err];
+            if (!s->uniform_arena || !s->residency) {
+                std::string msg = rs_err ? [rs_err.localizedDescription UTF8String] : "unknown error";
+                throw std::runtime_error("Failed to create Metal 4 residency set: " + msg);
+            }
+            impl_->slots.push_back(std::move(s));
+        }
     }
 }
 
 MetalContext::~MetalContext() {
+    if (impl_) {
+        // Wait for any outstanding committed command buffers before releasing resources.
+        for (auto& s : impl_->slots) {
+            if (s->in_use && s->committed) {
+                try { wait_completed(s.get()); } catch (...) {}
+            }
+        }
+        delete impl_;
+        impl_ = nullptr;
+    }
     for (auto& [name, pso] : pipelines_) {
         if (pso) CFRelease(pso);
     }
     pipelines_.clear();
     if (library_) CFRelease(library_);
+    if (shared_event_) CFRelease(shared_event_);
+    if (queue4_) CFRelease(queue4_);
     if (queue_) CFRelease(queue_);
     if (device_) CFRelease(device_);
 }
@@ -250,54 +469,198 @@ void* MetalContext::compute_pipeline(const std::string& kernel_name) {
 
 void* MetalContext::begin_command_buffer() const {
     @autoreleasepool {
-        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queue_;
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        if (!cb) throw std::runtime_error("Failed to create Metal command buffer");
-        return (void*)CFBridgingRetain(cb);
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)device_;
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event_;
+        return impl_->acquire_slot(const_cast<MetalContext*>(this), dev, ev);
+    }
+}
+
+uint64_t MetalContext::commit_async_signal(void* cmd_buf) {
+    @autoreleasepool {
+        CmdSlot* slot = static_cast<CmdSlot*>(cmd_buf);
+        MetalContext* ctx = slot->owner;
+        id<MTL4CommandQueue> q4 = (__bridge id<MTL4CommandQueue>)ctx->queue4_;
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)ctx->shared_event_;
+
+        slot->sync_residency_and_commit_list();
+        if (!slot->committed_allocs.empty()) {
+            [slot->cb useResidencySet:slot->residency];
+        }
+        [slot->cb endCommandBuffer];
+
+        auto fb_state = std::make_shared<CommitFeedbackState>();
+        slot->feedback = fb_state;
+        MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
+        [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+            std::lock_guard<std::mutex> lk(fb_state->mu);
+            if (fb.error) {
+                fb_state->error_msg = [fb.error.localizedDescription UTF8String];
+            }
+            fb_state->gpu_ms = (fb.GPUEndTime - fb.GPUStartTime) * 1000.0;
+            fb_state->done = true;
+            fb_state->cv.notify_all();
+        }];
+
+        uint64_t sig = 0;
+        {
+            std::lock_guard<std::mutex> lk(ctx->impl_->slot_mu);
+            sig = ++ctx->impl_->next_event_val;
+            slot->signal_value = sig;
+            slot->committed = true;
+            ctx->last_signal_value_ = sig;
+        }
+        const id<MTL4CommandBuffer> cbs[1] = { slot->cb };
+        [q4 commit:cbs count:1 options:opts];
+        [q4 signalEvent:ev value:sig];
+        return sig;
     }
 }
 
 void MetalContext::commit_async(void* cmd_buf) {
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd_buf;
-        [cb commit];
-    }
+    (void)commit_async_signal(cmd_buf);
 }
 
 double MetalContext::wait_completed(void* cmd_buf) {
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)cmd_buf;
-        [cb waitUntilCompleted];
-        check_cmd_error(cb);
-        return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        CmdSlot* slot = static_cast<CmdSlot*>(cmd_buf);
+        MetalContext* ctx = slot->owner;
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)ctx->shared_event_;
+        const uint64_t sig = slot->signal_value;
+
+        if (![ev waitUntilSignaledValue:sig timeoutMS:60000]) {
+            throw std::runtime_error("Metal 4 command buffer timed out waiting for event value " +
+                                     std::to_string(sig));
+        }
+
+        double gpu_ms = 0.0;
+        std::string err_msg;
+        if (slot->feedback) {
+            std::unique_lock<std::mutex> lk(slot->feedback->mu);
+            slot->feedback->cv.wait_for(lk, std::chrono::milliseconds(500),
+                                        [&]() { return slot->feedback->done; });
+            if (slot->feedback->done) {
+                gpu_ms = slot->feedback->gpu_ms;
+                err_msg = slot->feedback->error_msg;
+            }
+        }
+
+        [slot->allocator reset];
+        slot->retired_arenas.clear();
+        slot->used_allocs.clear();
+        {
+            std::lock_guard<std::mutex> lk(ctx->impl_->slot_mu);
+            slot->feedback.reset();
+            slot->committed = false;
+            slot->in_use = false;
+        }
+
+        if (!err_msg.empty()) {
+            throw std::runtime_error("Metal 4 command buffer error: " + err_msg);
+        }
+        return gpu_ms;
     }
 }
 
 double MetalContext::commit_and_wait(void* cmd_buf) {
+    (void)commit_async_signal(cmd_buf);
+    return wait_completed(cmd_buf);
+}
+
+void MetalContext::drain_residency() const {
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)cmd_buf;
-        [cb commit];
-        [cb waitUntilCompleted];
-        check_cmd_error(cb);
-        return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        std::lock_guard<std::mutex> lk(impl_->slot_mu);
+        for (auto& s : impl_->slots) {
+            if (!s->in_use && !s->committed_allocs.empty()) {
+                [s->residency removeAllAllocations];
+                [s->residency commit];
+                s->committed_allocs.clear();
+            }
+        }
     }
 }
 
 void* MetalContext::begin_compute_encoder(void* cmd_buf) const {
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd_buf;
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        if (!enc) throw std::runtime_error("Failed to create Metal compute command encoder");
-        return (void*)CFBridgingRetain(enc);
+        CmdSlot* slot = static_cast<CmdSlot*>(cmd_buf);
+        id<MTL4ComputeCommandEncoder> enc = [slot->cb computeCommandEncoder];
+        if (!enc) throw std::runtime_error("Failed to create Metal 4 compute command encoder");
+        [enc setArgumentTable:slot->arg_table];
+        auto* state = new ComputeEncoderState();
+        state->enc = enc;
+        state->slot = slot;
+        state->dirty_stages = 0;
+        return state;
     }
 }
 
 void MetalContext::end_compute_encoder(void* encoder) {
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge_transfer id<MTLComputeCommandEncoder>)encoder;
-        [enc endEncoding];
+        auto* state = static_cast<ComputeEncoderState*>(encoder);
+        if (state->dirty_stages != 0) {
+            [state->enc barrierAfterStages:state->dirty_stages
+                         beforeQueueStages:(MTLStageDispatch | MTLStageBlit)
+                         visibilityOptions:MTL4VisibilityOptionDevice];
+            state->dirty_stages = 0;
+        }
+        [state->enc endEncoding];
+        state->enc = nil;
+        delete state;
     }
 }
+
+void MetalContext::encode_barrier(void* encoder, uint64_t after_stages, uint64_t before_stages) {
+    auto* state = static_cast<ComputeEncoderState*>(encoder);
+    const MTLStages a = to_mtl_stages(after_stages);
+    const MTLStages b = to_mtl_stages(before_stages);
+    if (a != 0 && b != 0) {
+        [state->enc barrierAfterEncoderStages:a
+                          beforeEncoderStages:b
+                            visibilityOptions:MTL4VisibilityOptionDevice];
+        state->dirty_stages = 0;
+    }
+}
+
+namespace {
+
+void bind_args_to_slot(
+    id<MTLDevice> dev,
+    ComputeEncoderState* state,
+    const std::vector<BufferBinding>& buffers,
+    const std::vector<void*>& textures,
+    const std::vector<std::pair<const void*, size_t>>& bytes_args) {
+    id<MTL4ArgumentTable> at = state->slot->arg_table;
+    NSUInteger idx = 0;
+    for (const auto& b : buffers) {
+        if (b.mtl_buffer) {
+            id<MTLBuffer> buf = (__bridge id<MTLBuffer>)b.mtl_buffer;
+            [at setAddress:(buf.gpuAddress + b.offset) atIndex:idx];
+            state->slot->track_alloc(b.mtl_buffer);
+        } else {
+            [at setAddress:0 atIndex:idx];
+        }
+        ++idx;
+    }
+    for (const auto& ba : bytes_args) {
+        if (ba.first && ba.second > 0) {
+            auto [arena, off] = state->slot->alloc_uniform_bytes(dev, ba.first, ba.second);
+            [at setAddress:(arena.gpuAddress + off) atIndex:idx];
+        } else {
+            [at setAddress:0 atIndex:idx];
+        }
+        ++idx;
+    }
+    NSUInteger tex_idx = 0;
+    for (void* tptr : textures) {
+        if (tptr) {
+            id<MTLTexture> tex = (__bridge id<MTLTexture>)tptr;
+            [at setTexture:tex.gpuResourceID atIndex:tex_idx];
+            state->slot->track_alloc(tptr);
+        }
+        ++tex_idx;
+    }
+}
+
+}  // namespace
 
 void MetalContext::encode_compute(
     void* encoder_ptr,
@@ -305,28 +668,152 @@ void MetalContext::encode_compute(
     const std::vector<BufferBinding>& buffers,
     const std::vector<std::pair<const void*, size_t>>& bytes_args,
     uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
-    uint32_t tg_x, uint32_t tg_y, uint32_t tg_z) {
-    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder_ptr;
+    uint32_t tg_x, uint32_t tg_y, uint32_t tg_z,
+    bool barrier_before) {
+    if (grid_x == 0u || grid_y == 0u || grid_z == 0u) return;
+    auto* state = static_cast<ComputeEncoderState*>(encoder_ptr);
+    if (barrier_before && state->dirty_stages != 0) {
+        [state->enc barrierAfterEncoderStages:state->dirty_stages
+                          beforeEncoderStages:MTLStageDispatch
+                            visibilityOptions:MTL4VisibilityOptionDevice];
+        state->dirty_stages = 0;
+    }
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)device_;
     id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)compute_pipeline(kernel_name);
-    [enc setComputePipelineState:pso];
-    NSUInteger idx = 0;
-    for (const auto& b : buffers) {
-        if (b.mtl_buffer) {
-            [enc setBuffer:(__bridge id<MTLBuffer>)b.mtl_buffer offset:b.offset atIndex:idx];
-        } else {
-            [enc setBuffer:nil offset:0 atIndex:idx];
-        }
-        ++idx;
+    [state->enc setComputePipelineState:pso];
+    bind_args_to_slot(dev, state, buffers, {}, bytes_args);
+    const MTLSize tg = MTLSizeMake(tg_x, tg_y, tg_z);
+    const MTLSize groups = MTLSizeMake((grid_x + tg_x - 1u) / tg_x,
+                                       (grid_y + tg_y - 1u) / tg_y,
+                                       (grid_z + tg_z - 1u) / tg_z);
+    [state->enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
+    state->dirty_stages |= MTLStageDispatch;
+}
+
+void MetalContext::encode_compute_grid(
+    void* encoder_ptr,
+    const std::string& kernel_name,
+    const std::vector<BufferBinding>& buffers,
+    const std::vector<std::pair<const void*, size_t>>& bytes_args,
+    uint32_t tg_grid_x, uint32_t tg_grid_y, uint32_t tg_grid_z,
+    uint32_t tg_x, uint32_t tg_y, uint32_t tg_z,
+    bool barrier_before) {
+    if (tg_grid_x == 0u || tg_grid_y == 0u || tg_grid_z == 0u) return;
+    auto* state = static_cast<ComputeEncoderState*>(encoder_ptr);
+    if (barrier_before && state->dirty_stages != 0) {
+        [state->enc barrierAfterEncoderStages:state->dirty_stages
+                          beforeEncoderStages:MTLStageDispatch
+                            visibilityOptions:MTL4VisibilityOptionDevice];
+        state->dirty_stages = 0;
     }
-    for (const auto& [ptr, sz] : bytes_args) {
-        [enc setBytes:ptr length:sz atIndex:idx];
-        ++idx;
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)device_;
+    id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)compute_pipeline(kernel_name);
+    [state->enc setComputePipelineState:pso];
+    bind_args_to_slot(dev, state, buffers, {}, bytes_args);
+    [state->enc dispatchThreadgroups:MTLSizeMake(tg_grid_x, tg_grid_y, tg_grid_z)
+               threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, tg_z)];
+    state->dirty_stages |= MTLStageDispatch;
+}
+
+void MetalContext::encode_compute_indirect(
+    void* encoder_ptr,
+    const std::string& kernel_name,
+    const std::vector<BufferBinding>& buffers,
+    const std::vector<std::pair<const void*, size_t>>& bytes_args,
+    BufferBinding indirect_args,
+    uint32_t tg_x, uint32_t tg_y, uint32_t tg_z,
+    bool barrier_before) {
+    auto* state = static_cast<ComputeEncoderState*>(encoder_ptr);
+    if (barrier_before && state->dirty_stages != 0) {
+        [state->enc barrierAfterEncoderStages:state->dirty_stages
+                          beforeEncoderStages:MTLStageDispatch
+                            visibilityOptions:MTL4VisibilityOptionDevice];
+        state->dirty_stages = 0;
     }
-    MTLSize tg = MTLSizeMake(tg_x, tg_y, tg_z);
-    MTLSize groups = MTLSizeMake((grid_x + tg_x - 1u) / tg_x,
-                                 (grid_y + tg_y - 1u) / tg_y,
-                                 (grid_z + tg_z - 1u) / tg_z);
-    [enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)device_;
+    id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)compute_pipeline(kernel_name);
+    [state->enc setComputePipelineState:pso];
+    bind_args_to_slot(dev, state, buffers, {}, bytes_args);
+    id<MTLBuffer> ind_buf = (__bridge id<MTLBuffer>)indirect_args.mtl_buffer;
+    state->slot->track_alloc(indirect_args.mtl_buffer);
+    [state->enc dispatchThreadgroupsWithIndirectBuffer:(ind_buf.gpuAddress + indirect_args.offset)
+                                 threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, tg_z)];
+    state->dirty_stages |= MTLStageDispatch;
+}
+
+void MetalContext::encode_compute_texture(
+    void* encoder_ptr,
+    const std::string& kernel_name,
+    const std::vector<BufferBinding>& buffers,
+    const std::vector<void*>& textures,
+    const std::vector<std::pair<const void*, size_t>>& bytes_args,
+    uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+    uint32_t tg_x, uint32_t tg_y, uint32_t tg_z,
+    bool barrier_before) {
+    if (grid_x == 0u || grid_y == 0u || grid_z == 0u) return;
+    auto* state = static_cast<ComputeEncoderState*>(encoder_ptr);
+    if (barrier_before && state->dirty_stages != 0) {
+        [state->enc barrierAfterEncoderStages:state->dirty_stages
+                          beforeEncoderStages:MTLStageDispatch
+                            visibilityOptions:MTL4VisibilityOptionDevice];
+        state->dirty_stages = 0;
+    }
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)device_;
+    id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)compute_pipeline(kernel_name);
+    [state->enc setComputePipelineState:pso];
+    bind_args_to_slot(dev, state, buffers, textures, bytes_args);
+    const MTLSize tg = MTLSizeMake(tg_x, tg_y, tg_z);
+    const MTLSize groups = MTLSizeMake((grid_x + tg_x - 1u) / tg_x,
+                                       (grid_y + tg_y - 1u) / tg_y,
+                                       (grid_z + tg_z - 1u) / tg_z);
+    [state->enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
+    state->dirty_stages |= MTLStageDispatch;
+}
+
+void MetalContext::encode_fill_buffer(
+    void* encoder_ptr,
+    BufferBinding dst,
+    size_t bytes,
+    uint8_t value,
+    bool barrier_before) {
+    if (!dst.mtl_buffer || bytes == 0) return;
+    auto* state = static_cast<ComputeEncoderState*>(encoder_ptr);
+    if (barrier_before && state->dirty_stages != 0) {
+        [state->enc barrierAfterEncoderStages:state->dirty_stages
+                          beforeEncoderStages:MTLStageBlit
+                            visibilityOptions:MTL4VisibilityOptionDevice];
+        state->dirty_stages = 0;
+    }
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)dst.mtl_buffer;
+    state->slot->track_alloc(dst.mtl_buffer);
+    [state->enc fillBuffer:buf range:NSMakeRange(dst.offset, bytes) value:value];
+    state->dirty_stages |= MTLStageBlit;
+}
+
+void MetalContext::encode_copy_buffer(
+    void* encoder_ptr,
+    BufferBinding src,
+    BufferBinding dst,
+    size_t bytes,
+    bool barrier_before) {
+    if (!src.mtl_buffer || !dst.mtl_buffer || bytes == 0) return;
+    auto* state = static_cast<ComputeEncoderState*>(encoder_ptr);
+    if (barrier_before && state->dirty_stages != 0) {
+        [state->enc barrierAfterEncoderStages:state->dirty_stages
+                          beforeEncoderStages:MTLStageBlit
+                            visibilityOptions:MTL4VisibilityOptionDevice];
+        state->dirty_stages = 0;
+    }
+    id<MTLBuffer> sbuf = (__bridge id<MTLBuffer>)src.mtl_buffer;
+    id<MTLBuffer> dbuf = (__bridge id<MTLBuffer>)dst.mtl_buffer;
+    state->slot->track_alloc(src.mtl_buffer);
+    state->slot->track_alloc(dst.mtl_buffer);
+    [state->enc copyFromBuffer:sbuf
+                  sourceOffset:src.offset
+                      toBuffer:dbuf
+             destinationOffset:dst.offset
+                          size:bytes];
+    state->dirty_stages |= MTLStageBlit;
 }
 
 void MetalContext::dispatch_compute(
@@ -336,13 +823,9 @@ void MetalContext::dispatch_compute(
     const std::vector<std::pair<const void*, size_t>>& bytes_args,
     uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
     uint32_t tg_x, uint32_t tg_y, uint32_t tg_z) {
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd_buf;
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        encode_compute((__bridge void*)enc, kernel_name, buffers, bytes_args,
-                       grid_x, grid_y, grid_z, tg_x, tg_y, tg_z);
-        [enc endEncoding];
-    }
+    void* enc = begin_compute_encoder(cmd_buf);
+    encode_compute(enc, kernel_name, buffers, bytes_args, grid_x, grid_y, grid_z, tg_x, tg_y, tg_z, false);
+    end_compute_encoder(enc);
 }
 
 }  // namespace igs_metal

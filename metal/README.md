@@ -1,6 +1,8 @@
-# InstantGS — Apple Silicon (Metal 3.1) Port
+# InstantGS — Apple Silicon (Metal 4.1) Port
 
-Native macOS / Apple Silicon port of [InstantGS](https://github.com/jonggul2/InstantGS) built directly on **Metal 3.1**, **unified memory (`MTLResourceStorageModeShared`)**, **ImageIO**, and **ImGui Metal**. All existing Linux/CUDA files are left untouched.
+Native macOS / Apple Silicon port of [InstantGS](https://github.com/jonggul2/InstantGS) built directly on **Metal 4.1** (`-std=metal4.1`, macOS 27+), **MetalFX**, **unified memory (`MTLResourceStorageModeShared`)**, **ImageIO**, and **ImGui Metal**. All existing Linux/CUDA files are left untouched.
+
+> **macOS version note:** Wave 7 / `0.5.0` targets **macOS 27+ (Metal 4.1)**. For the final Metal 3.1 release (macOS 14–26), see [v0.4.0-metal](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal).
 
 ## Architecture & Key Apple Silicon Adaptations
 
@@ -8,14 +10,14 @@ All Metal port code lives under `metal/` (plus `CMakeLists.txt` and ImGui's Meta
 
 | Directory | Contents |
 | --- | --- |
-| `metal/runtime/` | `MetalContext`, shared unified-memory `MetalBuffer`, pipeline cache, compute-encoder fusion helpers |
-| `metal/shaders/` | Metal 3.1 kernels: prefix scan, 32-bit/64-bit WLMS radix sort, preprocess, compact tile binning, forward/depth/backward rasterizer, single-pass tiled L1+D-SSIM+L2 loss, fused Adam + FP16 `sh_rest` + GPU SH packer, GPU 3-NN KNN, multi-scale structure tensor, densification/pruning/Morton reorder, viewer overlays |
+| `metal/runtime/` | Native Metal 4.1 `MetalContext` (`MTL4CommandQueue`, pooled `MTL4CommandBuffer`/`MTL4CommandAllocator`/`MTL4ArgumentTable`, per-slot `MTLResidencySet` diffing, unified compute+blit encoder with explicit barriers, `MTLSharedEvent` timeline sync, `drain_residency()`), shared unified-memory `MetalBuffer` with `gpu_address()`, pipeline cache |
+| `metal/shaders/` | Metal 4.1 kernels (`-std=metal4.1`): `prepare_indirect_dispatch`, prefix scan, 32-bit/64-bit WLMS radix sort, preprocess, compact tile binning, forward/depth/backward rasterizer, single-pass tiled L1+D-SSIM+L2 loss, fused Adam + FP16 `sh_rest` + GPU SH packer, GPU 3-NN KNN, multi-scale structure tensor, densification/pruning/Morton reorder, viewer overlays |
 | `metal/rasterizer/` | `MetalRasterizer` (inference & training forward/backward, scan, radix sort, GPU quantized `sh_rest` packer) |
 | `metal/training/` | `MetalTrainer`, `DensityManager`, `LiveTrainSession`, GPU KNN, multi-scale structure tensor, training schedules, GPU 11×11 SSIM evaluator |
 | `metal/cli/` | Unified COLMAP (`.bin`/`.txt`/`points3D.ply`) + Nerfstudio/Instant-NGP `transforms.json` loader (lens undistortion, binary/alpha masks, conservative mask mips, `ViewImageCache` LRU) and standalone `instantgs-train` CLI |
-| `metal/viewer/` | Native `instantgs-viewer` (Splats / Depth / Initial Points / Ellipsoids, direct `.spz`/`.splat`/`.ply` opening, drag-and-drop hot-reload, exposure/gamma controls, `[B]` keyframe path editor + `--keyframes`, camera frustums, headless PNG & MP4 export, zero-copy live training with masks/appearance/low-VRAM, live loss/PSNR sparkline, split-screen GT comparison, `[M]` Quant8/FP32 toggle, VRAM readout, opacity/scale filters) |
+| `metal/viewer/` | Native `instantgs-viewer` (Splats / Depth / Initial Points / Ellipsoids, **MetalFX** spatial upscaling `--upscale` / `Off \| 0.67x \| 0.5x`, `MTLSharedEvent` GPU-to-GPU sync, direct `.spz`/`.splat`/`.ply` opening, drag-and-drop hot-reload, exposure/gamma controls, `[B]` keyframe path editor + `--keyframes`, camera frustums, headless PNG & MP4 export, zero-copy live training with masks/appearance/low-VRAM, live loss/PSNR sparkline, split-screen GT comparison, `[M]` Quant8/FP32 toggle, VRAM readout, opacity/scale filters) |
 | `metal/homebrew/` | Homebrew formula (`instantgs-metal.rb`) for macOS arm64 |
-| `metal/tests/` | Six native verification & benchmark suites (Phases 1–4 + Wave 5 masks/undistortion/`transforms.json`/appearance/opacity-reg/LRU + Wave 6 Mip-Splatting/depth/async) and Python/PyTorch MPS tests |
+| `metal/tests/` | Seven native verification & benchmark suites (Phases 1–4 + Wave 5 masks/undistortion/`transforms.json`/appearance/opacity-reg/LRU + Wave 6 Mip-Splatting/depth/async + Wave 7 Metal 4.1 runtime, single-CB indirect inference/training & overflow replay) and Python/PyTorch MPS tests |
 | `metal/common/` | Pure-C++ InstantGS block-quantized `sh_rest` encoder/decoder and `.splat` / Niantic `.spz` v2 exporters & loaders |
 | `metal/python/` | Installable package (`pyproject.toml` + `setup.py`) with pybind11 bindings (`_instantgs_metal`) and zero-copy PyTorch MPS `MetalGaussianRasterizer` autograd wrapper |
 | `metal/scripts/` | Selective HTTP Range dataset downloader (`fetch_tandt_db.py`), multi-scene benchmark runner (`benchmark_scenes.py`), and PyTorch MPS trainer (`train_mps.py`) |
@@ -37,13 +39,18 @@ Key optimizations for Apple Silicon:
   - **Mip-Splatting anti-aliased rendering**: configurable 2D Mip filter (`--filter_2d_var`, default `0.1`, viewer selector `Mip 0.1` | `EWA 0.3` | `Off`) + 3D smoothing filter (`--mip_splatting`, `--mip_3d_filter_size`, exact backward scale + opacity compensation gradients, and baked export into `.ply`/`.splat`/`.spz`).
   - **Depth supervision (`--depths`)**: ingests iPhone LiDAR / Polycam / ARKit / Depth Anything maps alongside `transforms.json` (`depth_file_path`, `depth_unit_scale_factor`) and COLMAP (16-bit PNG/TIFF via raw `CGDataProviderCopyData`, `.npy`, `.pfm`, discontinuity-safe downscale/mips/undistortion, LRU streaming), with differentiable expected depth rendering and 4 loss modes (`inv`, `metric`, `pearson`, `pearson_disp`), masked zero-leakage, and exponential weight decay.
   - **Async `B=1` GPU pipelining**: overlaps `cb2(t)` execution with CPU view selection/decoding and `cb1(t+1)` submission (`--async_pipeline` ON by default, `--no_async_pipeline` opt-out; `flush_async()` at all sync boundaries).
+- **Wave 7 native Metal 4.1 runtime, GPU-driven indirect pipeline & MetalFX**:
+  - **Native Metal 4.1 command & residency stack**: shaders compile with `-std=metal4.1`; `MetalContext` runs on `MTL4CommandQueue`, a 6-slot pool of reusable `MTL4CommandBuffer` + `MTL4CommandAllocator` + `MTL4ArgumentTable` + growing 256 KB uniform arenas, per-slot `MTLResidencySet` diffing with ARC-retained allocations, `MTLSharedEvent` timeline synchronization (`commit_async_signal` / `wait_completed`), unified compute+blit encoder (`encode_fill_buffer`, `encode_copy_buffer`, explicit intra-encoder & inter-encoder barriers), and `drain_residency()` cleanup after large buffer reshapes (legacy `MTLCommandQueue` retained only for ImGui/MetalFX presentation).
+  - **Single-command-buffer GPU-driven indirect pipeline**: `prepare_indirect_dispatch` (1 thread) populates scan, radix-sort, duplicate, and tile-range `DispatchArgs16` buffers on the GPU, eliminating the `cb1 → CPU → cb2` stall for both inference (`render_to_buffer`, `render_to_texture`, `render_depth_to_texture`, with 64-bit sort fallback for `num_tiles > 65,535`) and `B=1` training (sync & async) with automatic overflow detection, capacity growth, and sync replay.
+  - **Concurrent compute waves & inline blits**: runs Adam (`adam_step_geometry_dc` + `adam_step_sh_rest_*` + `adam_step_appearance`), `B>1` accumulate/scale, and densification `compact_all` / `reorder_morton` Stage 1 concurrently inside one `MTL4ComputeCommandEncoder` with inline `fillBuffer:`/`copyFromBuffer:` blits.
+  - **MetalFX spatial upscaling & GPU-to-GPU sync**: `instantgs-viewer` links `MetalFX` (`MTLFXSpatialScaler`, perceptual mode, private textures) with `--upscale FLOAT` (`0.5..1.0`) and an in-UI selector (`Off | 0.67x | 0.5x`), synchronized via `MTLSharedEvent` across interactive, headless PNG, and video export paths.
 - **4× smaller training image footprint**: `ColmapView` targets and progressive mips are stored as `uint8_t` CHW and decoded on the fly in `loss_fused_l1_ssim_u8`, `eval_ssim_11x11_u8`, and `st_u8_to_f32`, unlocking full-resolution (`-r 1`, `1957×1091`) training on 24 GB unified memory.
 - **Compressed export formats**: `.splat` (32 B/Gaussian web-viewer format, importance-sorted) and Niantic Scaniverse `.spz` v2 (gzip-compressed fixed-point + bucket-quantized SH via system `libz`), both directly viewable in `instantgs-viewer`.
 
 ## Prerequisites & Build
 
-- **Hardware / OS**: Apple Silicon Mac (M1/M2/M3/M4), macOS with Metal 3.1
-- **Toolchain**: Xcode Command Line Tools + Metal compiler (`xcrun metal`)
+- **Hardware / OS**: Apple Silicon Mac (M1/M2/M3/M4), **macOS 27+** with **Metal 4.1** (use `v0.4.0-metal` for Metal 3.1)
+- **Toolchain**: Xcode 27+ Command Line Tools + Metal 4.1 compiler (`xcrun metal -std=metal4.1`)
 - **Dependencies** (or install directly from the included Homebrew formula):
   ```bash
   brew install cmake ninja glfw
@@ -68,6 +75,7 @@ Built targets under `build/`:
 - `instantgs-metal-phase4-test` — Phase 4 GPU SH packer, fused loss, FP16 SH3 Adam, hardened COLMAP `.txt` mixed-res test & benchmarks
 - `instantgs-metal-wave5-test` — Wave 5 masked loss/SSIM/training, `OPENCV` undistortion + border mask, `transforms.json` + mask mips, affine appearance FD, decoupled opacity reg & low-VRAM LRU parity
 - `instantgs-metal-wave6-test` — Wave 6 Mip-Splatting 3D+2D FD & baked PLY reload, expected depth forward + 4-mode FD + mask zero-leakage, depth-supervised convergence, PNG16/NPY/PFM loader + LRU + OOB checks, and async `B=1` parity & throughput
+- `instantgs-metal-wave7-test` — Wave 7 Metal 4.1 runtime & inline blit, single-CB indirect inference (+ forced overflow & `P=0`), single-CB indirect `B=1` training (sync/async + overflow replay), and throughput benchmarks
 
 ## Training CLI (`instantgs-train`)
 
@@ -151,7 +159,7 @@ Headless split-screen Ground Truth comparison PNG:
 
 Controls:
 - **Camera**: `W A S D` move, `Q / E` down/up, `RMB + drag` look, `RMB + wheel` speed, `Shift` faster, `U / O` roll
-- **Modes & inspection**: `V` Free/Follow camera, `Space` pause follow, `Left / Right` step camera, `P` snap nearest, `C` toggle camera frustums, `Mode` dropdown (`Splats` / `Depth` / `Initial Points` / `Ellipsoids`), `2D Filter` selector (`Mip 0.1` / `EWA 0.3` / `Off`), `M` toggle Quant8/FP32 SH precision (with live VRAM readout), `Min α` / `Max scale` filters (`--min-opacity`, `--max-scale`), `Exposure` / `Gamma` sliders (`--exposure`, `--gamma`)
+- **Modes & inspection**: `V` Free/Follow camera, `Space` pause follow, `Left / Right` step camera, `P` snap nearest, `C` toggle camera frustums, `Mode` dropdown (`Splats` / `Depth` / `Initial Points` / `Ellipsoids`), `2D Filter` selector (`Mip 0.1` / `EWA 0.3` / `Off`), `MetalFX` selector (`Off` / `0.67x` / `0.5x`, CLI `--upscale FLOAT`), `M` toggle Quant8/FP32 SH precision (with live VRAM readout), `Min α` / `Max scale` filters (`--min-opacity`, `--max-scale`), `Exposure` / `Gamma` sliders (`--exposure`, `--gamma`)
 - **Keyframes & drag-and-drop**: `B` add camera keyframe (`Play`, `Save JSON`, `Clear`, `Export MP4` in panel; load via `--keyframes PATH.json`), drag-and-drop `.spz` / `.splat` / `.ply` / model folder onto the window to hot-reload
 - **Live training**: `T` pause/resume training, `G` toggle split-screen Ground Truth comparison (drag divider with LMB), `K` save checkpoint PLY (`+1` step, `steps/frame` cycle `1/2/4/8`, `Save SPZ`, and `Save Splat` in UI panel)
 - **General**: `H` hide UI, `F11` fullscreen, `Esc` quit
@@ -247,10 +255,26 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (`1,000` iterations, `--eval
 
 *Synthetic `B=1` async pipelining (`instantgs-metal-wave6-test` Test 5): `482.5 → 545.1 it/s` (`+13.0%`), `loss_diff = 0.00e+00`, `param_diff = 7.15e-07`.*
 
+### Wave 7 Metal 4.1 Benchmarks (Single-CB Indirect, Unified Encoder & Concurrent Waves)
+Measured on **Apple M4 Pro (24 GB unified memory)** (`1,000` iterations, `--eval`, macOS 27.4 / Metal 4.1):
+
+| Scene / Flags | Final P | Wave 6 (Metal 3.1) | Wave 7 (Metal 4.1) | Speedup | Peak RSS | Train PSNR / SSIM | Test PSNR / SSIM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `truck -r 1 1k` (`async` ON) | 1,105,860 | 22.06s (`45.3 it/s`) | **21.49s (`46.5 it/s`)** | **`-2.6%`** | 3,121.6 MB | 24.80 / 0.8759 | **24.08 / 0.8648** |
+| `truck -r 1 1k --low_vram` | 1,101,015 | 26.54s (`37.7 it/s`) | **26.01s (`38.4 it/s`)** | **`-2.0%`** | **1,758.8 MB** | 24.80 / 0.8756 | **24.10 / 0.8646** |
+| `truck -r 1 1k --mip_splatting` | 1,100,847 | 22.21s (`45.0 it/s`) | **21.68s (`46.1 it/s`)** | **`-2.4%`** | 3,121.8 MB | 24.79 / 0.8755 | **24.05 / 0.8644** |
+| `playroom -r 2 1k` | 329,585 | — | **5.41s (`184.8 it/s`)** | — | **636.8 MB** | 31.67 / 0.9311 | **28.98 / 0.8958** |
+| `playroom -r 2 1k --mip_splatting` | 326,671 | 5.47s (`182.7 it/s`) | **5.47s (`183.0 it/s`)** | `±0%` | 639.9 MB | 31.61 / 0.9302 | **29.01 / 0.8955** |
+
+Synthetic Metal 4.1 throughput on M4 Pro:
+- `instantgs-metal-test`: `P=100k @ 1280×720` (`289,350` pairs) **`0.686 ms (1,458.5 FPS)`**; `P=1M @ 1280×720` (`2,896,920` pairs) **`2.668 ms (374.8 FPS)`** (down from `3.003 ms` in Wave 4 / `4.692 ms` in Wave 3).
+- `instantgs-metal-train-test`: `P=100k @ 800×600` **`2.927 ms (341.7 it/s)`** (vs `3.037 ms / 329.3 it/s`); `1280×720` **`3.860 ms (259.0 it/s)`**.
+- `instantgs-metal-wave7-test` (single-CB GPU-driven indirect): `P=100k @ 1280×720` (`556,315` pairs) `2.121 ms (471.6 FPS)`; `P=1M @ 1280×720` (`5,560,269` pairs) `4.765 ms (209.9 FPS)`; single-CB async train `P=50k @ 640×480` **`1.937 ms/it (516.1 it/s)`**.
+
 *Note: `Test LPIPS` uses real AlexNet LPIPS (`lpips 0.1.4` on PyTorch MPS) evaluated over held-out `i % 8 == 0` views. On `playroom`, held-out test quality peaks around 3k–7k iterations before mildly overfitting at 30k (`35.66 dB` train vs `28.53 dB` test).*
 
 ### Releases & Continuous Integration
-- Prebuilt Apple Silicon binaries & Python wheel: [v0.3.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.3.0-metal) (`instantgs-metal-v0.3.0-macos-arm64.tar.gz`, `instantgs_metal-0.3.0-*.whl`, and self-contained source tarball).
+- Prebuilt Apple Silicon binaries & Python wheel (final Metal 3.1 release): [v0.4.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal) (`instantgs-metal-v0.4.0-macos-arm64.tar.gz`, `instantgs_metal-0.4.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
 
 ### Running Verification Suites
@@ -261,6 +285,7 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (`1,000` iterations, `--eval
 ./build/instantgs-metal-phase4-test
 ./build/instantgs-metal-wave5-test
 ./build/instantgs-metal-wave6-test
+./build/instantgs-metal-wave7-test
 ```
 
 ## Python & PyTorch MPS Bindings

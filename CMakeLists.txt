@@ -38,7 +38,7 @@ foreach(shader ${METAL_SHADER_SOURCES})
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/metal_air")
     add_custom_command(
         OUTPUT "${air_file}"
-        COMMAND xcrun -sdk macosx metal -std=metal3.1 -O2 -I "${METAL_SHADER_DIR}" -c "${shader}" -o "${air_file}"
+        COMMAND xcrun -sdk macosx metal -std=metal4.1 -O2 -I "${METAL_SHADER_DIR}" -c "${shader}" -o "${air_file}"
         DEPENDS "${shader}" "${METAL_SHADER_DIR}/shader_types.h"
         COMMENT "Compiling Metal shader ${name}.metal"
         VERBATIM
@@ -128,6 +128,13 @@ if(INSTANTGS_BUILD_TESTS)
     )
     target_compile_options(instantgs-metal-wave6-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(instantgs-metal-wave6-test PRIVATE instantgs_metal)
+
+    # Wave 7 verification executable (Metal 4.1 runtime, single-CB indirect pipeline, concurrent waves).
+    add_executable(instantgs-metal-wave7-test
+        metal/tests/test_wave7.mm
+    )
+    target_compile_options(instantgs-metal-wave7-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(instantgs-metal-wave7-test PRIVATE instantgs_metal)
 endif()
 
 if(INSTANTGS_BUILD_CLI)
@@ -186,6 +193,7 @@ if(INSTANTGS_BUILD_VIEWER)
     target_link_libraries(instantgs-viewer PRIVATE
         instantgs_metal
         imgui_metal
+        "-framework MetalFX"
         "-framework ImageIO"
         "-framework CoreGraphics"
         "-framework UniformTypeIdentifiers"

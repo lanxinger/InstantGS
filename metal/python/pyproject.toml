@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "instantgs-metal"
-version = "0.4.0"
-description = "Apple Silicon (Metal 3.1) rasterizer and zero-copy PyTorch MPS bindings for InstantGS"
+version = "0.5.0"
+description = "Apple Silicon (Metal 4.1, macOS 27+) rasterizer and zero-copy PyTorch MPS bindings for InstantGS"
 requires-python = ">=3.10"
 dependencies = ["numpy"]
 

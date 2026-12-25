@@ -276,13 +276,16 @@ private:
     void encode_appearance_backward(void* encoder, uint32_t view_idx, uint32_t width, uint32_t height,
                                     const MetalBuffer& pred_raw, const MetalBuffer& dL_dapp,
                                     MetalBuffer& dL_draw);
-    void encode_appearance_adam(void* encoder, uint32_t view_idx, const AdamConfig& cfg);
-    void apply_adam_on_encoder(void* encoder, const AdamConfig& cfg);
+    void encode_appearance_adam(void* encoder, uint32_t view_idx, const AdamConfig& cfg,
+                                const MetalBuffer* indirect_state = nullptr, bool barrier_before = true);
+    void apply_adam_on_encoder(void* encoder, const AdamConfig& cfg,
+                               const MetalBuffer* indirect_state = nullptr, bool barrier_before = true);
     double apply_adam_all(const AdamConfig& cfg, void* external_cmd_buf = nullptr);
 
     MetalContext& ctx_;
     MetalRasterizer& rast_;
-    uint32_t step_ = 0;
+    // Wave 6/7: Step counter (mutable only to roll back Adam step on rare indirect overflow).
+    mutable uint32_t step_ = 0;
     bool fp16_sh_moments_ = true;
 
     MetalBuffer pred_chw_;
@@ -319,10 +322,12 @@ private:
     MetalBuffer app_m_;
     MetalBuffer app_v_;
     MetalBuffer app_grad_;
-    std::vector<uint32_t> app_steps_;
+    mutable std::vector<uint32_t> app_steps_;
 
-    // Wave 6: async B=1 in-flight command buffer state.
+    // Wave 6/7: async B=1 in-flight command buffer state.
     mutable void* pending_cb2_ = nullptr;
+    mutable bool pending_was_indirect_ = false;
+    mutable uint32_t pending_app_view_ = 0xFFFFFFFFu;
     mutable std::vector<ViewImageCache::Handle> pending_handles_;
     mutable float last_completed_loss_ = 0.0f;
     mutable float last_completed_psnr_ = 0.0f;
