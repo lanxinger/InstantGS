@@ -181,12 +181,17 @@ kernel void backward_preprocess(
         exp(scales_raw[i3]) * u.scale_modifier,
         exp(scales_raw[i3 + 1u]) * u.scale_modifier,
         exp(scales_raw[i3 + 2u]) * u.scale_modifier);
+    const bool is_2dgs = ((u.flags & 1u) != 0u);
     const float s3d_sq = (u.has_filter_3d != 0u) ? max(filter_3d_var[idx], 0.0f) : 0.0f;
     const float3 s_sq = s_raw * s_raw;
-    const float3 s_eff = (s3d_sq > 0.0f) ? sqrt(s_sq + s3d_sq) : s_raw;
-    const float filter_3d_factor = (s3d_sq > 0.0f)
+    float3 s_eff = (s3d_sq > 0.0f) ? sqrt(s_sq + s3d_sq) : s_raw;
+    float filter_3d_factor = (s3d_sq > 0.0f)
         ? ((s_raw.x / s_eff.x) * (s_raw.y / s_eff.y) * (s_raw.z / s_eff.z))
         : 1.0f;
+    if (is_2dgs) {
+        s_eff.z = 0.0f;
+        filter_3d_factor = (s3d_sq > 0.0f) ? ((s_raw.x / s_eff.x) * (s_raw.y / s_eff.y)) : 1.0f;
+    }
 
     const float4 q_raw = float4(rotations_raw[i4], rotations_raw[i4 + 1u], rotations_raw[i4 + 2u], rotations_raw[i4 + 3u]);
     const float n2 = dot(q_raw, q_raw);
@@ -272,7 +277,7 @@ kernel void backward_preprocess(
 
     grad_scales_raw[i3 + 0u] = dot(R_row0, G_r0) * ratio_sq.x + c3d_grad.x;
     grad_scales_raw[i3 + 1u] = dot(R_row1, G_r1) * ratio_sq.y + c3d_grad.y;
-    grad_scales_raw[i3 + 2u] = dot(R_row2, G_r2) * ratio_sq.z + c3d_grad.z;
+    grad_scales_raw[i3 + 2u] = is_2dgs ? 0.0f : (dot(R_row2, G_r2) * ratio_sq.z + c3d_grad.z);
 
     // Exact quaternion backward matching preprocess.metal quat_to_rot_cols (verified to 1e-10).
     // R[r][c]:
@@ -325,4 +330,64 @@ kernel void backward_preprocess(
     grad_means3D[i3 + 0u] = total_mean_grad.x;
     grad_means3D[i3 + 1u] = total_mean_grad.y;
     grad_means3D[i3 + 2u] = total_mean_grad.z;
+}
+
+// Adds analytical normal-consistency rotation gradients from grad_normal_proj into grad_rotations.
+kernel void backward_add_normal_grad(
+    device const float* rotations_raw        [[buffer(0)]],
+    device const uint8_t* visible_mask       [[buffer(1)]],
+    device const uint8_t* normal_meta        [[buffer(2)]],
+    device const float* grad_normal_proj     [[buffer(3)]],
+    device float* grad_rotations             [[buffer(4)]],
+    constant BackwardPreprocessUniforms& u   [[buffer(5)]],
+    uint idx                                 [[thread_position_in_grid]])
+{
+    if (idx >= u.num_gaussians || visible_mask[idx] == 0u) return;
+    const uint64_t n3 = uint64_t(idx) * 3u;
+    const uint64_t i4 = uint64_t(idx) * 4u;
+    const float3 g_ncam = float3(grad_normal_proj[n3], grad_normal_proj[n3 + 1u], grad_normal_proj[n3 + 2u]);
+    if (g_ncam.x == 0.0f && g_ncam.y == 0.0f && g_ncam.z == 0.0f) return;
+
+    const uint8_t meta = normal_meta[idx];
+    const uint32_t axis = meta & 3u;
+    const float s_flip = (meta & 4u) ? -1.0f : 1.0f;
+
+    // Backprop through W2C_rot (viewmatrix is W2C^T row-major).
+    const float3 g_nw = s_flip * float3(
+        u.viewmatrix[0] * g_ncam.x + u.viewmatrix[1] * g_ncam.y + u.viewmatrix[2] * g_ncam.z,
+        u.viewmatrix[4] * g_ncam.x + u.viewmatrix[5] * g_ncam.y + u.viewmatrix[6] * g_ncam.z,
+        u.viewmatrix[8] * g_ncam.x + u.viewmatrix[9] * g_ncam.y + u.viewmatrix[10] * g_ncam.z);
+
+    // Row `axis` of R gets g_nw (G_r0/1/2 are rows of dL/dR, matching covariance convention).
+    float3 G_r0 = float3(0.0f), G_r1 = float3(0.0f), G_r2 = float3(0.0f);
+    if (axis == 0u)      { G_r0 = g_nw; }
+    else if (axis == 1u) { G_r1 = g_nw; }
+    else                 { G_r2 = g_nw; }
+
+    const float4 q_raw = float4(rotations_raw[i4], rotations_raw[i4 + 1u], rotations_raw[i4 + 2u], rotations_raw[i4 + 3u]);
+    const float n2 = dot(q_raw, q_raw);
+    const bool q_clamped = (n2 < 1.0e-24f);
+    const float inv_n = rsqrt(max(n2, 1.0e-24f));
+    const float4 q = q_raw * inv_n;
+    const float qr = q.x, qx = q.y, qy = q.z, qz = q.w;
+    const float tr = 2.0f * qr;
+    const float3 ta = 2.0f * float3(qx, qy, qz);
+    const float sym_xy = G_r0.y + G_r1.x;
+    const float sym_xz = G_r0.z + G_r2.x;
+    const float sym_yz = G_r1.z + G_r2.y;
+    const float skw_xy = G_r0.y - G_r1.x;
+    const float skw_xz = G_r2.x - G_r0.z;
+    const float skw_yz = G_r1.z - G_r2.y;
+
+    const float4 dL_dq = float4(
+        ta.z * skw_xy + ta.y * skw_xz + ta.x * skw_yz,
+        ta.y * sym_xy + ta.z * sym_xz + tr * skw_yz - 4.0f * qx * (G_r1.y + G_r2.z),
+        ta.x * sym_xy + tr * skw_xz + ta.z * sym_yz - 4.0f * qy * (G_r0.x + G_r2.z),
+        tr * skw_xy + ta.x * sym_xz + ta.y * sym_yz - 4.0f * qz * (G_r0.x + G_r1.y));
+    const float g_dot_q = q_clamped ? 0.0f : dot(dL_dq, q);
+    const float4 dL_dq_raw = (dL_dq - q * g_dot_q) * inv_n;
+    grad_rotations[i4 + 0u] += dL_dq_raw.x;
+    grad_rotations[i4 + 1u] += dL_dq_raw.y;
+    grad_rotations[i4 + 2u] += dL_dq_raw.z;
+    grad_rotations[i4 + 3u] += dL_dq_raw.w;
 }

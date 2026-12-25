@@ -48,6 +48,8 @@ struct AdamConfig {
     float opacity_reg = 0.0f;
     float appearance_lr = 1.0e-3f;
     float appearance_reg = 1.0e-2f;
+    float bilagrid_lr = 2.0e-3f;
+    float bilagrid_tv = 1.0e-3f;
 };
 
 struct BatchOptions {
@@ -56,6 +58,7 @@ struct BatchOptions {
     const std::vector<uint32_t>* view_ids = nullptr;
     const std::vector<const MetalBuffer*>* depths = nullptr;
     DepthLossConfig depth_cfg{};
+    float lambda_normal = 0.0f;
     float scale_modifier = 1.0f;
     std::function<void(void* encoder, uint32_t v_idx, uint32_t vw, uint32_t vh)> encode_step_stats;
     std::function<void(uint32_t v_idx, uint32_t vw, uint32_t vh)> post_view_stats;
@@ -117,6 +120,51 @@ public:
         uint32_t width, uint32_t height,
         MetalBuffer& dL_draw_out,
         float out_grad_params[12]);
+
+    // Wave 8: Per-camera 3D bilateral grid (16x16x8x12 affine color compensation).
+    void init_bilagrid(uint32_t num_views);
+    bool bilagrid_enabled() const { return bilagrid_views_ > 0u; }
+    uint32_t bilagrid_view_count() const { return bilagrid_views_; }
+    MetalBuffer& bilagrid_buf() { return bilagrid_grids_; }
+    const MetalBuffer& bilagrid_buf() const { return bilagrid_grids_; }
+    void apply_bilagrid_forward(
+        const MetalBuffer& pred_raw_chw,
+        uint32_t view_idx,
+        uint32_t width, uint32_t height,
+        MetalBuffer& pred_out);
+    void apply_bilagrid_backward(
+        const MetalBuffer& pred_raw_chw,
+        const MetalBuffer& dL_dout_chw,
+        uint32_t view_idx,
+        uint32_t width, uint32_t height,
+        float tv_weight,
+        MetalBuffer& dL_draw_out,
+        MetalBuffer& grid_grad_out);
+
+    // Wave 8: Depth-normal consistency loss.
+    void encode_normal_consistency_loss(
+        void* encoder,
+        const MetalBuffer& rendered_normal,
+        const MetalBuffer& rendered_depth,
+        const MetalBuffer& final_T,
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        float lambda_normal,
+        bool accum_depth,
+        MetalBuffer& dL_dnormal_out,
+        MetalBuffer& dL_ddepth_out,
+        const MetalBuffer* mask_u8 = nullptr);
+
+    float compute_normal_consistency_loss(
+        const MetalBuffer& rendered_normal,
+        const MetalBuffer& rendered_depth,
+        const MetalBuffer& final_T,
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        float lambda_normal,
+        MetalBuffer& dL_dnormal_out,
+        MetalBuffer& dL_ddepth_out,
+        const MetalBuffer* mask_u8 = nullptr);
 
     // Runs single-pass fused L1 + 3x3 D-SSIM + L2 loss, MSE, & gradient (optional binary mask).
     void encode_loss(
@@ -257,6 +305,7 @@ public:
     void export_ply(const std::string& path) const;
     void export_splat(const std::string& path) const;
     void export_spz(const std::string& path, uint8_t fractional_bits = 12) const;
+    void export_sog(const std::string& path, uint32_t sh_palette_size = 0) const;
 
     MetalBuffer& pred_buf() { return pred_chw_; }
     MetalBuffer& pred_depth_buf() { return pred_depth_; }
@@ -287,13 +336,24 @@ private:
         DepthLossConfig depth_cfg{};
         float scale_modifier = 1.0f;
         bool use_app = false;
+        bool use_bilagrid = false;
         bool use_depth = false;
+        bool use_normal = false;
+        float lambda_normal = 0.0f;
         uint32_t view_id = 0;
         std::function<void(void* encoder, uint32_t v_idx, uint32_t vw, uint32_t vh)> encode_step_stats;
     };
 
     void flush_async_impl(bool allow_replay) const;
     uint32_t replay_indirect_b1_sync(const PendingIndirectStep& st, double& out_ms);
+
+    void encode_bilagrid_forward(void* encoder, uint32_t view_idx, uint32_t width, uint32_t height,
+                                 const MetalBuffer& pred_raw, MetalBuffer& pred_out);
+    void encode_bilagrid_backward(void* encoder, uint32_t view_idx, uint32_t width, uint32_t height,
+                                  float tv_weight, const MetalBuffer& pred_raw, const MetalBuffer& dL_dout,
+                                  MetalBuffer& dL_draw);
+    void encode_bilagrid_adam(void* encoder, uint32_t view_idx, const AdamConfig& cfg,
+                              const MetalBuffer* indirect_state = nullptr, bool barrier_before = true);
 
     void encode_appearance_forward(void* encoder, uint32_t view_idx, uint32_t width, uint32_t height,
                                    const MetalBuffer& pred_raw, MetalBuffer& pred_app);
@@ -348,10 +408,23 @@ private:
     MetalBuffer app_grad_;
     mutable std::vector<uint32_t> app_steps_;
 
+    // Wave 8: per-camera bilateral grid & normal consistency state.
+    uint32_t bilagrid_views_ = 0;
+    MetalBuffer bilagrid_grids_;
+    MetalBuffer bilagrid_m_;
+    MetalBuffer bilagrid_v_;
+    MetalBuffer bilagrid_grad_;
+    mutable std::vector<uint32_t> bilagrid_steps_;
+    MetalBuffer pred_normal_;
+    MetalBuffer dL_dnormal_;
+    MetalBuffer grad_normal_proj_;
+    MetalBuffer normal_valid_count_;
+
     // Wave 6/7: async B=1 in-flight command buffer state.
     mutable void* pending_cb2_ = nullptr;
     mutable bool pending_was_indirect_ = false;
     mutable uint32_t pending_app_view_ = 0xFFFFFFFFu;
+    mutable uint32_t pending_bg_view_ = 0xFFFFFFFFu;
     mutable PendingIndirectStep pending_retry_{};
     mutable const MetalBuffer* active_indirect_state_ = nullptr;
     mutable std::vector<ViewImageCache::Handle> pending_handles_;

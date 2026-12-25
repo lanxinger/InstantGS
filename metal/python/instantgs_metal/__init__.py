@@ -1,4 +1,4 @@
-"""Python and PyTorch MPS bindings for InstantGS on Apple Silicon (Metal 3.1)."""
+"""Python and PyTorch MPS bindings for InstantGS on Apple Silicon (Metal 4.1, macOS 27+)."""
 from __future__ import annotations
 
 import os

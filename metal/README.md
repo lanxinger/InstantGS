@@ -15,12 +15,12 @@ All Metal port code lives under `metal/` (plus `CMakeLists.txt` and ImGui's Meta
 | `metal/rasterizer/` | `MetalRasterizer` (inference & training forward/backward, scan, radix sort, GPU quantized `sh_rest` packer) |
 | `metal/training/` | `MetalTrainer`, `DensityManager`, `LiveTrainSession`, GPU KNN, multi-scale structure tensor, training schedules, GPU 11×11 SSIM evaluator |
 | `metal/cli/` | Unified COLMAP (`.bin`/`.txt`/`points3D.ply`) + Nerfstudio/Instant-NGP `transforms.json` loader (lens undistortion, binary/alpha masks, conservative mask mips, `ViewImageCache` LRU) and standalone `instantgs-train` CLI |
-| `metal/viewer/` | Native `instantgs-viewer` (Splats / Depth / Initial Points / Ellipsoids, **MetalFX** spatial upscaling `--upscale` / `Off \| 0.67x \| 0.5x`, `MTLSharedEvent` GPU-to-GPU sync, direct `.spz`/`.splat`/`.ply` opening, drag-and-drop hot-reload, exposure/gamma controls, `[B]` keyframe path editor + `--keyframes`, camera frustums, headless PNG & MP4 export, zero-copy live training with masks/appearance/low-VRAM, live loss/PSNR sparkline, split-screen GT comparison, `[M]` Quant8/FP32 toggle, VRAM readout, opacity/scale filters) |
+| `metal/viewer/` | Native `instantgs-viewer` (Splats / Depth / Initial Points / Ellipsoids, double-buffered texture ring, **MetalFX Spatial & Temporal** upscaling `--upscale` / `--upscale_mode spatial\|temporal`, `MTLSharedEvent` GPU-to-GPU sync, direct `.spz`/`.splat`/`.ply` opening, drag-and-drop hot-reload, exposure/gamma controls, `[B]` keyframe path editor + `--keyframes`, camera frustums, headless PNG & MP4 export, zero-copy live training with masks/appearance/bilagrid/2DGS/low-VRAM, live loss/PSNR sparkline, split-screen GT comparison, `[M]` Quant8/FP32 toggle, VRAM readout, opacity/scale filters) |
 | `metal/homebrew/` | Homebrew formula (`instantgs-metal.rb`) for macOS arm64 |
-| `metal/tests/` | Seven native verification & benchmark suites (Phases 1–4 + Wave 5 masks/undistortion/`transforms.json`/appearance/opacity-reg/LRU + Wave 6 Mip-Splatting/depth/async + Wave 7 Metal 4.1 runtime, single-CB indirect inference/training & overflow replay) and Python/PyTorch MPS tests |
-| `metal/common/` | Pure-C++ InstantGS block-quantized `sh_rest` encoder/decoder and `.splat` / Niantic `.spz` v2 exporters & loaders |
-| `metal/python/` | Installable package (`pyproject.toml` + `setup.py`) with pybind11 bindings (`_instantgs_metal`) and zero-copy PyTorch MPS `MetalGaussianRasterizer` autograd wrapper |
-| `metal/scripts/` | Selective HTTP Range dataset downloader (`fetch_tandt_db.py`), multi-scene benchmark runner (`benchmark_scenes.py`), and PyTorch MPS trainer (`train_mps.py`) |
+| `metal/tests/` | Eight native verification & benchmark suites (Phases 1–4 + Wave 5–8) and Python/PyTorch MPS tests |
+| `metal/common/` | Pure-C++ InstantGS block-quantized `sh_rest` encoder/decoder, `.splat` / Niantic `.spz` v2 exporters & loaders, and GPU TSDF + Marching Tetrahedra `.obj` / `.glb` / `.usdz` mesh exporter |
+| `metal/python/` | Installable package (`pyproject.toml` + `setup.py` + `README.md`) with pybind11 bindings (`_instantgs_metal`) and zero-copy PyTorch MPS `MetalGaussianRasterizer` autograd wrapper |
+| `metal/scripts/` | One-command Apple capture pipeline (`capture_to_splat.py`), selective HTTP Range dataset downloader (`fetch_tandt_db.py`), multi-scene benchmark runner (`benchmark_scenes.py`), and PyTorch MPS trainer (`train_mps.py`) |
 
 Key optimizations for Apple Silicon:
 - **No decoupled lookback + 32-bit packed tile-depth sort**: hierarchical threadgroup-safe exclusive prefix scan and double-buffered 4-pass **32-bit packed `(tile_id, fp32_prefix_depth)`** stable WLMS radix sort (`num_tiles <= 65,535`, ~4K resolution) with automatic fallback to 64-bit (`uchar` counts + `simd_ballot` histogram pre-aggregation).
@@ -44,6 +44,12 @@ Key optimizations for Apple Silicon:
   - **Single-command-buffer GPU-driven indirect pipeline**: `prepare_indirect_dispatch` (1 thread) populates scan, radix-sort, duplicate, and tile-range `DispatchArgs16` buffers on the GPU, eliminating the `cb1 → CPU → cb2` stall for both inference (`render_to_buffer`, `render_to_texture`, `render_depth_to_texture`, with 64-bit sort fallback for `num_tiles > 65,535`) and `B=1` training (sync & async) with automatic overflow detection, capacity growth, and sync replay.
   - **Concurrent compute waves & inline blits**: runs Adam (`adam_step_geometry_dc` + `adam_step_sh_rest_*` + `adam_step_appearance`), `B>1` accumulate/scale, and densification `compact_all` / `reorder_morton` Stage 1 concurrently inside one `MTL4ComputeCommandEncoder` with inline `fillBuffer:`/`copyFromBuffer:` blits.
   - **MetalFX spatial upscaling & GPU-to-GPU sync**: `instantgs-viewer` links `MetalFX` (`MTLFXSpatialScaler`, perceptual mode, private textures) with `--upscale FLOAT` (`0.5..1.0`) and an in-UI selector (`Off | 0.67x | 0.5x`), synchronized via `MTLSharedEvent` across interactive, headless PNG, and video export paths.
+- **Wave 8 bilateral grid, 2DGS/normals, TSDF/USDZ & MetalFX Temporal**:
+  - **Double-buffered viewer textures & MetalFX Temporal (`--upscale_mode temporal`)**: 2-slot ring (`splat_tex[2]`, `splat_low_tex[2]`, `depth_low_tex[2]`, `motion_low_tex[2]`) with per-slot `present_done_ev` sync overlaps compute with presentation; single-pass `render_forward_temporal_gbuffer` emits `RGBA8Unorm` color, `R32Float` NDC depth, and `RG16Float` pixel motion vectors fed into `MTLFXTemporalScaler` with 8-sample Halton jitter and automatic camera-cut/resize/live-train reset.
+  - **Per-view 3D bilateral grid (`--bilagrid`)**: `16×16×8×12` affine color compensation per view with exact analytical luma-guidance chain-rule backward, 3D finite-difference TV smoothness (`--bilagrid_tv`), and indirect-overflow-gated Adam (`--bilagrid_lr`).
+  - **2DGS planar disks (`--2dgs`) & depth-normal consistency (`--lambda_normal`)**: rank-2 tangent disks (`s_eff.z = 0`, `grad_scales_raw.z = 0`), analytical camera-facing normals (`compute_projected_normals`), depth+normal forward/backward rasterization, and exact `loss_normal_consistency` rotation + depth gradients.
+  - **GPU TSDF + Marching Tetrahedra & `.obj` / `.glb` / `.usdz` export**: `tsdf_integrate` kernel + 6-tetrahedra extraction with edge-key deduplication, glTF 2.0 binary `.glb`, and 64-byte-aligned store-only `.usdz` (`UsdPreviewSurface` + `primvars:displayColor`, verified by Apple `/usr/bin/usdchecker`).
+  - **One-command Apple capture pipeline (`metal/scripts/capture_to_splat.py`)**: auto-detects Polycam / ARKit / Object Capture / Record3D / Nerfstudio (`transforms.json`) / COLMAP, converts Record3D `metadata` + `rgbd/`, auto-enables `--mip_splatting`, `--depths`, `--bilagrid`, and `--low_vram`, and outputs `.ply`, `.splat`, `.spz`, and `.usdz`.
 - **4× smaller training image footprint**: `ColmapView` targets and progressive mips are stored as `uint8_t` CHW and decoded on the fly in `loss_fused_l1_ssim_u8`, `eval_ssim_11x11_u8`, and `st_u8_to_f32`, unlocking full-resolution (`-r 1`, `1957×1091`) training on 24 GB unified memory.
 - **Compressed export formats**: `.splat` (32 B/Gaussian web-viewer format, importance-sorted) and Niantic Scaniverse `.spz` v2 (gzip-compressed fixed-point + bucket-quantized SH via system `libz`), both directly viewable in `instantgs-viewer`.
 
@@ -128,12 +134,15 @@ Example:
 | `--sh_degree` | `3` | Maximum spherical harmonics degree (`0..3`) |
 | `--export_splat PATH` | off | Export antimatter15 / web-viewer `.splat` (32 B/Gaussian) |
 | `--export_spz PATH` | off | Export Niantic Scaniverse `.spz` v2 (gzip via `libz`) |
+| `--export_sog PATH` | off | Export PlayCanvas **SOG v3** (`.sog` ZIP bundle, or directory / `meta.json`; static `libwebp` lossless, ImageIO PNG fallback) |
+| `--sog_palette N` | `0` (auto) | Fixed SH palette size for `--export_sog` (`0` = exact for `P <= 1024`, up to `16384` auto, max `262144`) |
 
 ## Native Metal Viewer & Live Training (`instantgs-viewer`)
 
-View a trained checkpoint, or open a standalone `.spz`, `.splat`, or `.ply` directly (auto-framed orbit cameras):
+View a trained checkpoint, or open a standalone `.sog` (v2/v3), SOG `meta.json`/folder, `.spz`, `.splat`, or `.ply` directly (auto-framed orbit cameras):
 ```bash
 ./build/instantgs-viewer -m ./out/truck_1k
+./build/instantgs-viewer ./out/truck.sog
 ./build/instantgs-viewer ./out/truck.spz
 ./build/instantgs-viewer ./out/truck.splat
 ```
@@ -159,9 +168,9 @@ Headless split-screen Ground Truth comparison PNG:
 
 Controls:
 - **Camera**: `W A S D` move, `Q / E` down/up, `RMB + drag` look, `RMB + wheel` speed, `Shift` faster, `U / O` roll
-- **Modes & inspection**: `V` Free/Follow camera, `Space` pause follow, `Left / Right` step camera, `P` snap nearest, `C` toggle camera frustums, `Mode` dropdown (`Splats` / `Depth` / `Initial Points` / `Ellipsoids`), `2D Filter` selector (`Mip 0.1` / `EWA 0.3` / `Off`), `MetalFX` selector (`Off` / `0.67x` / `0.5x`, CLI `--upscale FLOAT`), `M` toggle Quant8/FP32 SH precision (with live VRAM readout), `Min α` / `Max scale` filters (`--min-opacity`, `--max-scale`), `Exposure` / `Gamma` sliders (`--exposure`, `--gamma`)
-- **Keyframes & drag-and-drop**: `B` add camera keyframe (`Play`, `Save JSON`, `Clear`, `Export MP4` in panel; load via `--keyframes PATH.json`), drag-and-drop `.spz` / `.splat` / `.ply` / model folder onto the window to hot-reload
-- **Live training**: `T` pause/resume training, `G` toggle split-screen Ground Truth comparison (drag divider with LMB), `K` save checkpoint PLY (`+1` step, `steps/frame` cycle `1/2/4/8`, `Save SPZ`, and `Save Splat` in UI panel)
+- **Modes & inspection**: `V` Free/Follow camera, `Space` pause follow, `Left / Right` step camera, `P` snap nearest, `C` toggle camera frustums, `Mode` dropdown (`Splats` / `Depth` / `Initial Points` / `Ellipsoids`), `2D Filter` selector (`Mip 0.1` / `EWA 0.3` / `Off`), `FX Spat` / `FX Temp` selectors (`Off` / `0.67x` / `0.5x`, CLI `--upscale FLOAT --upscale_mode spatial|temporal`), `M` toggle Quant8/FP32 SH precision (with live VRAM readout), `Min α` / `Max scale` filters (`--min-opacity`, `--max-scale`), `Exposure` / `Gamma` sliders (`--exposure`, `--gamma`)
+- **Keyframes & drag-and-drop**: `B` add camera keyframe (`Play`, `Save JSON`, `Clear`, `Export MP4` in panel; load via `--keyframes PATH.json`), drag-and-drop `.sog` / `meta.json` / `.spz` / `.splat` / `.ply` / model folder onto the window to hot-reload
+- **Live training**: `T` pause/resume training, `G` toggle split-screen Ground Truth comparison (drag divider with LMB), `K` save checkpoint PLY (`+1` step, `steps/frame` cycle `1/2/4/8`, `SPZ`, `SOG`, and `Splat` export buttons in UI panel)
 - **General**: `H` hide UI, `F11` fullscreen, `Esc` quit
 
 ## Verified Apple M4 Pro Benchmarks
@@ -271,10 +280,25 @@ Synthetic Metal 4.1 throughput on M4 Pro:
 - `instantgs-metal-train-test`: `P=100k @ 800×600` **`2.927 ms (341.7 it/s)`** (vs `3.037 ms / 329.3 it/s`); `1280×720` **`3.860 ms (259.0 it/s)`**.
 - `instantgs-metal-wave7-test` (single-CB GPU-driven indirect): `P=100k @ 1280×720` (`556,315` pairs) `2.121 ms (471.6 FPS)`; `P=1M @ 1280×720` (`5,560,269` pairs) `4.765 ms (209.9 FPS)`; single-CB async train `P=50k @ 640×480` **`1.937 ms/it (516.1 it/s)`**.
 
+### Wave 8 Quality, Geometry & Apple Ecosystem Benchmarks
+Measured on **Apple M4 Pro (24 GB unified memory)** (`1,000` iterations, `--eval`, macOS 27.4 / Metal 4.1):
+
+| Scene / Flags | Final P | Train (s) | it/s | Peak RSS | Train PSNR / SSIM | Test PSNR / SSIM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `truck -r 1 1k` (default) | 1,101,426 | **21.65** | **46.2** | 3,123.6 MB | 24.81 / 0.8757 | **24.08 / 0.8646** |
+| `truck -r 1 1k --bilagrid` | 1,072,849 | 36.68 | 27.3 | 3,165.2 MB | 24.70 / **0.8785** | 24.07 / **0.8672** (`+0.0026`) |
+| `playroom -r 2 1k` (default) | 330,923 | **5.51** | **181.4** | **640.7 MB** | 31.71 / 0.9311 | **29.09 / 0.8970** |
+| `playroom -r 2 1k --2dgs --lambda_normal 0.05 --export_usdz` | 342,361 | 5.94 | 168.3 | 650.4 MB | 30.59 / 0.9168 | 28.08 / 0.8830 |
+| `train -r 2 1k --bilagrid` | 551,748 | **18.72** | **53.4** | **1,379.2 MB** | **21.11 / 0.7835** | **20.01 / 0.7666** (`+0.56 dB` vs Wave 3/4) |
+
+*TSDF mesh on `playroom` (`--mesh_res 128 --mesh_views 48`): **`277,377` verts / `541,314` tris** extracted in **`0.09s`**, exported to `37.19 MB` `.usdz` (validated with Apple `/usr/bin/usdchecker`: `Success!`).*
+
+*PlayCanvas SOG v3 compression on `playroom` (`-r 2 --iterations 1000 --mip_splatting`, `323,342` Gaussians, SH deg 3): `.ply` **`72.78 MB`** → `.spz` **`5.55 MB` (`13.11×`)** → **`.sog` v3 `4.86 MB` (`14.98×` vs PLY)** in **`4.80s`** (`shN.count = 16,384`, lossless WebP via statically linked `libwebp`, zero runtime dylib deps).*
+
 *Note: `Test LPIPS` uses real AlexNet LPIPS (`lpips 0.1.4` on PyTorch MPS) evaluated over held-out `i % 8 == 0` views. On `playroom`, held-out test quality peaks around 3k–7k iterations before mildly overfitting at 30k (`35.66 dB` train vs `28.53 dB` test).*
 
 ### Releases & Continuous Integration
-- Prebuilt Apple Silicon binaries & Python wheel (final Metal 3.1 release): [v0.4.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal) (`instantgs-metal-v0.4.0-macos-arm64.tar.gz`, `instantgs_metal-0.4.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball).
+- Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.5.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.5.0-metal) (`instantgs-metal-v0.5.0-macos-arm64.tar.gz`, `instantgs_metal-0.5.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
 
 ### Running Verification Suites
@@ -286,6 +310,7 @@ Synthetic Metal 4.1 throughput on M4 Pro:
 ./build/instantgs-metal-wave5-test
 ./build/instantgs-metal-wave6-test
 ./build/instantgs-metal-wave7-test
+./build/instantgs-metal-wave8-test
 ```
 
 ## Python & PyTorch MPS Bindings

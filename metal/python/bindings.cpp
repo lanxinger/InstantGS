@@ -544,6 +544,8 @@ PYBIND11_MODULE(_instantgs_metal, m) {
         .def("export_splat", [](const PyTrainer& t, const std::string& p) { t.trainer.export_splat(p); })
         .def("export_spz", [](const PyTrainer& t, const std::string& p, uint8_t fb) { t.trainer.export_spz(p, fb); },
              py::arg("path"), py::arg("fractional_bits") = uint8_t(12))
+        .def("export_sog", [](const PyTrainer& t, const std::string& p, uint32_t k) { t.trainer.export_sog(p, k); },
+             py::arg("path"), py::arg("sh_palette_size") = uint32_t(0))
         .def("set_fp16_sh_moments", [](PyTrainer& t, bool en) { t.trainer.set_fp16_sh_moments(en); })
         .def("fp16_sh_moments", [](const PyTrainer& t) { return t.trainer.fp16_sh_moments(); });
 
@@ -553,6 +555,8 @@ PYBIND11_MODULE(_instantgs_metal, m) {
         .def("export_splat", &igs_metal::LiveTrainSession::export_splat, py::arg("path"))
         .def("export_spz", &igs_metal::LiveTrainSession::export_spz,
              py::arg("path"), py::arg("fractional_bits") = uint8_t(12))
+        .def("export_sog", &igs_metal::LiveTrainSession::export_sog,
+             py::arg("path"), py::arg("sh_palette_size") = uint32_t(0))
         .def("iteration", &igs_metal::LiveTrainSession::iteration)
         .def("max_iterations", &igs_metal::LiveTrainSession::max_iterations)
         .def("gaussian_count", &igs_metal::LiveTrainSession::gaussian_count)

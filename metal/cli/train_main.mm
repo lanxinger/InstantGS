@@ -1,4 +1,5 @@
 #include "metal/cli/colmap_loader.h"
+#include "metal/common/mesh_export.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
 #include "metal/training/metal_densification.h"
@@ -36,8 +37,11 @@ constexpr const char* kUsage =
     "[--depths DIR|none] [--depth_mode inv|metric|pearson|pearson_disp] "
     "[--lambda_depth F] [--depth_decay F] [--depth_scale F] "
     "[--async_pipeline | --no_async_pipeline] "
+    "[--bilagrid] [--bilagrid_lr F] [--bilagrid_tv F] "
+    "[--2dgs] [--lambda_normal F] [--normal_from_iter N] "
     "[--low_vram] [--image_cache_mb N] "
-    "[--export_splat PATH] [--export_spz PATH]";
+    "[--export_splat PATH] [--export_spz PATH] [--export_sog PATH] [--sog_palette N] "
+    "[--export_mesh PATH] [--export_usdz PATH] [--mesh_res N] [--mesh_views N]";
 
 constexpr float kShC0 = 0.28209479177387814f;
 
@@ -91,7 +95,11 @@ EvalMetrics eval_views_metrics(
 int main(int argc, char** argv) {
     try {
         std::string source_path, model_path;
-        std::string export_splat_path, export_spz_path;
+        std::string export_splat_path, export_spz_path, export_sog_path, export_mesh_path, export_usdz_path;
+        uint32_t sog_palette = 0;
+        uint32_t mesh_res = 256;
+        uint32_t mesh_views = 64;
+        bool lambda_normal_explicit = false;
         igs_metal::SceneLoadOptions load_opts{};
         int progressive_override = -1;
         bool batch_size_explicit = false;
@@ -198,6 +206,31 @@ int main(int argc, char** argv) {
                 export_splat_path = next();
             } else if (a == "--export_spz") {
                 export_spz_path = next();
+            } else if (a == "--export_sog") {
+                export_sog_path = next();
+            } else if (a == "--sog_palette") {
+                sog_palette = static_cast<uint32_t>(std::max(0, std::stoi(next())));
+            } else if (a == "--bilagrid") {
+                cfg.use_bilagrid = true;
+            } else if (a == "--bilagrid_lr") {
+                cfg.bilagrid_lr = std::max(0.0f, std::stof(next()));
+            } else if (a == "--bilagrid_tv") {
+                cfg.bilagrid_tv = std::max(0.0f, std::stof(next()));
+            } else if (a == "--2dgs") {
+                cfg.use_2dgs = true;
+            } else if (a == "--lambda_normal") {
+                cfg.lambda_normal = std::max(0.0f, std::stof(next()));
+                lambda_normal_explicit = true;
+            } else if (a == "--normal_from_iter") {
+                cfg.normal_from_iter = static_cast<uint32_t>(std::max(0, std::stoi(next())));
+            } else if (a == "--export_mesh") {
+                export_mesh_path = next();
+            } else if (a == "--export_usdz") {
+                export_usdz_path = next();
+            } else if (a == "--mesh_res") {
+                mesh_res = static_cast<uint32_t>(std::clamp(std::stoi(next()), 16, 512));
+            } else if (a == "--mesh_views") {
+                mesh_views = static_cast<uint32_t>(std::clamp(std::stoi(next()), 1, 256));
             } else {
                 throw std::runtime_error("Unrecognized argument: " + a);
             }
@@ -210,6 +243,13 @@ int main(int argc, char** argv) {
         if (depths_flag_explicit && !lambda_depth_explicit) {
             cfg.lambda_depth = 0.1f;
         }
+        if (cfg.use_2dgs && !lambda_normal_explicit) {
+            cfg.lambda_normal = 0.05f;
+        }
+        if (cfg.use_bilagrid && cfg.use_appearance) {
+            std::cerr << "Note: both --bilagrid and --appearance set; using --bilagrid.\n";
+            cfg.use_appearance = false;
+        }
         // Only decode depth files if depth supervision is actually enabled.
         if (cfg.lambda_depth <= 0.0f && load_opts.depths_dir.empty()) {
             load_opts.depths_dir = "none";
@@ -221,6 +261,7 @@ int main(int argc, char** argv) {
         igs_metal::MetalContext ctx;
         igs_metal::MetalRasterizer rast(ctx);
         rast.set_filter_2d_var(cfg.filter_2d_var);
+        rast.set_2dgs(cfg.use_2dgs);
 
         std::printf("InstantGS Metal Trainer on %s\n", ctx.device_name().c_str());
         auto scene = igs_metal::load_scene(ctx, source_path, load_opts);
@@ -228,12 +269,14 @@ int main(int argc, char** argv) {
         const uint32_t init_P = static_cast<uint32_t>(scene.points_xyz.size() / 3u);
         std::printf("Loaded %s scene: %zu train, %zu test, %u pts, extent=%.3f "
                     "(masked=%zu, depths=%zu, undistorted=%zu, progressive=%s, fp16_sh=%s, "
-                    "app=%s, mip=%s, f2d=%.2f, async=%s, cache=%zuMB)\n",
+                    "app=%s, bilagrid=%s, 2dgs=%s, ln=%.3f, mip=%s, f2d=%.2f, async=%s, cache=%zuMB)\n",
                     scene.dataset_type.c_str(),
                     scene.train_views.size(), scene.test_views.size(), init_P, scene.cameras_extent,
                     scene.masked_view_count, scene.depth_view_count, scene.undistorted_view_count,
                     progressive ? "on" : "off", fp16_sh ? "on" : "off",
                     cfg.use_appearance ? "on" : "off",
+                    cfg.use_bilagrid ? "on" : "off",
+                    cfg.use_2dgs ? "on" : "off", cfg.lambda_normal,
                     cfg.use_mip_splatting ? "on" : "off", cfg.filter_2d_var,
                     cfg.async_pipeline ? "on" : "off", load_opts.image_cache_mb);
         if (!scene.train_views.empty()) {
@@ -309,7 +352,9 @@ int main(int argc, char** argv) {
 
         igs_metal::MetalTrainer trainer(ctx, rast);
         trainer.set_fp16_sh_moments(fp16_sh);
-        if (cfg.use_appearance) {
+        if (cfg.use_bilagrid) {
+            trainer.init_bilagrid(static_cast<uint32_t>(scene.train_views.size()));
+        } else if (cfg.use_appearance) {
             trainer.init_appearance(static_cast<uint32_t>(scene.train_views.size()));
         }
         igs_metal::DensityManager density(ctx, rast, trainer);
@@ -390,6 +435,8 @@ int main(int argc, char** argv) {
             ac.opacity_reg = cfg.lambda_opacity_reg;
             ac.appearance_lr = cfg.appearance_lr;
             ac.appearance_reg = cfg.appearance_reg;
+            ac.bilagrid_lr = cfg.bilagrid_lr;
+            ac.bilagrid_tv = cfg.bilagrid_tv;
 
             std::vector<size_t> batch_ids;
             std::vector<uint32_t> view_ids_u32;
@@ -453,7 +500,8 @@ int main(int argc, char** argv) {
                 opts.depth_cfg.min_depth = cfg.depth_min;
             }
             opts.valid_pixels = &batch_vp;
-            opts.view_ids = cfg.use_appearance ? &view_ids_u32 : nullptr;
+            opts.view_ids = (cfg.use_bilagrid || cfg.use_appearance) ? &view_ids_u32 : nullptr;
+            opts.lambda_normal = (cfg.lambda_normal > 0.0f && iter >= cfg.normal_from_iter) ? cfg.lambda_normal : 0.0f;
             opts.fuse_single_view = !record_freq;
             opts.async_pipeline = cfg.async_pipeline && !record_freq;
             if (opts.async_pipeline) opts.pinned_handles = std::move(batch_handles);
@@ -560,6 +608,45 @@ int main(int argc, char** argv) {
             const double mb = double(std::filesystem::file_size(export_spz_path)) / (1024.0 * 1024.0);
             std::printf("Exported .spz to %s (%.2f MB, %.2fx vs PLY)\n",
                         export_spz_path.c_str(), mb, mb > 0.0 ? ply_mb / mb : 0.0);
+        }
+        if (!export_sog_path.empty()) {
+            const auto t_s0 = std::chrono::steady_clock::now();
+            trainer.export_sog(export_sog_path, sog_palette);
+            const double s_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_s0).count();
+            double bytes = 0.0;
+            if (std::filesystem::is_directory(export_sog_path)) {
+                for (const auto& entry : std::filesystem::directory_iterator(export_sog_path)) {
+                    if (entry.is_regular_file()) bytes += double(entry.file_size());
+                }
+            } else if (std::filesystem::is_regular_file(export_sog_path)) {
+                bytes = double(std::filesystem::file_size(export_sog_path));
+            }
+            const double mb = bytes / (1024.0 * 1024.0);
+            std::printf("Exported .sog (v3) to %s (%.2f MB, %.2fx vs PLY) in %.2fs\n",
+                        export_sog_path.c_str(), mb, mb > 0.0 ? ply_mb / mb : 0.0, s_s);
+        }
+        if (!export_mesh_path.empty() || !export_usdz_path.empty()) {
+            igs_metal::TSDFExtractConfig mcfg{};
+            mcfg.resolution = mesh_res;
+            mcfg.max_views = mesh_views;
+            mcfg.bg = bg;
+            const auto t_m0 = std::chrono::steady_clock::now();
+            const auto mesh = igs_metal::extract_tsdf_mesh(
+                ctx, rast, all_train_cams, all_train_w, all_train_h, mcfg);
+            const double m_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_m0).count();
+            std::printf("Extracted TSDF mesh (res=%u, views=%u): %zu verts, %zu tris in %.2fs\n",
+                        mesh_res, std::min<uint32_t>(mesh_views, uint32_t(all_train_cams.size())),
+                        mesh.positions.size(), mesh.faces.size(), m_s);
+            if (!export_mesh_path.empty()) {
+                igs_metal::export_mesh_auto(export_mesh_path, mesh);
+                const double mb = double(std::filesystem::file_size(export_mesh_path)) / (1024.0 * 1024.0);
+                std::printf("Exported mesh to %s (%.2f MB)\n", export_mesh_path.c_str(), mb);
+            }
+            if (!export_usdz_path.empty()) {
+                igs_metal::export_mesh_usdz(export_usdz_path, mesh);
+                const double mb = double(std::filesystem::file_size(export_usdz_path)) / (1024.0 * 1024.0);
+                std::printf("Exported .usdz to %s (%.2f MB)\n", export_usdz_path.c_str(), mb);
+            }
         }
         return 0;
     } catch (const std::exception& e) {

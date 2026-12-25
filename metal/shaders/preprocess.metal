@@ -167,18 +167,22 @@ kernel void preprocess_gaussians(
 
     const float inv_z = 1.0f / pz;
     const float2 point_image = float2(
-        fma(u.focal_x * px, inv_z, u.image_centre_x),
-        fma(u.focal_y * py, inv_z, u.image_centre_y));
+        fma(u.focal_x * px, inv_z, u.image_centre_x + u.jitter_x),
+        fma(u.focal_y * py, inv_z, u.image_centre_y + u.jitter_y));
 
     const float3 s_raw = float3(
         exp(scales_raw[idx * 3u]) * u.scale_modifier,
         exp(scales_raw[idx * 3u + 1u]) * u.scale_modifier,
         exp(scales_raw[idx * 3u + 2u]) * u.scale_modifier);
     const float s3d_sq = (u.has_filter_3d != 0u) ? max(filter_3d_var[idx], 0.0f) : 0.0f;
-    const float3 s_eff = (s3d_sq > 0.0f) ? sqrt(s_raw * s_raw + s3d_sq) : s_raw;
-    const float filter_3d_factor = (s3d_sq > 0.0f)
+    float3 s_eff = (s3d_sq > 0.0f) ? sqrt(s_raw * s_raw + s3d_sq) : s_raw;
+    float filter_3d_factor = (s3d_sq > 0.0f)
         ? ((s_raw.x / s_eff.x) * (s_raw.y / s_eff.y) * (s_raw.z / s_eff.z))
         : 1.0f;
+    if (u.is_2dgs != 0u) {
+        s_eff.z = 0.0f;
+        filter_3d_factor = (s3d_sq > 0.0f) ? ((s_raw.x / s_eff.x) * (s_raw.y / s_eff.y)) : 1.0f;
+    }
 
     const float4 q = float4(
         rotations_raw[idx * 4u],
@@ -300,18 +304,22 @@ kernel void preprocess_gaussians_training(
 
     const float inv_z = 1.0f / pz;
     const float2 point_image = float2(
-        fma(u.focal_x * px, inv_z, u.image_centre_x),
-        fma(u.focal_y * py, inv_z, u.image_centre_y));
+        fma(u.focal_x * px, inv_z, u.image_centre_x + u.jitter_x),
+        fma(u.focal_y * py, inv_z, u.image_centre_y + u.jitter_y));
 
     const float3 s_raw = float3(
         exp(scales_raw[idx * 3u]) * u.scale_modifier,
         exp(scales_raw[idx * 3u + 1u]) * u.scale_modifier,
         exp(scales_raw[idx * 3u + 2u]) * u.scale_modifier);
     const float s3d_sq = (u.has_filter_3d != 0u) ? max(filter_3d_var[idx], 0.0f) : 0.0f;
-    const float3 s_eff = (s3d_sq > 0.0f) ? sqrt(s_raw * s_raw + s3d_sq) : s_raw;
-    const float filter_3d_factor = (s3d_sq > 0.0f)
+    float3 s_eff = (s3d_sq > 0.0f) ? sqrt(s_raw * s_raw + s3d_sq) : s_raw;
+    float filter_3d_factor = (s3d_sq > 0.0f)
         ? ((s_raw.x / s_eff.x) * (s_raw.y / s_eff.y) * (s_raw.z / s_eff.z))
         : 1.0f;
+    if (u.is_2dgs != 0u) {
+        s_eff.z = 0.0f;
+        filter_3d_factor = (s3d_sq > 0.0f) ? ((s_raw.x / s_eff.x) * (s_raw.y / s_eff.y)) : 1.0f;
+    }
 
     const float4 q = float4(
         rotations_raw[idx * 4u],
@@ -430,6 +438,62 @@ kernel void preprocess_gaussians_training(
 
     tiles_touched[idx] = touched;
     visible_mask[idx] = 1u;
+}
+
+// Analytical camera-space unit normals for visible Gaussians (row axis of R matching covariance projection).
+kernel void compute_projected_normals(
+    device const float* means3D              [[buffer(0)]],
+    device const float* scales_raw           [[buffer(1)]],
+    device const float* rotations_raw        [[buffer(2)]],
+    device const uint8_t* visible_mask       [[buffer(3)]],
+    device float* proj_normals               [[buffer(4)]],
+    device uint8_t* normal_meta              [[buffer(5)]],
+    constant PreprocessUniforms& u           [[buffer(6)]],
+    uint idx                                 [[thread_position_in_grid]])
+{
+    if (idx >= u.num_gaussians) return;
+    const uint64_t n3 = uint64_t(idx) * 3u;
+    if (visible_mask[idx] == 0u) {
+        proj_normals[n3] = 0.0f; proj_normals[n3 + 1u] = 0.0f; proj_normals[n3 + 2u] = -1.0f;
+        normal_meta[idx] = 2u;
+        return;
+    }
+
+    uint32_t axis = 2u;
+    if (u.is_2dgs == 0u) {
+        const float sx = scales_raw[n3 + 0u];
+        const float sy = scales_raw[n3 + 1u];
+        const float sz = scales_raw[n3 + 2u];
+        axis = (sx <= sy && sx <= sz) ? 0u : ((sy <= sz) ? 1u : 2u);
+    }
+
+    const uint64_t i4 = uint64_t(idx) * 4u;
+    const float4 q = float4(rotations_raw[i4], rotations_raw[i4 + 1u], rotations_raw[i4 + 2u], rotations_raw[i4 + 3u]);
+    float3 R0, R1, R2;
+    quat_to_rot_cols(q, R0, R1, R2);
+    const float3 n_world = (axis == 0u) ? float3(R0.x, R1.x, R2.x)
+                         : ((axis == 1u) ? float3(R0.y, R1.y, R2.y)
+                                         : float3(R0.z, R1.z, R2.z));
+
+    // Camera-space normal: W2C_rot * n_world (viewmatrix is W2C^T row-major).
+    float3 n_cam = float3(
+        u.viewmatrix[0] * n_world.x + u.viewmatrix[4] * n_world.y + u.viewmatrix[8] * n_world.z,
+        u.viewmatrix[1] * n_world.x + u.viewmatrix[5] * n_world.y + u.viewmatrix[9] * n_world.z,
+        u.viewmatrix[2] * n_world.x + u.viewmatrix[6] * n_world.y + u.viewmatrix[10] * n_world.z);
+
+    // Camera-space position to flip normal so it always faces the camera (dot(n_cam, p_cam) <= 0).
+    const float3 p_orig = float3(means3D[n3], means3D[n3 + 1u], means3D[n3 + 2u]);
+    const float3 p_cam = float3(
+        u.viewmatrix[0] * p_orig.x + u.viewmatrix[4] * p_orig.y + u.viewmatrix[8] * p_orig.z + u.viewmatrix[12],
+        u.viewmatrix[1] * p_orig.x + u.viewmatrix[5] * p_orig.y + u.viewmatrix[9] * p_orig.z + u.viewmatrix[13],
+        u.viewmatrix[2] * p_orig.x + u.viewmatrix[6] * p_orig.y + u.viewmatrix[10] * p_orig.z + u.viewmatrix[14]);
+    const bool flip = (dot(n_cam, p_cam) > 0.0f);
+    if (flip) n_cam = -n_cam;
+
+    proj_normals[n3 + 0u] = n_cam.x;
+    proj_normals[n3 + 1u] = n_cam.y;
+    proj_normals[n3 + 2u] = n_cam.z;
+    normal_meta[idx] = uint8_t(axis | (flip ? 4u : 0u));
 }
 
 // Standalone helper kernel for verifying quantized sh_rest decoding on GPU vs CPU.

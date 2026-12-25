@@ -239,4 +239,5 @@ kernel void prepare_indirect_dispatch(
     out->args_adam_g    = { g_tgs128, 1u, 1u, 0u };
     out->args_adam_rest = { rest_tgs256, 1u, 1u, 0u };
     out->args_adam_app  = { (overflow == 0u) ? 1u : 0u, 1u, 1u, 0u };
+    out->args_bilagrid  = { (overflow == 0u) ? ((IGS_BILAGRID_ELEMS + 255u) / 256u) : 0u, 1u, 1u, 0u };
 }

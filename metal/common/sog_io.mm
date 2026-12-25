@@ -1,0 +1,1510 @@
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <dispatch/dispatch.h>
+#include <zlib.h>
+
+#if IGS_HAVE_LIBWEBP
+#include <webp/decode.h>
+#include <webp/encode.h>
+#endif
+
+#include "metal/common/exporters.h"
+#include "metal/shaders/shader_types.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace igs_metal {
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr float kSqrt2 = 1.41421356237309504880f;
+constexpr uint32_t kMaxWebpDim = 16383u;
+constexpr uint32_t kMaxShPalette = 262144u;  // 64 * 4096 rows (WebGL2 limit)
+constexpr uint32_t kCodebookSize = 256u;
+constexpr float kScaleImportance = 0.25f;
+
+inline float sigmoidf_safe(float x) {
+    if (x >= 0.0f) {
+        const float z = std::exp(-x);
+        return 1.0f / (1.0f + z);
+    }
+    const float z = std::exp(x);
+    return z / (1.0f + z);
+}
+
+inline float inv_sigmoidf_safe(float p) {
+    const float c = std::clamp(p, 1.0e-6f, 1.0f - 1.0e-6f);
+    return std::log(c / (1.0f - c));
+}
+
+inline double log_transform(double v) {
+    return std::copysign(std::log1p(std::fabs(v)), v);
+}
+
+inline double inv_log_transform(double v) {
+    return std::copysign(std::expm1(std::fabs(v)), v);
+}
+
+inline uint8_t to_u8(double v) {
+    return static_cast<uint8_t>(std::clamp(std::llround(v), 0LL, 255LL));
+}
+
+inline std::string lower_str(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+inline std::string lower_ext(const std::string& path) {
+    return lower_str(std::filesystem::path(path).extension().string());
+}
+
+inline int sh_coeffs_for_bands(uint32_t bands) {
+    switch (bands) {
+        case 1: return 3;
+        case 2: return 8;
+        case 3: return 15;
+        case 4: return 24;
+        default: return 0;
+    }
+}
+
+void ensure_parent_dir(const std::string& path) {
+    const auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent);
+}
+
+bool is_safe_rel_path(const std::string& rel) {
+    if (rel.empty() || rel[0] == '/' || rel[0] == '\\') return false;
+    if (rel.find('\0') != std::string::npos) return false;
+    std::filesystem::path p(rel);
+    if (p.is_absolute()) return false;
+    for (const auto& part : p) {
+        if (part == "..") return false;
+    }
+    return true;
+}
+
+// --- Image encoding / decoding (lossless WebP via libwebp, PNG via ImageIO) ---
+
+struct RgbaImage {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint8_t> rgba;  // W * H * 4, unpremultiplied
+};
+
+#if IGS_HAVE_LIBWEBP
+int webp_memory_writer(const uint8_t* data, size_t data_size, const WebPPicture* pic) {
+    auto* out = static_cast<std::vector<uint8_t>*>(pic->custom_ptr);
+    out->insert(out->end(), data, data + data_size);
+    return 1;
+}
+
+std::vector<uint8_t> encode_webp_lossless(const uint8_t* rgba, uint32_t w, uint32_t h, int level) {
+    WebPConfig cfg;
+    if (!WebPConfigInit(&cfg) || !WebPConfigLosslessPreset(&cfg, std::clamp(level, 0, 9))) {
+        throw std::runtime_error("WebPConfigLosslessPreset failed");
+    }
+    cfg.lossless = 1;
+    cfg.exact = 1;  // Preserve RGB even when A == 0 (SOG v3 §1).
+    if (!WebPValidateConfig(&cfg)) {
+        throw std::runtime_error("Invalid libwebp lossless configuration");
+    }
+
+    WebPPicture pic;
+    if (!WebPPictureInit(&pic)) {
+        throw std::runtime_error("WebPPictureInit failed");
+    }
+    pic.use_argb = 1;
+    pic.width = static_cast<int>(w);
+    pic.height = static_cast<int>(h);
+
+    std::vector<uint8_t> out;
+    out.reserve(size_t(w) * size_t(h));
+    pic.writer = webp_memory_writer;
+    pic.custom_ptr = &out;
+
+    if (!WebPPictureImportRGBA(&pic, rgba, static_cast<int>(w * 4u))) {
+        WebPPictureFree(&pic);
+        throw std::runtime_error("WebPPictureImportRGBA failed");
+    }
+    const int ok = WebPEncode(&cfg, &pic);
+    const WebPEncodingError err = pic.error_code;
+    WebPPictureFree(&pic);
+    if (!ok) {
+        throw std::runtime_error("WebPEncode failed with error code " + std::to_string(int(err)));
+    }
+    return out;
+}
+
+RgbaImage decode_webp_rgba(const uint8_t* bytes, size_t size) {
+    int w = 0, h = 0;
+    uint8_t* decoded = WebPDecodeRGBA(bytes, size, &w, &h);
+    if (!decoded || w <= 0 || h <= 0) {
+        if (decoded) WebPFree(decoded);
+        throw std::runtime_error("WebPDecodeRGBA failed");
+    }
+    RgbaImage img{};
+    img.width = static_cast<uint32_t>(w);
+    img.height = static_cast<uint32_t>(h);
+    img.rgba.assign(decoded, decoded + size_t(w) * size_t(h) * 4u);
+    WebPFree(decoded);
+    return img;
+}
+#endif
+
+#if !IGS_HAVE_LIBWEBP
+std::vector<uint8_t> encode_png_lossless(const uint8_t* rgba, uint32_t w, uint32_t h) {
+    @autoreleasepool {
+        CFDataRef raw_data = CFDataCreate(kCFAllocatorDefault, rgba, CFIndex(size_t(w) * h * 4u));
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData(raw_data);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGImageRef cg_img = CGImageCreate(
+            w, h, 8, 32, size_t(w) * 4u, cs,
+            static_cast<CGBitmapInfo>(kCGBitmapByteOrderDefault) | static_cast<CGBitmapInfo>(kCGImageAlphaLast),  // unpremultiplied RGBA8
+            provider, nullptr, false, kCGRenderingIntentDefault);
+        CFMutableDataRef dst = CFDataCreateMutable(kCFAllocatorDefault, 0);
+        CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+            dst, (__bridge CFStringRef)UTTypePNG.identifier, 1, nullptr);
+        if (!cg_img || !dest) {
+            if (dest) CFRelease(dest);
+            if (dst) CFRelease(dst);
+            if (cg_img) CGImageRelease(cg_img);
+            CGColorSpaceRelease(cs);
+            CGDataProviderRelease(provider);
+            CFRelease(raw_data);
+            throw std::runtime_error("ImageIO PNG encoder setup failed");
+        }
+        CGImageDestinationAddImage(dest, cg_img, nullptr);
+        const bool ok = CGImageDestinationFinalize(dest);
+        std::vector<uint8_t> out;
+        if (ok) {
+            const uint8_t* p = CFDataGetBytePtr(dst);
+            out.assign(p, p + CFDataGetLength(dst));
+        }
+        CFRelease(dest);
+        CFRelease(dst);
+        CGImageRelease(cg_img);
+        CGColorSpaceRelease(cs);
+        CGDataProviderRelease(provider);
+        CFRelease(raw_data);
+        if (!ok) throw std::runtime_error("ImageIO PNG finalization failed");
+        return out;
+    }
+}
+#endif
+
+RgbaImage decode_imageio_rgba(const uint8_t* bytes, size_t size) {
+    @autoreleasepool {
+        CFDataRef data = CFDataCreate(kCFAllocatorDefault, bytes, CFIndex(size));
+        CGImageSourceRef src = CGImageSourceCreateWithData(data, nullptr);
+        if (!src) {
+            CFRelease(data);
+            throw std::runtime_error("ImageIO failed to open image data");
+        }
+        CGImageRef cg_img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+        CFRelease(src);
+        CFRelease(data);
+        if (!cg_img) throw std::runtime_error("ImageIO failed to decode image");
+
+        const size_t w = CGImageGetWidth(cg_img);
+        const size_t h = CGImageGetHeight(cg_img);
+        const size_t bpc = CGImageGetBitsPerComponent(cg_img);
+        const size_t bpp = CGImageGetBitsPerPixel(cg_img);
+        const size_t bpr = CGImageGetBytesPerRow(cg_img);
+        const CGImageAlphaInfo alpha = CGImageGetAlphaInfo(cg_img);
+        const uint32_t byte_order = CGImageGetBitmapInfo(cg_img) & kCGBitmapByteOrderMask;
+
+        RgbaImage out{};
+        out.width = static_cast<uint32_t>(w);
+        out.height = static_cast<uint32_t>(h);
+        out.rgba.assign(w * h * 4u, 255u);
+
+        // Read raw provider bytes directly (avoids CGBitmapContext alpha premultiplication).
+        CGDataProviderRef prov = CGImageGetDataProvider(cg_img);
+        CFDataRef raw = prov ? CGDataProviderCopyData(prov) : nullptr;
+        const bool direct_ok = raw && bpc == 8 && (bpp == 32 || bpp == 24) &&
+                               (byte_order == kCGBitmapByteOrderDefault || byte_order == kCGBitmapByteOrder32Big);
+        if (direct_ok) {
+            const uint8_t* src_p = CFDataGetBytePtr(raw);
+            const size_t src_len = static_cast<size_t>(CFDataGetLength(raw));
+            const size_t stride = bpp / 8;
+            const bool alpha_first = (alpha == kCGImageAlphaFirst || alpha == kCGImageAlphaNoneSkipFirst ||
+                                      alpha == kCGImageAlphaPremultipliedFirst);
+            const bool has_alpha = (bpp == 32 && alpha != kCGImageAlphaNone &&
+                                    alpha != kCGImageAlphaNoneSkipLast && alpha != kCGImageAlphaNoneSkipFirst);
+            for (size_t y = 0; y < h; ++y) {
+                if (y * bpr + w * stride > src_len) break;
+                const uint8_t* row = src_p + y * bpr;
+                uint8_t* dst = out.rgba.data() + y * w * 4u;
+                for (size_t x = 0; x < w; ++x) {
+                    const uint8_t* px = row + x * stride;
+                    if (alpha_first) {
+                        dst[4 * x + 0] = px[1];
+                        dst[4 * x + 1] = px[2];
+                        dst[4 * x + 2] = px[3];
+                        dst[4 * x + 3] = has_alpha ? px[0] : 255u;
+                    } else {
+                        dst[4 * x + 0] = px[0];
+                        dst[4 * x + 1] = px[1];
+                        dst[4 * x + 2] = px[2];
+                        dst[4 * x + 3] = (bpp == 32 && has_alpha) ? px[3] : 255u;
+                    }
+                }
+            }
+            CFRelease(raw);
+            CGImageRelease(cg_img);
+            return out;
+        }
+        if (raw) CFRelease(raw);
+
+        // Fallback via CGContext for unusual bit depths/formats.
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(
+            out.rgba.data(), w, h, 8, w * 4u, cs,
+            static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast) | static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Big));
+        if (ctx) {
+            CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg_img);
+            CGContextRelease(ctx);
+        }
+        CGColorSpaceRelease(cs);
+        CGImageRelease(cg_img);
+        return out;
+    }
+}
+
+std::vector<uint8_t> encode_sog_image(const uint8_t* rgba, uint32_t w, uint32_t h, int webp_level) {
+#if IGS_HAVE_LIBWEBP
+    return encode_webp_lossless(rgba, w, h, webp_level);
+#else
+    (void)webp_level;
+    return encode_png_lossless(rgba, w, h);
+#endif
+}
+
+std::string sog_image_ext() {
+#if IGS_HAVE_LIBWEBP
+    return ".webp";
+#else
+    return ".png";
+#endif
+}
+
+RgbaImage decode_sog_image(const std::string& filename, const std::vector<uint8_t>& bytes) {
+    const std::string ext = lower_ext(filename);
+    const bool is_webp_magic = bytes.size() >= 12 &&
+                               std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
+                               std::memcmp(bytes.data() + 8, "WEBP", 4) == 0;
+    if (ext == ".webp" || is_webp_magic) {
+#if IGS_HAVE_LIBWEBP
+        return decode_webp_rgba(bytes.data(), bytes.size());
+#else
+        throw std::runtime_error("Cannot decode WebP texture '" + filename +
+                                 "' (built without libwebp; install webp and rebuild)");
+#endif
+    }
+    return decode_imageio_rgba(bytes.data(), bytes.size());
+}
+
+// --- Minimal ZIP writer (method 0 Store) & reader (method 0 Store + method 8 Deflate) ---
+
+inline void append_u16(std::vector<uint8_t>& b, uint16_t v) {
+    b.push_back(uint8_t(v & 0xFFu));
+    b.push_back(uint8_t((v >> 8) & 0xFFu));
+}
+
+inline void append_u32(std::vector<uint8_t>& b, uint32_t v) {
+    b.push_back(uint8_t(v & 0xFFu));
+    b.push_back(uint8_t((v >> 8) & 0xFFu));
+    b.push_back(uint8_t((v >> 16) & 0xFFu));
+    b.push_back(uint8_t((v >> 24) & 0xFFu));
+}
+
+inline uint16_t read_u16(const uint8_t* p) {
+    return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
+}
+
+inline uint32_t read_u32(const uint8_t* p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+struct ZipEntryData {
+    std::string name;
+    std::vector<uint8_t> data;
+};
+
+void write_zip_store(const std::string& path, const std::vector<ZipEntryData>& entries) {
+    ensure_parent_dir(path);
+    std::vector<uint8_t> archive;
+    struct CdRec {
+        std::string name;
+        uint32_t crc = 0;
+        uint32_t size = 0;
+        uint32_t offset = 0;
+    };
+    std::vector<CdRec> cds;
+    cds.reserve(entries.size());
+
+    for (const auto& e : entries) {
+        if (e.data.size() > std::numeric_limits<uint32_t>::max() ||
+            archive.size() > std::numeric_limits<uint32_t>::max()) {
+            throw std::runtime_error("SOG archive exceeds 4 GiB standard ZIP limit");
+        }
+        const uint32_t sz = static_cast<uint32_t>(e.data.size());
+        const uint32_t crc = static_cast<uint32_t>(crc32(0L, e.data.empty() ? Z_NULL : e.data.data(), sz));
+        const uint32_t off = static_cast<uint32_t>(archive.size());
+
+        // Local File Header (30 bytes + name)
+        append_u32(archive, 0x04034B50u);
+        append_u16(archive, 20u);  // version needed
+        append_u16(archive, 0u);   // flags
+        append_u16(archive, 0u);   // method = Store
+        append_u16(archive, 0u);   // mod time
+        append_u16(archive, 0u);   // mod date
+        append_u32(archive, crc);
+        append_u32(archive, sz);
+        append_u32(archive, sz);
+        append_u16(archive, static_cast<uint16_t>(e.name.size()));
+        append_u16(archive, 0u);   // extra length
+        archive.insert(archive.end(), e.name.begin(), e.name.end());
+        archive.insert(archive.end(), e.data.begin(), e.data.end());
+        cds.push_back({e.name, crc, sz, off});
+    }
+
+    const uint32_t cd_off = static_cast<uint32_t>(archive.size());
+    for (const auto& c : cds) {
+        // Central Directory Header (46 bytes + name)
+        append_u32(archive, 0x02014B50u);
+        append_u16(archive, 20u);  // version made by
+        append_u16(archive, 20u);  // version needed
+        append_u16(archive, 0u);   // flags
+        append_u16(archive, 0u);   // method = Store
+        append_u16(archive, 0u);   // mod time
+        append_u16(archive, 0u);   // mod date
+        append_u32(archive, c.crc);
+        append_u32(archive, c.size);
+        append_u32(archive, c.size);
+        append_u16(archive, static_cast<uint16_t>(c.name.size()));
+        append_u16(archive, 0u);   // extra len
+        append_u16(archive, 0u);   // comment len
+        append_u16(archive, 0u);   // disk start
+        append_u16(archive, 0u);   // internal attr
+        append_u32(archive, 0u);   // external attr
+        append_u32(archive, c.offset);
+        archive.insert(archive.end(), c.name.begin(), c.name.end());
+    }
+    const uint32_t cd_size = static_cast<uint32_t>(archive.size()) - cd_off;
+
+    // End of Central Directory (22 bytes)
+    append_u32(archive, 0x06054B50u);
+    append_u16(archive, 0u);
+    append_u16(archive, 0u);
+    append_u16(archive, static_cast<uint16_t>(cds.size()));
+    append_u16(archive, static_cast<uint16_t>(cds.size()));
+    append_u32(archive, cd_size);
+    append_u32(archive, cd_off);
+    append_u16(archive, 0u);
+
+    std::ofstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("Failed to open .sog for writing: " + path);
+    f.write(reinterpret_cast<const char*>(archive.data()), static_cast<std::streamsize>(archive.size()));
+    if (!f) throw std::runtime_error("Failed while writing .sog: " + path);
+}
+
+std::unordered_map<std::string, std::vector<uint8_t>> read_zip_archive(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) throw std::runtime_error("Failed to open .sog archive: " + path);
+    const std::streamsize sz = f.tellg();
+    if (sz < 22) throw std::runtime_error("Invalid .sog ZIP archive (too small): " + path);
+    f.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) {
+        throw std::runtime_error("Failed reading .sog archive: " + path);
+    }
+
+    // Locate EOCD scanning backward from EOF (up to 64 KiB + 22 bytes).
+    const size_t min_off = (buf.size() > 65557u) ? (buf.size() - 65557u) : 0u;
+    size_t eocd = std::string::npos;
+    for (size_t i = buf.size() - 22u;; --i) {
+        if (read_u32(buf.data() + i) == 0x06054B50u) {
+            eocd = i;
+            break;
+        }
+        if (i == min_off) break;
+    }
+    if (eocd == std::string::npos) throw std::runtime_error("Invalid .sog ZIP (missing EOCD): " + path);
+
+    const uint16_t num_entries = read_u16(buf.data() + eocd + 10u);
+    const uint32_t cd_size = read_u32(buf.data() + eocd + 12u);
+    const uint32_t cd_off = read_u32(buf.data() + eocd + 16u);
+    if (size_t(cd_off) + size_t(cd_size) > buf.size()) {
+        throw std::runtime_error("Corrupt .sog ZIP central directory");
+    }
+
+    std::unordered_map<std::string, std::vector<uint8_t>> out;
+    size_t pos = cd_off;
+    for (uint16_t i = 0; i < num_entries; ++i) {
+        if (pos + 46u > buf.size() || read_u32(buf.data() + pos) != 0x02014B50u) {
+            throw std::runtime_error("Corrupt .sog ZIP central directory entry");
+        }
+        const uint16_t method = read_u16(buf.data() + pos + 10u);
+        const uint32_t expected_crc = read_u32(buf.data() + pos + 16u);
+        const uint32_t comp_sz = read_u32(buf.data() + pos + 20u);
+        const uint32_t uncomp_sz = read_u32(buf.data() + pos + 24u);
+        const uint16_t name_len = read_u16(buf.data() + pos + 28u);
+        const uint16_t extra_len = read_u16(buf.data() + pos + 30u);
+        const uint16_t comment_len = read_u16(buf.data() + pos + 32u);
+        const uint32_t lfh_off = read_u32(buf.data() + pos + 42u);
+        if (pos + 46u + name_len + extra_len + comment_len > buf.size()) {
+            throw std::runtime_error("Truncated .sog ZIP CD entry");
+        }
+        std::string name(reinterpret_cast<const char*>(buf.data() + pos + 46u), name_len);
+        pos += 46u + name_len + extra_len + comment_len;
+        if (!name.empty() && name.back() == '/') continue;  // skip directory entry
+        if (!is_safe_rel_path(name)) {
+            throw std::runtime_error("Unsafe path in .sog ZIP archive: " + name);
+        }
+
+        if (size_t(lfh_off) + 30u > buf.size() || read_u32(buf.data() + lfh_off) != 0x04034B50u) {
+            throw std::runtime_error("Corrupt .sog ZIP local file header");
+        }
+        const uint16_t l_name_len = read_u16(buf.data() + lfh_off + 26u);
+        const uint16_t l_extra_len = read_u16(buf.data() + lfh_off + 28u);
+        const size_t data_off = size_t(lfh_off) + 30u + l_name_len + l_extra_len;
+        if (data_off + comp_sz > buf.size()) {
+            throw std::runtime_error("Truncated .sog ZIP entry payload: " + name);
+        }
+
+        std::vector<uint8_t> entry_bytes;
+        if (method == 0u) {
+            if (comp_sz != uncomp_sz) {
+                throw std::runtime_error("Mismatched stored size in .sog ZIP entry: " + name);
+            }
+            entry_bytes.assign(buf.data() + data_off, buf.data() + data_off + comp_sz);
+        } else if (method == 8u) {
+            entry_bytes.resize(uncomp_sz);
+            z_stream zs{};
+            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+                throw std::runtime_error("zlib inflateInit2 failed for .sog entry: " + name);
+            }
+            zs.next_in = const_cast<Bytef*>(buf.data() + data_off);
+            zs.avail_in = comp_sz;
+            zs.next_out = entry_bytes.data();
+            zs.avail_out = uncomp_sz;
+            const int rc = inflate(&zs, Z_FINISH);
+            const size_t total_out = zs.total_out;
+            inflateEnd(&zs);
+            if (rc != Z_STREAM_END || total_out != uncomp_sz) {
+                throw std::runtime_error("Deflate decompression failed for .sog entry: " + name);
+            }
+        } else {
+            throw std::runtime_error("Unsupported ZIP compression method " + std::to_string(method) +
+                                     " in .sog entry: " + name);
+        }
+
+        const uint32_t got_crc = static_cast<uint32_t>(
+            crc32(0L, entry_bytes.empty() ? Z_NULL : entry_bytes.data(), static_cast<uInt>(entry_bytes.size())));
+        if (got_crc != expected_crc) {
+            throw std::runtime_error("CRC-32 mismatch in .sog ZIP entry: " + name);
+        }
+        out.emplace(std::move(name), std::move(entry_bytes));
+    }
+    return out;
+}
+
+// --- 63-bit 3D Morton ordering ---
+
+inline uint64_t expand_bits_21(uint64_t v) {
+    v &= 0x1FFFFFull;
+    v = (v | (v << 32)) & 0x001F00000000FFFFull;
+    v = (v | (v << 16)) & 0x001F0000FF0000FFull;
+    v = (v | (v << 8))  & 0x100F00F00F00F00Full;
+    v = (v | (v << 4))  & 0x10C30C30C30C30C3ull;
+    v = (v | (v << 2))  & 0x1249249249249249ull;
+    return v;
+}
+
+std::vector<uint32_t> morton_order(const float* xyz, uint32_t P) {
+    std::vector<uint32_t> order(P);
+    std::iota(order.begin(), order.end(), 0u);
+    if (P <= 1u) return order;
+
+    float mn[3] = {xyz[0], xyz[1], xyz[2]};
+    float mx[3] = {xyz[0], xyz[1], xyz[2]};
+    for (uint32_t i = 1; i < P; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            const float v = xyz[3u * i + c];
+            mn[c] = std::min(mn[c], v);
+            mx[c] = std::max(mx[c], v);
+        }
+    }
+    const double inv_span[3] = {
+        (mx[0] > mn[0]) ? (double((1u << 21) - 1u) / (double(mx[0]) - double(mn[0]))) : 0.0,
+        (mx[1] > mn[1]) ? (double((1u << 21) - 1u) / (double(mx[1]) - double(mn[1]))) : 0.0,
+        (mx[2] > mn[2]) ? (double((1u << 21) - 1u) / (double(mx[2]) - double(mn[2]))) : 0.0,
+    };
+
+    std::vector<uint64_t> codes(P);
+    for (uint32_t i = 0; i < P; ++i) {
+        const uint64_t qx = static_cast<uint64_t>(std::clamp((double(xyz[3u * i + 0u]) - mn[0]) * inv_span[0], 0.0, 2097151.0));
+        const uint64_t qy = static_cast<uint64_t>(std::clamp((double(xyz[3u * i + 1u]) - mn[1]) * inv_span[1], 0.0, 2097151.0));
+        const uint64_t qz = static_cast<uint64_t>(std::clamp((double(xyz[3u * i + 2u]) - mn[2]) * inv_span[2], 0.0, 2097151.0));
+        codes[i] = expand_bits_21(qx) | (expand_bits_21(qy) << 1) | (expand_bits_21(qz) << 2);
+    }
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        return codes[a] < codes[b];
+    });
+    return order;
+}
+
+// --- Exact sorted 1D weighted Lloyd k-means (256-entry codebook) ---
+
+struct Codebook1D {
+    std::vector<float> codebook;  // 256 sorted floats
+    std::vector<uint8_t> labels;  // N indices into codebook
+};
+
+Codebook1D quantize_1d_lloyd(const std::vector<float>& values,
+                             const std::vector<float>* weights = nullptr,
+                             int iters = 15) {
+    Codebook1D res{};
+    const size_t N = values.size();
+    res.codebook.assign(kCodebookSize, 0.0f);
+    res.labels.assign(N, 0u);
+    if (N == 0u) return res;
+
+    // Sort indices by value for O(K log N) exact Lloyd updates via prefix sums.
+    std::vector<uint32_t> ord(N);
+    std::iota(ord.begin(), ord.end(), 0u);
+    std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) {
+        return values[a] < values[b];
+    });
+
+    std::vector<double> pref_w(N + 1, 0.0);
+    std::vector<double> pref_wv(N + 1, 0.0);
+    std::vector<float> sorted_v(N);
+    for (size_t i = 0; i < N; ++i) {
+        const uint32_t idx = ord[i];
+        const float v = std::isfinite(values[idx]) ? values[idx] : 0.0f;
+        const double w = weights ? std::max(double((*weights)[idx]), 1.0e-8) : 1.0;
+        sorted_v[i] = v;
+        pref_w[i + 1] = pref_w[i] + w;
+        pref_wv[i + 1] = pref_wv[i] + w * double(v);
+    }
+
+    const float v_min = sorted_v.front();
+    const float v_max = sorted_v.back();
+    if (v_max <= v_min) {
+        std::fill(res.codebook.begin(), res.codebook.end(), v_min);
+        return res;
+    }
+
+    // Initialize centroids at equal-weight quantiles.
+    const double total_w = pref_w[N];
+    std::vector<double> c(kCodebookSize, 0.0);
+    for (uint32_t k = 0; k < kCodebookSize; ++k) {
+        const double target_w = total_w * (double(k) + 0.5) / double(kCodebookSize);
+        auto it = std::lower_bound(pref_w.begin(), pref_w.end(), target_w);
+        size_t pos = static_cast<size_t>(it - pref_w.begin());
+        pos = std::min(std::max<size_t>(pos, 1u) - 1u, N - 1u);
+        c[k] = sorted_v[pos];
+    }
+
+    // Exact Lloyd iterations over sorted values.
+    std::vector<size_t> bounds(kCodebookSize + 1, 0);
+    bounds[0] = 0;
+    bounds[kCodebookSize] = N;
+    for (int it = 0; it < iters; ++it) {
+        for (uint32_t k = 0; k + 1u < kCodebookSize; ++k) {
+            const float mid = static_cast<float>(0.5 * (c[k] + c[k + 1u]));
+            const size_t lo = bounds[k];
+            auto sit = std::lower_bound(sorted_v.begin() + lo, sorted_v.end(), mid);
+            bounds[k + 1u] = static_cast<size_t>(sit - sorted_v.begin());
+        }
+        bool changed = false;
+        for (uint32_t k = 0; k < kCodebookSize; ++k) {
+            const size_t lo = bounds[k];
+            const size_t hi = bounds[k + 1u];
+            if (hi > lo) {
+                const double wsum = pref_w[hi] - pref_w[lo];
+                if (wsum > 0.0) {
+                    const double nc = (pref_wv[hi] - pref_wv[lo]) / wsum;
+                    if (std::fabs(nc - c[k]) > 1.0e-7 * (1.0 + std::fabs(c[k]))) changed = true;
+                    c[k] = nc;
+                }
+            } else {
+                // Keep empty centroid monotonic by clamping to its neighbor.
+                c[k] = (k > 0) ? c[k - 1] : double(v_min);
+            }
+        }
+        if (!changed) break;
+    }
+
+    // Ensure sorted order & compute final labels via sorted boundaries.
+    std::sort(c.begin(), c.end());
+    for (uint32_t k = 0; k < kCodebookSize; ++k) {
+        res.codebook[k] = static_cast<float>(std::isfinite(c[k]) ? c[k] : 0.0);
+    }
+    bounds[0] = 0;
+    bounds[kCodebookSize] = N;
+    for (uint32_t k = 0; k + 1u < kCodebookSize; ++k) {
+        const float mid = 0.5f * (res.codebook[k] + res.codebook[k + 1u]);
+        auto sit = std::lower_bound(sorted_v.begin() + bounds[k], sorted_v.end(), mid);
+        bounds[k + 1u] = static_cast<size_t>(sit - sorted_v.begin());
+    }
+    for (uint32_t k = 0; k < kCodebookSize; ++k) {
+        for (size_t i = bounds[k]; i < bounds[k + 1u]; ++i) {
+            res.labels[ord[i]] = static_cast<uint8_t>(k);
+        }
+    }
+    return res;
+}
+
+// --- Hierarchical multi-threaded weighted Lloyd k-means for SH palette ---
+
+void kmeans_subset(const float* data,
+                   const float* weights,
+                   int dim,
+                   const std::vector<uint32_t>& members,
+                   uint32_t K,
+                   int iters,
+                   uint32_t seed,
+                   std::vector<float>& out_centroids,
+                   std::vector<uint32_t>& out_local_labels) {
+    const size_t M = members.size();
+    K = std::max(1u, std::min<uint32_t>(K, static_cast<uint32_t>(M)));
+    out_centroids.assign(size_t(K) * size_t(dim), 0.0f);
+    out_local_labels.assign(M, 0u);
+    if (M == 0u) return;
+
+    if (K == M) {
+        for (size_t m = 0; m < M; ++m) {
+            std::memcpy(out_centroids.data() + m * dim,
+                        data + size_t(members[m]) * dim, size_t(dim) * sizeof(float));
+            out_local_labels[m] = static_cast<uint32_t>(m);
+        }
+        return;
+    }
+
+    // Deterministic weighted reservoir/spaced initialization.
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<size_t> ud(0, M - 1);
+    for (uint32_t k = 0; k < K; ++k) {
+        const size_t pick = (k == 0) ? 0 : ((k * M) / K + ud(rng) % std::max<size_t>(1, M / K)) % M;
+        std::memcpy(out_centroids.data() + size_t(k) * dim,
+                    data + size_t(members[pick]) * dim, size_t(dim) * sizeof(float));
+    }
+
+    std::vector<double> acc(size_t(K) * size_t(dim), 0.0);
+    std::vector<double> wsum(K, 0.0);
+    for (int it = 0; it < iters; ++it) {
+        std::fill(acc.begin(), acc.end(), 0.0);
+        std::fill(wsum.begin(), wsum.end(), 0.0);
+
+        for (size_t m = 0; m < M; ++m) {
+            const uint32_t gi = members[m];
+            const float* x = data + size_t(gi) * dim;
+            float best_d = std::numeric_limits<float>::infinity();
+            uint32_t best_k = 0u;
+            for (uint32_t k = 0; k < K; ++k) {
+                const float* ck = out_centroids.data() + size_t(k) * dim;
+                float d2 = 0.0f;
+                for (int d = 0; d < dim; ++d) {
+                    const float diff = x[d] - ck[d];
+                    d2 += diff * diff;
+                }
+                if (d2 < best_d) {
+                    best_d = d2;
+                    best_k = k;
+                }
+            }
+            out_local_labels[m] = best_k;
+            const double w = weights ? std::max(double(weights[gi]), 1.0e-8) : 1.0;
+            wsum[best_k] += w;
+            double* ak = acc.data() + size_t(best_k) * dim;
+            for (int d = 0; d < dim; ++d) ak[d] += w * double(x[d]);
+        }
+
+        for (uint32_t k = 0; k < K; ++k) {
+            if (wsum[k] > 0.0) {
+                const double inv = 1.0 / wsum[k];
+                float* ck = out_centroids.data() + size_t(k) * dim;
+                const double* ak = acc.data() + size_t(k) * dim;
+                for (int d = 0; d < dim; ++d) ck[d] = static_cast<float>(ak[d] * inv);
+            } else {
+                const size_t pick = ud(rng);
+                std::memcpy(out_centroids.data() + size_t(k) * dim,
+                            data + size_t(members[pick]) * dim, size_t(dim) * sizeof(float));
+            }
+        }
+    }
+}
+
+void cluster_sh_palette(const float* sh_interleaved,
+                        const float* weights,
+                        uint32_t P,
+                        int dim,
+                        uint32_t K,
+                        std::vector<float>& out_centroids,
+                        std::vector<uint32_t>& out_labels) {
+    K = std::max(1u, std::min(K, P));
+    out_labels.assign(P, 0u);
+    if (K == P) {
+        out_centroids.assign(sh_interleaved, sh_interleaved + size_t(P) * size_t(dim));
+        std::iota(out_labels.begin(), out_labels.end(), 0u);
+        return;
+    }
+
+    if (K <= 256u) {
+        std::vector<uint32_t> all(P);
+        std::iota(all.begin(), all.end(), 0u);
+        kmeans_subset(sh_interleaved, weights, dim, all, K, 12, 0x506C4Eu, out_centroids, out_labels);
+        return;
+    }
+
+    // 2-level hierarchical clustering: B coarse buckets in parallel -> proportional sub-clusters.
+    const uint32_t B = std::min<uint32_t>(64u, std::max<uint32_t>(1u, K / 32u));
+    std::vector<uint32_t> all(P);
+    std::iota(all.begin(), all.end(), 0u);
+    std::vector<float> coarse_c;
+    std::vector<uint32_t> coarse_l;
+    kmeans_subset(sh_interleaved, weights, dim, all, B, 8, 0xC0A25Eu, coarse_c, coarse_l);
+
+    std::vector<std::vector<uint32_t>> buckets(B);
+    for (uint32_t i = 0; i < P; ++i) buckets[coarse_l[i]].push_back(i);
+
+    // Allocate sub-cluster counts k_b proportional to bucket size (each non-empty gets >= 1).
+    std::vector<uint32_t> k_alloc(B, 0u);
+    uint32_t non_empty = 0u;
+    uint32_t total_assigned = 0u;
+    for (uint32_t b = 0; b < B; ++b) {
+        if (!buckets[b].empty()) {
+            k_alloc[b] = 1u;
+            ++non_empty;
+        }
+    }
+    total_assigned = non_empty;
+    const uint32_t remaining = (K > total_assigned) ? (K - total_assigned) : 0u;
+    if (remaining > 0u) {
+        std::vector<std::pair<double, uint32_t>> fracs;
+        for (uint32_t b = 0; b < B; ++b) {
+            if (buckets[b].empty()) continue;
+            const double exact = double(remaining) * (double(buckets[b].size()) / double(P));
+            const uint32_t add = std::min<uint32_t>(
+                static_cast<uint32_t>(std::floor(exact)),
+                static_cast<uint32_t>(buckets[b].size()) - k_alloc[b]);
+            k_alloc[b] += add;
+            total_assigned += add;
+            fracs.push_back({exact - std::floor(exact), b});
+        }
+        std::sort(fracs.begin(), fracs.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        while (total_assigned < K) {
+            bool progress = false;
+            for (const auto& [_, b] : fracs) {
+                if (total_assigned >= K) break;
+                if (k_alloc[b] < buckets[b].size()) {
+                    ++k_alloc[b];
+                    ++total_assigned;
+                    progress = true;
+                }
+            }
+            if (!progress) break;
+        }
+    }
+
+    std::vector<std::vector<float>> b_centroids(B);
+    std::vector<std::vector<uint32_t>> b_labels(B);
+    std::vector<float>* b_centroids_p = b_centroids.data();
+    std::vector<uint32_t>* b_labels_p = b_labels.data();
+    const std::vector<uint32_t>* buckets_p = buckets.data();
+    const uint32_t* k_alloc_p = k_alloc.data();
+    dispatch_apply(B, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t b_idx) {
+        const uint32_t b = static_cast<uint32_t>(b_idx);
+        if (buckets_p[b].empty() || k_alloc_p[b] == 0u) return;
+        kmeans_subset(sh_interleaved, weights, dim, buckets_p[b], k_alloc_p[b], 12,
+                      0x51A000u + b * 997u, b_centroids_p[b], b_labels_p[b]);
+    });
+
+    std::vector<uint32_t> base_off(B, 0u);
+    uint32_t final_K = 0u;
+    for (uint32_t b = 0; b < B; ++b) {
+        base_off[b] = final_K;
+        final_K += static_cast<uint32_t>(b_centroids[b].size() / size_t(dim));
+    }
+    out_centroids.resize(size_t(final_K) * size_t(dim));
+    for (uint32_t b = 0; b < B; ++b) {
+        if (b_centroids[b].empty()) continue;
+        std::memcpy(out_centroids.data() + size_t(base_off[b]) * size_t(dim),
+                    b_centroids[b].data(), b_centroids[b].size() * sizeof(float));
+        for (size_t m = 0; m < buckets[b].size(); ++m) {
+            out_labels[buckets[b][m]] = base_off[b] + b_labels[b][m];
+        }
+    }
+}
+
+// --- SOG v3 quaternion 24-bit exp-map & v2 smallest-three ---
+
+inline void encode_quat_expmap(float w, float x, float y, float z, uint8_t out_rgb[3]) {
+    const float n = std::sqrt(w * w + x * x + y * y + z * z);
+    if (n > 0.0f) {
+        const float s = (w < 0.0f ? -1.0f : 1.0f) / n;
+        w *= s; x *= s; y *= s; z *= s;
+    } else {
+        w = 1.0f; x = y = z = 0.0f;
+    }
+    const double v = std::hypot(double(x), std::hypot(double(y), double(z)));
+    const double k = (v > 1.0e-12) ? (std::atan2(v, double(w)) / v / (0.5 * kPi)) : (2.0 / kPi);
+    out_rgb[0] = to_u8(double(x) * k * 127.0 + 128.0);
+    out_rgb[1] = to_u8(double(y) * k * 127.0 + 128.0);
+    out_rgb[2] = to_u8(double(z) * k * 127.0 + 128.0);
+}
+
+inline void decode_quat_expmap(uint8_t r, uint8_t g, uint8_t b, float out_q[4]) {
+    const double px = (double(r) - 128.0) / 127.0;
+    const double py = (double(g) - 128.0) / 127.0;
+    const double pz = (double(b) - 128.0) / 127.0;
+    const double rad = std::sqrt(px * px + py * py + pz * pz);
+    const double theta = 0.5 * kPi * rad;
+    const double k = (rad > 0.0) ? (std::sin(theta) / rad) : 0.0;
+    out_q[0] = static_cast<float>(std::cos(theta));
+    out_q[1] = static_cast<float>(px * k);
+    out_q[2] = static_cast<float>(py * k);
+    out_q[3] = static_cast<float>(pz * k);
+}
+
+inline void decode_quat_v2_smallest3(uint8_t px, uint8_t py, uint8_t pz, uint8_t tag, float out_q[4]) {
+    static constexpr int kQuatIdx[4][3] = {{1, 2, 3}, {0, 2, 3}, {0, 1, 3}, {0, 1, 2}};
+    const int max_comp = std::clamp(int(tag) - 252, 0, 3);
+    const float a = ((float(px) / 255.0f) * 2.0f - 1.0f) / kSqrt2;
+    const float b = ((float(py) / 255.0f) * 2.0f - 1.0f) / kSqrt2;
+    const float c = ((float(pz) / 255.0f) * 2.0f - 1.0f) / kSqrt2;
+    out_q[0] = out_q[1] = out_q[2] = out_q[3] = 0.0f;
+    out_q[kQuatIdx[max_comp][0]] = a;
+    out_q[kQuatIdx[max_comp][1]] = b;
+    out_q[kQuatIdx[max_comp][2]] = c;
+    const float t = 1.0f - (a * a + b * b + c * c);
+    out_q[max_comp] = std::sqrt(std::max(0.0f, t));
+}
+
+NSArray* floats_to_nsarray(const std::vector<float>& v) {
+    NSMutableArray* a = [NSMutableArray arrayWithCapacity:v.size()];
+    for (float x : v) [a addObject:@(x)];
+    return a;
+}
+
+std::vector<float> nsarray_to_floats(id obj, const char* name) {
+    if (![obj isKindOfClass:[NSArray class]]) {
+        throw std::runtime_error(std::string("SOG meta.json missing array field: ") + name);
+    }
+    NSArray* arr = (NSArray*)obj;
+    std::vector<float> out;
+    out.reserve([arr count]);
+    for (id v in arr) {
+        if (![v isKindOfClass:[NSNumber class]]) {
+            throw std::runtime_error(std::string("SOG meta.json non-numeric element in: ") + name);
+        }
+        out.push_back([(NSNumber*)v floatValue]);
+    }
+    return out;
+}
+
+std::string nsstring_from_obj(id obj, const char* name) {
+    if (![obj isKindOfClass:[NSString class]]) {
+        throw std::runtime_error(std::string("SOG meta.json missing string field: ") + name);
+    }
+    return std::string([(NSString*)obj UTF8String]);
+}
+
+}  // namespace
+
+void export_sog(const std::string& path, const ExportGaussianData& data, const SogExportOptions& opts) {
+    const uint32_t P = data.count;
+    const uint32_t W = (P == 0u) ? 4u : static_cast<uint32_t>(((static_cast<uint64_t>(std::ceil(std::sqrt(double(P)))) + 3u) / 4u) * 4u);
+    const uint32_t rows = (P == 0u) ? 1u : ((P + W - 1u) / W);
+    const uint32_t H = std::max(4u, ((rows + 3u) / 4u) * 4u);
+    if (W > kMaxWebpDim || H > kMaxWebpDim) {
+        throw std::runtime_error("SOG texture dimensions exceed 16383x16383 WebP limit");
+    }
+    const size_t texels = size_t(W) * size_t(H);
+    const std::string img_ext = sog_image_ext();
+
+    const std::string fn_means_l = "means_l" + img_ext;
+    const std::string fn_means_u = "means_u" + img_ext;
+    const std::string fn_scales = "scales" + img_ext;
+    const std::string fn_quats = "quats" + img_ext;
+    const std::string fn_sh0 = "sh0" + img_ext;
+    const std::string fn_shn_c = "shN_centroids" + img_ext;
+    const std::string fn_shn_l = "shN_labels" + img_ext;
+
+    // 1. Morton order.
+    const std::vector<uint32_t> order = (P > 0u) ? morton_order(data.means3D, P) : std::vector<uint32_t>{};
+
+    // 2. Positions (means_l, means_u).
+    double lmins[3] = {0.0, 0.0, 0.0};
+    double lmaxs[3] = {0.0, 0.0, 0.0};
+    std::vector<uint8_t> means_l(texels * 4u, 0u), means_u(texels * 4u, 0u);
+    for (size_t i = 0; i < texels; ++i) {
+        means_l[4 * i + 3] = 255u;
+        means_u[4 * i + 3] = 255u;
+    }
+    if (P > 0u) {
+        for (int c = 0; c < 3; ++c) {
+            const double lv0 = log_transform(double(data.means3D[c]));
+            lmins[c] = lmaxs[c] = lv0;
+        }
+        for (uint32_t i = 1; i < P; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                const double lv = log_transform(double(data.means3D[3u * i + c]));
+                lmins[c] = std::min(lmins[c], lv);
+                lmaxs[c] = std::max(lmaxs[c], lv);
+            }
+        }
+        const double inv_span[3] = {
+            (lmaxs[0] > lmins[0]) ? (65535.0 / (lmaxs[0] - lmins[0])) : 0.0,
+            (lmaxs[1] > lmins[1]) ? (65535.0 / (lmaxs[1] - lmins[1])) : 0.0,
+            (lmaxs[2] > lmins[2]) ? (65535.0 / (lmaxs[2] - lmins[2])) : 0.0,
+        };
+        for (uint32_t i = 0; i < P; ++i) {
+            const uint32_t g = order[i];
+            for (int c = 0; c < 3; ++c) {
+                const double lv = log_transform(double(data.means3D[3u * g + c]));
+                const uint32_t q = static_cast<uint32_t>(
+                    std::clamp(std::llround((lv - lmins[c]) * inv_span[c]), 0LL, 65535LL));
+                means_l[4u * i + c] = static_cast<uint8_t>(q & 0xFFu);
+                means_u[4u * i + c] = static_cast<uint8_t>((q >> 8) & 0xFFu);
+            }
+        }
+    }
+
+    // 3. Orientations (SOG v3 24-bit exp-map in RGB, A = 255).
+    std::vector<uint8_t> quats(texels * 4u, 0u);
+    for (size_t i = 0; i < texels; ++i) {
+        quats[4 * i + 0] = quats[4 * i + 1] = quats[4 * i + 2] = 128u;
+        quats[4 * i + 3] = 255u;
+    }
+    for (uint32_t i = 0; i < P; ++i) {
+        const uint32_t g = order[i];
+        encode_quat_expmap(data.rotations[4u * g + 0u], data.rotations[4u * g + 1u],
+                           data.rotations[4u * g + 2u], data.rotations[4u * g + 3u],
+                           quats.data() + 4u * i);
+    }
+
+    // 4. Scales codebook (1D weighted Lloyd with SCALE_IMPORTANCE = 0.25).
+    std::vector<float> scale_vals(size_t(P) * 3u);
+    std::vector<float> scale_weights(size_t(P) * 3u, 1.0f);
+    for (size_t k = 0; k < size_t(P) * 3u; ++k) scale_vals[k] = data.scales_raw[k];
+    if (P > 0u) {
+        std::vector<float> tmp = scale_vals;
+        std::nth_element(tmp.begin(), tmp.begin() + tmp.size() / 2, tmp.end());
+        const float med = tmp[tmp.size() / 2];
+        for (size_t k = 0; k < scale_vals.size(); ++k) {
+            scale_weights[k] = std::exp(kScaleImportance * std::clamp(scale_vals[k] - med, -12.0f, 12.0f));
+        }
+    }
+    const Codebook1D sc_cb = quantize_1d_lloyd(scale_vals, P > 0u ? &scale_weights : nullptr);
+    std::vector<uint8_t> scales_rgba(texels * 4u, 0u);
+    for (size_t i = 0; i < texels; ++i) scales_rgba[4 * i + 3] = 255u;
+    for (uint32_t i = 0; i < P; ++i) {
+        const uint32_t g = order[i];
+        scales_rgba[4u * i + 0u] = sc_cb.labels[3u * g + 0u];
+        scales_rgba[4u * i + 1u] = sc_cb.labels[3u * g + 1u];
+        scales_rgba[4u * i + 2u] = sc_cb.labels[3u * g + 2u];
+    }
+
+    // 5. SH0 codebook + v3 sqrt opacity byte.
+    std::vector<float> dc_vals(size_t(P) * 3u);
+    for (size_t k = 0; k < size_t(P) * 3u; ++k) dc_vals[k] = data.sh_dc[k];
+    const Codebook1D dc_cb = quantize_1d_lloyd(dc_vals, nullptr);
+    std::vector<uint8_t> sh0_rgba(texels * 4u, 0u);
+    for (size_t i = 0; i < texels; ++i) sh0_rgba[4 * i + 3] = 255u;
+    uint8_t max_op_byte = 0u;
+    for (uint32_t i = 0; i < P; ++i) {
+        const uint32_t g = order[i];
+        sh0_rgba[4u * i + 0u] = dc_cb.labels[3u * g + 0u];
+        sh0_rgba[4u * i + 1u] = dc_cb.labels[3u * g + 1u];
+        sh0_rgba[4u * i + 2u] = dc_cb.labels[3u * g + 2u];
+        const float alpha = sigmoidf_safe(data.opacities[g]);
+        const uint8_t b = to_u8(204.0 * std::sqrt(std::max(0.0, double(alpha))));
+        sh0_rgba[4u * i + 3u] = b;
+        if (b > max_op_byte) max_op_byte = b;
+    }
+    const double opacity_max = std::pow(double(max_op_byte) / 204.0, 2.0);
+
+    // 6. Optional higher-order SH palette.
+    const uint32_t bands = (P > 0u && data.sh_degree > 0u && data.sh_rest_f != nullptr)
+        ? std::min(data.sh_degree, 3u)
+        : 0u;
+    uint32_t sh_k = 0u;
+    std::vector<float> shn_codebook;
+    std::vector<uint8_t> shn_cent_rgba, shn_lbl_rgba;
+    uint32_t cent_w = 0u, cent_h = 0u;
+
+    if (bands > 0u) {
+        const int sh_coeffs = sh_coeffs_for_bands(bands);
+        const int dim = 3 * sh_coeffs;
+        // Build interleaved [P, 3 * sh_coeffs] matching SOG order (R coeffs, G coeffs, B coeffs).
+        std::vector<float> sh_inter(size_t(P) * size_t(dim), 0.0f);
+        for (uint32_t i = 0; i < P; ++i) {
+            const float* src = data.sh_rest_f + size_t(i) * IGS_SH_REST_VALUES;
+            float* dst = sh_inter.data() + size_t(i) * size_t(dim);
+            for (int c = 0; c < sh_coeffs; ++c) {
+                dst[0 * sh_coeffs + c] = src[0 * IGS_SH_REST_COEFFS + c];
+                dst[1 * sh_coeffs + c] = src[1 * IGS_SH_REST_COEFFS + c];
+                dst[2 * sh_coeffs + c] = src[2 * IGS_SH_REST_COEFFS + c];
+            }
+        }
+
+        // PlayCanvas shPaletteWeights: min(alpha, 1) * exp(0.25 * (logArea - median)).
+        std::vector<float> log_area(P, 0.0f);
+        for (uint32_t i = 0; i < P; ++i) {
+            const float s0 = data.scales_raw[3u * i + 0u];
+            const float s1 = data.scales_raw[3u * i + 1u];
+            const float s2 = data.scales_raw[3u * i + 2u];
+            log_area[i] = std::max(s0, s1) + std::max(std::min(s0, s1), s2);
+        }
+        std::vector<float> la_copy = log_area;
+        std::nth_element(la_copy.begin(), la_copy.begin() + P / 2, la_copy.end());
+        const float med_area = la_copy[P / 2];
+        std::vector<float> w_sh(P, 0.0f);
+        double w_sum = 0.0;
+        for (uint32_t i = 0; i < P; ++i) {
+            const float a = std::clamp(sigmoidf_safe(data.opacities[i]), 0.0f, 1.0f);
+            float w = a * std::exp(0.25f * std::clamp(log_area[i] - med_area, -12.0f, 12.0f));
+            if (!std::isfinite(w)) w = 0.0f;
+            w_sh[i] = w;
+            w_sum += w;
+        }
+        if (w_sum > 0.0) {
+            const float norm = static_cast<float>(double(P) / w_sum);
+            for (float& w : w_sh) w *= norm;
+        } else {
+            std::fill(w_sh.begin(), w_sh.end(), 1.0f);
+        }
+
+        uint32_t target_k = 0u;
+        if (opts.sh_palette_size > 0u) {
+            target_k = std::min(P, std::clamp(opts.sh_palette_size, 1u, kMaxShPalette));
+        } else if (P <= 1024u) {
+            target_k = P;  // exact palette for small scenes
+        } else {
+            const double p2 = std::floor(std::log2(std::max(1.0, double(P) / 16.0)));
+            const uint32_t auto_k = static_cast<uint32_t>(std::pow(2.0, std::max(10.0, std::min(14.0, p2))));
+            target_k = std::min(P, std::min(16384u, auto_k));
+        }
+
+        std::vector<float> centroids;
+        std::vector<uint32_t> labels;
+        cluster_sh_palette(sh_inter.data(), w_sh.data(), P, dim, target_k, centroids, labels);
+        sh_k = static_cast<uint32_t>(centroids.size() / size_t(dim));
+
+        const Codebook1D shn_cb = quantize_1d_lloyd(centroids, nullptr);
+        shn_codebook = shn_cb.codebook;
+
+        cent_w = 64u * static_cast<uint32_t>(sh_coeffs);
+        cent_h = (sh_k + 63u) / 64u;
+        shn_cent_rgba.assign(size_t(cent_w) * size_t(cent_h) * 4u, 0u);
+        for (size_t i = 0; i < size_t(cent_w) * size_t(cent_h); ++i) shn_cent_rgba[4 * i + 3] = 255u;
+        for (uint32_t n = 0; n < sh_k; ++n) {
+            const uint32_t u0 = (n % 64u) * static_cast<uint32_t>(sh_coeffs);
+            const uint32_t v0 = n / 64u;
+            const size_t base = size_t(n) * size_t(dim);
+            for (int c = 0; c < sh_coeffs; ++c) {
+                const size_t pix = (size_t(v0) * cent_w + u0 + static_cast<uint32_t>(c)) * 4u;
+                shn_cent_rgba[pix + 0] = shn_cb.labels[base + 0 * sh_coeffs + c];
+                shn_cent_rgba[pix + 1] = shn_cb.labels[base + 1 * sh_coeffs + c];
+                shn_cent_rgba[pix + 2] = shn_cb.labels[base + 2 * sh_coeffs + c];
+                shn_cent_rgba[pix + 3] = 255u;
+            }
+        }
+
+        shn_lbl_rgba.assign(texels * 4u, 0u);
+        for (size_t i = 0; i < texels; ++i) shn_lbl_rgba[4 * i + 3] = 255u;
+        for (uint32_t i = 0; i < P; ++i) {
+            const uint32_t lbl = labels[order[i]];
+            shn_lbl_rgba[4u * i + 0u] = static_cast<uint8_t>(lbl & 0xFFu);
+            shn_lbl_rgba[4u * i + 1u] = static_cast<uint8_t>((lbl >> 8) & 0xFFu);
+            shn_lbl_rgba[4u * i + 2u] = static_cast<uint8_t>((lbl >> 16) & 0xFFu);
+            shn_lbl_rgba[4u * i + 3u] = 255u;
+        }
+    }
+
+    // 7. Encode images in parallel.
+    const int n_imgs = (bands > 0u) ? 7 : 5;
+    std::vector<std::vector<uint8_t>> enc_imgs(n_imgs);
+    std::vector<std::string> enc_names = {fn_means_l, fn_means_u, fn_scales, fn_quats, fn_sh0};
+    if (bands > 0u) {
+        enc_names.push_back(fn_shn_c);
+        enc_names.push_back(fn_shn_l);
+    }
+    __block std::string encode_err;
+    std::vector<uint8_t>* enc_imgs_p = enc_imgs.data();
+    const uint8_t* p_ml = means_l.data();
+    const uint8_t* p_mu = means_u.data();
+    const uint8_t* p_sc = scales_rgba.data();
+    const uint8_t* p_qt = quats.data();
+    const uint8_t* p_s0 = sh0_rgba.data();
+    const uint8_t* p_cn = shn_cent_rgba.data();
+    const uint8_t* p_lb = shn_lbl_rgba.data();
+    const int webp_level = opts.webp_level;
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_apply(n_imgs, q, ^(size_t idx) {
+        try {
+            if (idx == 0) enc_imgs_p[0] = encode_sog_image(p_ml, W, H, webp_level);
+            else if (idx == 1) enc_imgs_p[1] = encode_sog_image(p_mu, W, H, webp_level);
+            else if (idx == 2) enc_imgs_p[2] = encode_sog_image(p_sc, W, H, webp_level);
+            else if (idx == 3) enc_imgs_p[3] = encode_sog_image(p_qt, W, H, webp_level);
+            else if (idx == 4) enc_imgs_p[4] = encode_sog_image(p_s0, W, H, webp_level);
+            else if (idx == 5) enc_imgs_p[5] = encode_sog_image(p_cn, cent_w, cent_h, webp_level);
+            else if (idx == 6) enc_imgs_p[6] = encode_sog_image(p_lb, W, H, webp_level);
+        } catch (const std::exception& e) {
+            @synchronized(@"sog_err") {
+                if (encode_err.empty()) encode_err = e.what();
+            }
+        }
+    });
+    if (!encode_err.empty()) throw std::runtime_error(encode_err);
+
+    // 8. Build meta.json (SOG v3).
+    std::vector<uint8_t> meta_bytes;
+    @autoreleasepool {
+        NSMutableDictionary* meta = [NSMutableDictionary dictionary];
+        meta[@"version"] = @3;
+        meta[@"asset"] = @{@"generator": @"instantgs-metal v0.6.0"};
+        meta[@"count"] = @(P);
+        if (!data.model.empty()) {
+            meta[@"model"] = [NSString stringWithUTF8String:data.model.c_str()];
+        }
+        meta[@"means"] = @{
+            @"mins": @[@(lmins[0]), @(lmins[1]), @(lmins[2])],
+            @"maxs": @[@(lmaxs[0]), @(lmaxs[1]), @(lmaxs[2])],
+            @"files": @[[NSString stringWithUTF8String:fn_means_l.c_str()],
+                        [NSString stringWithUTF8String:fn_means_u.c_str()]]
+        };
+        meta[@"scales"] = @{
+            @"codebook": floats_to_nsarray(sc_cb.codebook),
+            @"files": @[[NSString stringWithUTF8String:fn_scales.c_str()]]
+        };
+        meta[@"quats"] = @{
+            @"files": @[[NSString stringWithUTF8String:fn_quats.c_str()]]
+        };
+        meta[@"sh0"] = @{
+            @"codebook": floats_to_nsarray(dc_cb.codebook),
+            @"files": @[[NSString stringWithUTF8String:fn_sh0.c_str()]]
+        };
+        if (opacity_max > 1.0) {
+            meta[@"opacity"] = @{@"max": @(opacity_max)};
+        }
+        if (bands > 0u) {
+            meta[@"shN"] = @{
+                @"count": @(sh_k),
+                @"bands": @(bands),
+                @"codebook": floats_to_nsarray(shn_codebook),
+                @"files": @[[NSString stringWithUTF8String:fn_shn_c.c_str()],
+                            [NSString stringWithUTF8String:fn_shn_l.c_str()]]
+            };
+        }
+        NSError* jerr = nil;
+        NSData* jdata = [NSJSONSerialization dataWithJSONObject:meta options:0 error:&jerr];
+        if (!jdata) {
+            throw std::runtime_error(std::string("Failed serializing SOG meta.json: ") +
+                                     (jerr ? [[jerr localizedDescription] UTF8String] : "unknown"));
+        }
+        const uint8_t* jp = static_cast<const uint8_t*>([jdata bytes]);
+        meta_bytes.assign(jp, jp + [jdata length]);
+    }
+
+    // 9. Write bundled .sog ZIP or unbundled directory.
+    if (lower_ext(path) == ".sog") {
+        std::vector<ZipEntryData> entries;
+        entries.reserve(n_imgs + 1);
+        for (int i = 0; i < n_imgs; ++i) {
+            entries.push_back({enc_names[i], std::move(enc_imgs[i])});
+        }
+        entries.push_back({"meta.json", std::move(meta_bytes)});
+        write_zip_store(path, entries);
+    } else {
+        std::filesystem::path out_dir(path);
+        if (lower_str(out_dir.filename().string()) == "meta.json") {
+            out_dir = out_dir.parent_path();
+            if (out_dir.empty()) out_dir = ".";
+        }
+        std::filesystem::create_directories(out_dir);
+        for (int i = 0; i < n_imgs; ++i) {
+            std::ofstream f(out_dir / enc_names[i], std::ios::binary);
+            if (!f) throw std::runtime_error("Failed writing SOG texture: " + enc_names[i]);
+            f.write(reinterpret_cast<const char*>(enc_imgs[i].data()), static_cast<std::streamsize>(enc_imgs[i].size()));
+        }
+        std::ofstream mf(out_dir / "meta.json", std::ios::binary);
+        if (!mf) throw std::runtime_error("Failed writing SOG meta.json");
+        mf.write(reinterpret_cast<const char*>(meta_bytes.data()), static_cast<std::streamsize>(meta_bytes.size()));
+    }
+}
+
+void load_sog(const std::string& path, OwnedGaussianData& out) {
+    out = OwnedGaussianData{};
+    std::unordered_map<std::string, std::vector<uint8_t>> zip_files;
+    bool is_zip = false;
+    std::filesystem::path base_dir;
+    std::string zip_prefix;
+    std::vector<uint8_t> meta_bytes;
+
+    if (std::filesystem::is_directory(path)) {
+        base_dir = path;
+        const auto mp = base_dir / "meta.json";
+        std::ifstream f(mp, std::ios::binary | std::ios::ate);
+        if (!f) throw std::runtime_error("SOG directory missing meta.json: " + path);
+        const auto sz = f.tellg();
+        f.seekg(0, std::ios::beg);
+        meta_bytes.resize(static_cast<size_t>(sz));
+        f.read(reinterpret_cast<char*>(meta_bytes.data()), sz);
+    } else if (lower_ext(path) == ".sog") {
+        is_zip = true;
+        zip_files = read_zip_archive(path);
+        auto it = zip_files.find("meta.json");
+        if (it == zip_files.end()) {
+            // Allow single top-level directory containing meta.json.
+            for (const auto& [k, _] : zip_files) {
+                if (lower_str(std::filesystem::path(k).filename().string()) == "meta.json") {
+                    zip_prefix = std::filesystem::path(k).parent_path().string();
+                    if (!zip_prefix.empty()) zip_prefix += "/";
+                    it = zip_files.find(k);
+                    break;
+                }
+            }
+        }
+        if (it == zip_files.end()) throw std::runtime_error("SOG archive missing meta.json: " + path);
+        meta_bytes = it->second;
+    } else {
+        base_dir = std::filesystem::path(path).parent_path();
+        if (base_dir.empty()) base_dir = ".";
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f) throw std::runtime_error("Failed to open SOG meta.json: " + path);
+        const auto sz = f.tellg();
+        f.seekg(0, std::ios::beg);
+        meta_bytes.resize(static_cast<size_t>(sz));
+        f.read(reinterpret_cast<char*>(meta_bytes.data()), sz);
+    }
+
+    auto read_asset = [&](const std::string& rel) -> std::vector<uint8_t> {
+        if (!is_safe_rel_path(rel)) {
+            throw std::runtime_error("Unsafe texture path in SOG meta.json: " + rel);
+        }
+        if (is_zip) {
+            auto it = zip_files.find(zip_prefix + rel);
+            if (it == zip_files.end()) {
+                it = zip_files.find(rel);
+            }
+            if (it == zip_files.end()) {
+                throw std::runtime_error("SOG archive missing referenced file: " + rel);
+            }
+            return it->second;
+        }
+        std::ifstream f(base_dir / rel, std::ios::binary | std::ios::ate);
+        if (!f) throw std::runtime_error("Failed reading SOG file: " + (base_dir / rel).string());
+        const auto sz = f.tellg();
+        f.seekg(0, std::ios::beg);
+        std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+        if (sz > 0) f.read(reinterpret_cast<char*>(bytes.data()), sz);
+        return bytes;
+    };
+
+    @autoreleasepool {
+        NSData* jdata = [NSData dataWithBytes:meta_bytes.data() length:meta_bytes.size()];
+        NSError* jerr = nil;
+        id root = [NSJSONSerialization JSONObjectWithData:jdata options:0 error:&jerr];
+        if (![root isKindOfClass:[NSDictionary class]]) {
+            throw std::runtime_error(std::string("Invalid SOG meta.json: ") +
+                                     (jerr ? [[jerr localizedDescription] UTF8String] : "not an object"));
+        }
+        NSDictionary* meta = (NSDictionary*)root;
+        id ver_obj = meta[@"version"];
+        if (![ver_obj isKindOfClass:[NSNumber class]]) {
+            throw std::runtime_error("Unsupported SOG meta.json (missing integer version; expected 2 or 3)");
+        }
+        const int version = [(NSNumber*)ver_obj intValue];
+        if (version != 2 && version != 3) {
+            throw std::runtime_error("Unsupported SOG version " + std::to_string(version) + " (expected 2 or 3)");
+        }
+        const bool v3 = (version == 3);
+
+        id count_obj = meta[@"count"];
+        if (![count_obj isKindOfClass:[NSNumber class]]) {
+            throw std::runtime_error("SOG meta.json missing count");
+        }
+        const long long count_ll = [(NSNumber*)count_obj longLongValue];
+        if (count_ll < 0 || count_ll > static_cast<long long>(std::numeric_limits<uint32_t>::max())) {
+            throw std::runtime_error("SOG meta.json count out of range");
+        }
+        const uint32_t P = static_cast<uint32_t>(count_ll);
+        out.count = P;
+
+        id model_obj = meta[@"model"];
+        if ([model_obj isKindOfClass:[NSString class]]) {
+            const std::string m = [(NSString*)model_obj UTF8String];
+            if (m == "2dgs" || m == "antialiased") out.model = m;
+        }
+
+        NSDictionary* means_d = meta[@"means"];
+        NSDictionary* scales_d = meta[@"scales"];
+        NSDictionary* quats_d = meta[@"quats"];
+        NSDictionary* sh0_d = meta[@"sh0"];
+        if (![means_d isKindOfClass:[NSDictionary class]] ||
+            ![scales_d isKindOfClass:[NSDictionary class]] ||
+            ![quats_d isKindOfClass:[NSDictionary class]] ||
+            ![sh0_d isKindOfClass:[NSDictionary class]]) {
+            throw std::runtime_error("SOG meta.json missing required property objects");
+        }
+
+        const auto mins = nsarray_to_floats(means_d[@"mins"], "means.mins");
+        const auto maxs = nsarray_to_floats(means_d[@"maxs"], "means.maxs");
+        if (mins.size() != 3u || maxs.size() != 3u) {
+            throw std::runtime_error("SOG means.mins/maxs must have length 3");
+        }
+        const auto sc_cb = nsarray_to_floats(scales_d[@"codebook"], "scales.codebook");
+        const auto dc_cb = nsarray_to_floats(sh0_d[@"codebook"], "sh0.codebook");
+        if (sc_cb.size() != kCodebookSize || dc_cb.size() != kCodebookSize) {
+            throw std::runtime_error("SOG scales/sh0 codebooks must have 256 entries");
+        }
+
+        NSArray* means_files = means_d[@"files"];
+        NSArray* scales_files = scales_d[@"files"];
+        NSArray* quats_files = quats_d[@"files"];
+        NSArray* sh0_files = sh0_d[@"files"];
+        if (![means_files isKindOfClass:[NSArray class]] || [means_files count] < 2 ||
+            ![scales_files isKindOfClass:[NSArray class]] || [scales_files count] < 1 ||
+            ![quats_files isKindOfClass:[NSArray class]] || [quats_files count] < 1 ||
+            ![sh0_files isKindOfClass:[NSArray class]] || [sh0_files count] < 1) {
+            throw std::runtime_error("SOG meta.json missing texture file entries");
+        }
+
+        const std::string fn_ml = nsstring_from_obj(means_files[0], "means.files[0]");
+        const std::string fn_mu = nsstring_from_obj(means_files[1], "means.files[1]");
+        const std::string fn_sc = nsstring_from_obj(scales_files[0], "scales.files[0]");
+        const std::string fn_qt = nsstring_from_obj(quats_files[0], "quats.files[0]");
+        const std::string fn_s0 = nsstring_from_obj(sh0_files[0], "sh0.files[0]");
+
+        const RgbaImage img_ml = decode_sog_image(fn_ml, read_asset(fn_ml));
+        const RgbaImage img_mu = decode_sog_image(fn_mu, read_asset(fn_mu));
+        const RgbaImage img_sc = decode_sog_image(fn_sc, read_asset(fn_sc));
+        const RgbaImage img_qt = decode_sog_image(fn_qt, read_asset(fn_qt));
+        const RgbaImage img_s0 = decode_sog_image(fn_s0, read_asset(fn_s0));
+
+        if (size_t(img_ml.width) * img_ml.height < P ||
+            size_t(img_mu.width) * img_mu.height < P ||
+            size_t(img_sc.width) * img_sc.height < P ||
+            size_t(img_qt.width) * img_qt.height < P ||
+            size_t(img_s0.width) * img_s0.height < P) {
+            throw std::runtime_error("SOG texture smaller than meta.count");
+        }
+
+        out.means3D.resize(size_t(P) * 3u);
+        out.scales_raw.resize(size_t(P) * 3u);
+        out.rotations.resize(size_t(P) * 4u);
+        out.opacities.resize(P);
+        out.sh_dc.resize(size_t(P) * 3u);
+        out.sh_degree = 0u;
+
+        for (uint32_t i = 0; i < P; ++i) {
+            const size_t p4 = size_t(i) * 4u;
+            for (int c = 0; c < 3; ++c) {
+                const uint32_t q = uint32_t(img_ml.rgba[p4 + c]) | (uint32_t(img_mu.rgba[p4 + c]) << 8);
+                const double t = double(q) / 65535.0;
+                const double lv = double(mins[c]) + (double(maxs[c]) - double(mins[c])) * t;
+                out.means3D[3u * i + c] = static_cast<float>(inv_log_transform(lv));
+                out.scales_raw[3u * i + c] = sc_cb[img_sc.rgba[p4 + c]];
+                out.sh_dc[3u * i + c] = dc_cb[img_s0.rgba[p4 + c]];
+            }
+            const float lin_a = v3
+                ? std::min(1.0f, static_cast<float>(std::pow(double(img_s0.rgba[p4 + 3u]) / 204.0, 2.0)))
+                : (static_cast<float>(img_s0.rgba[p4 + 3u]) / 255.0f);
+            out.opacities[i] = inv_sigmoidf_safe(lin_a);
+
+            float q4[4];
+            if (v3) {
+                decode_quat_expmap(img_qt.rgba[p4 + 0], img_qt.rgba[p4 + 1], img_qt.rgba[p4 + 2], q4);
+            } else {
+                decode_quat_v2_smallest3(img_qt.rgba[p4 + 0], img_qt.rgba[p4 + 1],
+                                         img_qt.rgba[p4 + 2], img_qt.rgba[p4 + 3], q4);
+            }
+            std::memcpy(out.rotations.data() + p4, q4, sizeof(q4));
+        }
+
+        // Optional shN (bands 1..4; InstantGS stores up to 3 bands / 15 coeffs per channel).
+        id shn_obj = meta[@"shN"];
+        if ([shn_obj isKindOfClass:[NSDictionary class]]) {
+            NSDictionary* shn_d = (NSDictionary*)shn_obj;
+            id sh_count_obj = shn_d[@"count"];
+            id bands_obj = shn_d[@"bands"];
+            if (![sh_count_obj isKindOfClass:[NSNumber class]] || ![bands_obj isKindOfClass:[NSNumber class]]) {
+                throw std::runtime_error("SOG shN missing numeric count/bands");
+            }
+            const long long sh_count_ll = [(NSNumber*)sh_count_obj longLongValue];
+            const long long bands_ll = [(NSNumber*)bands_obj longLongValue];
+            const long long max_sh_count = v3 ? (1LL << 24) : 65536LL;
+            if (bands_ll < 1 || bands_ll > 4 || sh_count_ll < 1 || sh_count_ll > max_sh_count) {
+                throw std::runtime_error("SOG shN invalid count/bands");
+            }
+            const uint32_t sh_count = static_cast<uint32_t>(sh_count_ll);
+            const uint32_t bands = static_cast<uint32_t>(bands_ll);
+            const auto shn_cb = nsarray_to_floats(shn_d[@"codebook"], "shN.codebook");
+            if (shn_cb.size() != kCodebookSize) {
+                throw std::runtime_error("SOG shN.codebook must have 256 entries");
+            }
+            NSArray* shn_files = shn_d[@"files"];
+            if (![shn_files isKindOfClass:[NSArray class]] || [shn_files count] < 2) {
+                throw std::runtime_error("SOG shN.files must contain centroids and labels");
+            }
+            const std::string fn_c = nsstring_from_obj(shn_files[0], "shN.files[0]");
+            const std::string fn_l = nsstring_from_obj(shn_files[1], "shN.files[1]");
+            const RgbaImage img_c = decode_sog_image(fn_c, read_asset(fn_c));
+            const RgbaImage img_l = decode_sog_image(fn_l, read_asset(fn_l));
+
+            const uint32_t file_coeffs = static_cast<uint32_t>(sh_coeffs_for_bands(bands));
+            const uint32_t load_coeffs = std::min<uint32_t>(file_coeffs, IGS_SH_REST_COEFFS);
+            const uint64_t req_rows = (uint64_t(sh_count) + 63ull) / 64ull;
+            const uint64_t req_w = 64ull * uint64_t(file_coeffs);
+            if (uint64_t(img_l.width) * uint64_t(img_l.height) < uint64_t(P) ||
+                uint64_t(img_c.width) < req_w || uint64_t(img_c.height) < req_rows) {
+                throw std::runtime_error("SOG shN centroids/labels texture smaller than declared count/bands");
+            }
+
+            out.sh_degree = std::min<uint32_t>(bands, 3u);
+            out.sh_rest_f.assign(size_t(P) * IGS_SH_REST_VALUES, 0.0f);
+            for (uint32_t i = 0; i < P; ++i) {
+                const size_t p4 = size_t(i) * 4u;
+                const uint32_t lbl = uint32_t(img_l.rgba[p4 + 0])
+                                   | (uint32_t(img_l.rgba[p4 + 1]) << 8)
+                                   | (v3 ? (uint32_t(img_l.rgba[p4 + 2]) << 16) : 0u);
+                if (lbl >= sh_count) {
+                    throw std::runtime_error("SOG shN label out of range");
+                }
+                const uint32_t u0 = (lbl % 64u) * file_coeffs;
+                const uint32_t v0 = lbl / 64u;
+                float* dst = out.sh_rest_f.data() + size_t(i) * IGS_SH_REST_VALUES;
+                for (uint32_t c = 0; c < load_coeffs; ++c) {
+                    const size_t cpix = (size_t(v0) * img_c.width + u0 + c) * 4u;
+                    dst[0 * IGS_SH_REST_COEFFS + c] = shn_cb[img_c.rgba[cpix + 0]];
+                    dst[1 * IGS_SH_REST_COEFFS + c] = shn_cb[img_c.rgba[cpix + 1]];
+                    dst[2 * IGS_SH_REST_COEFFS + c] = shn_cb[img_c.rgba[cpix + 2]];
+                }
+            }
+        }
+    }
+}
+
+}  // namespace igs_metal

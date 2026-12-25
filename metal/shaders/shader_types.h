@@ -93,9 +93,9 @@ struct PreprocessUniforms {
     float max_scale_cutoff;     // > 0: cull Gaussians with max axis scale > cutoff (inference only)
     uint32_t has_filter_3d;     // 1 = apply Mip-Splatting 3D smoothing variance buffer
     float filter_2d_var;        // 2D EWA/Mip screen-space low-pass variance (default 0.1)
-    uint32_t pad2;
-    uint32_t pad3;
-    uint32_t pad4;
+    uint32_t is_2dgs;           // 1 = planar tangent disk (s_eff.z = 0)
+    float jitter_x;             // subpixel x offset added to image_centre_x (temporal AA)
+    float jitter_y;             // subpixel y offset added to image_centre_y (temporal AA)
 };
 IGS_STATIC_ASSERT(sizeof(PreprocessUniforms) == 176, "PreprocessUniforms size");
 
@@ -168,7 +168,7 @@ struct BackwardPreprocessUniforms {
     float filter_2d_var;
     uint32_t has_filter_3d;
     uint32_t has_depth_grad;
-    uint32_t pad0;
+    uint32_t flags;           // bit 0 = is_2dgs, bit 1 = has_normal_grad
 };
 IGS_STATIC_ASSERT(sizeof(BackwardPreprocessUniforms) == 128, "BackwardPreprocessUniforms size");
 
@@ -312,7 +312,7 @@ struct FreqStatsUniforms {
     float eta_high_threshold;
     float eta_low_threshold;
     float scale_modifier;
-    uint32_t has_mask;
+    uint32_t flags;  // bit 0 = has_mask, bit 1 = is_2dgs
 };
 IGS_STATIC_ASSERT(sizeof(FreqStatsUniforms) == 128, "FreqStatsUniforms size");
 
@@ -335,7 +335,7 @@ struct LongAxisSplitUniforms {
     float log_other_axis_scale;
     float child_opacity_scale;
     float child_offset;
-    uint32_t pad0;
+    uint32_t is_2dgs;
     uint32_t pad1;
 };
 IGS_STATIC_ASSERT(sizeof(LongAxisSplitUniforms) == 32, "LongAxisSplitUniforms size");
@@ -352,7 +352,7 @@ struct StructureSelectUniforms {
     float prune_min_opacity;
     float prune_max_scale;
     uint32_t max_scale_gate;
-    uint32_t pad;
+    uint32_t is_2dgs;
 };
 IGS_STATIC_ASSERT(sizeof(StructureSelectUniforms) == 48, "StructureSelectUniforms size");
 
@@ -362,7 +362,7 @@ struct StructureApplyUniforms {
     uint32_t max_capacity;
     float child_opacity_scale;
     float child_scale_power;
-    float pad0;
+    uint32_t is_2dgs;
     float pad1;
     float pad2;
 };
@@ -536,5 +536,86 @@ struct IndirectPipelineState {
     DispatchArgs16 args_adam_g;    // offset 320
     DispatchArgs16 args_adam_rest; // offset 336
     DispatchArgs16 args_adam_app;  // offset 352
+    DispatchArgs16 args_bilagrid;  // offset 368
 };
-IGS_STATIC_ASSERT(sizeof(IndirectPipelineState) == 368, "IndirectPipelineState size");
+IGS_STATIC_ASSERT(sizeof(IndirectPipelineState) == 384, "IndirectPipelineState size");
+
+// --- Wave 8: MetalFX Temporal, Bilateral Grid, Normals/2DGS & TSDF ---
+
+struct TemporalRenderUniforms {
+    uint32_t width;
+    uint32_t height;
+    uint32_t grid_x;
+    uint32_t grid_y;
+    float bg_r;
+    float bg_g;
+    float bg_b;
+    float near_z;
+    float far_z;
+    float focal_x;
+    float focal_y;
+    float cx;
+    float cy;
+    float prev_focal_x;
+    float prev_focal_y;
+    float prev_cx;
+    float prev_cy;
+    float jitter_x;
+    float jitter_y;
+    float pad0;
+    float cur_c2w[16];   // row-major 4x4 camera-to-world
+    float prev_w2c[16];  // row-major 4x4 world-to-prev-camera
+};
+IGS_STATIC_ASSERT(sizeof(TemporalRenderUniforms) == 208, "TemporalRenderUniforms size");
+
+IGS_CONST uint32_t IGS_BILAGRID_W = 16;
+IGS_CONST uint32_t IGS_BILAGRID_H = 16;
+IGS_CONST uint32_t IGS_BILAGRID_L = 8;
+IGS_CONST uint32_t IGS_BILAGRID_ELEMS = IGS_BILAGRID_W * IGS_BILAGRID_H * IGS_BILAGRID_L * 12u;
+
+struct BilaGridUniforms {
+    uint32_t width;
+    uint32_t height;
+    uint32_t view_idx;
+    uint32_t grid_w;
+    uint32_t grid_h;
+    uint32_t grid_l;
+    float tv_weight;
+    float pad0;
+};
+IGS_STATIC_ASSERT(sizeof(BilaGridUniforms) == 32, "BilaGridUniforms size");
+
+struct NormalLossUniforms {
+    uint32_t width;
+    uint32_t height;
+    float focal_x;
+    float focal_y;
+    float cx;
+    float cy;
+    float lambda_normal;
+    uint32_t has_mask;
+    uint32_t accum_depth;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+IGS_STATIC_ASSERT(sizeof(NormalLossUniforms) == 48, "NormalLossUniforms size");
+
+struct TSDFUniforms {
+    float viewmatrix[16];  // W2C^T row-major
+    float origin[3];
+    float voxel_size;
+    uint32_t res_x;
+    uint32_t res_y;
+    uint32_t res_z;
+    uint32_t width;
+    uint32_t height;
+    float focal_x;
+    float focal_y;
+    float cx;
+    float cy;
+    float trunc_dist;
+    float max_depth;
+    float pad0;
+};
+IGS_STATIC_ASSERT(sizeof(TSDFUniforms) == 128, "TSDFUniforms size");

@@ -100,6 +100,23 @@ public:
         void* mtl_texture,
         uint64_t* out_signal_value = nullptr);
 
+    // Wave 8: Single-pass temporal G-buffer render for MetalFX Temporal Upscaling.
+    // Writes RGBA8 color, R32F NDC depth (0=near, 1=far), and RG16F motion vectors (prev - cur input pixels).
+    RenderTimings render_temporal_to_textures(
+        const CameraParams& cam,
+        const float cur_c2w[16],
+        const float prev_w2c[16],
+        const CameraParams& prev_cam,
+        uint32_t width, uint32_t height,
+        float near_z, float far_z,
+        float jitter_x, float jitter_y,
+        const std::array<float, 3>& bg,
+        float scale_modifier,
+        void* out_color_tex,
+        void* out_depth_tex,
+        void* out_motion_tex,
+        uint64_t* out_signal_value = nullptr);
+
     // Training-mode forward/backward API (reuses all binning/sort buffers on GPU).
     RenderTimings forward_training(
         const CameraParams& cam,
@@ -151,7 +168,36 @@ public:
         uint32_t width, uint32_t height,
         const std::array<float, 3>& bg,
         MetalBuffer& out_chw_buf,
-        MetalBuffer* out_depth_buf = nullptr);
+        MetalBuffer* out_depth_buf = nullptr,
+        MetalBuffer* out_normal_buf = nullptr);
+
+    void encode_compute_projected_normals(
+        void* encoder,
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        float scale_modifier);
+
+    void encode_backward_render_depth_normal(
+        void* encoder,
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        const MetalBuffer& dL_dpixels_buf,
+        const MetalBuffer& dL_ddepth_buf,
+        const MetalBuffer& rendered_depth_buf,
+        const MetalBuffer& dL_dnormal_buf,
+        MetalBuffer& projected_grads_buf,
+        MetalBuffer& grad_depth_proj_buf,
+        MetalBuffer& grad_normal_proj_buf,
+        bool force_encode = false);
+
+    void encode_backward_add_normal_grad(
+        void* encoder,
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        float scale_modifier,
+        const MetalBuffer& grad_normal_proj_buf,
+        MetalBuffer& grad_rotations,
+        bool indirect = false);
 
     void encode_backward_preprocess_indirect(
         void* encoder,
@@ -180,6 +226,15 @@ public:
         const std::array<float, 3>& bg,
         MetalBuffer& out_chw_buf,
         MetalBuffer& out_depth_buf,
+        RenderTimings* timings = nullptr);
+
+    void encode_forward_training_render_depth_normal(
+        void* encoder,
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        MetalBuffer& out_chw_buf,
+        MetalBuffer& out_depth_buf,
+        MetalBuffer& out_normal_buf,
         RenderTimings* timings = nullptr);
 
     void encode_backward_render(
@@ -218,6 +273,11 @@ public:
     // Wave 6: Mip-Splatting 2D screen-space low-pass filter & 3D smoothing filter.
     void set_filter_2d_var(float v) { filter_2d_var_ = v; }
     float filter_2d_var() const { return filter_2d_var_; }
+    // Wave 8: 2DGS planar disk mode.
+    void set_2dgs(bool enabled) { is_2dgs_ = enabled; }
+    bool is_2dgs() const { return is_2dgs_; }
+    const MetalBuffer& projected_normals_buf() const { return projected_normals_; }
+    const MetalBuffer& normal_meta_buf() const { return normal_meta_; }
     bool has_filter_3d() const { return has_filter_3d_; }
     void set_filter_3d_enabled(bool enabled) { has_filter_3d_ = enabled && filter_3d_var_.valid(); }
     const MetalBuffer& filter_3d_var_buf() const { return filter_3d_var_; }
@@ -346,7 +406,8 @@ private:
         const CameraParams& cam,
         uint32_t width, uint32_t height,
         float scale_modifier,
-        uint32_t& grid_x, uint32_t& grid_y, uint32_t& num_tiles);
+        uint32_t& grid_x, uint32_t& grid_y, uint32_t& num_tiles,
+        float jitter_x = 0.0f, float jitter_y = 0.0f);
 
     void ensure_pair_capacity(uint32_t pairs);
     void encode_binning_and_sort_indirect_on_encoder(
@@ -364,7 +425,10 @@ private:
     float max_scale_cutoff_ = 0.0f;
     float filter_2d_var_ = 0.1f;
     bool has_filter_3d_ = false;
+    bool is_2dgs_ = false;
     bool sh_rest_is_float_ = false;
+    MetalBuffer projected_normals_;
+    MetalBuffer normal_meta_;
     MetalBuffer filter_3d_var_;
     MetalBuffer mip_cameras_buf_;
     MetalBuffer means3D_;

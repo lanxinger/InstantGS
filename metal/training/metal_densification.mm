@@ -181,7 +181,7 @@ void DensityManager::accumulate_freq_stats(
     u.eta_high_threshold = cfg.eta_high_threshold;
     u.eta_low_threshold = cfg.eta_low_threshold;
     u.scale_modifier = scale_modifier;
-    u.has_mask = use_mask ? 1u : 0u;
+    u.flags = (use_mask ? 1u : 0u) | (rast_.is_2dgs() ? 2u : 0u);
 
     void* cb = ctx_.begin_command_buffer();
     ctx_.dispatch_compute(cb, "accumulate_freq_stats",
@@ -401,6 +401,7 @@ DensityEventStats DensityManager::run_long_axis_split(
         lu.log_other_axis_scale = 0.0f;
         lu.child_opacity_scale = cfg.densify_child_opacity_scale;
         lu.child_offset = cfg.densify_child_offset;
+        lu.is_2dgs = rast_.is_2dgs() ? 1u : 0u;
 
         void* cb = ctx_.begin_command_buffer();
         ctx_.dispatch_compute(cb, "apply_long_axis_split",
@@ -422,7 +423,7 @@ DensityEventStats DensityManager::run_long_axis_split(
         // Zero Adam moments for modified parents & newly created children.
         float min_op = prune_after ? cfg.densify_prune_min_opacity : 0.0f;
         float max_sc = (prune_after && cfg.prune_max_scale > 0.0f) ? (cfg.prune_max_scale * scene_extent) : 0.0f;
-        uint32_t use_custom = 0u;
+        uint32_t prune_flags = rast_.is_2dgs() ? 2u : 0u;
         void* cb2 = ctx_.begin_command_buffer();
         ctx_.dispatch_compute(cb2, "build_prune_keep_mask",
                               {{rast_.opacities_buf().mtl_buffer(), 0},
@@ -430,7 +431,7 @@ DensityEventStats DensityManager::run_long_axis_split(
                                {flags_a_.mtl_buffer(), 0},
                                {keep_tmp.mtl_buffer(), 0}},
                               {{&min_op, sizeof(min_op)}, {&max_sc, sizeof(max_sc)},
-                               {&total, sizeof(total)}, {&use_custom, sizeof(use_custom)}},
+                               {&total, sizeof(total)}, {&prune_flags, sizeof(prune_flags)}},
                               total, 1, 1, 256, 1, 1);
         MetalContext::commit_and_wait(cb2);
         const uint32_t after = compact_all(total, keep_tmp, reset_tmp, true);
@@ -463,6 +464,7 @@ DensityEventStats DensityManager::run_structure_densify(const TrainConfig& cfg, 
     su.prune_min_opacity = cfg.prune_min_opacity;
     su.prune_max_scale = cfg.prune_max_scale * scene_extent;
     su.max_scale_gate = (cfg.prune_max_scale > 0.0f) ? 1u : 0u;
+    su.is_2dgs = rast_.is_2dgs() ? 1u : 0u;
 
     flags_a_.resize(ctx_.mtl_device(), size_t(P) * sizeof(uint32_t));  // clone
     flags_b_.resize(ctx_.mtl_device(), size_t(P) * sizeof(uint32_t));  // split counts
@@ -562,6 +564,7 @@ DensityEventStats DensityManager::run_structure_densify(const TrainConfig& cfg, 
         au.max_capacity = capped_total;
         au.child_opacity_scale = cfg.structure_child_opacity_scale;
         au.child_scale_power = cfg.structure_child_scale_power;
+        au.is_2dgs = rast_.is_2dgs() ? 1u : 0u;
 
         void* cb = ctx_.begin_command_buffer();
         ctx_.dispatch_compute(cb, "apply_structure_clone_and_split",
@@ -611,7 +614,7 @@ DensityEventStats DensityManager::run_prune(float min_opacity, float max_scale_w
     MetalBuffer keep_tmp = ctx_.make_buffer(size_t(P) * sizeof(uint32_t));
     MetalBuffer dummy_reset = ctx_.make_buffer(size_t(P) * sizeof(uint8_t));
     std::memset(dummy_reset.data(), 0, size_t(P) * sizeof(uint8_t));
-    uint32_t use_custom = 0u;
+    uint32_t prune_flags = rast_.is_2dgs() ? 2u : 0u;
     void* cb = ctx_.begin_command_buffer();
     ctx_.dispatch_compute(cb, "build_prune_keep_mask",
                           {{rast_.opacities_buf().mtl_buffer(), 0},
@@ -621,7 +624,7 @@ DensityEventStats DensityManager::run_prune(float min_opacity, float max_scale_w
                           {{&min_opacity, sizeof(min_opacity)},
                            {&max_scale_world, sizeof(max_scale_world)},
                            {&P, sizeof(P)},
-                           {&use_custom, sizeof(use_custom)}},
+                           {&prune_flags, sizeof(prune_flags)}},
                           P, 1, 1, 256, 1, 1);
     MetalContext::commit_and_wait(cb);
     const uint32_t after = compact_all(P, keep_tmp, dummy_reset, false);
