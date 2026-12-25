@@ -3,15 +3,27 @@
 #include "metal/runtime/metal_context.h"
 #include "metal/shaders/shader_types.h"
 #include "metal/training/camera_pose_optimizer.h"
+#include "metal/training/live_train_session.h"
 #include "metal/training/metal_trainer.h"
+
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <compression.h>
 
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <string>
 #include <vector>
+
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -387,6 +399,319 @@ bool test_pose_recovery_convergence(MetalContext& ctx) {
     return (final_rot < init_rot * 0.25 && final_tr < init_tr * 0.25 && final_psnr > init_psnr + 8.0f);
 }
 
+void write_rgb_png(const std::string& path, const uint8_t* rgba, uint32_t w, uint32_t h) {
+    @autoreleasepool {
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef gc = CGBitmapContextCreate(
+            const_cast<uint8_t*>(rgba), w, h, 8, w * 4u, cs,
+            static_cast<uint32_t>(kCGImageAlphaNoneSkipLast) | static_cast<uint32_t>(kCGBitmapByteOrderDefault));
+        CGImageRef img = CGBitmapContextCreateImage(gc);
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+        CGImageDestinationRef dst = CGImageDestinationCreateWithURL(
+            (__bridge CFURLRef)url, (__bridge CFStringRef)UTTypePNG.identifier, 1, nullptr);
+        CGImageDestinationAddImage(dst, img, nullptr);
+        CGImageDestinationFinalize(dst);
+        CFRelease(dst);
+        CGImageRelease(img);
+        CGContextRelease(gc);
+        CGColorSpaceRelease(cs);
+    }
+}
+
+void write_u16_png(const std::string& path, const uint16_t* gray16, uint32_t w, uint32_t h) {
+    @autoreleasepool {
+        // ImageIO 16-bit gray expects big-endian uint16 with kCGBitmapByteOrder16Big
+        std::vector<uint16_t> be(size_t(w) * h);
+        for (size_t i = 0; i < be.size(); ++i) {
+            be[i] = static_cast<uint16_t>((gray16[i] >> 8) | (gray16[i] << 8));
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
+        CGDataProviderRef prov = CGDataProviderCreateWithData(nullptr, be.data(), be.size() * 2u, nullptr);
+        CGImageRef img = CGImageCreate(
+            w, h, 16, 16, w * 2u, cs,
+            static_cast<uint32_t>(kCGImageAlphaNone) | static_cast<uint32_t>(kCGBitmapByteOrder16Big),
+            prov, nullptr, false, kCGRenderingIntentDefault);
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+        CGImageDestinationRef dst = CGImageDestinationCreateWithURL(
+            (__bridge CFURLRef)url, (__bridge CFStringRef)UTTypePNG.identifier, 1, nullptr);
+        CGImageDestinationAddImage(dst, img, nullptr);
+        CGImageDestinationFinalize(dst);
+        CFRelease(dst);
+        CGImageRelease(img);
+        CGDataProviderRelease(prov);
+        CGColorSpaceRelease(cs);
+    }
+}
+
+// Forward-distorts an analytic smooth RGB gradient image with the given model and verifies
+// colmap_loader.mm undistortion recovers the exact undistorted gradient + constant depth.
+bool test_extended_distortion_models(MetalContext& ctx) {
+    const uint32_t W = 96, H = 72;
+    const double fx = 72.0, fy = 72.0;
+    const double cx = 0.5 * double(W - 1u), cy = 0.5 * double(H - 1u);
+
+    struct ModelSpec {
+        const char* name;
+        int id;
+        std::string cam_params;
+        std::array<double, 8> dp;
+    };
+    const ModelSpec specs[] = {
+        {"FULL_OPENCV", 6, "72 72 47.5 35.5 -0.18 0.04 0.002 -0.001 -0.01 0.05 -0.01 0.005",
+         {-0.18, 0.04, 0.002, -0.001, -0.01, 0.05, -0.01, 0.005}},
+        {"SIMPLE_RADIAL_FISHEYE", 8, "72 47.5 35.5 0.12",
+         {0.12, 0, 0, 0, 0, 0, 0, 0}},
+        {"RADIAL_FISHEYE", 9, "72 47.5 35.5 0.10 -0.04",
+         {0.10, -0.04, 0, 0, 0, 0, 0, 0}},
+    };
+
+    auto ref_rgb = [&](double x, double y, uint8_t out[3]) {
+        double r = std::clamp(0.5 + 0.45 * x, 0.0, 1.0);
+        double g = std::clamp(0.5 + 0.45 * y, 0.0, 1.0);
+        double b = std::clamp(0.5 + 0.30 * (x - y), 0.0, 1.0);
+        out[0] = static_cast<uint8_t>(std::lround(r * 255.0));
+        out[1] = static_cast<uint8_t>(std::lround(g * 255.0));
+        out[2] = static_cast<uint8_t>(std::lround(b * 255.0));
+    };
+
+    auto forward_distort = [&](int id, const std::array<double, 8>& d, double x, double y, double& xd, double& yd) {
+        if (id == 6) {
+            double r2 = x * x + y * y, r4 = r2 * r2, r6 = r4 * r2;
+            double rad = (1.0 + d[0] * r2 + d[1] * r4 + d[4] * r6) / (1.0 + d[5] * r2 + d[6] * r4 + d[7] * r6);
+            xd = x * rad + 2.0 * d[2] * x * y + d[3] * (r2 + 2.0 * x * x);
+            yd = y * rad + d[2] * (r2 + 2.0 * y * y) + 2.0 * d[3] * x * y;
+        } else {
+            double r = std::sqrt(x * x + y * y);
+            if (r < 1e-8) { xd = x; yd = y; return; }
+            double th = std::atan(r), th2 = th * th, th4 = th2 * th2;
+            double poly = 1.0 + d[0] * th2 + (id == 9 ? d[1] * th4 : 0.0);
+            double s = (th * poly) / r;
+            xd = x * s; yd = y * s;
+        }
+    };
+
+    const fs::path base = fs::temp_directory_path() / "instantgs_wave12_dist";
+    fs::remove_all(base);
+
+    for (const auto& sp : specs) {
+        const fs::path root = base / sp.name;
+        fs::create_directories(root / "images");
+        fs::create_directories(root / "depths");
+        fs::create_directories(root / "sparse" / "0");
+
+        // Synthesize distorted image by Newton-inverting forward_distort at each distorted pixel (u_d, v_d).
+        std::vector<uint8_t> rgba(size_t(W) * H * 4u, 255);
+        std::vector<uint16_t> dep16(size_t(W) * H, 2500u);  // 2.500 m
+        for (uint32_t v = 0; v < H; ++v) {
+            for (uint32_t u = 0; u < W; ++u) {
+                const double xd_t = (double(u) - cx) / fx;
+                const double yd_t = (double(v) - cy) / fy;
+                double x = xd_t, y = yd_t;
+                for (int it = 0; it < 12; ++it) {
+                    double fx0, fy0, fxx, fyx, fxy, fyy;
+                    const double h = 1e-5;
+                    forward_distort(sp.id, sp.dp, x, y, fx0, fy0);
+                    forward_distort(sp.id, sp.dp, x + h, y, fxx, fyx);
+                    forward_distort(sp.id, sp.dp, x, y + h, fxy, fyy);
+                    double j00 = (fxx - fx0) / h, j01 = (fxy - fx0) / h;
+                    double j10 = (fyx - fy0) / h, j11 = (fyy - fy0) / h;
+                    double det = j00 * j11 - j01 * j10;
+                    if (std::fabs(det) < 1e-10) break;
+                    double ex = fx0 - xd_t, ey = fy0 - yd_t;
+                    x -= (j11 * ex - j01 * ey) / det;
+                    y -= (-j10 * ex + j00 * ey) / det;
+                }
+                uint8_t c[3];
+                ref_rgb(x, y, c);
+                const size_t idx = (size_t(v) * W + u) * 4u;
+                rgba[idx + 0] = c[0]; rgba[idx + 1] = c[1]; rgba[idx + 2] = c[2]; rgba[idx + 3] = 255;
+            }
+        }
+        write_rgb_png((root / "images" / "v0.png").string(), rgba.data(), W, H);
+        write_u16_png((root / "depths" / "v0.png").string(), dep16.data(), W, H);
+
+        {
+            std::ofstream f(root / "sparse" / "0" / "cameras.txt");
+            f << "1 " << sp.name << " " << W << " " << H << " " << sp.cam_params << "\n";
+        }
+        {
+            std::ofstream f(root / "sparse" / "0" / "images.txt");
+            f << "1 1 0 0 0 0 0 3 1 v0.png\n\n";
+        }
+        {
+            std::ofstream f(root / "sparse" / "0" / "points3D.txt");
+            f << "1 0 0 0 128 128 128 0\n";
+        }
+
+        SceneLoadOptions lo{};
+        lo.undistort = true;
+        lo.resolution = 1;
+        auto sc = load_scene(ctx, root.string(), lo);
+        if (sc.undistorted_view_count != 1u || sc.depth_view_count != 1u) {
+            std::fprintf(stderr, "FAIL: %s undistort/depth counts wrong (%zu, %zu)\n",
+                         sp.name, sc.undistorted_view_count, sc.depth_view_count);
+            fs::remove_all(base);
+            return false;
+        }
+        const auto& v0 = sc.train_views[0];
+        const uint8_t* chw = v0.image_chw.data_as<uint8_t>();
+        const float* dep = v0.depth_f32.data_as<float>();
+        const size_t plane = size_t(W) * H;
+        double max_rgb_err = 0.0, max_dep_err = 0.0;
+        for (uint32_t y = 14; y < H - 14; ++y) {
+            for (uint32_t x = 14; x < W - 14; ++x) {
+                uint8_t exp_c[3];
+                ref_rgb((double(x) - cx) / fx, (double(y) - cy) / fy, exp_c);
+                const size_t p = size_t(y) * W + x;
+                for (int ch = 0; ch < 3; ++ch) {
+                    max_rgb_err = std::max(max_rgb_err, std::abs(double(chw[ch * plane + p]) - double(exp_c[ch])));
+                }
+                max_dep_err = std::max(max_dep_err, std::abs(double(dep[p]) - 2.5));
+            }
+        }
+        std::printf("[Wave12] Distortion %s: max_rgb_err=%.2f/255  max_depth_err=%.5f m\n",
+                    sp.name, max_rgb_err, max_dep_err);
+        if (max_rgb_err > 2.5 || max_dep_err > 0.005) {
+            fs::remove_all(base);
+            return false;
+        }
+    }
+    fs::remove_all(base);
+    return true;
+}
+
+bool test_raw_polycam_and_record3d_loaders(MetalContext& ctx) {
+    const uint32_t W = 64, H = 48;
+    const fs::path base = fs::temp_directory_path() / "instantgs_wave12_raw";
+    fs::remove_all(base);
+
+    // 1) Synthetic raw Polycam keyframes/ (with corrected_images + corrected_cameras + depth/)
+    const fs::path poly = base / "polycam_raw";
+    fs::create_directories(poly / "keyframes" / "corrected_images");
+    fs::create_directories(poly / "keyframes" / "corrected_cameras");
+    fs::create_directories(poly / "keyframes" / "depth");
+    std::vector<uint8_t> rgba(size_t(W) * H * 4u, 255);
+    std::vector<uint16_t> dep16(size_t(W) * H, 2000u);  // 2.0 m in mm
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            const size_t p = (size_t(y) * W + x) * 4u;
+            rgba[p + 0] = static_cast<uint8_t>((x * 255u) / W);
+            rgba[p + 1] = static_cast<uint8_t>((y * 255u) / H);
+            rgba[p + 2] = 160u;
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        const std::string stem = "000" + std::to_string(i);
+        write_rgb_png((poly / "keyframes" / "corrected_images" / (stem + ".png")).string(), rgba.data(), W, H);
+        write_u16_png((poly / "keyframes" / "depth" / (stem + ".png")).string(), dep16.data(), W, H);
+        std::ofstream cf(poly / "keyframes" / "corrected_cameras" / (stem + ".json"));
+        cf << "{\n"
+           << "  \"width\": " << W << ", \"height\": " << H << ",\n"
+           << "  \"fx\": 55.0, \"fy\": 55.0, \"cx\": 31.5, \"cy\": 23.5,\n"
+           << "  \"t_00\": 1, \"t_01\": 0, \"t_02\": 0, \"t_03\": " << (i - 1) * 0.4 << ",\n"
+           << "  \"t_10\": 0, \"t_11\": 1, \"t_12\": 0, \"t_13\": 0.0,\n"
+           << "  \"t_20\": 0, \"t_21\": 0, \"t_22\": 1, \"t_23\": 2.0\n"
+           << "}\n";
+    }
+    {
+        SceneLoadOptions lo{};
+        lo.resolution = 1;
+        auto sc = load_scene(ctx, poly.string(), lo);
+        if (sc.dataset_type != "Polycam" || sc.train_views.size() != 3u ||
+            sc.depth_view_count != 3u || sc.points_xyz.size() < 300u) {
+            std::fprintf(stderr, "FAIL: Polycam load mismatch (type=%s views=%zu depths=%zu pts=%zu)\n",
+                         sc.dataset_type.c_str(), sc.train_views.size(), sc.depth_view_count, sc.points_xyz.size() / 3u);
+            fs::remove_all(base);
+            return false;
+        }
+        const float d0 = sc.train_views[0].depth_f32.data_as<float>()[size_t(H / 2) * W + W / 2];
+        if (std::fabs(d0 - 2.0f) > 1e-3f) {
+            std::fprintf(stderr, "FAIL: Polycam depth value %.4f != 2.0\n", d0);
+            fs::remove_all(base);
+            return false;
+        }
+        TrainConfig tc{};
+        tc.iterations = 6;
+        tc.opt_poses = true;
+        tc.pose_from_iter = 1;
+        tc.lambda_depth = 0.1f;
+        tc.depth_mode = 1u;  // metric
+        MetalRasterizer rast(ctx);
+        LiveTrainSession live(ctx, rast, std::move(sc), tc, false, true, false, false, 0);
+        live.step(6);
+        std::printf("[Wave12] Raw Polycam keyframes: 3 views, LiDAR depth=%.3f m, %u pts, 6 live steps OK (loss=%.4f)\n",
+                    d0, live.gaussian_count(), live.last_loss());
+    }
+
+    // 2) Synthetic raw Record3D (metadata + rgbd/ with native LZFSE .depth)
+    const fs::path r3d = base / "record3d_raw";
+    fs::create_directories(r3d / "rgbd");
+    const uint32_t dw = 32, dh = 24;
+    std::vector<float> dep_f32(size_t(dw) * dh, 2.25f);
+    std::vector<uint8_t> comp_buf(dep_f32.size() * sizeof(float) + 1024u);
+    const size_t comp_sz = compression_encode_buffer(
+        comp_buf.data(), comp_buf.size(),
+        reinterpret_cast<const uint8_t*>(dep_f32.data()), dep_f32.size() * sizeof(float),
+        nullptr, COMPRESSION_LZFSE);
+    if (comp_sz == 0) {
+        std::fprintf(stderr, "FAIL: compression_encode_buffer LZFSE returned 0\n");
+        fs::remove_all(base);
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        write_rgb_png((r3d / "rgbd" / (std::to_string(i) + ".png")).string(), rgba.data(), W, H);
+        std::ofstream df(r3d / "rgbd" / (std::to_string(i) + ".depth"), std::ios::binary);
+        df.write(reinterpret_cast<const char*>(comp_buf.data()), static_cast<std::streamsize>(comp_sz));
+    }
+    {
+        std::ofstream mf(r3d / "metadata");
+        mf << "{\n"
+           << "  \"w\": " << W << ", \"h\": " << H << ", \"dw\": " << dw << ", \"dh\": " << dh << ",\n"
+           << "  \"K\": [55.0, 0, 0, 0, 55.0, 0, 31.5, 23.5, 1],\n"
+           << "  \"poses\": [\n"
+           << "    [0, 0, 0, 1, -0.4, 0.0, 2.25],\n"
+           << "    [0, 0, 0, 1,  0.0, 0.0, 2.25],\n"
+           << "    [0, 0, 0, 1,  0.4, 0.0, 2.25]\n"
+           << "  ]\n"
+           << "}\n";
+    }
+    {
+        SceneLoadOptions lo{};
+        lo.resolution = 1;
+        lo.image_cache_mb = 32;  // also verify low-VRAM streaming re-decode of LZFSE .depth!
+        auto sc = load_scene(ctx, r3d.string(), lo);
+        if (sc.dataset_type != "Record3D" || sc.train_views.size() != 3u ||
+            sc.depth_view_count != 3u || sc.points_xyz.size() < 300u) {
+            std::fprintf(stderr, "FAIL: Record3D load mismatch (type=%s views=%zu depths=%zu pts=%zu)\n",
+                         sc.dataset_type.c_str(), sc.train_views.size(), sc.depth_view_count, sc.points_xyz.size() / 3u);
+            fs::remove_all(base);
+            return false;
+        }
+        MetalBuffer img_re, mask_re, dep_re;
+        uint32_t vp_re = 0;
+        bool hm = false, hd = false;
+        decode_view_full_res(ctx, sc.train_views[0], img_re, mask_re, vp_re, &hm, &dep_re, &hd);
+        const float d0 = dep_re.data_as<float>()[size_t(H / 2) * W + W / 2];
+        if (!hd || std::fabs(d0 - 2.25f) > 1e-3f) {
+            std::fprintf(stderr, "FAIL: Record3D LZFSE re-decode depth %.4f != 2.25 (hd=%d)\n", d0, hd ? 1 : 0);
+            fs::remove_all(base);
+            return false;
+        }
+        TrainConfig tc{};
+        tc.iterations = 6;
+        tc.lambda_depth = 0.1f;
+        tc.depth_mode = 1u;
+        MetalRasterizer rast(ctx);
+        LiveTrainSession live(ctx, rast, std::move(sc), tc, false, true, false, false, 32);
+        live.step(6);
+        std::printf("[Wave12] Raw Record3D LZFSE: 3 views, depth=%.3f m (low-VRAM stream OK), %u pts, 6 live steps OK (loss=%.4f)\n",
+                    d0, live.gaussian_count(), live.last_loss());
+    }
+
+    fs::remove_all(base);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -403,6 +728,14 @@ int main() {
     }
     if (!test_pose_recovery_convergence(ctx)) {
         std::fprintf(stderr, "FAIL: Pose recovery convergence check failed\n");
+        return 1;
+    }
+    if (!test_extended_distortion_models(ctx)) {
+        std::fprintf(stderr, "FAIL: Extended lens distortion undistortion check failed\n");
+        return 1;
+    }
+    if (!test_raw_polycam_and_record3d_loaders(ctx)) {
+        std::fprintf(stderr, "FAIL: Raw Polycam / Record3D native loader check failed\n");
         return 1;
     }
 

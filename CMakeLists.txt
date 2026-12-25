@@ -90,6 +90,7 @@ target_link_libraries(instantgs_metal PUBLIC
     "-framework UniformTypeIdentifiers"
     "-framework Accelerate"
     z
+    compression
 )
 
 # Optional libwebp for native PlayCanvas SOG v3 WebP encoding/decoding (prefer static for portable binaries/wheels).

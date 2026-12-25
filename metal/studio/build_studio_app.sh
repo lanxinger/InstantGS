@@ -31,6 +31,7 @@ LINK_ARGS=(
     -Xlinker -force_load -Xlinker "${BRIDGE_LIB}"
     -lc++
     -lz
+    -lcompression
     -framework SwiftUI
     -framework Charts
     -framework Metal

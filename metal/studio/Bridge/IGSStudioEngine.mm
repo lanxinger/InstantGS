@@ -1084,13 +1084,35 @@ void populate_transforms_probe(
         res.hasMasks = fs::is_directory(p / "masks");
         res.hasSensorDepth = fs::is_directory(p / "depths") || fs::is_directory(p / "depth");
         res.detailSummary = [NSString stringWithFormat:@"COLMAP dataset · %ld images", (long)res.viewCount];
-    } else if (fs::is_directory(p / "keyframes" / "images") && fs::is_directory(p / "keyframes" / "cameras")) {
-        res.kind = @"Unknown";
-        res.viewCount = static_cast<NSInteger>(count_images_in(p / "keyframes" / "images"));
-        collect_preview_images(p / "keyframes" / "images", previews);
+    } else if ((fs::is_directory(p / "keyframes" / "corrected_images") && fs::is_directory(p / "keyframes" / "corrected_cameras")) ||
+               (fs::is_directory(p / "keyframes" / "images") && fs::is_directory(p / "keyframes" / "cameras"))) {
+        const bool corrected = fs::is_directory(p / "keyframes" / "corrected_images") &&
+                               fs::is_directory(p / "keyframes" / "corrected_cameras");
+        const fs::path imgDir = corrected ? (p / "keyframes" / "corrected_images") : (p / "keyframes" / "images");
+        res.kind = @"Polycam";
+        res.viewCount = static_cast<NSInteger>(count_images_in(imgDir));
+        collect_preview_images(imgDir, previews);
         res.hasSensorDepth = fs::is_directory(p / "keyframes" / "depth");
-        res.detailSummary = [NSString stringWithFormat:@"Raw Polycam keyframes (%ld views) — export as Nerfstudio / transforms.json first",
-                             (long)res.viewCount];
+        res.hasSparsePoints = fs::is_regular_file(p / "points3D.ply");
+        res.detailSummary = [NSString stringWithFormat:@"Polycam %@keyframes · %ld views%@",
+                             corrected ? @"corrected " : @"",
+                             (long)res.viewCount,
+                             res.hasSensorDepth ? @" + LiDAR depth" : @""];
+    } else if (fs::is_regular_file(p / "metadata") && fs::is_directory(p / "rgbd")) {
+        res.kind = @"Record3D";
+        res.viewCount = static_cast<NSInteger>(count_images_in(p / "rgbd"));
+        collect_preview_images(p / "rgbd", previews);
+        bool hasLzfse = false;
+        for (const auto& e : fs::directory_iterator(p / "rgbd")) {
+            if (e.is_regular_file() && to_lower(e.path().extension().string()) == ".depth") {
+                hasLzfse = true;
+                break;
+            }
+        }
+        res.hasSensorDepth = hasLzfse;
+        res.detailSummary = [NSString stringWithFormat:@"Record3D RGB-D capture · %ld views%@",
+                             (long)res.viewCount,
+                             hasLzfse ? @" + LZFSE LiDAR depth" : @""];
     } else if (fs::is_regular_file(p / "transforms.json") || fs::is_regular_file(p / "transforms_train.json")) {
         const fs::path tf = fs::is_regular_file(p / "transforms.json") ? (p / "transforms.json") : (p / "transforms_train.json");
         populate_transforms_probe(tf, p, res, previews);
