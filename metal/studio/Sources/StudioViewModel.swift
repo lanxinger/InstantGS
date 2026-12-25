@@ -359,6 +359,8 @@ final class StudioViewModel: ObservableObject {
             return
         }
         let outDir = params.outputDir.isEmpty ? (probe?.recommendedOutputDir ?? src.path + "_instantgs") : params.outputDir
+        // capture_to_splat.generate_monocular_depths expects the dataset directory when a direct transforms JSON is opened.
+        let datasetURL = (src.pathExtension.lowercased() == "json") ? src.deletingLastPathComponent() : src
         isPreprocessing = true
         showLogDrawer = true
         statusMessage = "Generating Depth Anything V3 disparity maps..."
@@ -373,7 +375,7 @@ final class StudioViewModel: ObservableObject {
             import capture_to_splat as c2s
             c_path = Path(\(self?.pyQuote(opts.coremlPath) ?? "''")) if \(self?.pyQuote(opts.coremlPath) ?? "''") else None
             out = c2s.generate_monocular_depths(
-                Path(\(self?.pyQuote(src.path) ?? "''")),
+                Path(\(self?.pyQuote(datasetURL.path) ?? "''")),
                 Path(\(self?.pyQuote(outDir) ?? "''")),
                 mode='on',
                 model_id=\(self?.pyQuote(opts.depthModel) ?? "'depth-anything/DA3MONO-LARGE'"),
@@ -460,6 +462,7 @@ final class StudioViewModel: ObservableObject {
             "--depth-model", preprocess.depthModel,
         ]
         if !preprocess.coremlPath.isEmpty { args += ["--depth-coreml", preprocess.coremlPath] }
+        if params.evalSplit { args.append("--eval") }
         if params.use2DGS { args += ["--2dgs", "--lambda-normal", "\(params.lambdaNormal)", "--lambda-distort", "\(params.lambdaDistort)"] }
         if params.useMCMC { args.append("--mcmc") }
         if !params.useBilaGrid { args.append("--no-bilagrid") }
