@@ -497,6 +497,28 @@ class TestBiRefNetMasking(unittest.TestCase):
             self.assertGreater(float(logits_out[0].mean()), 0.54)  # sigmoid(0.2) ≈ 0.5498 -> foreground!
             self.assertAlmostEqual(float(probs_out[0].mean()), 0.2, places=5)  # raw prob 0.2 -> background!
 
+            # 4) Directory with valid COLMAP sparse/0 + subset transforms.json prefers COLMAP
+            dual = Path(td) / "colmap_and_tf"
+            out_dual = Path(td) / "out_dual"
+            (dual / "sparse" / "0").mkdir(parents=True)
+            (dual / "sparse" / "0" / "cameras.txt").write_text("1 PINHOLE 24 24 20 20 12 12\n")
+            (dual / "sparse" / "0" / "images.txt").write_text(
+                "1 1 0 0 0 0 0 0 1 a.png\n\n2 1 0 0 0 1 0 0 1 b.png\n\n"
+            )
+            _write_solid_rgb(dual / "images" / "a.png", 24, 24, (100, 120, 140))
+            _write_solid_rgb(dual / "images" / "b.png", 24, 24, (140, 120, 100))
+            (dual / "transforms.json").write_text(json.dumps({
+                "w": 24, "h": 24, "fl_x": 20.0, "fl_y": 20.0,
+                "frames": [{"file_path": "images/a.png", "transform_matrix": np.eye(4).tolist()}],
+            }))
+            md_dual = am.generate_birefnet_masks(
+                dual, out_dual, mode="on",
+                predict_fn=lambda ps: [np.full((24, 24), 0.9, dtype=np.float32) for _ in ps],
+            )
+            assert md_dual is not None
+            self.assertTrue((md_dual / "a.png").is_file())
+            self.assertTrue((md_dual / "b.png").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -308,13 +308,44 @@ def _resolve_case_insensitive_image(base_dir: Path, raw_fp: str) -> Optional[Pat
     return None
 
 
+def _has_sparse_colmap(root: Path) -> bool:
+    """Mirrors colmap_loader.mm has_sparse_colmap() precedence."""
+    for d in (root / "sparse" / "0", root / "sparse"):
+        if (d / "images.bin").is_file() and (d / "cameras.bin").is_file():
+            return True
+        if (d / "images.txt").is_file() and (d / "cameras.txt").is_file():
+            return True
+    return False
+
+
+def _discover_colmap_images(base_dir: Path) -> list[tuple[str, Path]]:
+    supported_exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".heic", ".heif"}
+    for cand_name in ("images", "images_2", "images_4", "images_8"):
+        img_dir = base_dir / cand_name
+        if img_dir.is_dir():
+            results: list[tuple[str, Path]] = []
+            for p in sorted(img_dir.rglob("*")):
+                if p.is_file() and p.suffix.lower() in supported_exts:
+                    rel = p.relative_to(img_dir).with_suffix("").as_posix()
+                    results.append((rel, p))
+            if results:
+                return results
+    return []
+
+
 def _discover_mask_dataset_images(dataset_path: Path, fallback_discover) -> list[tuple[str, Path]]:
-    """Discovers the union of all images loaded by colmap_loader.mm (including explicit JSON & eval splits)."""
-    if dataset_path.is_file() and dataset_path.suffix.lower() == ".json":
+    """Discovers the union of all images loaded by colmap_loader.mm (matching load_scene precedence)."""
+    explicit_json = dataset_path.is_file() and dataset_path.suffix.lower() == ".json"
+    if explicit_json:
         base_dir = dataset_path.parent
         tf_files = [dataset_path]
     else:
         base_dir = dataset_path
+        # Match load_scene() precedence: directory inputs prefer valid sparse COLMAP over transforms*.json.
+        if _has_sparse_colmap(base_dir):
+            colmap_imgs = _discover_colmap_images(base_dir)
+            if colmap_imgs:
+                return colmap_imgs
         tf_files = [base_dir / n for n in ("transforms_train.json", "transforms_test.json") if (base_dir / n).is_file()]
         if not tf_files and (base_dir / "transforms.json").is_file():
             tf_files = [base_dir / "transforms.json"]
@@ -357,17 +388,9 @@ def _discover_mask_dataset_images(dataset_path: Path, fallback_discover) -> list
         if results:
             return results
 
-    supported_exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".heic", ".heif"}
-    for cand_name in ("images", "images_2", "images_4", "images_8"):
-        img_dir = base_dir / cand_name
-        if img_dir.is_dir():
-            results = []
-            for p in sorted(img_dir.rglob("*")):
-                if p.is_file() and p.suffix.lower() in supported_exts:
-                    rel = p.relative_to(img_dir).with_suffix("").as_posix()
-                    results.append((rel, p))
-            if results:
-                return results
+    colmap_imgs = _discover_colmap_images(base_dir)
+    if colmap_imgs:
+        return colmap_imgs
     return fallback_discover(base_dir)
 
 
