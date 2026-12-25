@@ -48,6 +48,60 @@ struct ConfigureInspectorView: View {
                             .foregroundStyle(.secondary)
                     }
 
+                    // Unposed / Video Pose Estimation (GLOMAP / COLMAP / Neural MPS)
+                    if vm.probe?.isUnposedImages == true || vm.probe?.isVideo == true {
+                        inspectorCard("Pose Estimation (SfM / Neural)", icon: "camera.metering.matrix") {
+                            Picker("Backend", selection: $vm.preprocess.poseBackend) {
+                                ForEach(PoseBackend.allCases) { b in
+                                    Text(b.title).tag(b)
+                                }
+                            }
+                            .font(.caption)
+
+                            if vm.preprocess.poseBackend == .auto || vm.preprocess.poseBackend == .glomap || vm.preprocess.poseBackend == .colmap {
+                                Picker("Camera Model", selection: $vm.preprocess.sfmCameraModel) {
+                                    ForEach(SfMCameraModel.allCases) { m in
+                                        Text(m.title).tag(m)
+                                    }
+                                }
+                                .font(.caption2)
+
+                                Picker("Matcher", selection: $vm.preprocess.sfmMatcher) {
+                                    ForEach(SfMMatcher.allCases) { m in
+                                        Text(m.title).tag(m)
+                                    }
+                                }
+                                .font(.caption2)
+
+                                Toggle("Shared Camera Intrinsics", isOn: $vm.preprocess.sfmSharedIntrinsics)
+                                    .font(.caption)
+                            }
+
+                            if vm.preprocess.poseBackend == .da3 || vm.preprocess.poseBackend == .vggt {
+                                TextField("Model override (optional)", text: $vm.preprocess.neuralModel)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption2.monospaced())
+                                Stepper("Init Points: \(formatCount(vm.preprocess.neuralMaxPoints))",
+                                        value: $vm.preprocess.neuralMaxPoints, in: 20_000...500_000, step: 20_000)
+                                    .font(.caption2)
+                            }
+
+                            if vm.probe?.isUnposedImages == true {
+                                Toggle("Drop Blurry Outlier Photos", isOn: $vm.preprocess.sfmBlurFilter)
+                                    .font(.caption)
+                                Stepper("Photo Limit: \(vm.preprocess.photoMaxFrames == 0 ? "All" : "\(vm.preprocess.photoMaxFrames)")",
+                                        value: $vm.preprocess.photoMaxFrames, in: 0...400, step: 25)
+                                    .font(.caption2)
+                            }
+
+                            HStack(spacing: 6) {
+                                toolBadge("GLOMAP", available: vm.localTools["glomap"] == true)
+                                toolBadge("COLMAP", available: vm.localTools["colmap"] == true)
+                                toolBadge("FFmpeg", available: vm.localTools["ffmpeg"] == true)
+                            }
+                        }
+                    }
+
                     // Core schedule
                     inspectorCard("Training Schedule", icon: "timer") {
                         HStack {
@@ -188,8 +242,12 @@ struct ConfigureInspectorView: View {
                 Button {
                     vm.startTraining()
                 } label: {
-                    Label(vm.probe?.isVideo == true ? "Extract & Train Video" : "Start Live Training",
-                          systemImage: "play.fill")
+                    let btnTitle: String = {
+                        if vm.probe?.isVideo == true { return "Extract, Pose & Live Train" }
+                        if vm.probe?.isUnposedImages == true { return "Estimate Poses & Live Train" }
+                        return "Start Live Training"
+                    }()
+                    Label(btnTitle, systemImage: "play.fill")
                         .frame(maxWidth: .infinity)
                         .fontWeight(.semibold)
                 }
@@ -201,5 +259,14 @@ struct ConfigureInspectorView: View {
             }
             .padding(14)
         }
+    }
+
+    private func toolBadge(_ name: String, available: Bool) -> some View {
+        Label(name, systemImage: available ? "checkmark.circle.fill" : "minus.circle")
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background((available ? Color.igsAccent : Color.secondary).opacity(0.14), in: Capsule())
+            .foregroundStyle(available ? Color.igsAccent : .secondary)
     }
 }

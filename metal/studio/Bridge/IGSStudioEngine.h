@@ -5,13 +5,14 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface IGSProbeResult : NSObject
 @property (nonatomic, copy) NSString *path;
-@property (nonatomic, copy) NSString *kind;  // Video, COLMAP, Polycam, ARKit, Nerfstudio, SOG, SPZ, Splat, PLY, ModelFolder, Unknown
+@property (nonatomic, copy) NSString *kind;  // Video, UnposedImages, COLMAP, Polycam, Record3D, ARKit, Nerfstudio, SOG, SPZ, Splat, PLY, ModelFolder, Unknown
 @property (nonatomic, assign) NSInteger viewCount;
 @property (nonatomic, assign) BOOL hasSensorDepth;
 @property (nonatomic, assign) BOOL hasMasks;
 @property (nonatomic, assign) BOOL hasSparsePoints;
 @property (nonatomic, assign) BOOL isTrainedScene;
 @property (nonatomic, assign) BOOL isVideo;
+@property (nonatomic, assign) BOOL isUnposedImages;
 @property (nonatomic, copy) NSArray<NSString *> *previewImagePaths;
 @property (nonatomic, copy) NSString *recommendedOutputDir;
 @property (nonatomic, copy) NSString *detailSummary;
@@ -127,6 +128,7 @@ NS_ASSUME_NONNULL_BEGIN
                                         error:(NSError * _Nullable * _Nullable)error;
 
 + (IGSProbeResult *)probeInputAtPath:(NSString *)path;
++ (NSDictionary<NSString *, NSNumber *> *)detectLocalTools;
 
 // Scene & Training lifecycle
 - (BOOL)loadTrainedSceneAtPath:(NSString *)path error:(NSError * _Nullable * _Nullable)error;

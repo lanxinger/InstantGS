@@ -4,6 +4,8 @@
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <mach/mach.h>
+#include <unistd.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <array>
@@ -497,13 +499,42 @@ void write_ply_file(const std::string& path, const igs_metal::ExportGaussianData
     if (!f) throw std::runtime_error("Failed while writing PLY: " + path);
 }
 
+bool is_image_ext(const std::string& ext) {
+    return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp" ||
+           ext == ".tif" || ext == ".tiff" || ext == ".heic" || ext == ".heif";
+}
+
+bool tool_available(const char* name) {
+    const std::string s(name);
+    const std::string cands[] = {
+        "/opt/homebrew/bin/" + s,
+        "/usr/local/bin/" + s,
+        "/usr/bin/" + s,
+    };
+    for (const auto& c : cands) {
+        if (access(c.c_str(), X_OK) == 0) return true;
+    }
+    const char* path_env = std::getenv("PATH");
+    if (!path_env) return false;
+    std::stringstream ss(path_env);
+    std::string dir;
+    while (std::getline(ss, dir, ':')) {
+        if (dir.empty()) continue;
+        std::string full = dir + "/" + s;
+        if (access(full.c_str(), X_OK) == 0) return true;
+    }
+    return false;
+}
+
 void collect_preview_images(const fs::path& dir, std::vector<std::string>& out, size_t max_count = 16) {
     if (!fs::is_directory(dir) || out.size() >= max_count) return;
     std::vector<fs::path> imgs;
     for (const auto& e : fs::directory_iterator(dir)) {
         if (!e.is_regular_file()) continue;
+        const std::string fname = e.path().filename().string();
+        if (!fname.empty() && fname[0] == '.') continue;
         const std::string ext = to_lower(e.path().extension().string());
-        if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp") {
+        if (is_image_ext(ext)) {
             imgs.push_back(e.path());
         }
     }
@@ -521,8 +552,10 @@ size_t count_images_in(const fs::path& dir) {
     size_t n = 0;
     for (const auto& e : fs::directory_iterator(dir)) {
         if (!e.is_regular_file()) continue;
+        const std::string fname = e.path().filename().string();
+        if (!fname.empty() && fname[0] == '.') continue;
         const std::string ext = to_lower(e.path().extension().string());
-        if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp" || ext == ".tif" || ext == ".tiff") {
+        if (is_image_ext(ext)) {
             ++n;
         }
     }
@@ -958,6 +991,15 @@ void populate_transforms_probe(
     return _compactFP16Atomic.load(std::memory_order_relaxed);
 }
 
++ (NSDictionary<NSString *, NSNumber *> *)detectLocalTools {
+    return @{
+        @"glomap": @(tool_available("glomap")),
+        @"colmap": @(tool_available("colmap")),
+        @"ffmpeg": @(tool_available("ffmpeg")),
+        @"sips": @(tool_available("sips")),
+    };
+}
+
 + (IGSProbeResult *)probeInputAtPath:(NSString *)path {
     IGSProbeResult* res = [[IGSProbeResult alloc] init];
     if (!path || path.length == 0) return res;
@@ -1049,15 +1091,28 @@ void populate_transforms_probe(
         const fs::path tf = fs::is_regular_file(p / "transforms.json") ? (p / "transforms.json") : (p / "transforms_train.json");
         populate_transforms_probe(tf, p, res, previews);
     } else if (fs::is_directory(p / "images")) {
-        res.viewCount = static_cast<NSInteger>(count_images_in(p / "images"));
+        const size_t n = count_images_in(p / "images");
+        res.viewCount = static_cast<NSInteger>(n);
         collect_preview_images(p / "images", previews);
-        res.detailSummary = [NSString stringWithFormat:@"Image folder (%ld images, no camera poses yet)", (long)res.viewCount];
+        if (n >= 2) {
+            res.kind = @"UnposedImages";
+            res.isUnposedImages = YES;
+            res.detailSummary = [NSString stringWithFormat:@"Unposed photo folder · %ld images (auto SfM / neural pose ready)", (long)res.viewCount];
+        } else {
+            res.detailSummary = [NSString stringWithFormat:@"Image folder (%ld image — need at least 2 images for pose estimation)", (long)res.viewCount];
+        }
     } else {
         const size_t direct = count_images_in(p);
-        if (direct > 0) {
+        if (direct >= 2) {
+            res.kind = @"UnposedImages";
+            res.isUnposedImages = YES;
             res.viewCount = static_cast<NSInteger>(direct);
             collect_preview_images(p, previews);
-            res.detailSummary = [NSString stringWithFormat:@"Image folder (%ld images, no camera poses yet)", (long)res.viewCount];
+            res.detailSummary = [NSString stringWithFormat:@"Unposed photo folder · %ld images (auto SfM / neural pose ready)", (long)res.viewCount];
+        } else if (direct == 1) {
+            res.viewCount = 1;
+            collect_preview_images(p, previews);
+            res.detailSummary = @"Image folder (1 image — need at least 2 images for pose estimation)";
         } else {
             res.detailSummary = @"Unrecognized folder layout";
         }
