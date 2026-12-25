@@ -934,6 +934,104 @@ void test_9_codex_wave5_regressions(MetalContext& ctx) {
         fs::remove_all(dir);
         std::printf("  [PASS] Test 9d/9e (PP recenter + mask-avg mip)  half_valid=%u\n", v.valid_pixels_half);
     }
+
+    // 9f: External mask must be applied before resizing RGB (zero leakage at -r 2 and non-integer widths).
+    {
+        const uint32_t W = 64, H = 64;
+        auto make_scene = [&](const std::string& dir, uint8_t bad_r, uint8_t bad_g, uint8_t bad_b, int res_arg) {
+            fs::remove_all(dir);
+            fs::create_directories(dir + "/images");
+            fs::create_directories(dir + "/masks");
+            std::vector<uint8_t> rgb(size_t(W) * H * 3u, 0u);
+            std::vector<uint8_t> msk(size_t(W) * H, 0u);
+            for (uint32_t y = 0; y < H; ++y) {
+                for (uint32_t x = 0; x < W; ++x) {
+                    const size_t p = size_t(y) * W + x;
+                    // Odd-aligned boundary at x=31 so 2x2 and fractional downscale blocks straddle the mask edge.
+                    if (x < 31u) {
+                        msk[p] = 255u;
+                        rgb[3 * p + 0] = 40u; rgb[3 * p + 1] = 80u; rgb[3 * p + 2] = 120u;
+                    } else {
+                        msk[p] = 0u;
+                        rgb[3 * p + 0] = bad_r; rgb[3 * p + 1] = bad_g; rgb[3 * p + 2] = bad_b;
+                    }
+                }
+            }
+            write_png_rgb(dir + "/images/0000.png", W, H, rgb);
+            write_png_gray(dir + "/masks/0000.png", W, H, msk);
+            std::ofstream jf(dir + "/transforms.json");
+            jf << "{\n\"w\":64,\"h\":64,\"camera_angle_x\":0.9,\"frames\":[\n"
+               << "{\"file_path\":\"images/0000.png\",\"mask_path\":\"masks/0000.png\","
+               << "\"transform_matrix\":[[1,0,0,0],[0,1,0,0],[0,0,1,2],[0,0,0,1]]}\n]}\n";
+            jf.close();
+            SceneLoadOptions opts{};
+            opts.resolution = res_arg;
+            return load_scene(ctx, dir, opts);
+        };
+        int max_diff = 0;
+        for (int res_arg : {2, 48}) {
+            const std::string da = "/tmp/igs_wave5_mres_a", db = "/tmp/igs_wave5_mres_b";
+            auto sa = make_scene(da, 255u, 0u, 0u, res_arg);
+            auto sb = make_scene(db, 0u, 255u, 255u, res_arg);
+            const auto& va = sa.train_views[0];
+            const auto& vb = sb.train_views[0];
+            const size_t plane = size_t(va.width) * va.height;
+            check(va.width == (res_arg == 2 ? 32u : 48u), "unexpected masked downscale width");
+            check(std::memcmp(va.mask_chw.data(), vb.mask_chw.data(), plane) == 0, "mask mismatch across scenes");
+            const uint8_t* ra = va.image_chw.data_as<uint8_t>();
+            const uint8_t* rb = vb.image_chw.data_as<uint8_t>();
+            const uint8_t* m = va.mask_chw.data_as<uint8_t>();
+            for (size_t i = 0; i < plane; ++i) {
+                if (m[i] == 0u) continue;
+                for (size_t c = 0; c < 3u; ++c) {
+                    max_diff = std::max(max_diff, std::abs(int(ra[c * plane + i]) - int(rb[c * plane + i])));
+                }
+                check(ra[i] == 40u && ra[plane + i] == 80u && ra[2 * plane + i] == 120u,
+                      "masked downscale RGB contaminated by ignored pixels");
+            }
+            fs::remove_all(da);
+            fs::remove_all(db);
+        }
+        check(max_diff == 0, "masked downscale was not bit-exact invariant to ignored RGB");
+
+        // 9g: Streaming release during load (train keeps mips only; test releases full-res immediately).
+        const std::string ds = "/tmp/igs_wave5_stream_load";
+        fs::remove_all(ds);
+        fs::create_directories(ds + "/images");
+        fs::create_directories(ds + "/masks");
+        {
+            std::ofstream jf(ds + "/transforms.json");
+            jf << "{\n\"w\":64,\"h\":64,\"camera_angle_x\":0.9,\"frames\":[\n";
+            for (int i = 0; i < 4; ++i) {
+                std::vector<uint8_t> rgb(size_t(W) * H * 3u, static_cast<uint8_t>(40 + i * 20));
+                std::vector<uint8_t> msk(size_t(W) * H, 255u);
+                const std::string nm = "000" + std::to_string(i) + ".png";
+                write_png_rgb(ds + "/images/" + nm, W, H, rgb);
+                write_png_gray(ds + "/masks/" + nm, W, H, msk);
+                jf << "{\"file_path\":\"images/" << nm << "\",\"mask_path\":\"masks/" << nm << "\","
+                   << "\"transform_matrix\":[[1,0,0,0],[0,1,0,0],[0,0,1," << (2.0 + 0.1 * i) << "],[0,0,0,1]]}"
+                   << (i < 3 ? "," : "") << "\n";
+            }
+            jf << "]}\n";
+        }
+        SceneLoadOptions so{};
+        so.eval_split = true;
+        so.resolution = 2;
+        so.image_cache_mb = 1;
+        auto ss = load_scene(ctx, ds, so);
+        check(ss.test_views.size() == 1 && ss.train_views.size() == 3, "unexpected streaming eval split");
+        check(!ss.test_views[0].image_chw.valid() && !ss.test_views[0].mask_chw.valid() &&
+              !ss.test_views[0].image_chw_half.valid(), "test view should release full-res and skip mips");
+        for (const auto& tv : ss.train_views) {
+            check(!tv.image_chw.valid() && !tv.mask_chw.valid(), "train view should release full-res during load");
+            check(tv.image_chw_half.valid() && tv.image_chw_quarter.valid(), "train view should retain mips");
+        }
+        ViewImageCache vc(1ull * 1024ull * 1024ull);
+        auto ht = vc.acquire_full_res(ctx, ss.test_views[0]);
+        check(ht.img && ht.img->valid() && ht.mask && ht.mask->valid(), "cache failed to re-decode test view");
+        fs::remove_all(ds);
+        std::printf("  [PASS] Test 9f/9g (mask-before-resize + stream)   max_diff=%d\n", max_diff);
+    }
 }
 
 }  // namespace

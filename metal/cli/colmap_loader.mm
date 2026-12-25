@@ -718,14 +718,117 @@ bool has_offcenter_principal_point(uint32_t raw_w, uint32_t raw_h, double raw_cx
            std::fabs(raw_cy - 0.5 * double(std::max(1u, raw_h) - 1u)) > 1.0;
 }
 
-void finalize_scene_extent_and_mips(
+void resample_rgb_and_mask_masked(
+    const uint8_t* src_rgb_chw,
+    const uint8_t* src_mask,
+    uint32_t sw, uint32_t sh,
+    uint32_t dw, uint32_t dh,
+    std::vector<uint8_t>& out_rgb_chw,
+    std::vector<uint8_t>& out_mask) {
+    const size_t s_plane = static_cast<size_t>(sw) * sh;
+    const size_t d_plane = static_cast<size_t>(dw) * dh;
+    out_rgb_chw.assign(d_plane * 3u, 0u);
+    out_mask.assign(d_plane, 0u);
+
+    uint32_t src_valid = 0u;
+    for (size_t i = 0; i < s_plane; ++i) {
+        if (src_mask[i] != 0u) ++src_valid;
+    }
+
+    const bool area_x = (dw <= sw);
+    const bool area_y = (dh <= sh);
+    const double scale_x = double(sw) / double(dw);
+    const double scale_y = double(sh) / double(dh);
+
+    auto compute_taps = [](uint32_t d, uint32_t s_len, double scale, bool use_area,
+                           uint32_t& i0, uint32_t& i1, double& w_lin0, double& w_lin1,
+                           double& s0, double& s1) {
+        if (use_area) {
+            s0 = double(d) * scale;
+            s1 = double(d + 1u) * scale;
+            i0 = static_cast<uint32_t>(std::clamp(std::floor(s0), 0.0, double(s_len - 1u)));
+            i1 = static_cast<uint32_t>(std::clamp(std::floor(std::max(s0, s1 - 1.0e-12)), 0.0, double(s_len - 1u)));
+            w_lin0 = w_lin1 = 0.0;
+        } else {
+            const double center = (double(d) + 0.5) * scale - 0.5;
+            const double clamped = std::clamp(center, 0.0, double(s_len - 1u));
+            i0 = static_cast<uint32_t>(std::floor(clamped));
+            i1 = std::min(i0 + 1u, s_len - 1u);
+            w_lin1 = clamped - double(i0);
+            w_lin0 = 1.0 - w_lin1;
+            s0 = s1 = 0.0;
+        }
+    };
+
+    std::vector<float> valid_frac(d_plane, 0.0f);
+    uint32_t dst_valid = 0u;
+
+    for (uint32_t dy = 0; dy < dh; ++dy) {
+        uint32_t y0 = 0, y1 = 0;
+        double wy_lin0 = 0.0, wy_lin1 = 0.0, sy0 = 0.0, sy1 = 0.0;
+        compute_taps(dy, sh, scale_y, area_y, y0, y1, wy_lin0, wy_lin1, sy0, sy1);
+        for (uint32_t dx = 0; dx < dw; ++dx) {
+            uint32_t x0 = 0, x1 = 0;
+            double wx_lin0 = 0.0, wx_lin1 = 0.0, sx0 = 0.0, sx1 = 0.0;
+            compute_taps(dx, sw, scale_x, area_x, x0, x1, wx_lin0, wx_lin1, sx0, sx1);
+
+            double total_w = 0.0;
+            double valid_w = 0.0;
+            double sum_c[3] = {0.0, 0.0, 0.0};
+
+            for (uint32_t sy = y0; sy <= y1; ++sy) {
+                const double wy = area_y
+                    ? std::max(0.0, std::min(sy1, double(sy + 1u)) - std::max(sy0, double(sy)))
+                    : ((sy == y0) ? wy_lin0 : wy_lin1);
+                if (wy <= 0.0) continue;
+                const size_t row = size_t(sy) * sw;
+                for (uint32_t sx = x0; sx <= x1; ++sx) {
+                    const double wx = area_x
+                        ? std::max(0.0, std::min(sx1, double(sx + 1u)) - std::max(sx0, double(sx)))
+                        : ((sx == x0) ? wx_lin0 : wx_lin1);
+                    const double w = wx * wy;
+                    if (w <= 0.0) continue;
+                    total_w += w;
+                    const size_t sp = row + sx;
+                    if (src_mask[sp] != 0u) {
+                        valid_w += w;
+                        sum_c[0] += w * double(src_rgb_chw[sp]);
+                        sum_c[1] += w * double(src_rgb_chw[s_plane + sp]);
+                        sum_c[2] += w * double(src_rgb_chw[2u * s_plane + sp]);
+                    }
+                }
+            }
+
+            const size_t dp = size_t(dy) * dw + dx;
+            if (valid_w > 0.0) {
+                const double inv_w = 1.0 / valid_w;
+                for (uint32_t c = 0; c < 3u; ++c) {
+                    out_rgb_chw[c * d_plane + dp] = static_cast<uint8_t>(std::clamp(std::lround(sum_c[c] * inv_w), 0l, 255l));
+                }
+                const double frac = (total_w > 0.0) ? (valid_w / total_w) : 0.0;
+                valid_frac[dp] = static_cast<float>(frac);
+                if (frac > 0.5) {
+                    out_mask[dp] = 255u;
+                    ++dst_valid;
+                }
+            }
+        }
+    }
+
+    // Preserve non-empty thin masks if majority thresholding wiped every pixel.
+    if (dst_valid == 0u && src_valid > 0u) {
+        for (size_t dp = 0; dp < d_plane; ++dp) {
+            if (valid_frac[dp] > 0.0f) out_mask[dp] = 255u;
+        }
+    }
+}
+
+void build_view_mips_and_maybe_release(
     MetalContext& ctx,
-    ColmapScene& scene,
-    std::vector<ColmapView>&& train_in,
-    std::vector<ColmapView>&& test_in,
+    ColmapView& tv,
+    bool build_mips,
     size_t image_cache_mb) {
-    scene.train_views.reserve(train_in.size());
-    for (auto& tv : train_in) {
+    if (build_mips) {
         if (tv.has_mask) {
             downsample_2x_box_chw_masked(tv.image_chw.data_as<uint8_t>(), tv.mask_chw.data_as<uint8_t>(),
                                          tv.width, tv.height,
@@ -745,20 +848,19 @@ void finalize_scene_extent_and_mips(
             tv.valid_pixels_half = tv.width_half * tv.height_half;
             tv.valid_pixels_quarter = tv.width_quarter * tv.height_quarter;
         }
-        if (image_cache_mb > 0) {
-            tv.image_chw = MetalBuffer{};
-            tv.mask_chw = MetalBuffer{};
-        }
-        scene.train_views.push_back(std::move(tv));
     }
-    scene.test_views.reserve(test_in.size());
-    for (auto& ev : test_in) {
-        if (image_cache_mb > 0) {
-            ev.image_chw = MetalBuffer{};
-            ev.mask_chw = MetalBuffer{};
-        }
-        scene.test_views.push_back(std::move(ev));
+    if (image_cache_mb > 0) {
+        tv.image_chw = MetalBuffer{};
+        tv.mask_chw = MetalBuffer{};
     }
+}
+
+void finalize_scene_extent(
+    ColmapScene& scene,
+    std::vector<ColmapView>&& train_in,
+    std::vector<ColmapView>&& test_in) {
+    scene.train_views = std::move(train_in);
+    scene.test_views = std::move(test_in);
 
     if (!scene.train_views.empty()) {
         double mean[3] = {0, 0, 0};
@@ -803,18 +905,26 @@ void decode_raw_view(
         CFRelease(src);
         if (!img) throw std::runtime_error("ImageIO failed to decode: " + image_path);
 
-        const uint32_t W = keep_native_size ? static_cast<uint32_t>(CGImageGetWidth(img)) : req_w;
-        const uint32_t H = keep_native_size ? static_cast<uint32_t>(CGImageGetHeight(img)) : req_h;
+        const uint32_t img_w = static_cast<uint32_t>(CGImageGetWidth(img));
+        const uint32_t img_h = static_cast<uint32_t>(CGImageGetHeight(img));
+        const uint32_t W = keep_native_size ? img_w : req_w;
+        const uint32_t H = keep_native_size ? img_h : req_h;
         out_w = W;
         out_h = H;
 
-        std::vector<uint8_t> rgba(static_cast<size_t>(W) * H * 4u, 0);
+        // Decode at native resolution before resizing whenever an external mask (or inverted alpha mask)
+        // is combined with resampling, so ignored pixels never bleed into valid RGB targets.
+        const bool mask_before_resize = (!mask_path.empty() || (use_alpha_mask && invert_mask)) && (img_w != W || img_h != H);
+        const uint32_t dec_w = mask_before_resize ? img_w : W;
+        const uint32_t dec_h = mask_before_resize ? img_h : H;
+
+        std::vector<uint8_t> rgba(static_cast<size_t>(dec_w) * dec_h * 4u, 0);
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
         const CGBitmapInfo alpha_info = use_alpha_mask
             ? static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast)
             : static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipLast);
         CGContextRef gc = CGBitmapContextCreate(
-            rgba.data(), W, H, 8, static_cast<size_t>(W) * 4u, cs,
+            rgba.data(), dec_w, dec_h, 8, static_cast<size_t>(dec_w) * 4u, cs,
             static_cast<CGBitmapInfo>(kCGBitmapByteOrderDefault) | alpha_info);
         CGColorSpaceRelease(cs);
         if (!gc) {
@@ -822,21 +932,21 @@ void decode_raw_view(
             throw std::runtime_error("Failed to create CGContext for: " + image_path);
         }
         CGContextSetInterpolationQuality(gc, kCGInterpolationHigh);
-        CGContextDrawImage(gc, CGRectMake(0, 0, W, H), img);
+        CGContextDrawImage(gc, CGRectMake(0, 0, dec_w, dec_h), img);
         CGContextRelease(gc);
         CGImageRelease(img);
 
-        const size_t plane = static_cast<size_t>(W) * H;
-        std::vector<uint8_t> rgb_chw(plane * 3u, 0u);
-        std::vector<uint8_t> mask_u8;
+        const size_t dec_plane = static_cast<size_t>(dec_w) * dec_h;
+        std::vector<uint8_t> dec_rgb_chw(dec_plane * 3u, 0u);
+        std::vector<uint8_t> dec_mask_u8;
         bool has_input_mask = false;
         if (use_alpha_mask || !mask_path.empty()) {
-            mask_u8.assign(plane, 255u);
+            dec_mask_u8.assign(dec_plane, 255u);
             has_input_mask = true;
         }
 
         if (use_alpha_mask) {
-            for (size_t i = 0; i < plane; ++i) {
+            for (size_t i = 0; i < dec_plane; ++i) {
                 const uint32_t a = rgba[4u * i + 3u];
                 uint32_t r = rgba[4u * i + 0u];
                 uint32_t g = rgba[4u * i + 1u];
@@ -848,30 +958,41 @@ void decode_raw_view(
                     g = std::min(255u, (g * 255u + (a >> 1u)) / a);
                     b = std::min(255u, (b * 255u + (a >> 1u)) / a);
                 }
-                rgb_chw[i] = static_cast<uint8_t>(r);
-                rgb_chw[plane + i] = static_cast<uint8_t>(g);
-                rgb_chw[2u * plane + i] = static_cast<uint8_t>(b);
-                mask_u8[i] = (a > 127u) ? 255u : 0u;
+                dec_rgb_chw[i] = static_cast<uint8_t>(r);
+                dec_rgb_chw[dec_plane + i] = static_cast<uint8_t>(g);
+                dec_rgb_chw[2u * dec_plane + i] = static_cast<uint8_t>(b);
+                dec_mask_u8[i] = (a > 127u) ? 255u : 0u;
             }
         } else {
-            for (size_t i = 0; i < plane; ++i) {
-                rgb_chw[i] = rgba[4u * i + 0u];
-                rgb_chw[plane + i] = rgba[4u * i + 1u];
-                rgb_chw[2u * plane + i] = rgba[4u * i + 2u];
+            for (size_t i = 0; i < dec_plane; ++i) {
+                dec_rgb_chw[i] = rgba[4u * i + 0u];
+                dec_rgb_chw[dec_plane + i] = rgba[4u * i + 1u];
+                dec_rgb_chw[2u * dec_plane + i] = rgba[4u * i + 2u];
             }
         }
 
         if (!mask_path.empty()) {
             std::vector<uint8_t> ext_gray;
-            decode_external_mask_u8(mask_path, W, H, ext_gray);
-            for (size_t i = 0; i < plane; ++i) {
+            decode_external_mask_u8(mask_path, dec_w, dec_h, ext_gray);
+            for (size_t i = 0; i < dec_plane; ++i) {
                 const bool ok = (ext_gray[i] > 127u);
-                mask_u8[i] = (mask_u8[i] != 0u && ok) ? 255u : 0u;
+                dec_mask_u8[i] = (dec_mask_u8[i] != 0u && ok) ? 255u : 0u;
             }
         }
 
         if (has_input_mask && invert_mask) {
-            for (size_t i = 0; i < plane; ++i) mask_u8[i] = (mask_u8[i] != 0u) ? 0u : 255u;
+            for (size_t i = 0; i < dec_plane; ++i) dec_mask_u8[i] = (dec_mask_u8[i] != 0u) ? 0u : 255u;
+        }
+
+        const size_t plane = static_cast<size_t>(W) * H;
+        std::vector<uint8_t> rgb_chw;
+        std::vector<uint8_t> mask_u8;
+        if (mask_before_resize) {
+            resample_rgb_and_mask_masked(dec_rgb_chw.data(), dec_mask_u8.data(),
+                                         dec_w, dec_h, W, H, rgb_chw, mask_u8);
+        } else {
+            rgb_chw = std::move(dec_rgb_chw);
+            mask_u8 = std::move(dec_mask_u8);
         }
 
         if (needs_undistort) {
@@ -985,90 +1106,92 @@ ColmapScene load_colmap_impl(
 
     bool warned_distortion = false;
     std::set<std::string> seen_stems;
-    std::vector<ColmapView> all_views;
-    all_views.reserve(raw_imgs.size());
+    std::vector<ColmapView> train_views;
+    std::vector<ColmapView> test_views;
+    train_views.reserve(raw_imgs.size());
 
     for (size_t i = 0; i < raw_imgs.size(); ++i) {
-        const auto& im = raw_imgs[i];
-        auto cit = raw_cams.find(im.camera_id);
-        if (cit == raw_cams.end()) throw std::runtime_error("Missing camera_id in cameras file");
-        const RawCamera& rc = cit->second;
+        @autoreleasepool {
+            const auto& im = raw_imgs[i];
+            auto cit = raw_cams.find(im.camera_id);
+            if (cit == raw_cams.end()) throw std::runtime_error("Missing camera_id in cameras file");
+            const RawCamera& rc = cit->second;
 
-        const double raw_fx = rc.params[0];
-        const double raw_fy = (rc.model_id == 1 || rc.model_id == 4 || rc.model_id == 5) ? rc.params[1] : rc.params[0];
-        const double raw_cx = (rc.model_id == 1 || rc.model_id == 4 || rc.model_id == 5) ? rc.params[2] : rc.params[1];
-        const double raw_cy = (rc.model_id == 1 || rc.model_id == 4 || rc.model_id == 5) ? rc.params[3] : rc.params[2];
-        std::array<double, 4> dp{0.0, 0.0, 0.0, 0.0};
-        if (rc.model_id == 2 && rc.params.size() >= 4) { dp[0] = rc.params[3]; }
-        else if (rc.model_id == 3 && rc.params.size() >= 5) { dp[0] = rc.params[3]; dp[1] = rc.params[4]; }
-        else if ((rc.model_id == 4 || rc.model_id == 5) && rc.params.size() >= 8) {
-            dp[0] = rc.params[4]; dp[1] = rc.params[5]; dp[2] = rc.params[6]; dp[3] = rc.params[7];
+            const double raw_fx = rc.params[0];
+            const double raw_fy = (rc.model_id == 1 || rc.model_id == 4 || rc.model_id == 5) ? rc.params[1] : rc.params[0];
+            const double raw_cx = (rc.model_id == 1 || rc.model_id == 4 || rc.model_id == 5) ? rc.params[2] : rc.params[1];
+            const double raw_cy = (rc.model_id == 1 || rc.model_id == 4 || rc.model_id == 5) ? rc.params[3] : rc.params[2];
+            std::array<double, 4> dp{0.0, 0.0, 0.0, 0.0};
+            if (rc.model_id == 2 && rc.params.size() >= 4) { dp[0] = rc.params[3]; }
+            else if (rc.model_id == 3 && rc.params.size() >= 5) { dp[0] = rc.params[3]; dp[1] = rc.params[4]; }
+            else if ((rc.model_id == 4 || rc.model_id == 5) && rc.params.size() >= 8) {
+                dp[0] = rc.params[4]; dp[1] = rc.params[5]; dp[2] = rc.params[6]; dp[3] = rc.params[7];
+            }
+
+            const bool needs_remap = (rc.model_id == 5) || has_nonzero_distortion(dp) ||
+                                     has_offcenter_principal_point(rc.width, rc.height, raw_cx, raw_cy);
+            const bool do_undistort = opts.undistort && needs_remap;
+            if (!opts.undistort && needs_remap && !warned_distortion) {
+                std::fprintf(stderr,
+                             "colmap_loader: note: ignoring lens distortion/fisheye/principal-point offset (--no_undistort) for model id %d\n",
+                             rc.model_id);
+                warned_distortion = true;
+            }
+
+            uint32_t req_w = rc.width, req_h = rc.height;
+            compute_target_dims(rc.width, rc.height, opts.resolution, using_pre_downscaled, req_w, req_h);
+
+            const double qn = std::sqrt(im.qw * im.qw + im.qx * im.qx + im.qy * im.qy + im.qz * im.qz);
+            const double qw = im.qw / qn, qx = im.qx / qn, qy = im.qy / qn, qz = im.qz / qn;
+            const double Rwc[3][3] = {
+                {1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qw * qz),     2 * (qz * qx + qw * qy)},
+                {2 * (qx * qy + qw * qz),     1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qw * qx)},
+                {2 * (qz * qx - qw * qy),     2 * (qy * qz + qw * qx),     1 - 2 * (qx * qx + qy * qy)},
+            };
+            const double twc[3] = {im.tx, im.ty, im.tz};
+
+            ColmapView v;
+            v.id = static_cast<int>(i);
+            v.name = im.name;
+            v.stem = fs::path(im.name).stem().string();
+            if (!seen_stems.insert(v.stem).second) {
+                throw std::runtime_error("Duplicate image stem in COLMAP scene: " + v.stem);
+            }
+            v.image_path = resolve_image_path(img_folder, im.name);
+            v.mask_path = resolve_mask_path(masks_folder, im.name);
+            v.dist_model_id = rc.model_id;
+            v.needs_undistort = do_undistort;
+            v.use_alpha_mask = opts.alpha_masks;
+            v.invert_mask = opts.invert_masks;
+            v.keep_native_size = using_pre_downscaled;
+            v.raw_width = rc.width;
+            v.raw_height = rc.height;
+            v.raw_fx = raw_fx;
+            v.raw_fy = raw_fy;
+            v.raw_cx = raw_cx;
+            v.raw_cy = raw_cy;
+            v.dist_params = dp;
+
+            decode_raw_view(ctx, v.image_path, v.mask_path, req_w, req_h,
+                            v.keep_native_size, v.use_alpha_mask, v.invert_mask,
+                            v.needs_undistort, v.dist_model_id,
+                            v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
+                            v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels);
+            if (v.has_mask) ++scene.masked_view_count;
+            if (v.needs_undistort) ++scene.undistorted_view_count;
+
+            v.fx = raw_fx * (double(v.width) / double(rc.width));
+            v.fy = raw_fy * (double(v.height) / double(rc.height));
+            write_viewmatrix_from_Rwc_t(Rwc, twc, v);
+
+            const bool is_test = opts.eval_split && (i % 8u == 0u);
+            build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb);
+            if (is_test) test_views.push_back(std::move(v));
+            else train_views.push_back(std::move(v));
         }
-
-        const bool needs_remap = (rc.model_id == 5) || has_nonzero_distortion(dp) ||
-                                 has_offcenter_principal_point(rc.width, rc.height, raw_cx, raw_cy);
-        const bool do_undistort = opts.undistort && needs_remap;
-        if (!opts.undistort && needs_remap && !warned_distortion) {
-            std::fprintf(stderr,
-                         "colmap_loader: note: ignoring lens distortion/fisheye/principal-point offset (--no_undistort) for model id %d\n",
-                         rc.model_id);
-            warned_distortion = true;
-        }
-
-        uint32_t req_w = rc.width, req_h = rc.height;
-        compute_target_dims(rc.width, rc.height, opts.resolution, using_pre_downscaled, req_w, req_h);
-
-        const double qn = std::sqrt(im.qw * im.qw + im.qx * im.qx + im.qy * im.qy + im.qz * im.qz);
-        const double qw = im.qw / qn, qx = im.qx / qn, qy = im.qy / qn, qz = im.qz / qn;
-        const double Rwc[3][3] = {
-            {1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qw * qz),     2 * (qz * qx + qw * qy)},
-            {2 * (qx * qy + qw * qz),     1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qw * qx)},
-            {2 * (qz * qx - qw * qy),     2 * (qy * qz + qw * qx),     1 - 2 * (qx * qx + qy * qy)},
-        };
-        const double twc[3] = {im.tx, im.ty, im.tz};
-
-        ColmapView v;
-        v.id = static_cast<int>(i);
-        v.name = im.name;
-        v.stem = fs::path(im.name).stem().string();
-        if (!seen_stems.insert(v.stem).second) {
-            throw std::runtime_error("Duplicate image stem in COLMAP scene: " + v.stem);
-        }
-        v.image_path = resolve_image_path(img_folder, im.name);
-        v.mask_path = resolve_mask_path(masks_folder, im.name);
-        v.dist_model_id = rc.model_id;
-        v.needs_undistort = do_undistort;
-        v.use_alpha_mask = opts.alpha_masks;
-        v.invert_mask = opts.invert_masks;
-        v.keep_native_size = using_pre_downscaled;
-        v.raw_width = rc.width;
-        v.raw_height = rc.height;
-        v.raw_fx = raw_fx;
-        v.raw_fy = raw_fy;
-        v.raw_cx = raw_cx;
-        v.raw_cy = raw_cy;
-        v.dist_params = dp;
-
-        decode_raw_view(ctx, v.image_path, v.mask_path, req_w, req_h,
-                        v.keep_native_size, v.use_alpha_mask, v.invert_mask,
-                        v.needs_undistort, v.dist_model_id,
-                        v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
-                        v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels);
-        if (v.has_mask) ++scene.masked_view_count;
-        if (v.needs_undistort) ++scene.undistorted_view_count;
-
-        v.fx = raw_fx * (double(v.width) / double(rc.width));
-        v.fy = raw_fy * (double(v.height) / double(rc.height));
-        write_viewmatrix_from_Rwc_t(Rwc, twc, v);
-        all_views.push_back(std::move(v));
     }
 
-    std::vector<ColmapView> train_in, test_in;
-    for (size_t i = 0; i < all_views.size(); ++i) {
-        if (opts.eval_split && (i % 8u == 0u)) test_in.push_back(std::move(all_views[i]));
-        else train_in.push_back(std::move(all_views[i]));
-    }
-    finalize_scene_extent_and_mips(ctx, scene, std::move(train_in), std::move(test_in), opts.image_cache_mb);
+    finalize_scene_extent(scene, std::move(train_views), std::move(test_views));
     return scene;
 }
 
@@ -1098,13 +1221,17 @@ int parse_transforms_camera_model(const std::string& model_str, const std::array
     return 1;
 }
 
+enum class ViewSplitMode { AllTrain, AllTest, EvalEvery8 };
+
 void append_views_from_transforms_json(
     MetalContext& ctx,
     const fs::path& json_path,
     const fs::path& masks_folder,
     const SceneLoadOptions& opts,
+    ViewSplitMode split_mode,
     std::string& out_ply_file,
-    std::vector<ColmapView>& out_views,
+    std::vector<ColmapView>& out_train_views,
+    std::vector<ColmapView>& out_test_views,
     std::set<std::string>& seen_paths,
     std::set<std::string>& used_stems,
     size_t& masked_count,
@@ -1178,159 +1305,167 @@ void append_views_from_transforms_json(
             return a.stem < b.stem;
         });
 
-        for (const auto& pf : sorted_frames) {
-            NSDictionary* fd = pf.dict;
-            const std::string resolved_img = resolve_image_path(root_dir, pf.file_path);
-            uint32_t raw_w = static_cast<uint32_t>(json_num(fd, @"w", g_w));
-            uint32_t raw_h = static_cast<uint32_t>(json_num(fd, @"h", g_h));
-            if (raw_w == 0u || raw_h == 0u) {
-                NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:resolved_img.c_str()]];
-                CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
-                if (!src) throw std::runtime_error("ImageIO failed to probe: " + resolved_img);
-                CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
-                CFRelease(src);
-                if (!img) throw std::runtime_error("ImageIO failed to decode: " + resolved_img);
-                raw_w = static_cast<uint32_t>(CGImageGetWidth(img));
-                raw_h = static_cast<uint32_t>(CGImageGetHeight(img));
-                CGImageRelease(img);
-            }
-
-            bool has_flx = false, has_fly = false, has_cax = false, has_cay = false;
-            bool has_cx = false, has_cy = false;
-            double fx = json_num(fd, @"fl_x", g_flx, &has_flx);
-            if (!has_flx && has_g_flx) has_flx = true;
-            double fy = json_num(fd, @"fl_y", g_fly, &has_fly);
-            if (!has_fly && has_g_fly) has_fly = true;
-            double cax = json_num(fd, @"camera_angle_x", g_cax, &has_cax);
-            if (!has_cax && has_g_cax) has_cax = true;
-            double cay = json_num(fd, @"camera_angle_y", g_cay, &has_cay);
-            if (!has_cay && has_g_cay) has_cay = true;
-            if (!has_flx) {
-                if (has_cax && cax > 1.0e-5) fx = 0.5 * double(raw_w) / std::tan(0.5 * cax);
-                else throw std::runtime_error("Frame missing fl_x and camera_angle_x in " + json_path.string());
-            }
-            if (!has_fly) {
-                if (has_cay && cay > 1.0e-5) fy = 0.5 * double(raw_h) / std::tan(0.5 * cay);
-                else fy = fx;
-            }
-            double cx = json_num(fd, @"cx", g_cx, &has_cx);
-            if (!has_cx && !has_g_cx) cx = 0.5 * double(raw_w);
-            double cy = json_num(fd, @"cy", g_cy, &has_cy);
-            if (!has_cy && !has_g_cy) cy = 0.5 * double(raw_h);
-
-            std::string f_model = json_str(fd, @"camera_model");
-            if (f_model.empty()) f_model = g_model;
-            const bool is_fisheye = (f_model == "OPENCV_FISHEYE" || f_model == "FISHEYE");
-            std::array<double, 4> dp{
-                json_num(fd, @"k1", g_dp[0]),
-                json_num(fd, @"k2", g_dp[1]),
-                is_fisheye ? json_num(fd, @"k3", g_dp[2]) : json_num(fd, @"p1", g_dp[2]),
-                is_fisheye ? json_num(fd, @"k4", g_dp[3]) : json_num(fd, @"p2", g_dp[3]),
-            };
-            const int model_id = parse_transforms_camera_model(f_model, dp);
-            const bool needs_remap = (model_id == 5) || has_nonzero_distortion(dp) ||
-                                     has_offcenter_principal_point(raw_w, raw_h, cx, cy);
-            const bool do_undistort = opts.undistort && needs_remap;
-            if (!opts.undistort && needs_remap && !warned_distortion) {
-                std::fprintf(stderr,
-                             "colmap_loader: note: ignoring lens distortion/fisheye/principal-point offset (--no_undistort) for transforms.json\n");
-                warned_distortion = true;
-            }
-
-            id tm_obj = fd[@"transform_matrix"];
-            if (![tm_obj isKindOfClass:[NSArray class]] || [tm_obj count] < 4) {
-                throw std::runtime_error("Frame missing 4x4 transform_matrix in " + json_path.string());
-            }
-            double c2w[4][4] = {};
-            for (int r = 0; r < 4; ++r) {
-                id row_obj = tm_obj[r];
-                if (![row_obj isKindOfClass:[NSArray class]] || [row_obj count] < 4) {
-                    throw std::runtime_error("Invalid transform_matrix row in " + json_path.string());
+        for (size_t frame_idx = 0; frame_idx < sorted_frames.size(); ++frame_idx) {
+            @autoreleasepool {
+                const auto& pf = sorted_frames[frame_idx];
+                NSDictionary* fd = pf.dict;
+                const std::string resolved_img = resolve_image_path(root_dir, pf.file_path);
+                uint32_t raw_w = static_cast<uint32_t>(json_num(fd, @"w", g_w));
+                uint32_t raw_h = static_cast<uint32_t>(json_num(fd, @"h", g_h));
+                if (raw_w == 0u || raw_h == 0u) {
+                    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:resolved_img.c_str()]];
+                    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+                    if (!src) throw std::runtime_error("ImageIO failed to probe: " + resolved_img);
+                    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+                    CFRelease(src);
+                    if (!img) throw std::runtime_error("ImageIO failed to decode: " + resolved_img);
+                    raw_w = static_cast<uint32_t>(CGImageGetWidth(img));
+                    raw_h = static_cast<uint32_t>(CGImageGetHeight(img));
+                    CGImageRelease(img);
                 }
-                for (int c = 0; c < 4; ++c) {
-                    c2w[r][c] = [row_obj[c] doubleValue];
-                    if (!std::isfinite(c2w[r][c])) {
-                        throw std::runtime_error("Non-finite transform_matrix entry in " + json_path.string());
+
+                bool has_flx = false, has_fly = false, has_cax = false, has_cay = false;
+                bool has_cx = false, has_cy = false;
+                double fx = json_num(fd, @"fl_x", g_flx, &has_flx);
+                if (!has_flx && has_g_flx) has_flx = true;
+                double fy = json_num(fd, @"fl_y", g_fly, &has_fly);
+                if (!has_fly && has_g_fly) has_fly = true;
+                double cax = json_num(fd, @"camera_angle_x", g_cax, &has_cax);
+                if (!has_cax && has_g_cax) has_cax = true;
+                double cay = json_num(fd, @"camera_angle_y", g_cay, &has_cay);
+                if (!has_cay && has_g_cay) has_cay = true;
+                if (!has_flx) {
+                    if (has_cax && cax > 1.0e-5) fx = 0.5 * double(raw_w) / std::tan(0.5 * cax);
+                    else throw std::runtime_error("Frame missing fl_x and camera_angle_x in " + json_path.string());
+                }
+                if (!has_fly) {
+                    if (has_cay && cay > 1.0e-5) fy = 0.5 * double(raw_h) / std::tan(0.5 * cay);
+                    else fy = fx;
+                }
+                double cx = json_num(fd, @"cx", g_cx, &has_cx);
+                if (!has_cx && !has_g_cx) cx = 0.5 * double(raw_w);
+                double cy = json_num(fd, @"cy", g_cy, &has_cy);
+                if (!has_cy && !has_g_cy) cy = 0.5 * double(raw_h);
+
+                std::string f_model = json_str(fd, @"camera_model");
+                if (f_model.empty()) f_model = g_model;
+                const bool is_fisheye = (f_model == "OPENCV_FISHEYE" || f_model == "FISHEYE");
+                std::array<double, 4> dp{
+                    json_num(fd, @"k1", g_dp[0]),
+                    json_num(fd, @"k2", g_dp[1]),
+                    is_fisheye ? json_num(fd, @"k3", g_dp[2]) : json_num(fd, @"p1", g_dp[2]),
+                    is_fisheye ? json_num(fd, @"k4", g_dp[3]) : json_num(fd, @"p2", g_dp[3]),
+                };
+                const int model_id = parse_transforms_camera_model(f_model, dp);
+                const bool needs_remap = (model_id == 5) || has_nonzero_distortion(dp) ||
+                                         has_offcenter_principal_point(raw_w, raw_h, cx, cy);
+                const bool do_undistort = opts.undistort && needs_remap;
+                if (!opts.undistort && needs_remap && !warned_distortion) {
+                    std::fprintf(stderr,
+                                 "colmap_loader: note: ignoring lens distortion/fisheye/principal-point offset (--no_undistort) for transforms.json\n");
+                    warned_distortion = true;
+                }
+
+                id tm_obj = fd[@"transform_matrix"];
+                if (![tm_obj isKindOfClass:[NSArray class]] || [tm_obj count] < 4) {
+                    throw std::runtime_error("Frame missing 4x4 transform_matrix in " + json_path.string());
+                }
+                double c2w[4][4] = {};
+                for (int r = 0; r < 4; ++r) {
+                    id row_obj = tm_obj[r];
+                    if (![row_obj isKindOfClass:[NSArray class]] || [row_obj count] < 4) {
+                        throw std::runtime_error("Invalid transform_matrix row in " + json_path.string());
+                    }
+                    for (int c = 0; c < 4; ++c) {
+                        c2w[r][c] = [row_obj[c] doubleValue];
+                        if (!std::isfinite(c2w[r][c])) {
+                            throw std::runtime_error("Non-finite transform_matrix entry in " + json_path.string());
+                        }
                     }
                 }
-            }
 
-            // Convert OpenGL/NeRF c2w to OpenCV/COLMAP w2c by negating columns 1 (up) and 2 (back).
-            double R_c2w[3][3] = {
-                {c2w[0][0], -c2w[0][1], -c2w[0][2]},
-                {c2w[1][0], -c2w[1][1], -c2w[1][2]},
-                {c2w[2][0], -c2w[2][1], -c2w[2][2]},
-            };
-            const double pos[3] = {c2w[0][3], c2w[1][3], c2w[2][3]};
-            double Rwc[3][3] = {};
-            for (int r = 0; r < 3; ++r)
-                for (int c = 0; c < 3; ++c)
-                    Rwc[r][c] = R_c2w[c][r];
-            const double twc[3] = {
-                -(Rwc[0][0] * pos[0] + Rwc[0][1] * pos[1] + Rwc[0][2] * pos[2]),
-                -(Rwc[1][0] * pos[0] + Rwc[1][1] * pos[1] + Rwc[1][2] * pos[2]),
-                -(Rwc[2][0] * pos[0] + Rwc[2][1] * pos[1] + Rwc[2][2] * pos[2]),
-            };
+                // Convert OpenGL/NeRF c2w to OpenCV/COLMAP w2c by negating columns 1 (up) and 2 (back).
+                double R_c2w[3][3] = {
+                    {c2w[0][0], -c2w[0][1], -c2w[0][2]},
+                    {c2w[1][0], -c2w[1][1], -c2w[1][2]},
+                    {c2w[2][0], -c2w[2][1], -c2w[2][2]},
+                };
+                const double pos[3] = {c2w[0][3], c2w[1][3], c2w[2][3]};
+                double Rwc[3][3] = {};
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        Rwc[r][c] = R_c2w[c][r];
+                const double twc[3] = {
+                    -(Rwc[0][0] * pos[0] + Rwc[0][1] * pos[1] + Rwc[0][2] * pos[2]),
+                    -(Rwc[1][0] * pos[0] + Rwc[1][1] * pos[1] + Rwc[1][2] * pos[2]),
+                    -(Rwc[2][0] * pos[0] + Rwc[2][1] * pos[1] + Rwc[2][2] * pos[2]),
+                };
 
-            uint32_t req_w = raw_w, req_h = raw_h;
-            compute_target_dims(raw_w, raw_h, opts.resolution, false, req_w, req_h);
+                uint32_t req_w = raw_w, req_h = raw_h;
+                compute_target_dims(raw_w, raw_h, opts.resolution, false, req_w, req_h);
 
-            std::string mask_full;
-            if (opts.masks_dir != "none") {
-                if (!pf.mask_path.empty()) {
-                    const fs::path mp = root_dir / pf.mask_path;
-                    if (fs::is_regular_file(mp)) mask_full = mp.string();
-                    else if (fs::is_regular_file(pf.mask_path)) mask_full = pf.mask_path;
-                    else throw std::runtime_error("Mask file listed in transforms.json not found: " + pf.mask_path);
-                } else {
-                    mask_full = resolve_mask_path(masks_folder, fs::path(pf.file_path).filename().string());
+                std::string mask_full;
+                if (opts.masks_dir != "none") {
+                    if (!pf.mask_path.empty()) {
+                        const fs::path mp = root_dir / pf.mask_path;
+                        if (fs::is_regular_file(mp)) mask_full = mp.string();
+                        else if (fs::is_regular_file(pf.mask_path)) mask_full = pf.mask_path;
+                        else throw std::runtime_error("Mask file listed in transforms.json not found: " + pf.mask_path);
+                    } else {
+                        mask_full = resolve_mask_path(masks_folder, fs::path(pf.file_path).filename().string());
+                    }
                 }
-            }
 
-            const std::string canon_img = fs::weakly_canonical(resolved_img).string();
-            if (!seen_paths.insert(canon_img).second) {
-                throw std::runtime_error("Duplicate image path in transforms.json: " + resolved_img);
-            }
-            ColmapView v;
-            v.id = static_cast<int>(out_views.size());
-            v.name = fs::path(pf.file_path).filename().string();
-            std::string stem_candidate = pf.stem;
-            if (!used_stems.insert(stem_candidate).second) {
-                const std::string parent_tag = fs::path(pf.file_path).parent_path().filename().string();
-                if (!parent_tag.empty()) stem_candidate = parent_tag + "_" + pf.stem;
-                uint32_t suffix = 1u;
-                while (!used_stems.insert(stem_candidate).second) {
-                    stem_candidate = pf.stem + "_" + std::to_string(suffix++);
+                const std::string canon_img = fs::weakly_canonical(resolved_img).string();
+                if (!seen_paths.insert(canon_img).second) {
+                    throw std::runtime_error("Duplicate image path in transforms.json: " + resolved_img);
                 }
+                ColmapView v;
+                v.id = static_cast<int>(frame_idx);
+                v.name = fs::path(pf.file_path).filename().string();
+                std::string stem_candidate = pf.stem;
+                if (!used_stems.insert(stem_candidate).second) {
+                    const std::string parent_tag = fs::path(pf.file_path).parent_path().filename().string();
+                    if (!parent_tag.empty()) stem_candidate = parent_tag + "_" + pf.stem;
+                    uint32_t suffix = 1u;
+                    while (!used_stems.insert(stem_candidate).second) {
+                        stem_candidate = pf.stem + "_" + std::to_string(suffix++);
+                    }
+                }
+                v.stem = stem_candidate;
+                v.image_path = resolved_img;
+                v.mask_path = mask_full;
+                v.dist_model_id = model_id;
+                v.needs_undistort = do_undistort;
+                v.use_alpha_mask = opts.alpha_masks;
+                v.invert_mask = opts.invert_masks;
+                v.keep_native_size = false;
+                v.raw_width = raw_w;
+                v.raw_height = raw_h;
+                v.raw_fx = fx;
+                v.raw_fy = fy;
+                v.raw_cx = cx;
+                v.raw_cy = cy;
+                v.dist_params = dp;
+
+                decode_raw_view(ctx, v.image_path, v.mask_path, req_w, req_h,
+                                v.keep_native_size, v.use_alpha_mask, v.invert_mask,
+                                v.needs_undistort, v.dist_model_id,
+                                v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
+                                v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels);
+                if (v.has_mask) ++masked_count;
+                if (v.needs_undistort) ++undistorted_count;
+
+                v.fx = fx * (double(v.width) / double(raw_w));
+                v.fy = fy * (double(v.height) / double(raw_h));
+                write_viewmatrix_from_Rwc_t(Rwc, twc, v);
+
+                const bool is_test = (split_mode == ViewSplitMode::AllTest) ||
+                                     (split_mode == ViewSplitMode::EvalEvery8 && (frame_idx % 8u == 0u));
+                build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb);
+                if (is_test) out_test_views.push_back(std::move(v));
+                else out_train_views.push_back(std::move(v));
             }
-            v.stem = stem_candidate;
-            v.image_path = resolved_img;
-            v.mask_path = mask_full;
-            v.dist_model_id = model_id;
-            v.needs_undistort = do_undistort;
-            v.use_alpha_mask = opts.alpha_masks;
-            v.invert_mask = opts.invert_masks;
-            v.keep_native_size = false;
-            v.raw_width = raw_w;
-            v.raw_height = raw_h;
-            v.raw_fx = fx;
-            v.raw_fy = fy;
-            v.raw_cx = cx;
-            v.raw_cy = cy;
-            v.dist_params = dp;
-
-            decode_raw_view(ctx, v.image_path, v.mask_path, req_w, req_h,
-                            v.keep_native_size, v.use_alpha_mask, v.invert_mask,
-                            v.needs_undistort, v.dist_model_id,
-                            v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
-                            v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels);
-            if (v.has_mask) ++masked_count;
-            if (v.needs_undistort) ++undistorted_count;
-
-            v.fx = fx * (double(v.width) / double(raw_w));
-            v.fy = fy * (double(v.height) / double(raw_h));
-            write_viewmatrix_from_Rwc_t(Rwc, twc, v);
-            out_views.push_back(std::move(v));
         }
     }
 }
@@ -1366,24 +1501,23 @@ ColmapScene load_transforms_impl(
     std::vector<ColmapView> train_views, test_views;
 
     if (paired_split) {
-        append_views_from_transforms_json(ctx, train_json, masks_folder, opts, ply_file, train_views,
+        append_views_from_transforms_json(ctx, train_json, masks_folder, opts, ViewSplitMode::AllTrain,
+                                          ply_file, train_views, test_views,
                                           seen_paths, used_stems, scene.masked_view_count,
                                           scene.undistorted_view_count, warned_distortion);
-        append_views_from_transforms_json(ctx, test_json, masks_folder, opts, ply_file, test_views,
+        append_views_from_transforms_json(ctx, test_json, masks_folder, opts, ViewSplitMode::AllTest,
+                                          ply_file, train_views, test_views,
                                           seen_paths, used_stems, scene.masked_view_count,
                                           scene.undistorted_view_count, warned_distortion);
     } else {
-        std::vector<ColmapView> all_views;
-        append_views_from_transforms_json(ctx, train_json, masks_folder, opts, ply_file, all_views,
+        append_views_from_transforms_json(ctx, train_json, masks_folder, opts,
+                                          opts.eval_split ? ViewSplitMode::EvalEvery8 : ViewSplitMode::AllTrain,
+                                          ply_file, train_views, test_views,
                                           seen_paths, used_stems, scene.masked_view_count,
                                           scene.undistorted_view_count, warned_distortion);
-        for (size_t i = 0; i < all_views.size(); ++i) {
-            if (opts.eval_split && (i % 8u == 0u)) test_views.push_back(std::move(all_views[i]));
-            else train_views.push_back(std::move(all_views[i]));
-        }
     }
 
-    finalize_scene_extent_and_mips(ctx, scene, std::move(train_views), std::move(test_views), opts.image_cache_mb);
+    finalize_scene_extent(scene, std::move(train_views), std::move(test_views));
 
     if (!ply_file.empty() && fs::is_regular_file(ply_file)) {
         read_points3d_ply(ply_file, scene.points_xyz, scene.points_rgb);
