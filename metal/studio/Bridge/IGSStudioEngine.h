@@ -55,6 +55,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL useSSIM11x11;
 @property (nonatomic, assign) BOOL annealCompactBox;
 @property (nonatomic, assign) float bgNoise;             // < 0 = auto (preset default)
+@property (nonatomic, assign) BOOL nativePrincipalPoint;
+@property (nonatomic, copy) NSString *resumePath;
+@property (nonatomic, assign) BOOL saveResume;
+@property (nonatomic, assign) uint32_t evalEvery;
 @end
 
 @interface IGSTrainingSnapshot : NSObject
@@ -81,6 +85,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) NSInteger cameraCount;
 @property (nonatomic, assign) NSInteger currentCameraIndex;
 @property (nonatomic, copy) NSString *sceneName;
+@property (nonatomic, assign) uint32_t lastEvalIter;
+@property (nonatomic, assign) float lastEvalPSNR;
+@property (nonatomic, assign) float lastEvalSSIM;
+@property (nonatomic, assign) BOOL resumed;
 @end
 
 @interface IGSEvalResult : NSObject

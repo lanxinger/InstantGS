@@ -1600,7 +1600,7 @@ inline void ssim11_fwd_core(
 kernel void loss_ssim11_forward_fp32(
     device const float* pred           [[buffer(0)]],
     device const float* target         [[buffer(1)]],
-    device float* dm_buf               [[buffer(2)]],
+    device half* dm_buf                [[buffer(2)]],
     device atomic<float>* loss_mse_out [[buffer(3)]],
     constant LossUniforms& u           [[buffer(4)]],
     uint3 gid                          [[thread_position_in_grid]],
@@ -1688,9 +1688,9 @@ kernel void loss_ssim11_forward_fp32(
         float ssim, d_mu1, d_s11, d_s12;
         ssim11_fwd_core(mu1, mu2, s11, s22, s12, 1.0f, u.C1, u.C2, ssim, d_mu1, d_s11, d_s12);
         const uint64_t idx = c_base + uint64_t(cy) * uint64_t(W) + uint64_t(cx);
-        dm_buf[idx] = d_mu1;
-        dm_buf[total_elems + idx] = d_s11;
-        dm_buf[2u * total_elems + idx] = d_s12;
+        dm_buf[idx] = half(clamp(d_mu1, -65000.0f, 65000.0f));
+        dm_buf[total_elems + idx] = half(clamp(d_s11, -65000.0f, 65000.0f));
+        dm_buf[2u * total_elems + idx] = half(clamp(d_s12, -65000.0f, 65000.0f));
 
         const float diff = s_pred[ly + 5][lx + 5] - s_targ[ly + 5][lx + 5];
         pix_loss = u.lambda_l1 * fabs(diff)
@@ -1714,7 +1714,7 @@ kernel void loss_ssim11_forward_fp32(
 kernel void loss_ssim11_forward_u8(
     device const float* pred           [[buffer(0)]],
     device const uchar* target         [[buffer(1)]],
-    device float* dm_buf               [[buffer(2)]],
+    device half* dm_buf                [[buffer(2)]],
     device atomic<float>* loss_mse_out [[buffer(3)]],
     constant LossUniforms& u           [[buffer(4)]],
     uint3 gid                          [[thread_position_in_grid]],
@@ -1803,9 +1803,9 @@ kernel void loss_ssim11_forward_u8(
         float ssim, d_mu1, d_s11, d_s12;
         ssim11_fwd_core(mu1, mu2, s11, s22, s12, 1.0f, u.C1, u.C2, ssim, d_mu1, d_s11, d_s12);
         const uint64_t idx = c_base + uint64_t(cy) * uint64_t(W) + uint64_t(cx);
-        dm_buf[idx] = d_mu1;
-        dm_buf[total_elems + idx] = d_s11;
-        dm_buf[2u * total_elems + idx] = d_s12;
+        dm_buf[idx] = half(clamp(d_mu1, -65000.0f, 65000.0f));
+        dm_buf[total_elems + idx] = half(clamp(d_s11, -65000.0f, 65000.0f));
+        dm_buf[2u * total_elems + idx] = half(clamp(d_s12, -65000.0f, 65000.0f));
 
         const float diff = s_pred[ly + 5][lx + 5] - s_targ[ly + 5][lx + 5];
         pix_loss = u.lambda_l1 * fabs(diff)
@@ -1829,7 +1829,7 @@ kernel void loss_ssim11_forward_u8(
 kernel void loss_ssim11_forward_masked_fp32(
     device const float* pred           [[buffer(0)]],
     device const float* target         [[buffer(1)]],
-    device float* dm_buf               [[buffer(2)]],
+    device half* dm_buf                [[buffer(2)]],
     device atomic<float>* loss_mse_out [[buffer(3)]],
     device const uchar* mask           [[buffer(4)]],
     constant LossUniforms& u           [[buffer(5)]],
@@ -1919,9 +1919,9 @@ kernel void loss_ssim11_forward_masked_fp32(
         const int lx = int(local_xy.x);
         const int ly = int(local_xy.y);
         if (s_mask[ly + 5][lx + 5] == 0u) {
-            dm_buf[idx] = 0.0f;
-            dm_buf[total_elems + idx] = 0.0f;
-            dm_buf[2u * total_elems + idx] = 0.0f;
+            dm_buf[idx] = half(0.0f);
+            dm_buf[total_elems + idx] = half(0.0f);
+            dm_buf[2u * total_elems + idx] = half(0.0f);
         } else {
             float mu1 = 0.0f, mu2 = 0.0f, s11 = 0.0f, s22 = 0.0f, s12 = 0.0f, sum_w = 0.0f;
             for (int dy = 0; dy < 11; ++dy) {
@@ -1939,9 +1939,9 @@ kernel void loss_ssim11_forward_masked_fp32(
             s11 *= inv_w; s22 *= inv_w; s12 *= inv_w;
             float ssim, d_mu1, d_s11, d_s12;
             ssim11_fwd_core(mu1, mu2, s11, s22, s12, inv_w, u.C1, u.C2, ssim, d_mu1, d_s11, d_s12);
-            dm_buf[idx] = d_mu1;
-            dm_buf[total_elems + idx] = d_s11;
-            dm_buf[2u * total_elems + idx] = d_s12;
+            dm_buf[idx] = half(clamp(d_mu1, -65000.0f, 65000.0f));
+            dm_buf[total_elems + idx] = half(clamp(d_s11, -65000.0f, 65000.0f));
+            dm_buf[2u * total_elems + idx] = half(clamp(d_s12, -65000.0f, 65000.0f));
 
             const float diff = s_pred[ly + 5][lx + 5] - s_targ[ly + 5][lx + 5];
             pix_loss = u.lambda_l1 * fabs(diff)
@@ -1966,7 +1966,7 @@ kernel void loss_ssim11_forward_masked_fp32(
 kernel void loss_ssim11_forward_masked_u8(
     device const float* pred           [[buffer(0)]],
     device const uchar* target         [[buffer(1)]],
-    device float* dm_buf               [[buffer(2)]],
+    device half* dm_buf                [[buffer(2)]],
     device atomic<float>* loss_mse_out [[buffer(3)]],
     device const uchar* mask           [[buffer(4)]],
     constant LossUniforms& u           [[buffer(5)]],
@@ -2057,9 +2057,9 @@ kernel void loss_ssim11_forward_masked_u8(
         const int lx = int(local_xy.x);
         const int ly = int(local_xy.y);
         if (s_mask[ly + 5][lx + 5] == 0u) {
-            dm_buf[idx] = 0.0f;
-            dm_buf[total_elems + idx] = 0.0f;
-            dm_buf[2u * total_elems + idx] = 0.0f;
+            dm_buf[idx] = half(0.0f);
+            dm_buf[total_elems + idx] = half(0.0f);
+            dm_buf[2u * total_elems + idx] = half(0.0f);
         } else {
             float mu1 = 0.0f, mu2 = 0.0f, s11 = 0.0f, s22 = 0.0f, s12 = 0.0f, sum_w = 0.0f;
             for (int dy = 0; dy < 11; ++dy) {
@@ -2077,9 +2077,9 @@ kernel void loss_ssim11_forward_masked_u8(
             s11 *= inv_w; s22 *= inv_w; s12 *= inv_w;
             float ssim, d_mu1, d_s11, d_s12;
             ssim11_fwd_core(mu1, mu2, s11, s22, s12, inv_w, u.C1, u.C2, ssim, d_mu1, d_s11, d_s12);
-            dm_buf[idx] = d_mu1;
-            dm_buf[total_elems + idx] = d_s11;
-            dm_buf[2u * total_elems + idx] = d_s12;
+            dm_buf[idx] = half(clamp(d_mu1, -65000.0f, 65000.0f));
+            dm_buf[total_elems + idx] = half(clamp(d_s11, -65000.0f, 65000.0f));
+            dm_buf[2u * total_elems + idx] = half(clamp(d_s12, -65000.0f, 65000.0f));
 
             const float diff = s_pred[ly + 5][lx + 5] - s_targ[ly + 5][lx + 5];
             pix_loss = u.lambda_l1 * fabs(diff)
@@ -2104,7 +2104,7 @@ kernel void loss_ssim11_forward_masked_u8(
 kernel void loss_ssim11_backward_fp32(
     device const float* pred        [[buffer(0)]],
     device const float* target      [[buffer(1)]],
-    device const float* dm_buf      [[buffer(2)]],
+    device const half* dm_buf       [[buffer(2)]],
     device float* dL_dpixels        [[buffer(3)]],
     device const uchar* mask        [[buffer(4)]],
     constant LossUniforms& u        [[buffer(5)]],
@@ -2137,9 +2137,9 @@ kernel void loss_ssim11_backward_fp32(
         float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f;
         if (valid_ch && gx >= 0 && gx < W && gy >= 0 && gy < H) {
             const uint64_t idx = c_base + uint64_t(gy) * uint64_t(W) + uint64_t(gx);
-            v0 = dm_buf[idx];
-            v1 = dm_buf[total_elems + idx];
-            v2 = dm_buf[2u * total_elems + idx];
+            v0 = float(dm_buf[idx]);
+            v1 = float(dm_buf[total_elems + idx]);
+            v2 = float(dm_buf[2u * total_elems + idx]);
         }
         s_mu1[ly][lx] = v0;
         s_s11[ly][lx] = v1;
@@ -2197,7 +2197,7 @@ kernel void loss_ssim11_backward_fp32(
 kernel void loss_ssim11_backward_u8(
     device const float* pred        [[buffer(0)]],
     device const uchar* target      [[buffer(1)]],
-    device const float* dm_buf      [[buffer(2)]],
+    device const half* dm_buf       [[buffer(2)]],
     device float* dL_dpixels        [[buffer(3)]],
     device const uchar* mask        [[buffer(4)]],
     constant LossUniforms& u        [[buffer(5)]],
@@ -2231,9 +2231,9 @@ kernel void loss_ssim11_backward_u8(
         float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f;
         if (valid_ch && gx >= 0 && gx < W && gy >= 0 && gy < H) {
             const uint64_t idx = c_base + uint64_t(gy) * uint64_t(W) + uint64_t(gx);
-            v0 = dm_buf[idx];
-            v1 = dm_buf[total_elems + idx];
-            v2 = dm_buf[2u * total_elems + idx];
+            v0 = float(dm_buf[idx]);
+            v1 = float(dm_buf[total_elems + idx]);
+            v2 = float(dm_buf[2u * total_elems + idx]);
         }
         s_mu1[ly][lx] = v0;
         s_s11[ly][lx] = v1;

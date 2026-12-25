@@ -52,6 +52,16 @@ void load_spz(const std::string& path, OwnedGaussianData& out);
 // Loads an antimatter15 / web-viewer .splat file (32 bytes/Gaussian) into InstantGS host float arrays.
 void load_splat(const std::string& path, OwnedGaussianData& out);
 
+// Loads a standard 3DGS / InstantGS binary little-endian point_cloud.ply into host float arrays.
+void load_ply_gaussians(const std::string& path, OwnedGaussianData& out);
+
+// Resolves a --resume DIR|PLY path into (ply_path, optional optimizer_path, parsed_iteration).
+bool resolve_resume_checkpoint(
+    const std::string& path_or_dir,
+    std::string& out_ply_path,
+    std::string& out_optimizer_path,
+    uint32_t& out_iteration);
+
 // Exports PlayCanvas SOG v3 (.sog ZIP bundle, or unbundled directory / meta.json path).
 void export_sog(const std::string& path, const ExportGaussianData& data,
                 const SogExportOptions& opts = {});

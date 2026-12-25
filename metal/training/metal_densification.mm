@@ -173,8 +173,8 @@ void DensityManager::accumulate_freq_stats(
     std::memcpy(u.viewmatrix, cam.viewmatrix, sizeof(u.viewmatrix));
     u.focal_x = static_cast<float>(width) / (2.0f * cam.tan_fovx);
     u.focal_y = static_cast<float>(height) / (2.0f * cam.tan_fovy);
-    u.cx = 0.5f * static_cast<float>(width - 1u);
-    u.cy = 0.5f * static_cast<float>(height - 1u);
+    u.cx = camera_cx_px(cam, width);
+    u.cy = camera_cy_px(cam, height);
     u.limx = IGS_FRUSTUM_GUARD * cam.tan_fovx;
     u.limy = IGS_FRUSTUM_GUARD * cam.tan_fovy;
     u.width = width;

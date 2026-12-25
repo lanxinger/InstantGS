@@ -21,6 +21,13 @@ namespace igs_metal {
 // MetalRasterizer so instantgs-viewer can render live progress with zero copies.
 class LiveTrainSession {
 public:
+    struct EvalSample {
+        uint32_t iteration = 0;
+        float test_psnr = 0.0f;
+        float test_ssim = 0.0f;
+        size_t test_views = 0;
+    };
+
     LiveTrainSession(
         MetalContext& ctx,
         MetalRasterizer& rast,
@@ -30,7 +37,10 @@ public:
         bool fp16_sh_moments = true,
         bool eval_split = false,
         bool batch_size_explicit = false,
-        size_t image_cache_mb = 0);
+        size_t image_cache_mb = 0,
+        const std::string& resume_path = "",
+        bool save_resume = false,
+        uint32_t eval_every = 0);
 
     bool step(uint32_t num_steps = 1);
 
@@ -50,6 +60,10 @@ public:
     uint32_t last_batch_size() const { return last_bs_; }
     float last_loss() const { return last_loss_; }
     float last_psnr() const { return last_psnr_; }
+    bool resumed() const { return resumed_; }
+    bool save_resume() const { return save_resume_; }
+    uint32_t start_iteration() const { return start_iter_; }
+    const std::vector<EvalSample>& eval_history() const { return eval_history_; }
     double train_elapsed_s() const { return train_elapsed_s_; }
     bool is_finished() const { return iter_ >= cfg_.iterations; }
     MetalTrainer& trainer() { return *trainer_; }
@@ -59,6 +73,7 @@ private:
     void ensure_st_view(int lvl, size_t vi, const MetalBuffer& img_buf, uint32_t vw, uint32_t vh,
                         const MetalBuffer* mask_buf);
     void recompute_3d_filter();
+    void run_periodic_eval();
 
     MetalContext& ctx_;
     MetalRasterizer& rast_;
@@ -67,6 +82,11 @@ private:
     bool progressive_ = true;
     bool eval_split_ = false;
     bool batch_size_explicit_ = false;
+    bool save_resume_ = false;
+    bool resumed_ = false;
+    uint32_t start_iter_ = 0;
+    uint32_t eval_every_ = 0;
+    std::vector<EvalSample> eval_history_;
     ViewImageCache img_cache_;
     std::vector<CameraParams> all_train_cams_;
     std::vector<uint32_t> all_train_w_;

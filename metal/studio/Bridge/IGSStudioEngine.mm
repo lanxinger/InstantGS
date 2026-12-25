@@ -1321,6 +1321,7 @@ void populate_transforms_probe(
         lo.invert_masks = config.invertMasks;
         lo.image_cache_mb = static_cast<size_t>(config.lowVramMB);
         lo.depth_scale = std::max(0.0f, config.depthScale);
+        lo.native_principal_point = config.nativePrincipalPoint;
         if (config.depthsDir && config.depthsDir.length > 0) lo.depths_dir = [config.depthsDir UTF8String];
         if (config.masksDir && config.masksDir.length > 0) lo.masks_dir = [config.masksDir UTF8String];
 
@@ -1377,9 +1378,13 @@ void populate_transforms_probe(
         _rast->set_2dgs(tc.use_2dgs);
         if (_rast->is_compact_fp16()) _rast->disable_compact_fp16();
 
+        const std::string resumePath = (config.resumePath && config.resumePath.length > 0)
+            ? std::string([config.resumePath UTF8String])
+            : std::string();
         _live = std::make_unique<igs_metal::LiveTrainSession>(
             *_ctx, *_rast, std::move(scene), tc,
-            config.progressive, true, config.evalSplit, batch_explicit, lo.image_cache_mb);
+            config.progressive, true, config.evalSplit, batch_explicit, lo.image_cache_mb,
+            resumePath, config.saveResume, config.evalEvery);
 
         // Populate ModelFolder cameras for unified viewport navigation & mesh export
         igs::ModelFolder mf;
@@ -1450,6 +1455,13 @@ void populate_transforms_probe(
         s.itersPerSec = (s.elapsedSec > 1e-4) ? (double(s.iteration) / s.elapsedSec) : 0.0;
         s.isFinished = _live->is_finished();
         s.splitGTAvailable = !_live->scene().train_views.empty();
+        s.resumed = _live->resumed();
+        const auto& eh = _live->eval_history();
+        if (!eh.empty()) {
+            s.lastEvalIter = eh.back().iteration;
+            s.lastEvalPSNR = eh.back().test_psnr;
+            s.lastEvalSSIM = eh.back().test_ssim;
+        }
     } else if (_edit.has_base) {
         s.isLiveTraining = NO;
         s.isEditing = YES;

@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -390,6 +391,208 @@ void load_splat(const std::string& path, OwnedGaussianData& out) {
         out.rotations[4u * i + 2u] = qy;
         out.rotations[4u * i + 3u] = qz;
     }
+}
+
+namespace {
+
+uint32_t parse_iteration_from_path(const std::filesystem::path& p) {
+    const std::string name = p.filename().string();
+    const std::string prefix = "iteration_";
+    if (name.rfind(prefix, 0) == 0 && name.size() > prefix.size()) {
+        try {
+            size_t consumed = 0;
+            const unsigned long val = std::stoul(name.substr(prefix.size()), &consumed);
+            if (consumed == name.size() - prefix.size()) return static_cast<uint32_t>(val);
+        } catch (...) {}
+    }
+    return 0u;
+}
+
+size_t ply_type_bytes(const std::string& t) {
+    if (t == "float" || t == "float32" || t == "int" || t == "int32" || t == "uint" || t == "uint32") return 4u;
+    if (t == "double" || t == "float64") return 8u;
+    if (t == "short" || t == "int16" || t == "ushort" || t == "uint16") return 2u;
+    if (t == "char" || t == "int8" || t == "uchar" || t == "uint8") return 1u;
+    throw std::runtime_error("Unsupported PLY property type: " + t);
+}
+
+float ply_read_as_float(const uint8_t* ptr, const std::string& t) {
+    if (t == "float" || t == "float32") { float v; std::memcpy(&v, ptr, 4); return v; }
+    if (t == "double" || t == "float64") { double v; std::memcpy(&v, ptr, 8); return static_cast<float>(v); }
+    if (t == "uchar" || t == "uint8") return static_cast<float>(*ptr);
+    if (t == "char" || t == "int8") return static_cast<float>(*reinterpret_cast<const int8_t*>(ptr));
+    if (t == "ushort" || t == "uint16") { uint16_t v; std::memcpy(&v, ptr, 2); return static_cast<float>(v); }
+    if (t == "short" || t == "int16") { int16_t v; std::memcpy(&v, ptr, 2); return static_cast<float>(v); }
+    if (t == "uint" || t == "uint32") { uint32_t v; std::memcpy(&v, ptr, 4); return static_cast<float>(v); }
+    if (t == "int" || t == "int32") { int32_t v; std::memcpy(&v, ptr, 4); return static_cast<float>(v); }
+    return 0.0f;
+}
+
+}  // namespace
+
+void load_ply_gaussians(const std::string& path, OwnedGaussianData& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("Failed to open PLY for reading: " + path);
+
+    std::string line;
+    if (!std::getline(f, line) || line.rfind("ply", 0) != 0) {
+        throw std::runtime_error("Not a valid PLY file: " + path);
+    }
+    bool binary_le = false;
+    bool in_vertex = false;
+    uint32_t vertex_count = 0u;
+    struct PlyProp { std::string name; std::string type; size_t offset; size_t bytes; };
+    std::vector<PlyProp> props;
+    size_t row_stride = 0u;
+
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "end_header") break;
+        std::istringstream iss(line);
+        std::string kw;
+        iss >> kw;
+        if (kw == "format") {
+            std::string fmt;
+            iss >> fmt;
+            binary_le = (fmt == "binary_little_endian");
+            if (!binary_le) throw std::runtime_error("Only binary_little_endian PLY supported: " + path);
+        } else if (kw == "element") {
+            std::string elem;
+            uint64_t cnt = 0;
+            iss >> elem >> cnt;
+            in_vertex = (elem == "vertex");
+            if (in_vertex) vertex_count = static_cast<uint32_t>(cnt);
+        } else if (kw == "property" && in_vertex) {
+            std::string type, name;
+            iss >> type >> name;
+            if (type == "list") {
+                throw std::runtime_error("Unsupported PLY list property in vertex element: " + path);
+            }
+            const size_t b = ply_type_bytes(type);
+            props.push_back({name, type, row_stride, b});
+            row_stride += b;
+        }
+    }
+    if (!binary_le) throw std::runtime_error("PLY missing binary_little_endian format header: " + path);
+
+    auto find_prop = [&](const std::string& name) -> const PlyProp* {
+        for (const auto& p : props) if (p.name == name) return &p;
+        return nullptr;
+    };
+    const PlyProp* px = find_prop("x");
+    const PlyProp* py = find_prop("y");
+    const PlyProp* pz = find_prop("z");
+    const PlyProp* pop = find_prop("opacity");
+    const PlyProp* ps[3] = {find_prop("scale_0"), find_prop("scale_1"), find_prop("scale_2")};
+    const PlyProp* pr[4] = {find_prop("rot_0"), find_prop("rot_1"), find_prop("rot_2"), find_prop("rot_3")};
+    const PlyProp* pdc[3] = {find_prop("f_dc_0"), find_prop("f_dc_1"), find_prop("f_dc_2")};
+    if (!px || !py || !pz || !pop || !ps[0] || !ps[1] || !ps[2] ||
+        !pr[0] || !pr[1] || !pr[2] || !pr[3] || !pdc[0] || !pdc[1] || !pdc[2]) {
+        throw std::runtime_error("PLY missing required 3DGS vertex properties: " + path);
+    }
+    std::vector<const PlyProp*> prest(IGS_SH_REST_VALUES, nullptr);
+    int max_rest_idx = -1;
+    for (int k = 0; k < IGS_SH_REST_VALUES; ++k) {
+        prest[k] = find_prop("f_rest_" + std::to_string(k));
+        if (prest[k]) max_rest_idx = k;
+    }
+
+    uint32_t sh_deg = 0u;
+    std::vector<uint8_t> row(row_stride);
+    out.count = vertex_count;
+    out.means3D.resize(size_t(vertex_count) * 3u);
+    out.scales_raw.resize(size_t(vertex_count) * 3u);
+    out.rotations.resize(size_t(vertex_count) * 4u);
+    out.opacities.resize(vertex_count);
+    out.sh_dc.resize(size_t(vertex_count) * 3u);
+    out.sh_rest_f.assign(size_t(vertex_count) * IGS_SH_REST_VALUES, 0.0f);
+
+    bool any_rest_nonzero = false;
+    for (uint32_t i = 0; i < vertex_count; ++i) {
+        f.read(reinterpret_cast<char*>(row.data()), static_cast<std::streamsize>(row_stride));
+        if (!f) throw std::runtime_error("Truncated PLY payload at vertex " + std::to_string(i) + ": " + path);
+        out.means3D[3u * i + 0u] = ply_read_as_float(row.data() + px->offset, px->type);
+        out.means3D[3u * i + 1u] = ply_read_as_float(row.data() + py->offset, py->type);
+        out.means3D[3u * i + 2u] = ply_read_as_float(row.data() + pz->offset, pz->type);
+        out.opacities[i] = ply_read_as_float(row.data() + pop->offset, pop->type);
+        for (int c = 0; c < 3; ++c) {
+            out.scales_raw[3u * i + c] = ply_read_as_float(row.data() + ps[c]->offset, ps[c]->type);
+            out.sh_dc[3u * i + c] = ply_read_as_float(row.data() + pdc[c]->offset, pdc[c]->type);
+        }
+        for (int k = 0; k < 4; ++k) {
+            out.rotations[4u * i + k] = ply_read_as_float(row.data() + pr[k]->offset, pr[k]->type);
+        }
+        for (int k = 0; k < IGS_SH_REST_VALUES; ++k) {
+            if (!prest[k]) continue;
+            const float v = ply_read_as_float(row.data() + prest[k]->offset, prest[k]->type);
+            out.sh_rest_f[size_t(i) * IGS_SH_REST_VALUES + k] = v;
+            if (v != 0.0f) any_rest_nonzero = true;
+        }
+    }
+    if (any_rest_nonzero && max_rest_idx >= 0) {
+        if (max_rest_idx >= 44) sh_deg = 3u;
+        else if (max_rest_idx >= 23) sh_deg = 2u;
+        else sh_deg = 1u;
+    }
+    out.sh_degree = sh_deg;
+}
+
+bool resolve_resume_checkpoint(
+    const std::string& path_or_dir,
+    std::string& out_ply_path,
+    std::string& out_optimizer_path,
+    uint32_t& out_iteration) {
+    out_ply_path.clear();
+    out_optimizer_path.clear();
+    out_iteration = 0u;
+    if (path_or_dir.empty()) return false;
+    namespace fs = std::filesystem;
+    const fs::path p(path_or_dir);
+    if (!fs::exists(p)) return false;
+
+    if (fs::is_regular_file(p)) {
+        out_ply_path = p.string();
+        out_iteration = parse_iteration_from_path(p.parent_path());
+        const fs::path opt = p.parent_path() / "optimizer.bin";
+        if (fs::is_regular_file(opt)) out_optimizer_path = opt.string();
+        return true;
+    }
+    if (!fs::is_directory(p)) return false;
+
+    // Check model_dir/point_cloud/iteration_N/point_cloud.ply first.
+    const fs::path pc_dir = p / "point_cloud";
+    if (fs::is_directory(pc_dir)) {
+        uint32_t best_it = 0u;
+        fs::path best_dir;
+        for (const auto& entry : fs::directory_iterator(pc_dir)) {
+            if (!entry.is_directory()) continue;
+            const fs::path cand_ply = entry.path() / "point_cloud.ply";
+            if (!fs::is_regular_file(cand_ply)) continue;
+            const uint32_t it = parse_iteration_from_path(entry.path());
+            if (best_dir.empty() || it > best_it) {
+                best_it = it;
+                best_dir = entry.path();
+            }
+        }
+        if (!best_dir.empty()) {
+            out_ply_path = (best_dir / "point_cloud.ply").string();
+            out_iteration = best_it;
+            const fs::path opt = best_dir / "optimizer.bin";
+            if (fs::is_regular_file(opt)) out_optimizer_path = opt.string();
+            return true;
+        }
+    }
+
+    // Direct iteration directory containing point_cloud.ply.
+    const fs::path direct_ply = p / "point_cloud.ply";
+    if (fs::is_regular_file(direct_ply)) {
+        out_ply_path = direct_ply.string();
+        out_iteration = parse_iteration_from_path(p);
+        const fs::path opt = p / "optimizer.bin";
+        if (fs::is_regular_file(opt)) out_optimizer_path = opt.string();
+        return true;
+    }
+    return false;
 }
 
 }  // namespace igs_metal

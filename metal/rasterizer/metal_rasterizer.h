@@ -16,7 +16,17 @@ struct CameraParams {
     float campos[3];
     float tan_fovx;
     float tan_fovy;
+    float cx_offset_frac = 0.0f;  // (cx - 0.5*(W-1)) / W; 0 keeps centered pinhole
+    float cy_offset_frac = 0.0f;  // (cy - 0.5*(H-1)) / H; 0 keeps centered pinhole
 };
+
+inline float camera_cx_px(const CameraParams& cam, uint32_t width) {
+    return 0.5f * static_cast<float>(width - 1u) + cam.cx_offset_frac * static_cast<float>(width);
+}
+
+inline float camera_cy_px(const CameraParams& cam, uint32_t height) {
+    return 0.5f * static_cast<float>(height - 1u) + cam.cy_offset_frac * static_cast<float>(height);
+}
 
 struct GaussianScene {
     uint32_t count = 0;

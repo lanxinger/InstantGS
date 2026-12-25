@@ -377,8 +377,8 @@ void MetalTrainer::encode_normal_consistency_loss(
     nu.height = height;
     nu.focal_x = float(width) / (2.0f * cam.tan_fovx);
     nu.focal_y = float(height) / (2.0f * cam.tan_fovy);
-    nu.cx = 0.5f * float(width);
-    nu.cy = 0.5f * float(height);
+    nu.cx = 0.5f * float(width) + cam.cx_offset_frac * float(width);
+    nu.cy = 0.5f * float(height) + cam.cy_offset_frac * float(height);
     nu.lambda_normal = lambda_normal;
     nu.has_mask = has_mask ? 1u : 0u;
     nu.accum_depth = accum_depth ? 1u : 0u;
@@ -602,7 +602,7 @@ void MetalTrainer::encode_loss(
 
     const bool is_u8 = (target_chw.size_bytes() == total_elems);
     if (cfg.ssim_11x11 && cfg.lambda_dssim > 0.0f) {
-        ssim_dm_.resize(dev, total_elems * 3u * sizeof(float));
+        ssim_dm_.resize(dev, total_elems * 3u * sizeof(uint16_t));
         u.pad = use_mask ? 1u : 0u;
         const BufferBinding mask_b = use_mask ? mask_u8->binding() : dummy_mask_buf_.binding();
         if (use_mask) {
@@ -1563,6 +1563,154 @@ void MetalTrainer::export_ply(const std::string& path) const {
         f.write(reinterpret_cast<const char*>(rot + 4u * i), 4u * sizeof(float));
     }
     if (!f) throw std::runtime_error("Failed while writing PLY: " + path);
+}
+
+namespace {
+struct OptimizerCheckpointHeader {
+    char magic[4];
+    uint32_t version;
+    uint32_t step;
+    uint32_t count;
+    uint32_t fp16_sh_moments;
+    uint32_t sh_degree;
+    float compact_box_mult;
+    uint32_t reserved[5];
+};
+static_assert(sizeof(OptimizerCheckpointHeader) == 48, "OptimizerCheckpointHeader must be 48 bytes");
+}  // namespace
+
+void MetalTrainer::save_optimizer_state(const std::string& path) const {
+    flush_async();
+    const uint32_t P = rast_.gaussian_count();
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) throw std::runtime_error("Failed to open optimizer state for writing: " + path);
+
+    OptimizerCheckpointHeader hdr{};
+    std::memcpy(hdr.magic, "IGSO", 4);
+    hdr.version = 1u;
+    hdr.step = step_;
+    hdr.count = P;
+    hdr.fp16_sh_moments = fp16_sh_moments_ ? 1u : 0u;
+    hdr.sh_degree = rast_.sh_degree();
+    hdr.compact_box_mult = rast_.compact_box_mult();
+    f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+
+    auto write_buf = [&](const MetalBuffer& buf, size_t bytes) {
+        if (bytes == 0u) return;
+        if (!buf.valid() || buf.size_bytes() < bytes) {
+            throw std::runtime_error("Optimizer buffer smaller than expected while saving: " + path);
+        }
+        f.write(static_cast<const char*>(buf.data()), static_cast<std::streamsize>(bytes));
+    };
+
+    const size_t p3 = static_cast<size_t>(P) * 3u * sizeof(float);
+    const size_t p4 = static_cast<size_t>(P) * 4u * sizeof(float);
+    const size_t p1 = static_cast<size_t>(P) * sizeof(float);
+    const size_t p45_m = static_cast<size_t>(P) * IGS_SH_REST_VALUES * (fp16_sh_moments_ ? sizeof(uint16_t) : sizeof(float));
+    write_buf(m_means3D_, p3);   write_buf(v_means3D_, p3);
+    write_buf(m_scales_, p3);    write_buf(v_scales_, p3);
+    write_buf(m_rotations_, p4); write_buf(v_rotations_, p4);
+    write_buf(m_opacities_, p1); write_buf(v_opacities_, p1);
+    write_buf(m_sh_dc_, p3);     write_buf(v_sh_dc_, p3);
+    write_buf(m_sh_rest_, p45_m); write_buf(v_sh_rest_, p45_m);
+
+    // Optional appearance or bilateral grid state tags for exact color-compensation resume.
+    if (bilagrid_views_ > 0u && bilagrid_grids_.valid()) {
+        const uint32_t tag_bytes[2] = {0x42534749u /*IGSB*/, bilagrid_views_};
+        const size_t grid_floats = static_cast<size_t>(bilagrid_views_) * 16u * 16u * 8u * 12u;
+        const size_t grid_bytes = grid_floats * sizeof(float);
+        f.write(reinterpret_cast<const char*>(tag_bytes), sizeof(tag_bytes));
+        f.write(reinterpret_cast<const char*>(bilagrid_steps_.data()),
+                static_cast<std::streamsize>(bilagrid_views_ * sizeof(uint32_t)));
+        write_buf(bilagrid_grids_, grid_bytes);
+        write_buf(bilagrid_m_, grid_bytes);
+        write_buf(bilagrid_v_, grid_bytes);
+    } else if (appearance_views_ > 0u && app_params_.valid()) {
+        const uint32_t tag_bytes[2] = {0x41534749u /*IGSA*/, appearance_views_};
+        const size_t app_bytes = static_cast<size_t>(appearance_views_) * 12u * sizeof(float);
+        f.write(reinterpret_cast<const char*>(tag_bytes), sizeof(tag_bytes));
+        f.write(reinterpret_cast<const char*>(app_steps_.data()),
+                static_cast<std::streamsize>(appearance_views_ * sizeof(uint32_t)));
+        write_buf(app_params_, app_bytes);
+        write_buf(app_m_, app_bytes);
+        write_buf(app_v_, app_bytes);
+    }
+    if (!f) throw std::runtime_error("Failed while writing optimizer state: " + path);
+}
+
+bool MetalTrainer::load_optimizer_state(
+    const std::string& path,
+    float* out_compact_box_mult,
+    uint32_t* out_sh_degree) {
+    flush_async();
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    const std::streamoff total_size = f.tellg();
+    if (total_size < static_cast<std::streamoff>(sizeof(OptimizerCheckpointHeader))) return false;
+    f.seekg(0, std::ios::beg);
+
+    OptimizerCheckpointHeader hdr{};
+    f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    if (!f || std::memcmp(hdr.magic, "IGSO", 4) != 0 || hdr.version != 1u) return false;
+    const uint32_t P = rast_.gaussian_count();
+    if (hdr.count != P) return false;
+
+    const bool saved_fp16 = (hdr.fp16_sh_moments != 0u);
+    const size_t p3 = static_cast<size_t>(P) * 3u * sizeof(float);
+    const size_t p4 = static_cast<size_t>(P) * 4u * sizeof(float);
+    const size_t p1 = static_cast<size_t>(P) * sizeof(float);
+    const size_t p45_m = static_cast<size_t>(P) * IGS_SH_REST_VALUES * (saved_fp16 ? sizeof(uint16_t) : sizeof(float));
+    const size_t expected_base = sizeof(hdr) + 2u * (p3 + p3 + p4 + p1 + p3 + p45_m);
+    if (static_cast<uint64_t>(total_size) < expected_base) return false;
+
+    fp16_sh_moments_ = saved_fp16;
+    reset_optimizer();
+    step_ = hdr.step;
+
+    auto read_buf = [&](MetalBuffer& buf, size_t bytes) -> bool {
+        if (bytes == 0u) return true;
+        f.read(static_cast<char*>(buf.data()), static_cast<std::streamsize>(bytes));
+        return static_cast<bool>(f);
+    };
+    if (!read_buf(m_means3D_, p3) || !read_buf(v_means3D_, p3) ||
+        !read_buf(m_scales_, p3) || !read_buf(v_scales_, p3) ||
+        !read_buf(m_rotations_, p4) || !read_buf(v_rotations_, p4) ||
+        !read_buf(m_opacities_, p1) || !read_buf(v_opacities_, p1) ||
+        !read_buf(m_sh_dc_, p3) || !read_buf(v_sh_dc_, p3) ||
+        !read_buf(m_sh_rest_, p45_m) || !read_buf(v_sh_rest_, p45_m)) {
+        reset_optimizer();
+        return false;
+    }
+
+    // Read optional appearance / bilagrid tail if present and matching.
+    if (f.tellg() >= 0 && static_cast<uint64_t>(total_size) >= static_cast<uint64_t>(f.tellg()) + 8u) {
+        uint32_t tag_bytes[2] = {0u, 0u};
+        f.read(reinterpret_cast<char*>(tag_bytes), sizeof(tag_bytes));
+        if (f && tag_bytes[0] == 0x42534749u /*IGSB*/ && tag_bytes[1] == bilagrid_views_ && bilagrid_views_ > 0u) {
+            const size_t grid_bytes = static_cast<size_t>(bilagrid_views_) * 16u * 16u * 8u * 12u * sizeof(float);
+            std::vector<uint32_t> tmp_steps(bilagrid_views_);
+            f.read(reinterpret_cast<char*>(tmp_steps.data()),
+                   static_cast<std::streamsize>(bilagrid_views_ * sizeof(uint32_t)));
+            if (f && read_buf(bilagrid_grids_, grid_bytes) && read_buf(bilagrid_m_, grid_bytes) && read_buf(bilagrid_v_, grid_bytes)) {
+                bilagrid_steps_ = std::move(tmp_steps);
+            }
+        } else if (f && tag_bytes[0] == 0x41534749u /*IGSA*/ && tag_bytes[1] == appearance_views_ && appearance_views_ > 0u) {
+            const size_t app_bytes = static_cast<size_t>(appearance_views_) * 12u * sizeof(float);
+            std::vector<uint32_t> tmp_steps(appearance_views_);
+            f.read(reinterpret_cast<char*>(tmp_steps.data()),
+                   static_cast<std::streamsize>(appearance_views_ * sizeof(uint32_t)));
+            if (f && read_buf(app_params_, app_bytes) && read_buf(app_m_, app_bytes) && read_buf(app_v_, app_bytes)) {
+                app_steps_ = std::move(tmp_steps);
+            }
+        }
+    }
+
+    if (out_compact_box_mult && std::isfinite(hdr.compact_box_mult) && hdr.compact_box_mult > 0.0f) {
+        *out_compact_box_mult = hdr.compact_box_mult;
+    }
+    if (out_sh_degree) *out_sh_degree = std::min(3u, hdr.sh_degree);
+    return true;
 }
 
 void MetalTrainer::export_splat(const std::string& path) const {

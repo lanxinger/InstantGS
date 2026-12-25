@@ -43,6 +43,8 @@ final class StudioViewModel: ObservableObject {
     @Published var snapshot = IGSTrainingSnapshot()
     @Published var evalResult: IGSEvalResult?
     @Published var metricsHistory: [MetricSample] = []
+    @Published var evalCurveHistory: [EvalCurveSample] = []
+    private var lastRecordedEvalIter: UInt32 = 0
     @Published var isLoadingScene: Bool = false
     @Published var isRunningTraining: Bool = false
     @Published var isEvaluating: Bool = false
@@ -257,6 +259,34 @@ final class StudioViewModel: ObservableObject {
                 exportSelection.outputDir = url.path
             }
         }
+    }
+
+    func chooseResumeCheckpoint() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a checkpoint folder or point_cloud.ply to resume"
+        panel.allowedContentTypes = [
+            .folder,
+            UTType(filenameExtension: "ply") ?? .data,
+        ]
+        if panel.runModal() == .OK, let url = panel.url {
+            params.resumePath = url.path
+        }
+    }
+
+    func effectiveMasksDirForPreview(probe pr: IGSProbeResult) -> String {
+        if !preprocessedMasksDir.isEmpty { return preprocessedMasksDir }
+        let explicit = params.masksDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty && explicit != "none" { return explicit }
+        if pr.hasMasks {
+            let base = URL(fileURLWithPath: pr.path)
+            let dir = base.hasDirectoryPath ? base : base.deletingLastPathComponent()
+            let sibling = dir.appendingPathComponent("masks").path
+            if FileManager.default.fileExists(atPath: sibling) { return sibling }
+        }
+        return ""
     }
 
     func ingest(url: URL) {
@@ -804,6 +834,8 @@ final class StudioViewModel: ObservableObject {
         hasFinishedTraining = false
         evalResult = nil
         metricsHistory = []
+        evalCurveHistory = []
+        lastRecordedEvalIter = 0
         sampleCounter = 0
         lastChartSampleTime = 0
         stage = .train
@@ -846,6 +878,10 @@ final class StudioViewModel: ObservableObject {
         cfg.useSSIM11x11 = params.useSSIM11x11
         cfg.annealCompactBox = params.annealCompactBox
         cfg.bgNoise = -1.0
+        cfg.nativePrincipalPoint = params.nativePrincipalPoint
+        cfg.evalEvery = UInt32(max(0, params.evalEvery))
+        cfg.resumePath = params.resumePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        cfg.saveResume = params.saveResume
 
         let eng = engine
         workerQueue.async { [weak self] in
@@ -928,6 +964,17 @@ final class StudioViewModel: ObservableObject {
                 }
                 guard let snap else { return }
                 self.snapshot = snap
+                if snap.lastEvalIter > self.lastRecordedEvalIter {
+                    self.lastRecordedEvalIter = snap.lastEvalIter
+                    self.evalCurveHistory.append(EvalCurveSample(
+                        id: Int(snap.lastEvalIter),
+                        iteration: Int(snap.lastEvalIter),
+                        testPSNR: Double(snap.lastEvalPSNR),
+                        testSSIM: Double(snap.lastEvalSSIM)
+                    ))
+                    self.log(.info, String(format: "[EVAL iter=%u] test_PSNR=%.2f dB · test_SSIM=%.4f",
+                                           snap.lastEvalIter, snap.lastEvalPSNR, snap.lastEvalSSIM))
+                }
                 let now = CACurrentMediaTime()
                 if now - self.lastChartSampleTime >= 0.06 || snap.isFinished {
                     self.lastChartSampleTime = now
