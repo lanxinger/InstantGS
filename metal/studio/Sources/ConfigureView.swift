@@ -306,7 +306,7 @@ struct ConfigureInspectorView: View {
                                         Label(label, systemImage: "sparkles")
                                             .frame(maxWidth: .infinity)
                                     }
-                                    .disabled(vm.isPreprocessing)
+                                    .disabled(vm.isPreprocessing || vm.snapshot.isLiveTraining || vm.isRunningTraining || vm.isLoadingScene)
                                     .controlSize(.small)
                                 }
                                 .padding(.top, 4)

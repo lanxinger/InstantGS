@@ -519,6 +519,28 @@ class TestBiRefNetMasking(unittest.TestCase):
             self.assertTrue((md_dual / "a.png").is_file())
             self.assertTrue((md_dual / "b.png").is_file())
 
+            # 5) COLMAP images/ with colliding stems (a.jpg + a.png) produces 2 distinct masks
+            col_dup = Path(td) / "colmap_dup"
+            out_dup = Path(td) / "out_dup"
+            (col_dup / "sparse" / "0").mkdir(parents=True)
+            (col_dup / "sparse" / "0" / "cameras.txt").write_text("1 PINHOLE 24 24 20 20 12 12\n")
+            (col_dup / "sparse" / "0" / "images.txt").write_text("1 1 0 0 0 0 0 0 1 a.jpg\n\n")
+            _write_solid_rgb(col_dup / "images" / "a.jpg", 24, 24, (200, 100, 100))
+            _write_solid_rgb(col_dup / "images" / "a.png", 24, 24, (100, 200, 100))
+            md_dup = am.generate_birefnet_masks(
+                col_dup, out_dup, mode="on",
+                predict_fn=lambda ps: [
+                    np.full((24, 24), 0.9 if p.suffix == ".jpg" else 0.1, dtype=np.float32) for p in ps
+                ],
+            )
+            assert md_dup is not None
+            manifest_dup = json.loads((md_dup / ".birefnet_cache_manifest.json").read_text())
+            k_jpg = str((col_dup / "images" / "a.jpg").resolve())
+            k_png = str((col_dup / "images" / "a.png").resolve())
+            self.assertNotEqual(manifest_dup["mask_map"][k_jpg], manifest_dup["mask_map"][k_png])
+            self.assertEqual(int(np.asarray(Image.open(md_dup / manifest_dup["mask_map"][k_jpg])).mean()), 255)
+            self.assertEqual(int(np.asarray(Image.open(md_dup / manifest_dup["mask_map"][k_png])).mean()), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

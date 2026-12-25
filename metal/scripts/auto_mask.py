@@ -324,9 +324,14 @@ def _discover_colmap_images(base_dir: Path) -> list[tuple[str, Path]]:
         img_dir = base_dir / cand_name
         if img_dir.is_dir():
             results: list[tuple[str, Path]] = []
+            seen_keys: set[str] = set()
             for p in sorted(img_dir.rglob("*")):
                 if p.is_file() and p.suffix.lower() in supported_exts:
                     rel = p.relative_to(img_dir).with_suffix("").as_posix()
+                    if rel in seen_keys:
+                        digest = hashlib.sha256(str(p.resolve()).encode("utf-8")).hexdigest()[:8]
+                        rel = f"{rel}_{digest}"
+                    seen_keys.add(rel)
                     results.append((rel, p))
             if results:
                 return results

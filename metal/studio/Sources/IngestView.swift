@@ -296,7 +296,7 @@ struct IngestInspectorView: View {
                                     Label(vm.isPreprocessing ? "Running DA3…" : "Generate DA3 Depths", systemImage: "sparkles")
                                         .frame(maxWidth: .infinity)
                                 }
-                                .disabled(vm.isPreprocessing)
+                                .disabled(vm.isPreprocessing || vm.snapshot.isLiveTraining || vm.isRunningTraining || vm.isLoadingScene)
                                 .controlSize(.small)
                             }
                             if vm.isPreprocessing {
@@ -360,7 +360,7 @@ struct IngestInspectorView: View {
                                     Label(label, systemImage: "sparkles")
                                         .frame(maxWidth: .infinity)
                                 }
-                                .disabled(vm.isPreprocessing)
+                                .disabled(vm.isPreprocessing || vm.snapshot.isLiveTraining || vm.isRunningTraining || vm.isLoadingScene)
                                 .controlSize(.small)
                             }
                             if vm.isPreprocessing {

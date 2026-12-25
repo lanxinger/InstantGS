@@ -508,6 +508,11 @@ final class StudioViewModel: ObservableObject {
 
     func runBiRefNetAutoMaskOnly() {
         guard let src = selectedURL else { return }
+        if snapshot.isLiveTraining || isRunningTraining || isLoadingScene {
+            lastError = "Finish or close the active live training session before regenerating masks."
+            log(.warning, lastError!)
+            return
+        }
         guard let py = findPythonBinary(), let script = findAutoMaskScript() else {
             lastError = "Could not locate Python or auto_mask.py."
             log(.error, lastError!)
@@ -648,6 +653,10 @@ final class StudioViewModel: ObservableObject {
             "--mask-erode", "\(preprocess.maskErodePx)",
         ]
         if !preprocess.maskCoremlPath.isEmpty { args += ["--mask-coreml", preprocess.maskCoremlPath] }
+        let trimmedMasksDir = params.masksDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedMasksDir.isEmpty {
+            args += ["--masks", trimmedMasksDir]
+        }
 
         log(.info, "Launching pose estimation (\(preprocess.poseBackend.rawValue)) via capture_to_splat.py --prepare-only...")
         workerQueue.async { [weak self] in
@@ -701,7 +710,9 @@ final class StudioViewModel: ObservableObject {
                             self.params.depthMode = (dm == "metric") ? 1 : 3
                         }
                         if let maskPath = obj["masks_dir"] as? String, !maskPath.isEmpty {
-                            self.preprocessedMasksDir = maskPath
+                            if maskPath.hasSuffix("_birefnet_masks") {
+                                self.preprocessedMasksDir = maskPath
+                            }
                             self.params.masksDir = maskPath
                         }
                         if let recOpt = obj["recommend_opt_poses"] as? Bool, recOpt {
