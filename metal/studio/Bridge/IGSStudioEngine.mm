@@ -1076,6 +1076,7 @@ void populate_transforms_probe(
         collect_preview_images(imgDir, previews);
         res.hasSparsePoints = fs::is_regular_file(p / "sparse" / "0" / "points3D.bin") ||
                               fs::is_regular_file(p / "sparse" / "0" / "points3D.txt") ||
+                              fs::is_regular_file(p / "sparse" / "0" / "points3D.ply") ||
                               fs::is_regular_file(p / "points3D.ply");
         res.hasMasks = fs::is_directory(p / "masks");
         res.hasSensorDepth = fs::is_directory(p / "depths") || fs::is_directory(p / "depth");

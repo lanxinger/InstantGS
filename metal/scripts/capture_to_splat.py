@@ -342,8 +342,20 @@ def _count_colmap_registered_images(model_dir: Path) -> int:
             return int(struct.unpack("<Q", f.read(8))[0])
     images_txt = model_dir / "images.txt"
     if images_txt.is_file():
-        lines = [ln for ln in images_txt.read_text().splitlines() if ln.strip() and not ln.startswith("#")]
-        return len(lines) // 2
+        count = 0
+        expect_pts = False
+        for raw in images_txt.read_text().splitlines():
+            s = raw.strip()
+            if s.startswith("#"):
+                continue
+            if expect_pts:
+                expect_pts = False
+                continue
+            if not s:
+                continue
+            count += 1
+            expect_pts = True
+        return count
     return 0
 
 

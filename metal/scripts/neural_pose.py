@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""Neural pose & dense point-cloud initialization on Apple Silicon (MPS) via Depth Anything 3 or VGGT.
+
+Exports a standard COLMAP sparse reconstruction (cameras.txt, images.txt, binary points3D.ply)
+plus pearson_disp disparity .npy maps with canonical .da3_cache_manifest.json so InstantGS
+(CLI and InstantGSStudio.app) can launch live Metal 4.1 training directly from unposed photos.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import sys
+from pathlib import Path
+from typing import Callable, Optional
+
+import numpy as np
+
+
+DEFAULT_DA3_POSE_MODEL = "depth-anything/DA3-LARGE"
+DEFAULT_VGGT_MODEL = "facebook/VGGT-1B"
+
+
+def _project_so3(R: np.ndarray) -> np.ndarray:
+    """Projects a 3x3 matrix onto SO(3) via SVD."""
+    R64 = np.asarray(R, dtype=np.float64).reshape(3, 3)
+    U, _, Vt = np.linalg.svd(R64)
+    R_orth = U @ Vt
+    if np.linalg.det(R_orth) < 0.0:
+        U[:, -1] *= -1.0
+        R_orth = U @ Vt
+    return R_orth
+
+
+def rotmat_to_colmap_quat(R: np.ndarray) -> tuple[float, float, float, float]:
+    """Converts a 3x3 world-to-camera rotation matrix to COLMAP (qw, qx, qy, qz) unit quaternion."""
+    M = _project_so3(R)
+    tr = M[0, 0] + M[1, 1] + M[2, 2]
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        qw = 0.25 * s
+        qx = (M[2, 1] - M[1, 2]) / s
+        qy = (M[0, 2] - M[2, 0]) / s
+        qz = (M[1, 0] - M[0, 1]) / s
+    elif M[0, 0] > M[1, 1] and M[0, 0] > M[2, 2]:
+        s = math.sqrt(1.0 + M[0, 0] - M[1, 1] - M[2, 2]) * 2.0
+        qw = (M[2, 1] - M[1, 2]) / s
+        qx = 0.25 * s
+        qy = (M[0, 1] + M[1, 0]) / s
+        qz = (M[0, 2] + M[2, 0]) / s
+    elif M[1, 1] > M[2, 2]:
+        s = math.sqrt(1.0 + M[1, 1] - M[0, 0] - M[2, 2]) * 2.0
+        qw = (M[0, 2] - M[2, 0]) / s
+        qx = (M[0, 1] + M[1, 0]) / s
+        qy = 0.25 * s
+        qz = (M[1, 2] + M[2, 1]) / s
+    else:
+        s = math.sqrt(1.0 + M[2, 2] - M[0, 0] - M[1, 1]) * 2.0
+        qw = (M[1, 0] - M[0, 1]) / s
+        qx = (M[0, 2] + M[2, 0]) / s
+        qy = (M[1, 2] + M[2, 1]) / s
+        qz = 0.25 * s
+
+    n = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+    if n > 1e-12:
+        qw, qx, qy, qz = qw / n, qx / n, qy / n, qz / n
+    if qw < 0.0:
+        qw, qx, qy, qz = -qw, -qx, -qy, -qz
+    return float(qw), float(qx), float(qy), float(qz)
+
+
+def colmap_quat_to_rotmat(qw: float, qx: float, qy: float, qz: float) -> np.ndarray:
+    """Inverse of rotmat_to_colmap_quat (matching COLMAP / colmap_loader.mm)."""
+    n = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+    if n > 1e-12:
+        qw, qx, qy, qz = qw / n, qx / n, qy / n, qz / n
+    return np.array([
+        [1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy - qw * qz), 2.0 * (qx * qz + qw * qy)],
+        [2.0 * (qx * qy + qw * qz), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz - qw * qx)],
+        [2.0 * (qx * qz - qw * qy), 2.0 * (qy * qz + qw * qx), 1.0 - 2.0 * (qx * qx + qy * qy)],
+    ], dtype=np.float64)
+
+
+def write_binary_ply(path: Path, xyz: np.ndarray, rgb_u8: np.ndarray) -> None:
+    """Writes a binary little-endian PLY (x, y, z float32; red, green, blue uint8)."""
+    pts = np.asarray(xyz, dtype=np.float32).reshape(-1, 3)
+    cols = np.asarray(rgb_u8, dtype=np.uint8).reshape(-1, 3)
+    if pts.shape[0] != cols.shape[0]:
+        raise ValueError(f"PLY xyz/rgb count mismatch: {pts.shape[0]} vs {cols.shape[0]}")
+    n = pts.shape[0]
+    header = (
+        "ply\n"
+        "format binary_little_endian 1.0\n"
+        f"element vertex {n}\n"
+        "property float x\n"
+        "property float y\n"
+        "property float z\n"
+        "property uchar red\n"
+        "property uchar green\n"
+        "property uchar blue\n"
+        "end_header\n"
+    ).encode("ascii")
+    rec_dtype = np.dtype([
+        ("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
+        ("red", "u1"), ("green", "u1"), ("blue", "u1"),
+    ])
+    recs = np.empty(n, dtype=rec_dtype)
+    if n > 0:
+        recs["x"] = pts[:, 0]
+        recs["y"] = pts[:, 1]
+        recs["z"] = pts[:, 2]
+        recs["red"] = cols[:, 0]
+        recs["green"] = cols[:, 1]
+        recs["blue"] = cols[:, 2]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as f:
+        f.write(header)
+        if n > 0:
+            f.write(recs.tobytes())
+
+
+def _depth_to_disparity(depth_f32: np.ndarray) -> np.ndarray:
+    arr = np.asarray(depth_f32, dtype=np.float32)
+    arr = np.where(np.isfinite(arr) & (arr > 0.0), arr, 0.0)
+    pos = arr[arr > 0.0]
+    if pos.size == 0:
+        return np.ones_like(arr, dtype=np.float32)
+    floor = max(1.0e-4, float(np.percentile(pos, 1)) * 0.1)
+    disp = np.where(arr > 0.0, 1.0 / np.maximum(arr, floor), 0.0).astype(np.float32)
+    return np.ascontiguousarray(disp)
+
+
+def _resize_depth_f32(depth: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
+    from PIL import Image
+
+    arr = np.asarray(depth, dtype=np.float32)
+    if arr.shape == (out_h, out_w):
+        return np.ascontiguousarray(arr)
+    im = Image.fromarray(arr, mode="F").resize((out_w, out_h), resample=Image.BILINEAR)
+    return np.ascontiguousarray(np.asarray(im, dtype=np.float32))
+
+
+def _file_sig(path: Path) -> dict[str, object]:
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+            size += len(chunk)
+    return {"size": size, "sha256": h.hexdigest()}
+
+
+def export_neural_colmap_dataset(
+    work_dir: Path,
+    out_dir: Path,
+    image_paths: list[Path],
+    extrinsics_w2c: np.ndarray,
+    intrinsics: np.ndarray,
+    depths: np.ndarray,
+    conf: Optional[np.ndarray] = None,
+    world_points: Optional[np.ndarray] = None,
+    max_points: int = 120000,
+    conf_percentile: float = 25.0,
+    backend_tag: str = "neural",
+    model_id: str = "",
+) -> tuple[Path, int]:
+    """Writes COLMAP sparse/0/{cameras.txt,images.txt,points3D.ply} and disparity maps.
+
+    Args:
+        work_dir: Dataset directory containing work_dir/images/<name>.
+        out_dir: Output root where _neural_depths/ will be written.
+        image_paths: Ordered list of image paths under work_dir/images.
+        extrinsics_w2c: OpenCV world-to-camera matrices of shape (N, 3, 4) or (N, 4, 4).
+        intrinsics: Camera intrinsic matrices of shape (N, 3, 3) at prediction resolution (H_p, W_p).
+        depths: Depth maps of shape (N, H_p, W_p) or (N, H_p, W_p, 1), positive depth along +Z.
+        conf: Optional per-pixel confidence maps (N, H_p, W_p).
+        world_points: Optional directly predicted world points (N, H_p, W_p, 3).
+        max_points: Cap on exported dense points in points3D.ply.
+        conf_percentile: Drop points below this confidence percentile per view (0..95).
+
+    Returns:
+        (depths_dir, registered_view_count)
+    """
+    from PIL import Image
+
+    n = len(image_paths)
+    if n < 2:
+        raise ValueError(f"Need at least 2 images for neural pose export, got {n}")
+
+    ext = np.asarray(extrinsics_w2c, dtype=np.float64)
+    if ext.ndim == 4 and ext.shape[0] == 1:
+        ext = ext[0]
+    if ext.shape[0] != n or ext.shape[1] not in (3, 4) or ext.shape[2] != 4:
+        raise ValueError(f"Unexpected extrinsics shape {ext.shape} for {n} images")
+    ext = ext[:, :3, :4]
+
+    intr = np.asarray(intrinsics, dtype=np.float64)
+    if intr.ndim == 4 and intr.shape[0] == 1:
+        intr = intr[0]
+    if intr.shape != (n, 3, 3):
+        raise ValueError(f"Unexpected intrinsics shape {intr.shape} for {n} images")
+
+    dep = np.asarray(depths, dtype=np.float32)
+    if dep.ndim == 5 and dep.shape[0] == 1:
+        dep = dep[0]
+    if dep.ndim == 4 and dep.shape[-1] == 1:
+        dep = dep[..., 0]
+    if dep.ndim == 4 and dep.shape[0] == 1:
+        dep = dep[0]
+    if dep.ndim != 3 or dep.shape[0] != n:
+        raise ValueError(f"Unexpected depth shape {dep.shape} for {n} images")
+    _, h_p, w_p = dep.shape
+
+    conf_arr: Optional[np.ndarray] = None
+    if conf is not None:
+        c = np.asarray(conf, dtype=np.float32)
+        if c.ndim == 5 and c.shape[0] == 1:
+            c = c[0]
+        if c.ndim == 4 and c.shape[-1] == 1:
+            c = c[..., 0]
+        if c.ndim == 4 and c.shape[0] == 1:
+            c = c[0]
+        if c.shape == (n, h_p, w_p):
+            conf_arr = c
+
+    wp_arr: Optional[np.ndarray] = None
+    if world_points is not None:
+        wpts = np.asarray(world_points, dtype=np.float32)
+        if wpts.ndim == 5 and wpts.shape[0] == 1:
+            wpts = wpts[0]
+        if wpts.shape == (n, h_p, w_p, 3):
+            wp_arr = wpts
+
+    sparse_dir = work_dir / "sparse" / "0"
+    sparse_dir.mkdir(parents=True, exist_ok=True)
+    dep_dir = out_dir / "_neural_depths"
+    dep_dir.mkdir(parents=True, exist_ok=True)
+
+    cam_lines = [
+        "# Camera list with one line of data per camera:",
+        "#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]",
+        f"# Number of cameras: {n}",
+    ]
+    img_lines = [
+        "# Image list with two lines of data per image:",
+        "#   IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, NAME",
+        "#   POINTS2D[] as (X, Y, POINT3D_ID)",
+        f"# Number of images: {n}",
+    ]
+
+    all_xyz: list[np.ndarray] = []
+    all_rgb: list[np.ndarray] = []
+    frames_manifest: dict[str, object] = {}
+    depth_map_manifest: dict[str, str] = {}
+
+    u_grid, v_grid = np.meshgrid(
+        np.arange(w_p, dtype=np.float64) + 0.5,
+        np.arange(h_p, dtype=np.float64) + 0.5,
+    )
+    pct = float(np.clip(conf_percentile, 0.0, 95.0))
+    per_view_budget = max(512, int(max_points * 2 // max(1, n)))
+
+    rng = np.random.default_rng(0)
+    img_root = work_dir / "images"
+
+    for i, img_path in enumerate(image_paths):
+        with Image.open(img_path) as im:
+            rgb_orig = im.convert("RGB")
+            orig_w, orig_h = rgb_orig.size
+            rgb_small = np.asarray(
+                rgb_orig.resize((w_p, h_p), resample=Image.BILINEAR),
+                dtype=np.uint8,
+            )
+
+        K = intr[i]
+        sx = float(orig_w) / float(w_p)
+        sy = float(orig_h) / float(h_p)
+        fx_orig = max(1.0, float(K[0, 0]) * sx)
+        fy_orig = max(1.0, float(K[1, 1]) * sy)
+        cx_orig = float(K[0, 2]) * sx
+        cy_orig = float(K[1, 2]) * sy
+
+        R_w2c = _project_so3(ext[i, :3, :3])
+        t_w2c = ext[i, :3, 3].astype(np.float64)
+        qw, qx, qy, qz = rotmat_to_colmap_quat(R_w2c)
+
+        cam_id = i + 1
+        img_id = i + 1
+        try:
+            rel_name = img_path.relative_to(img_root).as_posix()
+        except ValueError:
+            rel_name = img_path.name
+
+        cam_lines.append(
+            f"{cam_id} PINHOLE {orig_w} {orig_h} {fx_orig:.8f} {fy_orig:.8f} {cx_orig:.8f} {cy_orig:.8f}"
+        )
+        img_lines.append(
+            f"{img_id} {qw:.10f} {qx:.10f} {qy:.10f} {qz:.10f} "
+            f"{t_w2c[0]:.10f} {t_w2c[1]:.10f} {t_w2c[2]:.10f} {cam_id} {rel_name}"
+        )
+        img_lines.append("")
+
+        # Save disparity map for --depth_mode pearson_disp
+        d_pred = dep[i]
+        d_full = _resize_depth_f32(d_pred, orig_w, orig_h)
+        rel_stem = Path(rel_name).with_suffix("").as_posix()
+        dep_dst = dep_dir / f"{rel_stem}.npy"
+        dep_dst.parent.mkdir(parents=True, exist_ok=True)
+        np.save(dep_dst, _depth_to_disparity(d_full))
+        frames_manifest[rel_stem] = _file_sig(img_path)
+        depth_map_manifest[str(img_path.resolve())] = f"{rel_stem}.npy"
+
+        # Unproject / collect valid 3D points
+        valid = np.isfinite(d_pred) & (d_pred > 1.0e-4)
+        if conf_arr is not None:
+            cv = conf_arr[i]
+            valid = valid & np.isfinite(cv)
+            if pct > 0.0 and np.any(valid):
+                thr = float(np.percentile(cv[valid], pct))
+                valid = valid & (cv >= thr)
+
+        if wp_arr is not None:
+            pts_grid = wp_arr[i].astype(np.float64)
+            valid = valid & np.all(np.isfinite(pts_grid), axis=-1)
+            pts_view = pts_grid[valid]
+            cols_view = rgb_small[valid]
+        else:
+            fx_p = max(1.0e-6, float(K[0, 0]))
+            fy_p = max(1.0e-6, float(K[1, 1]))
+            cx_p = float(K[0, 2])
+            cy_p = float(K[1, 2])
+            z = d_pred[valid].astype(np.float64)
+            x_c = (u_grid[valid] - cx_p) / fx_p * z
+            y_c = (v_grid[valid] - cy_p) / fy_p * z
+            p_cam = np.stack([x_c, y_c, z], axis=-1)
+            # p_cam = R_w2c @ p_world + t_w2c  =>  p_world = (p_cam - t_w2c) @ R_w2c
+            pts_view = (p_cam - t_w2c[None, :]) @ R_w2c
+            cols_view = rgb_small[valid]
+
+        if pts_view.shape[0] > per_view_budget:
+            idx = rng.choice(pts_view.shape[0], size=per_view_budget, replace=False)
+            pts_view = pts_view[idx]
+            cols_view = cols_view[idx]
+
+        if pts_view.shape[0] > 0:
+            all_xyz.append(pts_view.astype(np.float32))
+            all_rgb.append(cols_view)
+
+    (sparse_dir / "cameras.txt").write_text("\n".join(cam_lines) + "\n")
+    (sparse_dir / "images.txt").write_text("\n".join(img_lines) + "\n")
+
+    if all_xyz:
+        xyz_cat = np.concatenate(all_xyz, axis=0)
+        rgb_cat = np.concatenate(all_rgb, axis=0)
+        if max_points > 0 and xyz_cat.shape[0] > max_points:
+            idx = rng.choice(xyz_cat.shape[0], size=int(max_points), replace=False)
+            xyz_cat = xyz_cat[idx]
+            rgb_cat = rgb_cat[idx]
+    else:
+        # Fallback: place 1024 points around camera centers so COLMAP loader always succeeds.
+        centers = np.array([-(ext[i, :3, :3].T @ ext[i, :3, 3]) for i in range(n)], dtype=np.float32)
+        c_mean = centers.mean(axis=0)
+        radius = max(0.5, float(np.linalg.norm(centers - c_mean, axis=-1).mean()))
+        xyz_cat = (c_mean + rng.normal(0.0, radius * 0.25, size=(1024, 3))).astype(np.float32)
+        rgb_cat = np.full((1024, 3), 128, dtype=np.uint8)
+
+    write_binary_ply(sparse_dir / "points3D.ply", xyz_cat, rgb_cat)
+
+    manifest = {
+        "version": 1,
+        "config": {"backend": backend_tag, "model_id": model_id, "coreml": None},
+        "frames": frames_manifest,
+        "depth_map": depth_map_manifest,
+    }
+    tmp_m = dep_dir / ".da3_cache_manifest.tmp"
+    tmp_m.write_text(json.dumps(manifest, sort_keys=True))
+    os.replace(tmp_m, dep_dir / ".da3_cache_manifest.json")
+
+    print(
+        f"[neural_pose] Exported COLMAP ({n} views, {xyz_cat.shape[0]} dense pts) -> {sparse_dir} "
+        f"+ disparity maps -> {dep_dir}"
+    )
+    return dep_dir, n
+
+
+def run_da3_pose_mps(
+    image_paths: list[Path],
+    model_id: Optional[str] = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+    """Runs Depth Anything 3 multi-view pose + depth estimation on Apple Silicon MPS."""
+    import torch
+    try:
+        from depth_anything_3.api import DepthAnything3  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError(
+            "Depth Anything 3 is not installed. Install it via:\n"
+            "  pip install git+https://github.com/ByteDance-Seed/Depth-Anything-3"
+        ) from exc
+
+    resolved_model = model_id or DEFAULT_DA3_POSE_MODEL
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    print(f"[neural_pose] Loading DA3-Pose ({resolved_model}) on {device}...")
+    model = DepthAnything3.from_pretrained(resolved_model).to(device=device)
+    model.eval()
+
+    paths_str = [str(p) for p in image_paths]
+    with torch.no_grad():
+        pred = model.inference(image=paths_str)
+
+    if getattr(pred, "extrinsics", None) is None or getattr(pred, "intrinsics", None) is None:
+        raise RuntimeError(
+            f"Model '{resolved_model}' did not output camera extrinsics/intrinsics. "
+            f"Use a pose-capable DA3 checkpoint such as '{DEFAULT_DA3_POSE_MODEL}' or 'depth-anything/DA3NESTED-GIANT-LARGE'."
+        )
+
+    extr = np.asarray(pred.extrinsics, dtype=np.float64)
+    intr = np.asarray(pred.intrinsics, dtype=np.float64)
+    depth = np.asarray(pred.depth, dtype=np.float32)
+    conf = np.asarray(pred.conf, dtype=np.float32) if getattr(pred, "conf", None) is not None else None
+    return extr, intr, depth, conf, None
+
+
+def run_vggt_mps(
+    image_paths: list[Path],
+    model_id: Optional[str] = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+    """Runs Meta VGGT-1B feed-forward camera + depth + world-point prediction on Apple Silicon MPS."""
+    import torch
+    try:
+        from vggt.models.vggt import VGGT  # type: ignore
+        from vggt.utils.load_fn import load_and_preprocess_images  # type: ignore
+        from vggt.utils.pose_enc import pose_encoding_to_extri_intri  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError(
+            "VGGT is not installed. Install it via:\n"
+            "  pip install git+https://github.com/facebookresearch/vggt.git"
+        ) from exc
+
+    resolved_model = model_id or DEFAULT_VGGT_MODEL
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    print(f"[neural_pose] Loading VGGT ({resolved_model}) on {device}...")
+    model = VGGT.from_pretrained(resolved_model).to(device=device)
+    model.eval()
+
+    images = load_and_preprocess_images([str(p) for p in image_paths]).to(device)
+    images_batch = images.unsqueeze(0) if images.ndim == 4 else images
+
+    with torch.no_grad():
+        try:
+            if device.type == "mps":
+                with torch.autocast(device_type="mps", dtype=torch.float16):
+                    preds = model(images_batch)
+            else:
+                preds = model(images_batch)
+        except RuntimeError:
+            # Some ops on older MPS builds prefer float32.
+            preds = model(images_batch.float())
+
+    pose_enc = preds["pose_enc"]
+    extr_t, intr_t = pose_encoding_to_extri_intri(pose_enc, images_batch.shape[-2:])
+    extr = extr_t.detach().float().cpu().numpy()
+    intr = intr_t.detach().float().cpu().numpy()
+    depth = preds["depth"].detach().float().cpu().numpy()
+    conf = preds["depth_conf"].detach().float().cpu().numpy() if "depth_conf" in preds else None
+    world_pts = preds["world_points"].detach().float().cpu().numpy() if "world_points" in preds else None
+    return extr, intr, depth, conf, world_pts
+
+
+def _list_work_images(work_dir: Path) -> list[Path]:
+    img_dir = work_dir / "images"
+    if not img_dir.is_dir():
+        raise FileNotFoundError(f"Expected images directory at {img_dir}")
+    exts = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
+    imgs = [p for p in sorted(img_dir.iterdir(), key=lambda x: x.name) if p.is_file() and p.suffix.lower() in exts]
+    if len(imgs) < 2:
+        raise RuntimeError(f"Need at least 2 staged images in {img_dir}, found {len(imgs)}")
+    return imgs
+
+
+def run_neural_pose_pipeline(
+    work_dir: Path,
+    out_dir: Path,
+    backend: str = "da3",
+    model_id: Optional[str] = None,
+    max_points: int = 120000,
+    conf_percentile: float = 25.0,
+    predictor_fn: Optional[Callable[[list[Path]], tuple]] = None,
+) -> tuple[Path, int]:
+    """Runs neural pose + dense point initialization on work_dir/images and writes COLMAP sparse/0."""
+    imgs = _list_work_images(work_dir)
+    if predictor_fn is not None:
+        extr, intr, depth, conf, world_pts = predictor_fn(imgs)
+        used_model = model_id or "custom"
+    elif backend == "da3":
+        extr, intr, depth, conf, world_pts = run_da3_pose_mps(imgs, model_id=model_id)
+        used_model = model_id or DEFAULT_DA3_POSE_MODEL
+    elif backend == "vggt":
+        extr, intr, depth, conf, world_pts = run_vggt_mps(imgs, model_id=model_id)
+        used_model = model_id or DEFAULT_VGGT_MODEL
+    else:
+        raise ValueError(f"Unknown neural pose backend: {backend}")
+
+    return export_neural_colmap_dataset(
+        work_dir=work_dir,
+        out_dir=out_dir,
+        image_paths=imgs,
+        extrinsics_w2c=extr,
+        intrinsics=intr,
+        depths=depth,
+        conf=conf,
+        world_points=world_pts,
+        max_points=max_points,
+        conf_percentile=conf_percentile,
+        backend_tag=f"neural_{backend}",
+        model_id=used_model,
+    )
+
+
+def try_auto_neural_pose_pipeline(
+    work_dir: Path,
+    out_dir: Path,
+    model_id: Optional[str] = None,
+    max_points: int = 120000,
+    conf_percentile: float = 25.0,
+) -> Optional[tuple[Path, int, str]]:
+    """Attempts DA3-Pose then VGGT automatically when COLMAP is unavailable."""
+    for backend, mod_name in (("da3", "depth_anything_3"), ("vggt", "vggt")):
+        try:
+            __import__(mod_name)
+        except ImportError:
+            continue
+        dep_dir, reg = run_neural_pose_pipeline(
+            work_dir, out_dir,
+            backend=backend,
+            model_id=model_id,
+            max_points=max_points,
+            conf_percentile=conf_percentile,
+        )
+        return dep_dir, reg, backend.upper()
+    return None
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("work_dir", type=Path, help="Dataset directory containing images/")
+    ap.add_argument("-o", "--out", type=Path, required=True, help="Output directory for depth maps")
+    ap.add_argument("--backend", choices=("da3", "vggt"), default="da3")
+    ap.add_argument("--model", default=None, help="Optional Hugging Face model ID override")
+    ap.add_argument("--max-points", type=int, default=120000)
+    ap.add_argument("--conf-percentile", type=float, default=25.0)
+    args = ap.parse_args()
+
+    run_neural_pose_pipeline(
+        args.work_dir.resolve(),
+        args.out.resolve(),
+        backend=args.backend,
+        model_id=args.model,
+        max_points=args.max_points,
+        conf_percentile=args.conf_percentile,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
