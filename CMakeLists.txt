@@ -293,6 +293,68 @@ if(INSTANTGS_BUILD_VIEWER)
     )
 endif()
 
+# Native SwiftUI macOS Studio app (InstantGSStudio.app) covering the full pipeline.
+option(INSTANTGS_BUILD_STUDIO "Build native SwiftUI InstantGS Studio app" ON)
+if(INSTANTGS_BUILD_STUDIO)
+    add_library(instantgs_studio_bridge STATIC
+        metal/studio/Bridge/IGSStudioEngine.mm
+        viewer/model.cpp
+        viewer/camera.cpp
+    )
+    add_dependencies(instantgs_studio_bridge instantgs_metallib)
+    target_include_directories(instantgs_studio_bridge PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/viewer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/Bridge"
+    )
+    set_source_files_properties(metal/studio/Bridge/IGSStudioEngine.mm PROPERTIES
+        COMPILE_OPTIONS "-O3;-fobjc-arc;-Wall;-Wextra;-Wno-unused-parameter"
+    )
+    target_link_libraries(instantgs_studio_bridge PUBLIC
+        instantgs_metal
+        "-framework MetalKit"
+        "-framework ImageIO"
+        "-framework CoreGraphics"
+        "-framework UniformTypeIdentifiers"
+    )
+
+    set(STUDIO_WEBP_LIB "")
+    set(STUDIO_SHARPYUV_LIB "")
+    if(WEBP_STATIC_LIB)
+        set(STUDIO_WEBP_LIB "${WEBP_STATIC_LIB}")
+        if(SHARPYUV_STATIC_LIB)
+            set(STUDIO_SHARPYUV_LIB "${SHARPYUV_STATIC_LIB}")
+        endif()
+    elseif(WEBP_SHARED_LIB)
+        set(STUDIO_WEBP_LIB "${WEBP_SHARED_LIB}")
+    endif()
+
+    file(GLOB STUDIO_SWIFT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/Sources/*.swift")
+    add_custom_target(instantgs-studio ALL
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/build_studio_app.sh"
+            "${CMAKE_CURRENT_BINARY_DIR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}"
+            "${STUDIO_WEBP_LIB}"
+            "${STUDIO_SHARPYUV_LIB}"
+        DEPENDS instantgs_studio_bridge instantgs_metallib
+            ${STUDIO_SWIFT_SOURCES}
+            "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/Bridge/IGSStudioEngine.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/Bridge/InstantGSStudio-Bridging-Header.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/Resources/Info.plist"
+            "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/build_studio_app.sh"
+        COMMENT "Building InstantGSStudio.app (SwiftUI + Metal 4.1)"
+        VERBATIM
+    )
+
+    if(INSTANTGS_BUILD_TESTS)
+        add_executable(instantgs-studio-test
+            metal/tests/test_studio.mm
+        )
+        target_compile_options(instantgs-studio-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+        target_link_libraries(instantgs-studio-test PRIVATE instantgs_studio_bridge)
+    endif()
+endif()
+
 # Optional pybind11 Python bindings (_instantgs_metal + PyTorch MPS autograd wrapper).
 option(INSTANTGS_BUILD_PYTHON "Build pybind11 Python bindings (_instantgs_metal)" OFF)
 if(INSTANTGS_BUILD_PYTHON)

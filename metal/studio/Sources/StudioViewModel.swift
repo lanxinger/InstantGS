@@ -1,0 +1,1069 @@
+import AppKit
+import Combine
+import Foundation
+import Metal
+import SwiftUI
+import UniformTypeIdentifiers
+
+// All IGSStudioEngine methods synchronize through std::recursive_mutex.
+extension IGSStudioEngine: @unchecked Sendable {}
+extension IGSTrainConfig: @unchecked Sendable {}
+extension IGSTrainingSnapshot: @unchecked Sendable {}
+extension IGSEvalResult: @unchecked Sendable {}
+extension IGSSceneBounds: @unchecked Sendable {}
+extension IGSMeshExportConfig: @unchecked Sendable {}
+extension IGSExportResult: @unchecked Sendable {}
+
+@MainActor
+final class StudioViewModel: ObservableObject {
+    let engine: IGSStudioEngine
+    let workerQueue = DispatchQueue(label: "com.instantgs.studio.worker", qos: .userInitiated)
+
+    // Navigation & layout
+    @Published var stage: PipelineStage = .ingest
+    @Published var showLogDrawer: Bool = false
+    @Published var showChartsStrip: Bool = true
+    @Published var statusMessage: String = "Ready"
+    @Published var lastError: String?
+
+    // Input & preprocessing
+    @Published var selectedURL: URL?
+    @Published var probe: IGSProbeResult?
+    @Published var localSamples: [LocalDatasetItem] = []
+    @Published var preprocess = PreprocessOptions()
+    @Published var isPreprocessing: Bool = false
+    @Published var preprocessedDepthsDir: String = ""
+    private var preprocessTask: Process?
+
+    // Training config & telemetry
+    @Published var params = TrainingParams()
+    @Published var snapshot = IGSTrainingSnapshot()
+    @Published var evalResult: IGSEvalResult?
+    @Published var metricsHistory: [MetricSample] = []
+    @Published var isLoadingScene: Bool = false
+    @Published var isRunningTraining: Bool = false
+    @Published var isEvaluating: Bool = false
+    @Published var hasFinishedTraining: Bool = false
+    private var sampleCounter: Int = 0
+    private var lastChartSampleTime: TimeInterval = 0
+    private var trainingEpoch: UInt64 = 0
+    private var trainingSessionEpoch: UInt64 = 0
+    private var trainingBatchInFlight: Bool = false
+
+    // Viewport state
+    @Published var renderMode: Int = 0      // 0 = RGB, 1 = Depth
+    @Published var splatScale: Float = 1.0
+    @Published var splitGT: Bool = false
+    @Published var splitPosition: Double = 0.5
+    @Published var turntable: Bool = false
+    @Published var compactFP16: Bool = true
+    @Published var fovDegrees: Double = 55.0
+    @Published var frameMs: Double = 0.0
+    @Published var viewportRevision: UInt64 = 0
+
+    // Edit state
+    @Published var bounds = IGSSceneBounds()
+    @Published var cropMinX: Float = -1
+    @Published var cropMinY: Float = -1
+    @Published var cropMinZ: Float = -1
+    @Published var cropMaxX: Float = 1
+    @Published var cropMaxY: Float = 1
+    @Published var cropMaxZ: Float = 1
+    @Published var keepInsideBox: Bool = true
+    @Published var sphereRadius: Float = 1.0
+    @Published var keepInsideSphere: Bool = true
+    @Published var decimateEditTarget: Int = 100_000
+    @Published var isProcessingEdit: Bool = false
+
+    // Export state
+    @Published var exportSelection = ExportJobSelection()
+    @Published var isExporting: Bool = false
+    @Published var exportStatusText: String = ""
+    @Published var artifacts: [ExportArtifact] = []
+
+    // Logs
+    @Published var logs: [LogEntry] = []
+
+    // Quick Look
+    let quickLook = QuickLookController()
+
+    init() {
+        do {
+            let eng = try IGSStudioEngine(metallibPath: nil)
+            self.engine = eng
+            self.compactFP16 = eng.compactFP16
+            self.log(.info, "Initialized Metal 4.1 engine on \(eng.deviceName)")
+            self.discoverLocalDatasets()
+        } catch {
+            fatalError("Failed to initialize Metal 4.1 studio engine: \(error.localizedDescription)")
+        }
+    }
+
+    var hasScene: Bool { engine.hasScene }
+
+    func bumpViewport() {
+        viewportRevision &+= 1
+    }
+
+    func log(_ level: LogEntry.Level, _ msg: String) {
+        let entry = LogEntry(timestamp: Date(), level: level, message: msg)
+        logs.append(entry)
+        if logs.count > 400 {
+            logs.removeFirst(logs.count - 400)
+        }
+    }
+
+    func stageStatus(_ s: PipelineStage) -> StageDotState {
+        switch s {
+        case .ingest:
+            return probe != nil ? .done : (stage == .ingest ? .active : .idle)
+        case .configure:
+            if probe?.isTrainedScene == true { return .done }
+            if snapshot.isLiveTraining || hasFinishedTraining || snapshot.isEditing { return .done }
+            return stage == .configure ? .active : .idle
+        case .train:
+            if isRunningTraining { return .running }
+            if hasFinishedTraining || snapshot.isFinished { return .done }
+            return stage == .train ? .active : .idle
+        case .edit:
+            if snapshot.isEditing { return stage == .edit ? .active : .done }
+            return stage == .edit ? .active : .idle
+        case .export:
+            if isExporting { return .running }
+            if !artifacts.isEmpty { return .done }
+            return stage == .export ? .active : .idle
+        }
+    }
+
+    enum StageDotState {
+        case idle, active, running, done
+    }
+
+    // MARK: - Local Dataset Discovery
+
+    func discoverLocalDatasets() {
+        let fm = FileManager.default
+        var roots: [URL] = []
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
+        roots.append(cwd.appendingPathComponent("build/datasets"))
+        let appParent = Bundle.main.bundleURL.deletingLastPathComponent()
+        roots.append(appParent.appendingPathComponent("datasets"))
+        roots.append(appParent.deletingLastPathComponent().appendingPathComponent("build/datasets"))
+
+        var found: [LocalDatasetItem] = []
+        var seen = Set<String>()
+        for root in roots {
+            guard let items = try? fm.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for u in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let key = u.resolvingSymlinksInPath().path
+                if seen.contains(key) { continue }
+                let pr = IGSStudioEngine.probeInput(atPath: u.path)
+                if pr.kind != "Unknown" {
+                    seen.insert(key)
+                    found.append(LocalDatasetItem(name: u.lastPathComponent, url: u, kind: pr.kind, detail: pr.detailSummary))
+                }
+            }
+        }
+        localSamples = found
+    }
+
+    // MARK: - Ingest & Open
+
+    func openPanelForInput() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = "Select a capture folder (COLMAP, Polycam, transforms.json), video, or trained splat scene"
+        panel.allowedContentTypes = [
+            .folder, .json, .movie, .mpeg4Movie, .quickTimeMovie,
+            UTType(filenameExtension: "sog") ?? .data,
+            UTType(filenameExtension: "spz") ?? .data,
+            UTType(filenameExtension: "splat") ?? .data,
+            UTType(filenameExtension: "ply") ?? .data,
+        ]
+        if panel.runModal() == .OK, let url = panel.url {
+            ingest(url: url)
+        }
+    }
+
+    func chooseOutputFolder(forExport: Bool) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose output directory"
+        if panel.runModal() == .OK, let url = panel.url {
+            if forExport {
+                exportSelection.outputDir = url.path
+            } else {
+                params.outputDir = url.path
+                exportSelection.outputDir = url.path
+            }
+        }
+    }
+
+    func ingest(url: URL) {
+        lastError = nil
+        selectedURL = url
+        let pr = IGSStudioEngine.probeInput(atPath: url.path)
+        probe = pr
+        params.outputDir = pr.recommendedOutputDir
+        exportSelection.outputDir = pr.recommendedOutputDir
+        exportSelection.baseName = url.deletingPathExtension().lastPathComponent
+        preprocessedDepthsDir = ""
+        params.depthsDir = ""
+        params.masksDir = ""
+
+        if pr.hasSensorDepth {
+            params.useDepthSupervision = true
+            params.depthMode = 1
+            params.lambdaDepth = 0.1
+        } else {
+            params.useDepthSupervision = false
+            params.depthMode = 3
+        }
+        log(.info, "Loaded input '\(url.lastPathComponent)' — \(pr.kind): \(pr.detailSummary)")
+        statusMessage = "\(pr.kind) · \(pr.detailSummary)"
+
+        if pr.isTrainedScene {
+            loadTrainedScene(url: url)
+        } else {
+            stage = .configure
+        }
+    }
+
+    func loadTrainedScene(url: URL) {
+        isLoadingScene = true
+        isRunningTraining = false
+        trainingEpoch &+= 1
+        trainingSessionEpoch &+= 1
+        lastError = nil
+        statusMessage = "Opening \(url.lastPathComponent)..."
+        let eng = engine
+        workerQueue.async { [weak self] in
+            var loadErr: String?
+            do {
+                try eng.loadTrainedScene(atPath: url.path)
+            } catch {
+                loadErr = error.localizedDescription
+            }
+            let snap = eng.currentSnapshot()
+            let b = eng.sceneBounds()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isLoadingScene = false
+                if loadErr == nil {
+                    self.snapshot = snap
+                    self.compactFP16 = snap.compactFP16
+                    self.applyBounds(b)
+                    self.hasFinishedTraining = true
+                    self.splitGT = false
+                    self.evalResult = nil
+                    self.metricsHistory = []
+                    self.stage = .edit
+                    self.statusMessage = "Opened \(url.lastPathComponent) (\(formatCount(Int(snap.gaussianCount))) splats)"
+                    self.log(.success, self.statusMessage)
+                    self.bumpViewport()
+                } else {
+                    let msg = loadErr ?? "Failed to open scene"
+                    self.lastError = msg
+                    self.statusMessage = "Open failed"
+                    self.log(.error, msg)
+                }
+            }
+        }
+    }
+
+    // MARK: - Preprocessing (Video / Depth Anything V3 via capture_to_splat.py)
+
+    private func findPythonBinary() -> String? {
+        let fm = FileManager.default
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
+        let cands = [
+            cwd.appendingPathComponent("build/venv/bin/python").path,
+            Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("venv/bin/python").path,
+            "/opt/homebrew/bin/python3",
+            "/usr/bin/python3",
+        ]
+        return cands.first(where: { fm.isExecutableFile(atPath: $0) })
+    }
+
+    private func findCaptureScript() -> String? {
+        if let bundled = Bundle.main.url(forResource: "capture_to_splat", withExtension: "py")?.path,
+           FileManager.default.isReadableFile(atPath: bundled) {
+            return bundled
+        }
+        let repo = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("metal/scripts/capture_to_splat.py").path
+        if FileManager.default.isReadableFile(atPath: repo) {
+            return repo
+        }
+        return nil
+    }
+
+    private func findTrainBinary() -> String? {
+        let fm = FileManager.default
+        let appParent = Bundle.main.bundleURL.deletingLastPathComponent()
+        let execParent = Bundle.main.executableURL?.deletingLastPathComponent()
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
+        var cands: [String] = [
+            appParent.appendingPathComponent("instantgs-train").path,
+            cwd.appendingPathComponent("build/instantgs-train").path,
+            "/opt/homebrew/bin/instantgs-train",
+            "/usr/local/bin/instantgs-train",
+        ]
+        if let ep = execParent {
+            cands.insert(ep.appendingPathComponent("instantgs-train").path, at: 0)
+        }
+        if let found = cands.first(where: { fm.isExecutableFile(atPath: $0) }) {
+            return found
+        }
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                let p = String(dir) + "/instantgs-train"
+                if fm.isExecutableFile(atPath: p) { return p }
+            }
+        }
+        return nil
+    }
+
+    nonisolated private func launchInProcessGroup(executable: String, arguments: [String]) -> Process {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        // Use a tiny Python trampoline so the pipeline and all child subprocesses (ffmpeg/COLMAP/train)
+        // share a dedicated session/process group that cancelPreprocess() can terminate atomically.
+        let trampoline = """
+        import os, signal, subprocess, sys
+        os.setsid()
+        child = subprocess.Popen(sys.argv[1:])
+        def _fwd(signum, frame):
+            try:
+                os.killpg(os.getpgid(child.pid), signal.SIGTERM)
+            except OSError:
+                pass
+        signal.signal(signal.SIGTERM, _fwd)
+        signal.signal(signal.SIGINT, _fwd)
+        rc = child.wait()
+        sys.exit(rc)
+        """
+        proc.arguments = ["-c", trampoline, executable] + arguments
+        return proc
+    }
+
+    func runDA3MonoDepthOnly() {
+        guard let src = selectedURL else { return }
+        guard let py = findPythonBinary(), let script = findCaptureScript() else {
+            lastError = "Could not locate Python or capture_to_splat.py."
+            log(.error, lastError!)
+            return
+        }
+        let outDir = params.outputDir.isEmpty ? (probe?.recommendedOutputDir ?? src.path + "_instantgs") : params.outputDir
+        // capture_to_splat.generate_monocular_depths expects the dataset directory when a direct transforms JSON is opened.
+        let datasetURL = (src.pathExtension.lowercased() == "json") ? src.deletingLastPathComponent() : src
+        isPreprocessing = true
+        showLogDrawer = true
+        statusMessage = "Generating Depth Anything V3 disparity maps..."
+        log(.info, "Starting DA3 mono depth on \(src.lastPathComponent)...")
+
+        let opts = preprocess
+        workerQueue.async { [weak self] in
+            let code = """
+            import sys
+            from pathlib import Path
+            sys.path.insert(0, str(Path(\(self?.pyQuote(script) ?? "''")).parent))
+            import capture_to_splat as c2s
+            c_path = Path(\(self?.pyQuote(opts.coremlPath) ?? "''")) if \(self?.pyQuote(opts.coremlPath) ?? "''") else None
+            out = c2s.generate_monocular_depths(
+                Path(\(self?.pyQuote(datasetURL.path) ?? "''")),
+                Path(\(self?.pyQuote(outDir) ?? "''")),
+                mode='on',
+                model_id=\(self?.pyQuote(opts.depthModel) ?? "'depth-anything/DA3MONO-LARGE'"),
+                coreml_path=c_path,
+            )
+            print('DA3_OUT_DIR=' + (str(out) if out else ''))
+            """
+            guard let proc = self?.launchInProcessGroup(executable: py, arguments: ["-c", code]) else { return }
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            Task { @MainActor [weak self] in self?.preprocessTask = proc }
+
+            var discoveredDir = ""
+            pipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
+                let data = fh.availableData
+                guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+                for line in text.split(separator: "\n") {
+                    let s = String(line)
+                    if s.hasPrefix("DA3_OUT_DIR=") {
+                        discoveredDir = String(s.dropFirst("DA3_OUT_DIR=".count))
+                    }
+                    Task { @MainActor [weak self] in self?.log(.info, s) }
+                }
+            }
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                pipe.fileHandleForReading.readabilityHandler = nil
+                let rc = proc.terminationStatus
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isPreprocessing = false
+                    self.preprocessTask = nil
+                    if rc == 0 && !discoveredDir.isEmpty {
+                        self.preprocessedDepthsDir = discoveredDir
+                        self.params.depthsDir = discoveredDir
+                        self.params.useDepthSupervision = true
+                        self.params.depthMode = 3 // pearson_disp
+                        self.statusMessage = "DA3 disparity ready"
+                        self.log(.success, "DA3 disparity maps saved to \(discoveredDir)")
+                    } else {
+                        self.lastError = "DA3 exited with status \(rc). See Log Drawer for install hints."
+                        self.statusMessage = "DA3 failed"
+                        self.log(.warning, self.lastError!)
+                    }
+                }
+            } catch {
+                pipe.fileHandleForReading.readabilityHandler = nil
+                Task { @MainActor [weak self] in
+                    self?.isPreprocessing = false
+                    self?.preprocessTask = nil
+                    self?.lastError = error.localizedDescription
+                    self?.log(.error, error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func runVideoPipelineCLI() {
+        guard let src = selectedURL else { return }
+        guard let py = findPythonBinary(), let script = findCaptureScript() else {
+            lastError = "Could not locate Python or capture_to_splat.py."
+            log(.error, lastError!)
+            return
+        }
+        guard let trainBin = findTrainBinary() else {
+            lastError = "Could not locate instantgs-train binary next to InstantGSStudio.app or in PATH."
+            log(.error, lastError!)
+            return
+        }
+        let outDir = params.outputDir.isEmpty ? (probe?.recommendedOutputDir ?? src.path + "_instantgs") : params.outputDir
+        isPreprocessing = true
+        showLogDrawer = true
+        statusMessage = "Running capture_to_splat.py on video..."
+        var args = [
+            script, src.path, "-o", outDir,
+            "--train-bin", trainBin,
+            "--iterations", "\(params.iterations)",
+            "-r", "\(params.resolution)",
+            "--video-fps", "\(preprocess.videoFPS)",
+            "--max-frames", "\(preprocess.maxFrames)",
+            "--mono-depth", preprocess.monoDepthMode.rawValue,
+            "--depth-model", preprocess.depthModel,
+        ]
+        if !preprocess.coremlPath.isEmpty { args += ["--depth-coreml", preprocess.coremlPath] }
+        if params.evalSplit { args.append("--eval") }
+        if params.lowVramMB > 0 { args.append("--low-vram") }
+        if params.use2DGS { args += ["--2dgs", "--lambda-normal", "\(params.lambdaNormal)", "--lambda-distort", "\(params.lambdaDistort)"] }
+        if params.useMCMC { args.append("--mcmc") }
+        if !params.useBilaGrid { args.append("--no-bilagrid") }
+        if exportSelection.exportUSDZ { args += ["--mesh-texture", "--mesh-faces", "\(exportSelection.meshTargetFaces)"] }
+
+        log(.info, "Launching capture_to_splat.py (train-bin: \(trainBin))...")
+        workerQueue.async { [weak self] in
+            guard let proc = self?.launchInProcessGroup(executable: py, arguments: args) else { return }
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            Task { @MainActor [weak self] in self?.preprocessTask = proc }
+            pipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
+                let data = fh.availableData
+                guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+                for line in text.split(separator: "\n") {
+                    Task { @MainActor [weak self] in self?.log(.info, String(line)) }
+                }
+            }
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                pipe.fileHandleForReading.readabilityHandler = nil
+                let rc = proc.terminationStatus
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isPreprocessing = false
+                    self.preprocessTask = nil
+                    if rc == 0 {
+                        let modelDir = URL(fileURLWithPath: outDir).appendingPathComponent("model")
+                        let sog = URL(fileURLWithPath: outDir).appendingPathComponent("scene.sog")
+                        self.log(.success, "Video pipeline completed -> \(outDir)")
+                        // Prefer model/ folder so camera poses are preserved for Edit -> USDZ/GLB/OBJ mesh export.
+                        if FileManager.default.fileExists(atPath: modelDir.appendingPathComponent("config.json").path) {
+                            self.loadTrainedScene(url: modelDir)
+                        } else if FileManager.default.fileExists(atPath: sog.path) {
+                            self.loadTrainedScene(url: sog)
+                        }
+                    } else {
+                        self.lastError = "Video pipeline exited with status \(rc). See logs."
+                        self.log(.error, self.lastError!)
+                    }
+                }
+            } catch {
+                pipe.fileHandleForReading.readabilityHandler = nil
+                Task { @MainActor [weak self] in
+                    self?.isPreprocessing = false
+                    self?.preprocessTask = nil
+                    self?.lastError = error.localizedDescription
+                    self?.log(.error, error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func cancelPreprocess() {
+        guard let proc = preprocessTask else { return }
+        statusMessage = "Stopping pipeline subprocesses..."
+        log(.warning, "Cancelling pipeline process group (PID \(proc.processIdentifier))...")
+        let pid = proc.processIdentifier
+        if pid > 0 {
+            kill(-pid, SIGTERM)
+        }
+        proc.terminate()
+        // Keep isPreprocessing = true until the worker queue observes waitUntilExit() complete,
+        // preventing another job from overwriting the same output directory while children exit.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let deadline = Date().addingTimeInterval(3.0)
+            while proc.isRunning && Date() < deadline {
+                usleep(50_000)
+            }
+            if proc.isRunning && pid > 0 {
+                kill(-pid, SIGKILL)
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.statusMessage = "Preprocessing cancelled"
+                self.log(.warning, "Preprocessing process group stopped")
+            }
+        }
+    }
+
+    nonisolated private func pyQuote(_ s: String) -> String {
+        let escaped = s
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+        return "'\(escaped)'"
+    }
+
+    // MARK: - Live Training
+
+    func startTraining() {
+        guard let src = selectedURL else {
+            lastError = "Select a capture dataset first."
+            return
+        }
+        if probe?.kind == "Unknown" {
+            lastError = probe?.detailSummary ?? "Unsupported capture format."
+            log(.error, lastError!)
+            return
+        }
+        if probe?.isVideo == true {
+            runVideoPipelineCLI()
+            return
+        }
+        lastError = nil
+        isLoadingScene = true
+        isRunningTraining = false
+        trainingEpoch &+= 1
+        trainingSessionEpoch &+= 1
+        hasFinishedTraining = false
+        evalResult = nil
+        metricsHistory = []
+        sampleCounter = 0
+        lastChartSampleTime = 0
+        stage = .train
+        statusMessage = "Loading dataset on Metal 4.1..."
+
+        let cfg = IGSTrainConfig()
+        cfg.sourcePath = src.path
+        cfg.outputDir = params.outputDir.isEmpty ? (probe?.recommendedOutputDir ?? src.path + "_instantgs") : params.outputDir
+        cfg.iterations = UInt32(max(100, params.iterations))
+        cfg.resolution = Int32(params.resolution)
+        cfg.maxSHDegree = UInt32(min(3, max(0, params.maxSHDegree)))
+        cfg.evalSplit = params.evalSplit
+        cfg.progressive = params.progressive
+        cfg.whiteBackground = params.whiteBackground
+        cfg.lowVramMB = UInt64(max(0, params.lowVramMB))
+        cfg.useMipSplatting = params.useMipSplatting
+        cfg.use2DGS = params.use2DGS
+        cfg.lambdaNormal = params.use2DGS ? Float(params.lambdaNormal) : 0.0
+        cfg.lambdaDistort = params.use2DGS ? Float(params.lambdaDistort) : 0.0
+        cfg.useBilaGrid = params.useBilaGrid
+        cfg.useAppearance = params.useAppearance
+        cfg.useMCMC = params.useMCMC
+        cfg.mcmcCap = UInt32(max(1000, params.mcmcCap))
+        cfg.mcmcGradWeight = Float(params.mcmcGradWeight)
+        cfg.depthsDir = params.useDepthSupervision ? params.depthsDir : "none"
+        cfg.depthMode = UInt32(params.depthMode)
+        cfg.lambdaDepth = params.useDepthSupervision ? Float(params.lambdaDepth) : 0.0
+        cfg.masksDir = params.masksDir
+        cfg.undistort = params.undistort
+        cfg.alphaMasks = params.alphaMasks
+        cfg.invertMasks = params.invertMasks
+
+        let eng = engine
+        workerQueue.async { [weak self] in
+            var startErr: String?
+            do {
+                try eng.startTraining(with: cfg)
+            } catch {
+                startErr = error.localizedDescription
+            }
+            let snap = eng.currentSnapshot()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isLoadingScene = false
+                if startErr == nil {
+                    self.snapshot = snap
+                    self.compactFP16 = snap.compactFP16
+                    self.exportSelection.outputDir = cfg.outputDir
+                    self.isRunningTraining = true
+                    self.log(.success, "Live training started (\(cfg.iterations) iters, \(snap.cameraCount) cameras, \(formatCount(Int(snap.gaussianCount))) initial pts)")
+                    self.statusMessage = "Training live..."
+                    self.bumpViewport()
+                    self.scheduleTrainingBatch()
+                } else {
+                    let msg = startErr ?? "Failed to start training"
+                    self.lastError = msg
+                    self.stage = .configure
+                    self.statusMessage = "Training failed to start"
+                    self.log(.error, msg)
+                }
+            }
+        }
+    }
+
+    func togglePauseTraining() {
+        guard snapshot.isLiveTraining && !snapshot.isFinished && !isEvaluating && !isLoadingScene && !isProcessingEdit else { return }
+        isRunningTraining.toggle()
+        if !isRunningTraining {
+            trainingEpoch &+= 1
+            statusMessage = "Paused at iter \(snapshot.iteration)"
+        } else {
+            statusMessage = "Training live..."
+            scheduleTrainingBatch()
+        }
+    }
+
+    private func scheduleTrainingBatch() {
+        guard isRunningTraining && !trainingBatchInFlight && !isLoadingScene && !isEvaluating && !isProcessingEdit else { return }
+        trainingBatchInFlight = true
+        let epoch = trainingEpoch
+        let sessionEpoch = trainingSessionEpoch
+        let eng = engine
+        workerQueue.async { [weak self] in
+            var stepErr: String?
+            var snap: IGSTrainingSnapshot?
+            do {
+                snap = try eng.stepTrainingChecked(4)
+            } catch {
+                stepErr = error.localizedDescription
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.trainingBatchInFlight = false
+                if let stepErr {
+                    if epoch == self.trainingEpoch {
+                        self.isRunningTraining = false
+                        self.trainingEpoch &+= 1
+                        self.lastError = "Training step failed: \(stepErr)"
+                        self.statusMessage = "Training halted (error)"
+                        self.log(.error, self.lastError!)
+                    } else if self.isRunningTraining && !self.isLoadingScene && !self.isEvaluating && !self.isProcessingEdit {
+                        self.scheduleTrainingBatch()
+                    }
+                    return
+                }
+                if sessionEpoch != self.trainingSessionEpoch {
+                    if self.isRunningTraining && !self.isLoadingScene && !self.isEvaluating && !self.isProcessingEdit {
+                        self.scheduleTrainingBatch()
+                    }
+                    return
+                }
+                guard let snap else { return }
+                self.snapshot = snap
+                let now = CACurrentMediaTime()
+                if now - self.lastChartSampleTime >= 0.06 || snap.isFinished {
+                    self.lastChartSampleTime = now
+                    self.sampleCounter += 1
+                    self.metricsHistory.append(MetricSample(
+                        id: self.sampleCounter,
+                        iteration: Int(snap.iteration),
+                        loss: Double(snap.loss),
+                        psnr: Double(snap.psnr),
+                        gaussians: Int(snap.gaussianCount),
+                        elapsed: snap.elapsedSec
+                    ))
+                    if self.metricsHistory.count > 300 {
+                        self.metricsHistory.removeFirst(self.metricsHistory.count - 300)
+                    }
+                    self.bumpViewport()
+                }
+                if snap.isFinished {
+                    self.isRunningTraining = false
+                    self.trainingEpoch &+= 1
+                    self.hasFinishedTraining = true
+                    self.statusMessage = String(format: "Finished %u iters in %.2fs (%.1f it/s)",
+                                                snap.iteration, snap.elapsedSec, snap.itersPerSec)
+                    self.log(.success, self.statusMessage)
+                } else if self.isRunningTraining && !self.isLoadingScene && !self.isEvaluating && !self.isProcessingEdit {
+                    self.scheduleTrainingBatch()
+                }
+            }
+        }
+    }
+
+    func runEvaluation() {
+        guard snapshot.isLiveTraining else { return }
+        let wasRunning = isRunningTraining
+        let evalSession = trainingSessionEpoch
+        isRunningTraining = false
+        trainingEpoch &+= 1
+        isEvaluating = true
+        statusMessage = "Evaluating Train/Test PSNR & SSIM..."
+        let eng = engine
+        workerQueue.async { [weak self] in
+            var res: IGSEvalResult?
+            var errMsg: String?
+            do {
+                res = try eng.evaluateSession()
+            } catch {
+                errMsg = error.localizedDescription
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isEvaluating = false
+                guard evalSession == self.trainingSessionEpoch else { return }
+                if let res {
+                    self.evalResult = res
+                    self.statusMessage = String(format: "Test PSNR %.2f dB · SSIM %.4f", res.testPSNR, res.testSSIM)
+                    self.log(.success, String(format: "Eval (%.2fs): Train %.2f dB / %.4f (%ld views) · Test %.2f dB / %.4f (%ld views)",
+                                              res.elapsedSec, res.trainPSNR, res.trainSSIM, res.trainViews,
+                                              res.testPSNR, res.testSSIM, res.testViews))
+                } else {
+                    self.lastError = errMsg ?? "Evaluation failed"
+                    self.log(.error, self.lastError!)
+                }
+                if wasRunning && !self.snapshot.isFinished {
+                    self.isRunningTraining = true
+                    self.scheduleTrainingBatch()
+                }
+            }
+        }
+    }
+
+    // MARK: - Live -> Edit Handoff & Edit Tools
+
+    func handoffToEdit() {
+        guard snapshot.isLiveTraining else {
+            stage = .edit
+            return
+        }
+        isRunningTraining = false
+        trainingEpoch &+= 1
+        trainingSessionEpoch &+= 1
+        isProcessingEdit = true
+        statusMessage = "Handing off to Edit Scene..."
+        let eng = engine
+        workerQueue.async { [weak self] in
+            var errMsg: String?
+            do {
+                try eng.handoffLiveToEdit()
+            } catch {
+                errMsg = error.localizedDescription
+            }
+            let snap = eng.currentSnapshot()
+            let b = eng.sceneBounds()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isProcessingEdit = false
+                if errMsg == nil {
+                    self.snapshot = snap
+                    self.compactFP16 = snap.compactFP16
+                    self.splitGT = false
+                    self.applyBounds(b)
+                    self.hasFinishedTraining = true
+                    self.stage = .edit
+                    self.statusMessage = "Editing \(formatCount(Int(snap.aliveCount))) splats"
+                    self.log(.success, "Handed off live session to Edit Scene (3D Mip & 2DGS baked)")
+                    self.bumpViewport()
+                } else {
+                    self.lastError = errMsg ?? "Handoff failed"
+                    self.log(.error, self.lastError!)
+                }
+            }
+        }
+    }
+
+    private func applyBounds(_ b: IGSSceneBounds) {
+        bounds = b
+        cropMinX = b.minX; cropMinY = b.minY; cropMinZ = b.minZ
+        cropMaxX = b.maxX; cropMaxY = b.maxY; cropMaxZ = b.maxZ
+        sphereRadius = max(0.1, b.extent * 0.45)
+        decimateEditTarget = max(1000, min(b.aliveCount, b.aliveCount / 2))
+    }
+
+    func toggleFP16() {
+        guard !snapshot.isLiveTraining else { return }
+        let next = !compactFP16
+        compactFP16 = next
+        engine.setCompactFP16(next)
+        snapshot = engine.currentSnapshot()
+        bumpViewport()
+    }
+
+    func applyBoxCrop() {
+        guard snapshot.isEditing else { return }
+        engine.cropBoxMinX(cropMinX, minY: cropMinY, minZ: cropMinZ,
+                           maxX: cropMaxX, maxY: cropMaxY, maxZ: cropMaxZ,
+                           keepInside: keepInsideBox)
+        refreshAfterEdit("Box crop applied")
+    }
+
+    func applySphereCrop() {
+        guard snapshot.isEditing else { return }
+        let cx = 0.5 * (bounds.minX + bounds.maxX)
+        let cy = 0.5 * (bounds.minY + bounds.maxY)
+        let cz = 0.5 * (bounds.minZ + bounds.maxZ)
+        engine.cropSphereCenterX(cx, cy: cy, cz: cz, radius: sphereRadius, keepInside: keepInsideSphere)
+        refreshAfterEdit("Sphere crop applied")
+    }
+
+    func autoLevel() {
+        guard snapshot.isEditing else { return }
+        engine.autoLevelPCA()
+        refreshAfterEdit("PCA auto-level applied")
+    }
+
+    func recenter() {
+        guard snapshot.isEditing else { return }
+        engine.recenterScene()
+        refreshAfterEdit("Scene recentered")
+    }
+
+    func scaleScene(_ factor: Float) {
+        guard snapshot.isEditing else { return }
+        engine.scaleScene(by: factor)
+        refreshAfterEdit(String(format: "Scaled %.2gx", factor))
+    }
+
+    func rotateScene(axis: Int, degrees: Float) {
+        guard snapshot.isEditing else { return }
+        engine.rotateSceneAxis(axis, degrees: degrees)
+        refreshAfterEdit("Rotated \(Int(degrees))°")
+    }
+
+    func decimateInPlace() {
+        guard snapshot.isEditing else { return }
+        isProcessingEdit = true
+        let target = UInt32(max(100, decimateEditTarget))
+        let eng = engine
+        statusMessage = "GPU Morton decimating to \(formatCount(Int(target)))..."
+        workerQueue.async { [weak self] in
+            var errMsg: String?
+            do {
+                try eng.decimate(toCount: target)
+            } catch {
+                errMsg = error.localizedDescription
+            }
+            let snap = eng.currentSnapshot()
+            let b = eng.sceneBounds()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isProcessingEdit = false
+                if errMsg == nil {
+                    self.snapshot = snap
+                    self.applyBounds(b)
+                    self.statusMessage = "Decimated to \(formatCount(Int(snap.aliveCount))) splats"
+                    self.log(.success, self.statusMessage)
+                    self.bumpViewport()
+                } else {
+                    self.lastError = errMsg ?? "Decimation failed"
+                    self.log(.error, self.lastError!)
+                }
+            }
+        }
+    }
+
+    func undo() {
+        guard snapshot.canUndo else { return }
+        engine.undoEdit()
+        refreshAfterEdit("Undo")
+    }
+
+    func redo() {
+        guard snapshot.canRedo else { return }
+        engine.redoEdit()
+        refreshAfterEdit("Redo")
+    }
+
+    private func refreshAfterEdit(_ msg: String) {
+        snapshot = engine.currentSnapshot()
+        applyBounds(engine.sceneBounds())
+        statusMessage = "\(msg) · \(formatCount(Int(snapshot.aliveCount))) alive"
+        bumpViewport()
+    }
+
+    func saveSnapshotPNG() {
+        guard hasScene else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = "\(exportSelection.baseName)_render.png"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let mode = renderMode
+        let sc = splatScale
+        let eng = engine
+        workerQueue.async { [weak self] in
+            var errMsg: String?
+            do {
+                try eng.saveViewportPNG(toPath: url.path, width: 1920, height: 1080,
+                                        renderMode: mode, splatScale: sc)
+            } catch {
+                errMsg = error.localizedDescription
+            }
+            Task { @MainActor [weak self] in
+                if errMsg == nil {
+                    self?.log(.success, "Saved 1080p PNG snapshot to \(url.lastPathComponent)")
+                    self?.statusMessage = "Saved \(url.lastPathComponent)"
+                } else {
+                    self?.lastError = errMsg ?? "PNG save failed"
+                    self?.log(.error, self?.lastError ?? "PNG save failed")
+                }
+            }
+        }
+    }
+
+    // MARK: - Exports
+
+    func runSelectedExports() {
+        guard hasScene else {
+            lastError = "No scene loaded to export."
+            return
+        }
+        let sel = exportSelection
+        let baseDir = URL(fileURLWithPath: sel.outputDir.isEmpty
+            ? (probe?.recommendedOutputDir ?? NSHomeDirectory() + "/Desktop/InstantGS_Export")
+            : sel.outputDir)
+        let base = sel.baseName.isEmpty ? "scene" : sel.baseName
+
+        isExporting = true
+        lastError = nil
+        exportStatusText = "Preparing export jobs..."
+        let eng = engine
+
+        workerQueue.async { [weak self] in
+            var jobs: [(String, () throws -> IGSExportResult)] = []
+            let dec = UInt32(max(0, sel.decimateTarget))
+
+            if sel.exportSOG {
+                let p = baseDir.appendingPathComponent("\(base).sog").path
+                jobs.append(("SOG v3", {
+                    try eng.exportSOG(toPath: p, paletteSize: UInt32(max(0, sel.sogPaletteSize)), decimateCount: dec)
+                }))
+            }
+            if sel.exportSPZ {
+                let p = baseDir.appendingPathComponent("\(base).spz").path
+                jobs.append(("SPZ v2", {
+                    try eng.exportSPZ(toPath: p, fractionalBits: UInt8(sel.spzFractionalBits), decimateCount: dec)
+                }))
+            }
+            if sel.exportSplat {
+                let p = baseDir.appendingPathComponent("\(base).splat").path
+                jobs.append(("SPLAT", {
+                    try eng.exportSplat(toPath: p, decimateCount: dec)
+                }))
+            }
+            if sel.exportPLY {
+                let p = baseDir.path
+                jobs.append(("PLY Checkpoint", {
+                    try eng.exportPLYCheckpoint(toDir: p)
+                }))
+            }
+
+            let mcfg = IGSMeshExportConfig()
+            mcfg.resolution = UInt32(max(64, sel.meshResolution))
+            mcfg.maxViews = UInt32(max(8, sel.meshMaxViews))
+            mcfg.targetFaces = UInt32(max(0, sel.meshTargetFaces))
+            mcfg.bakeTexture = sel.meshBakeTexture
+            mcfg.photoProject = sel.meshPhotoProject
+            mcfg.photoViews = UInt32(max(4, sel.meshPhotoViews))
+            mcfg.atlasRes = UInt32(max(512, sel.meshAtlasRes))
+
+            for (label, ext, enabled) in [
+                ("USDZ Mesh", "usdz", sel.exportUSDZ),
+                ("GLB Mesh", "glb", sel.exportGLB),
+                ("OBJ Mesh", "obj", sel.exportOBJ),
+            ] where enabled {
+                let p = baseDir.appendingPathComponent("\(base).\(ext)").path
+                jobs.append((label, {
+                    try eng.exportMesh(toPath: p, config: mcfg)
+                }))
+            }
+
+            var completed = 0
+            for (label, work) in jobs {
+                let jobNum = completed + 1
+                let totalJobs = jobs.count
+                Task { @MainActor [weak self] in
+                    self?.exportStatusText = "Exporting \(label) (\(jobNum)/\(totalJobs))..."
+                }
+                do {
+                    let r = try work()
+                    let art = ExportArtifact(
+                        format: label,
+                        url: URL(fileURLWithPath: r.outputPath),
+                        sizeBytes: r.fileSizeBytes,
+                        elapsedSec: r.elapsedSec,
+                        summary: r.summary,
+                        timestamp: Date()
+                    )
+                    Task { @MainActor [weak self] in
+                        self?.artifacts.insert(art, at: 0)
+                        self?.log(.success, String(format: "Exported %@: %@ (%.2fs) — %@",
+                                                   label, formatBytes(r.fileSizeBytes), r.elapsedSec, r.summary))
+                    }
+                } catch {
+                    Task { @MainActor [weak self] in
+                        self?.lastError = "\(label): \(error.localizedDescription)"
+                        self?.log(.error, "\(label) failed: \(error.localizedDescription)")
+                    }
+                }
+                completed += 1
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isExporting = false
+                self.exportStatusText = jobs.isEmpty ? "No formats selected" : "Completed \(completed) export job\(completed == 1 ? "" : "s")"
+                self.statusMessage = self.exportStatusText
+            }
+        }
+    }
+
+    func revealInFinder(_ url: URL) {
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    func copyPath(_ url: URL) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url.path, forType: .string)
+        statusMessage = "Copied path"
+    }
+
+    func previewArtifact(_ url: URL) {
+        quickLook.preview(url: url)
+    }
+}

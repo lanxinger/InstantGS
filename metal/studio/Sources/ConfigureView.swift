@@ -1,0 +1,205 @@
+import SwiftUI
+
+struct ConfigureInspectorView: View {
+    @ObservedObject var vm: StudioViewModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Presets
+                    inspectorCard("Preset", icon: "wand.and.stars") {
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                            ForEach(TrainingPreset.allCases) { p in
+                                Button {
+                                    vm.params.apply(p)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Image(systemName: p.symbol)
+                                                .font(.caption)
+                                                .foregroundStyle(vm.params.preset == p ? Color.igsAccent : .secondary)
+                                            Spacer()
+                                        }
+                                        Text(p.title)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(p.badge)
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(9)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        vm.params.preset == p ? Color.igsAccent.opacity(0.16) : Color.white.opacity(0.03),
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(vm.params.preset == p ? Color.igsAccent : Color.igsCardBorder, lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        Text(vm.params.preset.summary)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    // Core schedule
+                    inspectorCard("Training Schedule", icon: "timer") {
+                        HStack {
+                            Text("Iterations")
+                                .font(.caption)
+                            Spacer()
+                            Text("\(vm.params.iterations)")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { Double(vm.params.iterations) },
+                                set: { vm.params.iterations = Int($0) }
+                            ),
+                            in: 500...10000,
+                            step: 250
+                        )
+
+                        Picker("Resolution", selection: $vm.params.resolution) {
+                            Text("Auto").tag(-1)
+                            Text("Full (-r 1)").tag(1)
+                            Text("Half (-r 2)").tag(2)
+                            Text("Quarter (-r 4)").tag(4)
+                        }
+                        .font(.caption)
+
+                        Picker("Max SH Degree", selection: $vm.params.maxSHDegree) {
+                            Text("0 (DC)").tag(0)
+                            Text("1").tag(1)
+                            Text("2").tag(2)
+                            Text("3 (Full)").tag(3)
+                        }
+                        .pickerStyle(.segmented)
+                        .font(.caption)
+
+                        Toggle("Eval Holdout Split (every 8th view)", isOn: $vm.params.evalSplit)
+                            .font(.caption)
+                        Toggle("Progressive Coarse-to-Fine Mips", isOn: $vm.params.progressive)
+                            .font(.caption)
+                        Toggle("White Background", isOn: $vm.params.whiteBackground)
+                            .font(.caption)
+                    }
+
+                    // Quality & Geometry
+                    inspectorCard("Quality & Geometry", icon: "cube.transparent") {
+                        Toggle("Mip-Splatting Anti-Aliasing", isOn: $vm.params.useMipSplatting)
+                            .font(.caption)
+                        Toggle("Bilateral Grid Exposure Correction", isOn: $vm.params.useBilaGrid)
+                            .font(.caption)
+                        Toggle("Per-View Affine Appearance", isOn: $vm.params.useAppearance)
+                            .font(.caption)
+
+                        Divider()
+
+                        Toggle("2DGS Planar Surface Disks", isOn: $vm.params.use2DGS)
+                            .font(.caption.weight(.medium))
+                        if vm.params.use2DGS {
+                            HStack {
+                                Text("Normal Weight (λ_n)")
+                                    .font(.caption2)
+                                Spacer()
+                                Text(String(format: "%.3f", vm.params.lambdaNormal))
+                                    .font(.caption2.monospacedDigit())
+                            }
+                            Slider(value: $vm.params.lambdaNormal, in: 0.0...0.2, step: 0.005)
+                            HStack {
+                                Text("Depth Distortion (L2)")
+                                    .font(.caption2)
+                                Spacer()
+                                Text(String(format: "%.1f", vm.params.lambdaDistort))
+                                    .font(.caption2.monospacedDigit())
+                            }
+                            Slider(value: $vm.params.lambdaDistort, in: 0.0...10.0, step: 0.5)
+                        }
+
+                        Divider()
+
+                        Toggle("Gradient-Weighted 3DGS-MCMC", isOn: $vm.params.useMCMC)
+                            .font(.caption.weight(.medium))
+                        if vm.params.useMCMC {
+                            Stepper("Splat Cap: \(formatCount(vm.params.mcmcCap))", value: $vm.params.mcmcCap, in: 25_000...1_000_000, step: 25_000)
+                                .font(.caption2)
+                            HStack {
+                                Text("Gradient Weight")
+                                    .font(.caption2)
+                                Spacer()
+                                Text(String(format: "%.2f", vm.params.mcmcGradWeight))
+                                    .font(.caption2.monospacedDigit())
+                            }
+                            Slider(value: $vm.params.mcmcGradWeight, in: 0.0...2.0, step: 0.1)
+                        }
+                    }
+
+                    // Depth & Masks
+                    inspectorCard("Depth & Masks", icon: "waveform.path.ecg") {
+                        Toggle("Depth Supervision", isOn: $vm.params.useDepthSupervision)
+                            .font(.caption)
+                        if vm.params.useDepthSupervision {
+                            Picker("Depth Mode", selection: $vm.params.depthMode) {
+                                Text("Inverse Depth").tag(0)
+                                Text("Metric (m)").tag(1)
+                                Text("Pearson Depth").tag(2)
+                                Text("Pearson Disp (DA3)").tag(3)
+                            }
+                            .font(.caption2)
+                            HStack {
+                                Text("Weight (λ_depth)")
+                                    .font(.caption2)
+                                Spacer()
+                                Text(String(format: "%.2f", vm.params.lambdaDepth))
+                                    .font(.caption2.monospacedDigit())
+                            }
+                            Slider(value: $vm.params.lambdaDepth, in: 0.01...1.0, step: 0.01)
+                            TextField("Depths dir (blank = auto)", text: $vm.params.depthsDir)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption2.monospaced())
+                        }
+                        Toggle("Lens Undistortion", isOn: $vm.params.undistort)
+                            .font(.caption)
+                        Toggle("Use Alpha Channel Masks", isOn: $vm.params.alphaMasks)
+                            .font(.caption)
+                        Stepper("LRU Cache: \(vm.params.lowVramMB == 0 ? "Off" : "\(vm.params.lowVramMB) MB")",
+                                value: $vm.params.lowVramMB, in: 0...4096, step: 256)
+                            .font(.caption2)
+                    }
+                }
+                .padding(14)
+            }
+
+            Divider()
+            VStack(spacing: 8) {
+                if let err = vm.lastError {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                }
+                Button {
+                    vm.startTraining()
+                } label: {
+                    Label(vm.probe?.isVideo == true ? "Extract & Train Video" : "Start Live Training",
+                          systemImage: "play.fill")
+                        .frame(maxWidth: .infinity)
+                        .fontWeight(.semibold)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color.igsAccent)
+                .foregroundStyle(.black)
+                .controlSize(.large)
+                .disabled(vm.selectedURL == nil || vm.isLoadingScene || vm.isPreprocessing)
+            }
+            .padding(14)
+        }
+    }
+}

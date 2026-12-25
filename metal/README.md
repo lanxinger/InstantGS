@@ -19,6 +19,7 @@ All Metal port code lives under `metal/` (plus `CMakeLists.txt` and ImGui's Meta
 | `metal/homebrew/` | Homebrew formula (`instantgs-metal.rb`) for macOS arm64 |
 | `metal/tests/` | Eleven native verification & benchmark suites (Phases 1–4 + Waves 5–11) and Python/PyTorch MPS tests |
 | `metal/macos/` | Native macOS `InstantGS.app` bundle (`Info.plist`, `build_app_bundle.sh` icon generator + ad-hoc signing) |
+| `metal/studio/` | Native **SwiftUI + Metal 4.1** macOS Studio app (`InstantGSStudio.app`) covering the full pipeline from input ingest & DA3/video preprocessing to live training, charts, editing, and multi-format exports |
 | `metal/common/` | Pure-C++ InstantGS block-quantized `sh_rest` encoder/decoder, `.splat` / Niantic `.spz` v2 exporters & loaders, and GPU TSDF + Marching Tetrahedra `.obj` / `.glb` / `.usdz` mesh exporter |
 | `metal/python/` | Installable package (`pyproject.toml` + `setup.py` + `README.md`) with pybind11 bindings (`_instantgs_metal`) and zero-copy PyTorch MPS `MetalGaussianRasterizer` autograd wrapper |
 | `metal/scripts/` | One-command Apple capture pipeline (`capture_to_splat.py`), selective HTTP Range dataset downloader (`fetch_tandt_db.py`), multi-scene benchmark runner (`benchmark_scenes.py`), and PyTorch MPS trainer (`train_mps.py`) |
@@ -106,6 +107,8 @@ Built targets under `build/`:
 - `instantgs-metal-wave10-test` — Wave 10 FP16 compact inference parity/VRAM/training guard + 1M bench, GPU SOG v3 k-means parity & 1M timing, GPU Morton decimation parity & `1M→250k` bench, and FP16→FP32 textured TSDF `.usdz`/`.glb` (`usdchecker`) + headless `--fp16`/`--no-fp16` viewer checks
 - `instantgs-metal-wave11-test` — Wave 11 multi-view photo-projected UV baking & occlusion test (`usdchecker`), 2DGS depth-distortion FD + mask zero-leakage + 2-layer collapse, gradient-weighted 3DGS-MCMC sampling bias/fallback, and `capture_to_splat.py` DA3 disparity `.npy` loader check
 - `instantgs-app` — builds and ad-hoc signs `build/InstantGS.app` (`cmake --build build --target instantgs-app`)
+- `instantgs-studio` — builds and ad-hoc signs the native SwiftUI **InstantGS Studio** app (`build/InstantGSStudio.app`, `cmake --build build --target instantgs-studio`)
+- `instantgs-studio-test` — end-to-end verification of `IGSStudioEngine` (probe, live 2DGS+distort training, RGB/Depth/GT Metal texture rendering, Train/Test eval, Live→Edit handoff, crop/undo/redo/GPU decimate, `.sog`/`.spz`/`.splat`/`.ply`/`.usdz`/`.glb` export + `usdchecker` + `.sog` reload)
 
 ## Training CLI (`instantgs-train`)
 
@@ -212,6 +215,22 @@ Controls:
 - **Scene editing (`Edit Scene` in view mode)**: AABB/sphere crop overlay (`Crop Inside` / `Crop Outside`), `Brush Delete` (`Shift + LMB` drag with HiDPI reticle), `Auto-Level` (PCA ground alignment), `Recenter`, `Scale 0.5x`/`2x`, Undo/Redo (`Cmd+Z` / `Cmd+Shift+Z`, up to 10 steps), `<stem>_edited.{sog,spz,splat,ply}` export, and one-click textured TSDF `Mesh USDZ` / `Mesh GLB` export
 - **Live training**: `T` pause/resume training, `G` toggle split-screen Ground Truth comparison (drag divider with LMB), `K` save checkpoint PLY (`+1` step, `steps/frame` cycle `1/2/4/8`, `SPZ`, `SOG`, `Splat` export buttons, plus `Edit` handoff to `Edit Scene` and one-click textured TSDF `USDZ` / `GLB` mesh export buttons in UI panel)
 - **General**: `H` hide UI, `F11` fullscreen, `Esc` quit; launching `InstantGS.app` or `instantgs-viewer` with no arguments opens a drag-and-drop welcome screen with an **Open File...** button
+
+## InstantGS Studio (`InstantGSStudio.app`, SwiftUI + Metal 4.1)
+
+A native macOS 27+ SwiftUI application built directly over `libinstantgs_metal.a` via an Objective-C++ zero-copy bridge (`metal/studio/Bridge/IGSStudioEngine.{h,mm}`):
+
+```bash
+cmake -S . -B build -G Ninja
+cmake --build build -j --target instantgs-studio instantgs-studio-test
+open build/InstantGSStudio.app
+```
+
+- **1. Ingest**: drag-and-drop or browse videos (`.mov`/`.mp4`), COLMAP, Polycam, ARKit / Nerfstudio `transforms.json`, or trained splat scenes (`.sog`/`.spz`/`.splat`/`.ply` / model folder); auto-probing with thumbnail filmstrip, workspace dataset quick-open, video extraction controls, and Depth Anything V3 mono-depth runner (`capture_to_splat.py`).
+- **2. Configure**: 4 tuned presets (*Fast Preview*, *Balanced 3DGS*, *Surface & Mesh 2DGS*, *Compact MCMC*), resolution/SH/progressive/low-VRAM controls, Mip-Splatting, Bilateral Grid, affine appearance, 2DGS + normal + Welford L2 depth distortion, gradient-weighted MCMC, depth supervision, and lens undistortion/masks.
+- **3. Live Train**: zero-copy Metal 4.1 `MTKView` viewport (`RGB` / `Depth` + pixel-locked draggable `Split GT` compare), floating `.ultraThinMaterial` HUD, live SwiftUI `Charts` (Loss / PSNR / Gaussian count), KPI tiles & ETA, Pause/Resume (`Space`), and on-demand GPU Train/Test PSNR & 11×11 SSIM evaluation.
+- **4. Inspect & Edit**: seamless Live → Edit handoff (baking 3D Mip & 2DGS flattening), FP16 compact toggle (`24 B/G`), Splat Scale / FOV sliders, PCA Auto-Level, Recenter, Scale/Rotate, AABB & Sphere crops, GPU Morton decimation, 10-level Undo/Redo (`Cmd+Z` / `Cmd+Shift+Z`), turntable, and 1080p PNG snapshots.
+- **5. Export Studio**: batch or single export to PlayCanvas **SOG v3**, Scaniverse **SPZ v2**, `.splat`, full PLY checkpoint (or standalone `.ply`), and photo-projected TSDF textured `.usdz` / `.glb` / `.obj` meshes, with inline **Quick Look**, **Reveal in Finder**, and **Copy Path**.
 
 ## Verified Apple M4 Pro Benchmarks
 
