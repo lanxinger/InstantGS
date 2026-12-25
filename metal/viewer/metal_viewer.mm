@@ -610,20 +610,33 @@ void compute_sh_band_rotations(const double R[9], double M1[3][3], double M2[5][
     constexpr int kSamples = 48;
     constexpr double kGolden = 2.39996322972865332;
     auto eval_basis = [](int deg, double x, double y, double z, double* out) {
+        static constexpr double kC2[5] = {
+            1.0925484305920792, -1.0925484305920792, 0.31539156525252005,
+            -1.0925484305920792, 0.5462742152960396
+        };
+        static constexpr double kC3[7] = {
+            -0.5900435899266435, 2.890611442640554, -0.4570457994644658,
+            0.3731763325901154, -0.4570457994644658, 1.445305721320277,
+            -0.5900435899266435
+        };
         const double xx = x * x, yy = y * y, zz = z * z;
         const double xy = x * y, yz = y * z, xz = x * z;
         if (deg == 1) {
             out[0] = -y; out[1] = z; out[2] = -x;
         } else if (deg == 2) {
-            out[0] = xy; out[1] = yz; out[2] = 2.0 * zz - xx - yy; out[3] = xz; out[4] = xx - yy;
+            out[0] = kC2[0] * xy;
+            out[1] = kC2[1] * yz;
+            out[2] = kC2[2] * (2.0 * zz - xx - yy);
+            out[3] = kC2[3] * xz;
+            out[4] = kC2[4] * (xx - yy);
         } else {
-            out[0] = y * (3.0 * xx - yy);
-            out[1] = xy * z;
-            out[2] = y * (4.0 * zz - xx - yy);
-            out[3] = z * (2.0 * zz - 3.0 * xx - 3.0 * yy);
-            out[4] = x * (4.0 * zz - xx - yy);
-            out[5] = z * (xx - yy);
-            out[6] = x * (xx - 3.0 * yy);
+            out[0] = kC3[0] * y * (3.0 * xx - yy);
+            out[1] = kC3[1] * xy * z;
+            out[2] = kC3[2] * y * (4.0 * zz - xx - yy);
+            out[3] = kC3[3] * z * (2.0 * zz - 3.0 * xx - 3.0 * yy);
+            out[4] = kC3[4] * x * (4.0 * zz - xx - yy);
+            out[5] = kC3[5] * z * (xx - yy);
+            out[6] = kC3[6] * x * (xx - 3.0 * yy);
         }
     };
     auto solve_band = [&](int deg, int D, double* M_out) {
@@ -3165,12 +3178,12 @@ int main(int argc, char** argv) {
                         case UiAction::EditCropOutside:
                             if (edit.has_base) {
                                 const bool crop_inside = (a == UiAction::EditCropInside);
-                                edit.push_undo();
                                 const float x0 = panel.edit_box_min[0], y0 = panel.edit_box_min[1], z0 = panel.edit_box_min[2];
                                 const float x1 = panel.edit_box_max[0], y1 = panel.edit_box_max[1], z1 = panel.edit_box_max[2];
                                 const float cx = 0.5f * (x0 + x1), cy = 0.5f * (y0 + y1), cz = 0.5f * (z0 + z1);
                                 const float rad = 0.5f * std::max({x1 - x0, y1 - y0, z1 - z0, 0.01f});
                                 const float rad2 = rad * rad;
+                                bool pushed = false;
                                 size_t removed = 0;
                                 for (uint32_t i = 0; i < edit.base_count; ++i) {
                                     if (!edit.cur.alive[i]) continue;
@@ -3185,13 +3198,15 @@ int main(int argc, char** argv) {
                                         inside = (px >= x0 && px <= x1 && py >= y0 && py <= y1 && pz >= z0 && pz <= z1);
                                     }
                                     if (crop_inside ? inside : !inside) {
+                                        if (!pushed) {
+                                            edit.push_undo();
+                                            pushed = true;
+                                        }
                                         edit.cur.alive[i] = 0u;
                                         ++removed;
                                     }
                                 }
-                                if (removed == 0) {
-                                    edit.undo_stack.pop_back();
-                                } else {
+                                if (removed > 0) {
                                     edit.upload_to_rasterizer(rasterizer, panel);
                                     overlays.invalidate_buffers();
                                     edit_ellipsoids_dirty = true;

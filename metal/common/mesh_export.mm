@@ -709,7 +709,8 @@ void decimate_mesh_qem(TriangleMesh& mesh, uint32_t target_faces) {
                 auto np2 = (f[2] == side) ? p_new : mesh.positions[f[2]];
                 double n_new[3], a_new = 0.0;
                 face_normal_vec(np0, np1, np2, n_new, a_new);
-                if (a_new > 1.0e-18 && (n_old[0] * n_new[0] + n_old[1] * n_new[1] + n_old[2] * n_new[2]) < 0.2) {
+                if (a_new <= 1.0e-12 || a_new < 1.0e-4 * a_old ||
+                    (n_old[0] * n_new[0] + n_old[1] * n_new[1] + n_old[2] * n_new[2]) < 0.2) {
                     flip = true;
                     return;
                 }

@@ -532,6 +532,35 @@ void test_5_qem_uv_atlas_and_exports() {
         throw std::runtime_error("usdchecker failed on textured USDZ: " + err);
     }
     std::filesystem::remove("/tmp/igs_w9_usdchk.txt");
+
+    // Codex regression: QEM on a nondegenerate 10x10 planar grid must not leave zero-area triangles.
+    {
+        TriangleMesh grid;
+        const uint32_t N = 10u;
+        for (uint32_t y = 0; y <= N; ++y)
+            for (uint32_t x = 0; x <= N; ++x)
+                grid.positions.push_back({float(x), float(y), 0.0f});
+        for (uint32_t y = 0; y < N; ++y) {
+            for (uint32_t x = 0; x < N; ++x) {
+                const uint32_t i0 = y * (N + 1u) + x;
+                grid.faces.push_back({i0, i0 + 1u, i0 + N + 2u});
+                grid.faces.push_back({i0, i0 + N + 2u, i0 + N + 1u});
+            }
+        }
+        decimate_mesh_qem(grid, 60u);
+        for (const auto& f : grid.faces) {
+            const auto& p0 = grid.positions[f[0]];
+            const auto& p1 = grid.positions[f[1]];
+            const auto& p2 = grid.positions[f[2]];
+            const double e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+            const double e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+            const double nx = e1y * e2z - e1z * e2y;
+            const double ny = e1z * e2x - e1x * e2z;
+            const double nz = e1x * e2y - e1y * e2x;
+            const double a2 = std::sqrt(nx * nx + ny * ny + nz * nz);
+            check(a2 > 1.0e-6, "QEM planar grid produced degenerate zero-area triangle");
+        }
+    }
     std::printf("  [PASS] Test 5 (QEM + UV atlas + GLB/USDZ): %zu->%zu tris  r=%.3f  jpg=%zuB  usdchecker=OK\n",
                 orig_f, mesh.faces.size(), mean_r, mesh.texture_encoded.size());
 }
