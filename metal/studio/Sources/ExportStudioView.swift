@@ -25,6 +25,17 @@ struct ExportStudioInspectorView: View {
                     inspectorCard("Gaussian Splat Formats", icon: "sparkles") {
                         Toggle("PlayCanvas SOG v3 (.sog)", isOn: $vm.exportSelection.exportSOG)
                             .font(.caption.weight(.medium))
+                        if vm.exportSelection.exportSOG {
+                            Picker("SOG SH Palette", selection: $vm.exportSelection.sogPaletteSize) {
+                                Text("Auto").tag(0)
+                                Text("1k").tag(1024)
+                                Text("4k").tag(4096)
+                                Text("16k").tag(16384)
+                                Text("64k").tag(65536)
+                            }
+                            .pickerStyle(.segmented)
+                            .font(.caption2)
+                        }
                         Toggle("Scaniverse SPZ v2 (.spz)", isOn: $vm.exportSelection.exportSPZ)
                             .font(.caption.weight(.medium))
                         Toggle("Web-Viewer Splat (.splat)", isOn: $vm.exportSelection.exportSplat)

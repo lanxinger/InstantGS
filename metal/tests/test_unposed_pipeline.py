@@ -338,6 +338,75 @@ class TestUnposedPipeline(unittest.TestCase):
             self.assertAlmostEqual(vals[0], 0.2, places=4)
             self.assertAlmostEqual(vals[1], 0.5, places=4)
 
+    def test_native_raw_polycam_and_record3d_cli_passthrough(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "out"
+            # 1) Raw Polycam keyframes/ with corrected_images + corrected_cameras + depth/
+            poly = Path(td) / "polycam"
+            (poly / "keyframes" / "corrected_images").mkdir(parents=True)
+            (poly / "keyframes" / "corrected_cameras").mkdir(parents=True)
+            (poly / "keyframes" / "depth").mkdir(parents=True)
+            for i in range(3):
+                _make_textured_image(poly / "keyframes" / "corrected_images" / f"00{i}.jpg", 64, 48, seed=500 + i)
+                (poly / "keyframes" / "corrected_cameras" / f"00{i}.json").write_text("{}")
+                (poly / "keyframes" / "depth" / f"00{i}.png").write_bytes(b"png")
+
+            ds, kind, dep, count = c2s.detect_capture(poly, out)
+            self.assertEqual(ds, poly)
+            self.assertEqual(kind, "Polycam+Depth")
+            self.assertIsNone(dep)
+            self.assertEqual(count, 3)
+            disc_poly = c2s._discover_dataset_images(poly)
+            self.assertEqual([k for k, _ in disc_poly], ["000", "001", "002"])
+
+            # 2) Raw Record3D metadata + rgbd/ with .depth (passes straight through without liblzfse)
+            r3d = Path(td) / "record3d"
+            (r3d / "rgbd").mkdir(parents=True)
+            for i in range(2):
+                _make_textured_image(r3d / "rgbd" / f"{i}.jpg", 64, 48, seed=600 + i)
+                (r3d / "rgbd" / f"{i}.depth").write_bytes(b"lzfse")
+            (r3d / "metadata").write_text(json.dumps({
+                "w": 64, "h": 48, "K": [50, 0, 0, 0, 50, 0, 32, 24, 1],
+                "poses": [[0, 0, 0, 1, 0, 0, 2], [0, 0, 0, 1, 0.2, 0, 2]],
+            }))
+
+            ds2, kind2, dep2, count2 = c2s.detect_capture(r3d, out)
+            self.assertEqual(ds2, r3d)
+            self.assertEqual(kind2, "Record3D+Depth")
+            self.assertIsNone(dep2)
+            self.assertEqual(count2, 2)
+            disc_r3d = c2s._discover_dataset_images(r3d)
+            self.assertEqual([k for k, _ in disc_r3d], ["0", "1"])
+
+            # 3) Verify CLI flag forwarding (--no-depths, --opt-poses, --sog-palette, --invert-masks, etc.)
+            captured_cmd: list[str] = []
+            fake_bin = Path(td) / "instantgs-train"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_bin.chmod(0o755)
+            with mock.patch.object(c2s.subprocess, "check_call", side_effect=lambda cmd: captured_cmd.extend(cmd) or 0), \
+                 mock.patch.object(sys, "argv", [
+                     "capture_to_splat.py", str(r3d), "-o", str(out),
+                     "--train-bin", str(fake_bin),
+                     "--no-depths", "--opt-poses", "--pose-from-iter", "50", "--pose-reg", "0.002",
+                     "--sog-palette", "4096", "--invert-masks", "--alpha-masks",
+                     "--no-undistort", "--batch-size", "2", "--sh-degree", "2",
+                     "--mcmc", "--lambda-opacity-reg", "0", "--no-usdz",
+                 ]):
+                rc = c2s.main()
+            self.assertEqual(rc, 0)
+            self.assertIn("--depths", captured_cmd)
+            self.assertEqual(captured_cmd[captured_cmd.index("--depths") + 1], "none")
+            self.assertIn("--pose_from_iter", captured_cmd)
+            self.assertIn("--pose_reg", captured_cmd)
+            self.assertIn("--sog_palette", captured_cmd)
+            self.assertIn("--invert_masks", captured_cmd)
+            self.assertIn("--alpha_masks", captured_cmd)
+            self.assertIn("--no_undistort", captured_cmd)
+            self.assertIn("--batch_size", captured_cmd)
+            self.assertIn("--sh_degree", captured_cmd)
+            self.assertIn("--lambda_opacity_reg", captured_cmd)
+            self.assertEqual(captured_cmd[captured_cmd.index("--lambda_opacity_reg") + 1], "0.0")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -518,10 +518,36 @@ def detect_capture(
         return work_dir, f"Video+{used}", None, reg
 
     if (src / "metadata").is_file() and (src / "rgbd").is_dir():
-        conv = convert_record3d(src, out_dir)
-        tf = json.loads((conv / "transforms.json").read_text())
-        dep = conv / "depths" if any((conv / "depths").glob("*.png")) else None
-        return conv, "Record3D", dep, len(tf.get("frames", []))
+        meta = json.loads((src / "metadata").read_text())
+        rgbd_dir = src / "rgbd"
+        poses = meta.get("poses", [])
+        n_frames = sum(
+            1 for i in range(len(poses))
+            if any((rgbd_dir / f"{i}{ext}").is_file() for ext in (".jpg", ".jpeg", ".png"))
+        )
+        has_lzfse_depth = any(rgbd_dir.glob("*.depth"))
+        kind = "Record3D+Depth" if has_lzfse_depth else "Record3D"
+        return src, kind, None, n_frames
+
+    kf_dir = src / "keyframes"
+    if (kf_dir / "corrected_images").is_dir() and (kf_dir / "corrected_cameras").is_dir():
+        img_dir = kf_dir / "corrected_images"
+        cam_dir = kf_dir / "corrected_cameras"
+        n_frames = sum(
+            1 for cf in cam_dir.glob("*.json")
+            if any((img_dir / f"{cf.stem}{ext}").is_file() for ext in (".jpg", ".jpeg", ".png"))
+        )
+        has_dep = (kf_dir / "depth").is_dir() and any((kf_dir / "depth").iterdir())
+        return src, ("Polycam+Depth" if has_dep else "Polycam"), None, n_frames
+    if (kf_dir / "images").is_dir() and (kf_dir / "cameras").is_dir():
+        img_dir = kf_dir / "images"
+        cam_dir = kf_dir / "cameras"
+        n_frames = sum(
+            1 for cf in cam_dir.glob("*.json")
+            if any((img_dir / f"{cf.stem}{ext}").is_file() for ext in (".jpg", ".jpeg", ".png"))
+        )
+        has_dep = (kf_dir / "depth").is_dir() and any((kf_dir / "depth").iterdir())
+        return src, ("Polycam+Depth" if has_dep else "Polycam"), None, n_frames
 
     for name in ("transforms.json", "transforms_train.json"):
         tf_path = src / name
@@ -685,6 +711,24 @@ def _discover_dataset_images(dataset_dir: Path) -> list[tuple[str, Path]]:
                     results.append((rel, p))
             if results:
                 return results
+    # Native raw Polycam keyframes/
+    kf_dir = dataset_dir / "keyframes"
+    for kf_sub in ("corrected_images", "images"):
+        img_dir = kf_dir / kf_sub
+        if img_dir.is_dir():
+            for p in sorted(img_dir.iterdir()):
+                if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"}:
+                    results.append((p.stem, p))
+            if results:
+                return results
+    # Native raw Record3D rgbd/
+    rgbd_dir = dataset_dir / "rgbd"
+    if (dataset_dir / "metadata").is_file() and rgbd_dir.is_dir():
+        for p in sorted(rgbd_dir.iterdir()):
+            if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"}:
+                results.append((p.stem, p))
+        if results:
+            return results
     return results
 
 
@@ -929,10 +973,21 @@ def main() -> int:
                     help="Optional path to a Depth Anything V3 CoreML .mlpackage")
     ap.add_argument("--depth-batch", type=int, default=4, help="Batch size for DA3 MPS inference")
     ap.add_argument("--lambda-depth", type=float, default=0.1, help="Initial depth supervision weight")
+    ap.add_argument("--depth-mode", choices=("inv", "metric", "pearson", "pearson_disp"), default=None,
+                    help="Explicit depth supervision mode override")
+    ap.add_argument("--depth-scale", type=float, default=0.0, help="Optional depth unit scale override (0=auto)")
     ap.add_argument("--lambda-distort", type=float, default=None, help="Optional 2DGS depth-distortion weight")
+    ap.add_argument("--lambda-opacity-reg", type=float, default=None, help="Optional opacity regularization weight")
+    ap.add_argument("--masks", default=None, help="Optional masks directory or 'none'")
+    ap.add_argument("--alpha-masks", action="store_true", help="Use image alpha channel as training mask")
+    ap.add_argument("--invert-masks", action="store_true", help="Invert training masks")
+    ap.add_argument("--no-undistort", action="store_true", help="Disable automatic lens undistortion")
+    ap.add_argument("--sh-degree", type=int, default=None, help="Max spherical harmonics degree (0..3)")
+    ap.add_argument("--batch-size", type=int, default=0, help="Explicit views per training step (0=auto/progressive)")
     ap.add_argument("--low-vram", action="store_true", help="Force bounded LRU image cache")
     ap.add_argument("--mcmc", action="store_true", help="Enable 3DGS-MCMC relocation densification")
     ap.add_argument("--decimate", type=int, default=0, help="Mass-preserving splat decimation target count for exports")
+    ap.add_argument("--sog-palette", type=int, default=0, help="SOG v3 SH k-means palette size (0=auto)")
     ap.add_argument("--mesh-res", type=int, default=256, help="TSDF grid max resolution for USDZ export")
     ap.add_argument("--mesh-views", type=int, default=64, help="Views integrated into TSDF")
     ap.add_argument("--mesh-faces", type=int, default=0, help="QEM mesh decimation target face count")
@@ -960,6 +1015,8 @@ def main() -> int:
     ap.add_argument("--opt-poses", action="store_true",
                     help="Enable joint camera SE(3) pose refinement during Metal training")
     ap.add_argument("--pose-lr", type=float, default=1e-4, help="Initial SE(3) camera pose learning rate")
+    ap.add_argument("--pose-from-iter", type=int, default=100, help="Iteration to start SE(3) pose optimization")
+    ap.add_argument("--pose-reg", type=float, default=1e-4, help="L2 prior weight toward initial camera poses")
     ap.add_argument("--prepare-only", action="store_true",
                     help="Run capture prep / SfM / neural pose / mono depth, write _prepared_dataset.json, and skip CLI training")
     ap.add_argument("--no-sog", action="store_true", help="Skip PlayCanvas SOG v3 export")
@@ -1037,6 +1094,8 @@ def main() -> int:
     ]
     if not args.no_sog:
         cmd.extend(["--export_sog", str(sog_out)])
+        if args.sog_palette > 0:
+            cmd.extend(["--sog_palette", str(args.sog_palette)])
     if args.eval:
         cmd.append("--eval")
     if not args.no_bilagrid:
@@ -1047,15 +1106,39 @@ def main() -> int:
         cmd.extend(["--lambda_normal", str(args.lambda_normal)])
     if args.lambda_distort is not None:
         cmd.extend(["--lambda_distort", str(args.lambda_distort)])
-    if not args.no_depths and (resolved_depth_dir is not None or "Depth" in kind):
+    if args.lambda_opacity_reg is not None:
+        cmd.extend(["--lambda_opacity_reg", str(args.lambda_opacity_reg)])
+    if args.masks is not None:
+        cmd.extend(["--masks", args.masks])
+    if args.alpha_masks:
+        cmd.append("--alpha_masks")
+    if args.invert_masks:
+        cmd.append("--invert_masks")
+    if args.no_undistort:
+        cmd.append("--no_undistort")
+    if args.sh_degree is not None:
+        cmd.extend(["--sh_degree", str(args.sh_degree)])
+    if args.batch_size > 0:
+        cmd.extend(["--batch_size", str(args.batch_size)])
+    if args.no_depths:
+        cmd.extend(["--depths", "none"])
+    elif resolved_depth_dir is not None or "Depth" in kind:
         if resolved_depth_dir is not None:
             cmd.extend(["--depths", str(resolved_depth_dir), "--lambda_depth", str(args.lambda_depth)])
-            if resolved_depth_mode == "pearson_disp":
-                cmd.extend(["--depth_mode", "pearson_disp"])
         else:
             cmd.extend(["--lambda_depth", str(args.lambda_depth)])
+        dm = args.depth_mode or (resolved_depth_mode if resolved_depth_mode == "pearson_disp" else None)
+        if dm:
+            cmd.extend(["--depth_mode", dm])
+        if args.depth_scale > 0.0:
+            cmd.extend(["--depth_scale", str(args.depth_scale)])
     if args.opt_poses or is_neural_pose:
-        cmd.extend(["--opt_poses", "--pose_lr", str(args.pose_lr)])
+        cmd.extend([
+            "--opt_poses",
+            "--pose_lr", str(args.pose_lr),
+            "--pose_from_iter", str(args.pose_from_iter),
+            "--pose_reg", str(args.pose_reg),
+        ])
     if args.mcmc:
         cmd.append("--mcmc")
     if args.decimate > 0:

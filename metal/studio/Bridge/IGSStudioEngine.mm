@@ -80,6 +80,10 @@ namespace fs = std::filesystem;
         _optPoses = NO;
         _poseLR = 1.0e-4f;
         _poseFromIter = 100;
+        _poseReg = 1.0e-4f;
+        _depthScale = 0.0f;
+        _lambdaOpacityReg = 0.0f;
+        _batchSize = 0;
     }
     return self;
 }
@@ -1312,6 +1316,7 @@ void populate_transforms_probe(
         lo.alpha_masks = config.alphaMasks;
         lo.invert_masks = config.invertMasks;
         lo.image_cache_mb = static_cast<size_t>(config.lowVramMB);
+        lo.depth_scale = std::max(0.0f, config.depthScale);
         if (config.depthsDir && config.depthsDir.length > 0) lo.depths_dir = [config.depthsDir UTF8String];
         if (config.masksDir && config.masksDir.length > 0) lo.masks_dir = [config.masksDir UTF8String];
 
@@ -1348,6 +1353,10 @@ void populate_transforms_probe(
         tc.pose_lr_init = config.poseLR > 0.0f ? config.poseLR : 1.0e-4f;
         tc.pose_lr_final = tc.pose_lr_init * 0.01f;
         tc.pose_from_iter = config.poseFromIter;
+        tc.pose_reg = std::max(0.0f, config.poseReg);
+        tc.lambda_opacity_reg = std::max(0.0f, config.lambdaOpacityReg);
+        const bool batch_explicit = (config.batchSize > 0u);
+        if (batch_explicit) tc.batch_size = config.batchSize;
         tc.async_pipeline = true;
 
         _rast->set_2dgs(tc.use_2dgs);
@@ -1355,7 +1364,7 @@ void populate_transforms_probe(
 
         _live = std::make_unique<igs_metal::LiveTrainSession>(
             *_ctx, *_rast, std::move(scene), tc,
-            config.progressive, true, config.evalSplit, false, lo.image_cache_mb);
+            config.progressive, true, config.evalSplit, batch_explicit, lo.image_cache_mb);
 
         // Populate ModelFolder cameras for unified viewport navigation & mesh export
         igs::ModelFolder mf;
