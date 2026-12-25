@@ -1670,14 +1670,26 @@ void populate_transforms_probe(
     [self orbitDeltaX:dt * 28.0f dy:0.0f];
 }
 
+- (igs::CameraEntry)_activeCameraEntryAtIndex:(size_t)idx {
+    const auto& e = _model.train_cameras[idx];
+    if (!_live && _edit.has_base) {
+        return transform_camera_entry(e, _edit.cur.rot, _edit.cur.trans, double(_edit.cur.scale));
+    }
+    return e;
+}
+
 - (void)jumpToCameraIndex:(NSInteger)index {
     std::lock_guard<std::recursive_mutex> lk(_mu);
     if (_model.train_cameras.empty()) return;
     const NSInteger n = static_cast<NSInteger>(_model.train_cameras.size());
     _camIndex = ((index % n) + n) % n;
-    _cam.set_pose(igs::pose_of_entry(_model.train_cameras[static_cast<size_t>(_camIndex)]));
+    const igs::CameraEntry e = [self _activeCameraEntryAtIndex:static_cast<size_t>(_camIndex)];
+    _cam.set_pose(igs::pose_of_entry(e));
+    [self _resetOrbitTargetFromExtent];
     _cachedGTTex = nil;
     _cachedGTCamIndex = -1;
+    _cachedGTW = 0;
+    _cachedGTH = 0;
 }
 
 - (void)stepCameraDelta:(NSInteger)delta {
@@ -1688,8 +1700,16 @@ void populate_transforms_probe(
     std::lock_guard<std::recursive_mutex> lk(_mu);
     if (!_model.train_cameras.empty()) {
         _camIndex = 0;
-        _cam.reset(_model.train_cameras[0], _model.cameras_extent);
+        const igs::CameraEntry e = [self _activeCameraEntryAtIndex:0];
+        const double scaledExtent = (!_live && _edit.has_base)
+            ? (_model.cameras_extent * double(_edit.cur.scale))
+            : _model.cameras_extent;
+        _cam.reset(e, scaledExtent);
         [self _resetOrbitTargetFromExtent];
+        _cachedGTTex = nil;
+        _cachedGTCamIndex = -1;
+        _cachedGTW = 0;
+        _cachedGTH = 0;
     } else if (_edit.has_base) {
         const std::array<double, 3> c = {
             0.5 * (_edit.bmin[0] + _edit.bmax[0]),

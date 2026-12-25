@@ -46,6 +46,8 @@ final class StudioViewModel: ObservableObject {
     @Published var hasFinishedTraining: Bool = false
     private var sampleCounter: Int = 0
     private var lastChartSampleTime: TimeInterval = 0
+    private var trainingEpoch: UInt64 = 0
+    private var trainingBatchInFlight: Bool = false
 
     // Viewport state
     @Published var renderMode: Int = 0      // 0 = RGB, 1 = Depth
@@ -238,6 +240,7 @@ final class StudioViewModel: ObservableObject {
     func loadTrainedScene(url: URL) {
         isLoadingScene = true
         isRunningTraining = false
+        trainingEpoch &+= 1
         lastError = nil
         statusMessage = "Opening \(url.lastPathComponent)..."
         let eng = engine
@@ -463,6 +466,7 @@ final class StudioViewModel: ObservableObject {
         ]
         if !preprocess.coremlPath.isEmpty { args += ["--depth-coreml", preprocess.coremlPath] }
         if params.evalSplit { args.append("--eval") }
+        if params.lowVramMB > 0 { args.append("--low-vram") }
         if params.use2DGS { args += ["--2dgs", "--lambda-normal", "\(params.lambdaNormal)", "--lambda-distort", "\(params.lambdaDistort)"] }
         if params.useMCMC { args.append("--mcmc") }
         if !params.useBilaGrid { args.append("--no-bilagrid") }
@@ -571,6 +575,7 @@ final class StudioViewModel: ObservableObject {
         lastError = nil
         isLoadingScene = true
         isRunningTraining = false
+        trainingEpoch &+= 1
         hasFinishedTraining = false
         evalResult = nil
         metricsHistory = []
@@ -641,14 +646,19 @@ final class StudioViewModel: ObservableObject {
     func togglePauseTraining() {
         guard snapshot.isLiveTraining && !snapshot.isFinished else { return }
         isRunningTraining.toggle()
-        statusMessage = isRunningTraining ? "Training live..." : "Paused at iter \(snapshot.iteration)"
-        if isRunningTraining {
+        if !isRunningTraining {
+            trainingEpoch &+= 1
+            statusMessage = "Paused at iter \(snapshot.iteration)"
+        } else {
+            statusMessage = "Training live..."
             scheduleTrainingBatch()
         }
     }
 
     private func scheduleTrainingBatch() {
-        guard isRunningTraining else { return }
+        guard isRunningTraining && !trainingBatchInFlight else { return }
+        trainingBatchInFlight = true
+        let epoch = trainingEpoch
         let eng = engine
         workerQueue.async { [weak self] in
             var stepErr: String?
@@ -660,11 +670,15 @@ final class StudioViewModel: ObservableObject {
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.trainingBatchInFlight = false
                 if let stepErr {
-                    self.isRunningTraining = false
-                    self.lastError = "Training step failed: \(stepErr)"
-                    self.statusMessage = "Training halted (error)"
-                    self.log(.error, self.lastError!)
+                    if epoch == self.trainingEpoch {
+                        self.isRunningTraining = false
+                        self.trainingEpoch &+= 1
+                        self.lastError = "Training step failed: \(stepErr)"
+                        self.statusMessage = "Training halted (error)"
+                        self.log(.error, self.lastError!)
+                    }
                     return
                 }
                 guard let snap else { return }
@@ -688,11 +702,12 @@ final class StudioViewModel: ObservableObject {
                 }
                 if snap.isFinished {
                     self.isRunningTraining = false
+                    self.trainingEpoch &+= 1
                     self.hasFinishedTraining = true
                     self.statusMessage = String(format: "Finished %u iters in %.2fs (%.1f it/s)",
                                                 snap.iteration, snap.elapsedSec, snap.itersPerSec)
                     self.log(.success, self.statusMessage)
-                } else if self.isRunningTraining {
+                } else if self.isRunningTraining && !self.isLoadingScene {
                     self.scheduleTrainingBatch()
                 }
             }
@@ -703,6 +718,7 @@ final class StudioViewModel: ObservableObject {
         guard snapshot.isLiveTraining else { return }
         let wasRunning = isRunningTraining
         isRunningTraining = false
+        trainingEpoch &+= 1
         isEvaluating = true
         statusMessage = "Evaluating Train/Test PSNR & SSIM..."
         let eng = engine
@@ -743,6 +759,7 @@ final class StudioViewModel: ObservableObject {
             return
         }
         isRunningTraining = false
+        trainingEpoch &+= 1
         isProcessingEdit = true
         statusMessage = "Handing off to Edit Scene..."
         let eng = engine
