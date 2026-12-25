@@ -148,6 +148,7 @@ NS_ASSUME_NONNULL_BEGIN
                 frameMs:(double * _Nullable)outMs
                   error:(NSError * _Nullable * _Nullable)error;
 - (nullable id<MTLTexture>)gtTextureForCurrentCamera;
+- (nullable id<MTLTexture>)gtTextureForCurrentCameraWithWidth:(uint32_t)width height:(uint32_t)height;
 - (void)orbitDeltaX:(float)dx dy:(float)dy;
 - (void)panDeltaX:(float)dx dy:(float)dy;
 - (void)zoomDelta:(float)delta;

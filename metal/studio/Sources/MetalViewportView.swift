@@ -352,7 +352,7 @@ struct MetalViewportRepresentable: NSViewRepresentable {
                   let blit = cb.makeBlitCommandEncoder() else { return }
 
             if vm.splitGT && vm.renderMode == 0,
-               let gtTex = vm.engine.gtTextureForCurrentCamera() {
+               let gtTex = vm.engine.gtTextureForCurrentCamera(withWidth: UInt32(w), height: UInt32(h)) {
                 let splitX = max(1, min(w - 1, Int(Double(w) * vm.splitPosition)))
                 // Right side: InstantGS render
                 blit.copy(
@@ -366,22 +366,18 @@ struct MetalViewportRepresentable: NSViewRepresentable {
                     destinationLevel: 0,
                     destinationOrigin: MTLOrigin(x: splitX, y: 0, z: 0)
                 )
-                // Left side: GT texture (clamped to min extents if aspect differs)
-                let copyW = min(splitX, gtTex.width)
-                let copyH = min(h, gtTex.height)
-                if copyW > 0 && copyH > 0 {
-                    blit.copy(
-                        from: gtTex,
-                        sourceSlice: 0,
-                        sourceLevel: 0,
-                        sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                        sourceSize: MTLSize(width: copyW, height: copyH, depth: 1),
-                        to: dstTex,
-                        destinationSlice: 0,
-                        destinationLevel: 0,
-                        destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
-                    )
-                }
+                // Left side: viewport-resampled GT texture (exact framing & full coverage)
+                blit.copy(
+                    from: gtTex,
+                    sourceSlice: 0,
+                    sourceLevel: 0,
+                    sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                    sourceSize: MTLSize(width: min(splitX, gtTex.width), height: min(h, gtTex.height), depth: 1),
+                    to: dstTex,
+                    destinationSlice: 0,
+                    destinationLevel: 0,
+                    destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
+                )
             } else {
                 blit.copy(
                     from: splatTex,

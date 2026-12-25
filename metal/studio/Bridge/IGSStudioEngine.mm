@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -223,6 +224,127 @@ std::array<double, 9> mat3_from_axis_angle(NSInteger axis, double rad) {
     if (axis == 0) return {1, 0, 0,  0, c, -s,  0, s, c};
     if (axis == 1) return {c, 0, s,  0, 1, 0,  -s, 0, c};
     return {c, -s, 0,  s, c, 0,  0, 0, 1};
+}
+
+igs::CameraEntry transform_camera_entry(
+    const igs::CameraEntry& e,
+    const std::array<double, 9>& R,
+    const std::array<double, 3>& t,
+    double s) {
+    igs::CameraEntry etx = e;
+    const double px = e.position[0] * s;
+    const double py = e.position[1] * s;
+    const double pz = e.position[2] * s;
+    etx.position[0] = R[0] * px + R[1] * py + R[2] * pz + t[0];
+    etx.position[1] = R[3] * px + R[4] * py + R[5] * pz + t[1];
+    etx.position[2] = R[6] * px + R[7] * py + R[8] * pz + t[2];
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            etx.rotation[r * 3 + c] =
+                R[r * 3 + 0] * e.rotation[0 * 3 + c] +
+                R[r * 3 + 1] * e.rotation[1 * 3 + c] +
+                R[r * 3 + 2] * e.rotation[2 * 3 + c];
+        }
+    }
+    return etx;
+}
+
+// Evaluates exact real SH basis functions matching metal/shaders/preprocess.metal.
+void eval_sh_band_basis(int band, double x, double y, double z, double* out) {
+    if (band == 1) {
+        constexpr double c1 = 0.4886025119029199;
+        out[0] = -c1 * y;
+        out[1] =  c1 * z;
+        out[2] = -c1 * x;
+    } else if (band == 2) {
+        const double xx = x * x, yy = y * y, zz = z * z;
+        out[0] =  1.0925484305920792 * x * y;
+        out[1] = -1.0925484305920792 * y * z;
+        out[2] =  0.31539156525252005 * (2.0 * zz - xx - yy);
+        out[3] = -1.0925484305920792 * x * z;
+        out[4] =  0.5462742152960396 * (xx - yy);
+    } else {
+        const double xx = x * x, yy = y * y, zz = z * z;
+        out[0] = -0.5900435899266435 * y * (3.0 * xx - yy);
+        out[1] =  2.890611442640554 * x * y * z;
+        out[2] = -0.4570457994644658 * y * (4.0 * zz - xx - yy);
+        out[3] =  0.3731763325901154 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy);
+        out[4] = -0.4570457994644658 * x * (4.0 * zz - xx - yy);
+        out[5] =  1.445305721320277 * z * (xx - yy);
+        out[6] = -0.5900435899266435 * x * (xx - 3.0 * yy);
+    }
+}
+
+// Computes exact orthogonal band rotation matrices M[band] such that c' = M * c
+// satisfies sum c'_m Y_m(R d) == sum c_m Y_m(d) identically for all unit directions d.
+void build_sh_rotation_band(int band, const std::array<double, 9>& R, double M[49]) {
+    const int dim = 2 * band + 1;
+    constexpr int N = 32;
+    constexpr double kGolden = 2.39996322972865332;
+    double A[7 * 7] = {};
+    double B[7 * 7] = {};
+
+    for (int k = 0; k < N; ++k) {
+        const double z = 1.0 - 2.0 * (double(k) + 0.5) / double(N);
+        const double r = std::sqrt(std::max(0.0, 1.0 - z * z));
+        const double theta = kGolden * double(k);
+        const double x = r * std::cos(theta);
+        const double y = r * std::sin(theta);
+        const double rx = R[0] * x + R[1] * y + R[2] * z;
+        const double ry = R[3] * x + R[4] * y + R[5] * z;
+        const double rz = R[6] * x + R[7] * y + R[8] * z;
+        double y0[7] = {}, y1[7] = {};
+        eval_sh_band_basis(band, x, y, z, y0);
+        eval_sh_band_basis(band, rx, ry, rz, y1);
+        for (int i = 0; i < dim; ++i) {
+            for (int j = 0; j < dim; ++j) {
+                A[i * dim + j] += y0[i] * y0[j];
+                B[i * dim + j] += y0[i] * y1[j];
+            }
+        }
+    }
+
+    // Solve A * X = B via Gaussian elimination with partial pivoting (X = M^T).
+    double aug[7][14] = {};
+    for (int i = 0; i < dim; ++i) {
+        for (int j = 0; j < dim; ++j) {
+            aug[i][j] = A[i * dim + j];
+            aug[i][dim + j] = B[i * dim + j];
+        }
+    }
+    for (int col = 0; col < dim; ++col) {
+        int piv = col;
+        double best = std::fabs(aug[col][col]);
+        for (int row = col + 1; row < dim; ++row) {
+            if (std::fabs(aug[row][col]) > best) {
+                best = std::fabs(aug[row][col]);
+                piv = row;
+            }
+        }
+        if (piv != col) {
+            for (int j = 0; j < 2 * dim; ++j) std::swap(aug[col][j], aug[piv][j]);
+        }
+        const double d = aug[col][col];
+        if (std::fabs(d) < 1e-12) continue;
+        for (int j = col; j < 2 * dim; ++j) aug[col][j] /= d;
+        for (int row = 0; row < dim; ++row) {
+            if (row == col) continue;
+            const double f = aug[row][col];
+            for (int j = col; j < 2 * dim; ++j) aug[row][j] -= f * aug[col][j];
+        }
+    }
+    // M = X^T -> M[m * dim + n] = X[n][m] = aug[n][dim + m].
+    for (int m = 0; m < dim; ++m) {
+        for (int n = 0; n < dim; ++n) {
+            M[m * dim + n] = aug[n][dim + m];
+        }
+    }
+}
+
+bool is_identity_rot(const std::array<double, 9>& R) {
+    return std::fabs(R[0] - 1.0) < 1e-7 && std::fabs(R[4] - 1.0) < 1e-7 && std::fabs(R[8] - 1.0) < 1e-7 &&
+           std::fabs(R[1]) < 1e-7 && std::fabs(R[2]) < 1e-7 && std::fabs(R[3]) < 1e-7 &&
+           std::fabs(R[5]) < 1e-7 && std::fabs(R[6]) < 1e-7 && std::fabs(R[7]) < 1e-7;
 }
 
 std::array<double, 9> compute_auto_level_rot(
@@ -508,6 +630,13 @@ struct StudioEditState {
 
         const float log_s = std::log(std::max(cur.scale, 1e-6f));
         const auto qr = quat_from_mat3(cur.rot);
+        const bool rot_sh = has_rest && !is_identity_rot(cur.rot);
+        double shM1[49] = {}, shM2[49] = {}, shM3[49] = {};
+        if (rot_sh) {
+            build_sh_rotation_band(1, cur.rot, shM1);
+            if (sh_degree >= 2) build_sh_rotation_band(2, cur.rot, shM2);
+            if (sh_degree >= 3) build_sh_rotation_band(3, cur.rot, shM3);
+        }
 
         for (uint32_t i = 0; i < base_count; ++i) {
             if (!cur.alive[i]) continue;
@@ -539,7 +668,38 @@ struct StudioEditState {
             out.sh_dc.push_back(base_dc[3 * i + 2]);
             if (has_rest) {
                 const float* rp = base_rest_f.data() + size_t(i) * IGS_SH_REST_VALUES;
-                out.sh_rest_f.insert(out.sh_rest_f.end(), rp, rp + IGS_SH_REST_VALUES);
+                if (!rot_sh) {
+                    out.sh_rest_f.insert(out.sh_rest_f.end(), rp, rp + IGS_SH_REST_VALUES);
+                } else {
+                    float rot_buf[IGS_SH_REST_VALUES] = {};
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const float* src = rp + ch * IGS_SH_REST_COEFFS;
+                        float* dst = rot_buf + ch * IGS_SH_REST_COEFFS;
+                        // L=1 (indices 0..2)
+                        for (int m = 0; m < 3; ++m) {
+                            double acc = 0.0;
+                            for (int n = 0; n < 3; ++n) acc += shM1[m * 3 + n] * double(src[n]);
+                            dst[m] = static_cast<float>(acc);
+                        }
+                        // L=2 (indices 3..7)
+                        if (sh_degree >= 2) {
+                            for (int m = 0; m < 5; ++m) {
+                                double acc = 0.0;
+                                for (int n = 0; n < 5; ++n) acc += shM2[m * 5 + n] * double(src[3 + n]);
+                                dst[3 + m] = static_cast<float>(acc);
+                            }
+                        }
+                        // L=3 (indices 8..14)
+                        if (sh_degree >= 3) {
+                            for (int m = 0; m < 7; ++m) {
+                                double acc = 0.0;
+                                for (int n = 0; n < 7; ++n) acc += shM3[m * 7 + n] * double(src[8 + n]);
+                                dst[8 + m] = static_cast<float>(acc);
+                            }
+                        }
+                    }
+                    out.sh_rest_f.insert(out.sh_rest_f.end(), rot_buf, rot_buf + IGS_SH_REST_VALUES);
+                }
             }
         }
     }
@@ -685,6 +845,12 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
     std::string _lastExportPLY;
     id<MTLTexture> _cachedGTTex;
     NSInteger _cachedGTCamIndex;
+    uint32_t _cachedGTW;
+    uint32_t _cachedGTH;
+    std::atomic<bool> _hasSceneAtomic;
+    std::atomic<bool> _isLiveAtomic;
+    std::atomic<bool> _isEditingAtomic;
+    std::atomic<bool> _compactFP16Atomic;
 }
 
 - (nullable instancetype)initWithMetallibPath:(nullable NSString *)metallibPath
@@ -699,6 +865,12 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
             _hasScene = false;
             _preferFP16 = true;
             _cachedGTCamIndex = -1;
+            _cachedGTW = 0;
+            _cachedGTH = 0;
+            _hasSceneAtomic.store(false);
+            _isLiveAtomic.store(false);
+            _isEditingAtomic.store(false);
+            _compactFP16Atomic.store(false);
         } catch (const std::exception& e) {
             set_error(error, 1, e.what());
             return nil;
@@ -720,24 +892,27 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
     return [NSString stringWithUTF8String:name.c_str()];
 }
 
+- (void)_syncAtomics {
+    _hasSceneAtomic.store(_hasScene, std::memory_order_relaxed);
+    _isLiveAtomic.store(_live != nullptr, std::memory_order_relaxed);
+    _isEditingAtomic.store(_live == nullptr && _edit.has_base, std::memory_order_relaxed);
+    _compactFP16Atomic.store(_rast && _rast->is_compact_fp16(), std::memory_order_relaxed);
+}
+
 - (BOOL)hasScene {
-    std::lock_guard<std::recursive_mutex> lk(_mu);
-    return _hasScene;
+    return _hasSceneAtomic.load(std::memory_order_relaxed);
 }
 
 - (BOOL)isLiveTraining {
-    std::lock_guard<std::recursive_mutex> lk(_mu);
-    return _live != nullptr;
+    return _isLiveAtomic.load(std::memory_order_relaxed);
 }
 
 - (BOOL)isEditing {
-    std::lock_guard<std::recursive_mutex> lk(_mu);
-    return _live == nullptr && _edit.has_base;
+    return _isEditingAtomic.load(std::memory_order_relaxed);
 }
 
 - (BOOL)compactFP16 {
-    std::lock_guard<std::recursive_mutex> lk(_mu);
-    return _rast && _rast->is_compact_fp16();
+    return _compactFP16Atomic.load(std::memory_order_relaxed);
 }
 
 + (IGSProbeResult *)probeInputAtPath:(NSString *)path {
@@ -810,12 +985,12 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
         res.hasSensorDepth = fs::is_directory(p / "depths") || fs::is_directory(p / "depth");
         res.detailSummary = [NSString stringWithFormat:@"COLMAP dataset · %ld images", (long)res.viewCount];
     } else if (fs::is_directory(p / "keyframes" / "images") && fs::is_directory(p / "keyframes" / "cameras")) {
-        res.kind = @"Polycam";
+        res.kind = @"Unknown";
         res.viewCount = static_cast<NSInteger>(count_images_in(p / "keyframes" / "images"));
         collect_preview_images(p / "keyframes" / "images", previews);
         res.hasSensorDepth = fs::is_directory(p / "keyframes" / "depth");
-        res.detailSummary = [NSString stringWithFormat:@"Polycam capture · %ld views%@",
-                             (long)res.viewCount, res.hasSensorDepth ? @" · LiDAR depth" : @""];
+        res.detailSummary = [NSString stringWithFormat:@"Raw Polycam keyframes (%ld views) — export as Nerfstudio / transforms.json first",
+                             (long)res.viewCount];
     } else if (fs::is_regular_file(p / "transforms.json") || fs::is_regular_file(p / "transforms_train.json")) {
         const fs::path tf = fs::is_regular_file(p / "transforms.json") ? (p / "transforms.json") : (p / "transforms_train.json");
         res.kind = @"Nerfstudio";
@@ -931,19 +1106,13 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
 - (BOOL)loadTrainedSceneAtPath:(NSString *)path error:(NSError * _Nullable * _Nullable)error {
     std::lock_guard<std::recursive_mutex> lk(_mu);
     try {
-        if (_live) {
-            _live->trainer().flush_async();
-            _live.reset();
-        }
-        _cachedGTTex = nil;
-        _cachedGTCamIndex = -1;
-
         const std::string sp([path UTF8String]);
         const fs::path p(sp);
         if (!fs::exists(p)) throw std::runtime_error("Scene path not found: " + sp);
         const std::string ext = to_lower(p.extension().string());
         const std::string fname = to_lower(p.filename().string());
 
+        // Validate and parse replacement scene completely BEFORE disturbing active live/edit state.
         igs_metal::OwnedGaussianData owned;
         float cbm = 0.25f;
         igs::ModelFolder mf;
@@ -984,6 +1153,15 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
             throw std::runtime_error("Unsupported scene file: " + sp);
         }
 
+        if (_live) {
+            _live->trainer().flush_async();
+            _live.reset();
+        }
+        _cachedGTTex = nil;
+        _cachedGTCamIndex = -1;
+        _cachedGTW = 0;
+        _cachedGTH = 0;
+
         _edit.init_from_owned(owned, cbm, sp);
         [self _uploadEditToRasterizer];
 
@@ -1016,6 +1194,7 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
             _cam.reset(synth, _model.cameras_extent);
             _orbitTarget = c;
         }
+        [self _syncAtomics];
         return YES;
     } catch (const std::exception& e) {
         set_error(error, 2, e.what());
@@ -1026,14 +1205,6 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
 - (BOOL)startTrainingWithConfig:(IGSTrainConfig *)config error:(NSError * _Nullable * _Nullable)error {
     std::lock_guard<std::recursive_mutex> lk(_mu);
     try {
-        if (_live) {
-            _live->trainer().flush_async();
-            _live.reset();
-        }
-        _edit.clear();
-        _cachedGTTex = nil;
-        _cachedGTCamIndex = -1;
-
         igs_metal::SceneLoadOptions lo{};
         lo.resolution = config.resolution;
         lo.eval_split = config.evalSplit;
@@ -1045,7 +1216,18 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
         if (config.masksDir && config.masksDir.length > 0) lo.masks_dir = [config.masksDir UTF8String];
 
         const std::string srcPath([config.sourcePath UTF8String]);
+        // Load replacement dataset completely BEFORE destroying any active live/edit state.
         igs_metal::ColmapScene scene = igs_metal::load_scene(*_ctx, srcPath, lo);
+
+        if (_live) {
+            _live->trainer().flush_async();
+            _live.reset();
+        }
+        _edit.clear();
+        _cachedGTTex = nil;
+        _cachedGTCamIndex = -1;
+        _cachedGTW = 0;
+        _cachedGTH = 0;
 
         igs_metal::TrainConfig tc{};
         tc.iterations = std::max(1u, config.iterations);
@@ -1107,6 +1289,7 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
             _cam.level_up(_model.train_cameras);
             [self _resetOrbitTargetFromExtent];
         }
+        [self _syncAtomics];
         return YES;
     } catch (const std::exception& e) {
         set_error(error, 3, e.what());
@@ -1227,9 +1410,12 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
         _live.reset();
         _cachedGTTex = nil;
         _cachedGTCamIndex = -1;
+        _cachedGTW = 0;
+        _cachedGTH = 0;
 
         _edit.init_from_owned(owned, cbm, _model.model_path);
         [self _uploadEditToRasterizer];
+        [self _syncAtomics];
         return YES;
     } catch (const std::exception& e) {
         set_error(error, 7, e.what());
@@ -1243,6 +1429,7 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
     if (_live || !_rast) return;
     if (enabled && !_rast->is_compact_fp16()) _rast->enable_compact_fp16();
     else if (!enabled && _rast->is_compact_fp16()) _rast->disable_compact_fp16();
+    [self _syncAtomics];
 }
 
 - (void)closeScene {
@@ -1255,9 +1442,12 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
     _model = igs::ModelFolder{};
     _cachedGTTex = nil;
     _cachedGTCamIndex = -1;
+    _cachedGTW = 0;
+    _cachedGTH = 0;
     _hasScene = false;
     _sceneName.clear();
     _camIndex = 0;
+    [self _syncAtomics];
 }
 
 - (BOOL)renderToTexture:(id<MTLTexture>)texture
@@ -1267,7 +1457,11 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
              splatScale:(float)splatScale
                 frameMs:(double * _Nullable)outMs
                   error:(NSError * _Nullable * _Nullable)error {
-    std::lock_guard<std::recursive_mutex> lk(_mu);
+    std::unique_lock<std::recursive_mutex> lk(_mu, std::try_to_lock);
+    if (!lk.owns_lock()) {
+        // Avoid stalling the UI thread while a background export or evaluation holds the engine lock.
+        return NO;
+    }
     if (!_hasScene || !_rast || _rast->gaussian_count() == 0 || width == 0 || height == 0 || !texture) {
         return NO;
     }
@@ -1294,39 +1488,72 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
 }
 
 - (nullable id<MTLTexture>)gtTextureForCurrentCamera {
-    std::lock_guard<std::recursive_mutex> lk(_mu);
+    return [self gtTextureForCurrentCameraWithWidth:0 height:0];
+}
+
+- (nullable id<MTLTexture>)gtTextureForCurrentCameraWithWidth:(uint32_t)reqW height:(uint32_t)reqH {
+    std::unique_lock<std::recursive_mutex> lk(_mu, std::try_to_lock);
+    if (!lk.owns_lock()) return _cachedGTTex;
     if (!_live || _live->scene().train_views.empty()) return nil;
     const NSInteger nv = static_cast<NSInteger>(_live->scene().train_views.size());
     const NSInteger idx = std::clamp<NSInteger>(_camIndex, 0, nv - 1);
-    if (_cachedGTTex && _cachedGTCamIndex == idx) return _cachedGTTex;
+    const auto& tv = _live->scene().train_views[static_cast<size_t>(idx)];
+    const uint32_t dstW = (reqW > 0) ? reqW : tv.width;
+    const uint32_t dstH = (reqH > 0) ? reqH : tv.height;
+    if (_cachedGTTex && _cachedGTCamIndex == idx && _cachedGTW == dstW && _cachedGTH == dstH) {
+        return _cachedGTTex;
+    }
     try {
-        const auto& tv = _live->scene().train_views[static_cast<size_t>(idx)];
         auto h = _live->image_cache().acquire_full_res(*_ctx, tv);
         if (!h.img || !h.img->valid()) return nil;
         const uint32_t w = tv.width, hh = tv.height;
         const size_t plane = size_t(w) * size_t(hh);
         const uint8_t* src = h.img->data_as<uint8_t>();
-        std::vector<uint8_t> bgra(plane * 4u);
+        std::vector<uint8_t> srcBGRA(plane * 4u);
         for (size_t i = 0; i < plane; ++i) {
-            bgra[4 * i + 0] = src[2 * plane + i];
-            bgra[4 * i + 1] = src[plane + i];
-            bgra[4 * i + 2] = src[i];
-            bgra[4 * i + 3] = 255;
+            srcBGRA[4 * i + 0] = src[2 * plane + i];
+            srcBGRA[4 * i + 1] = src[plane + i];
+            srcBGRA[4 * i + 2] = src[i];
+            srcBGRA[4 * i + 3] = 255;
+        }
+        const uint8_t* uploadPtr = srcBGRA.data();
+        std::vector<uint8_t> resampledBGRA;
+        if (dstW != w || dstH != hh) {
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            const CGBitmapInfo bmpInfo = static_cast<uint32_t>(kCGImageAlphaPremultipliedFirst) |
+                                         static_cast<uint32_t>(kCGBitmapByteOrder32Little);
+            CGContextRef srcCtx = CGBitmapContextCreate(
+                srcBGRA.data(), w, hh, 8, size_t(w) * 4u, cs, bmpInfo);
+            CGImageRef srcImg = srcCtx ? CGBitmapContextCreateImage(srcCtx) : nullptr;
+            if (srcCtx) CGContextRelease(srcCtx);
+            resampledBGRA.assign(size_t(dstW) * size_t(dstH) * 4u, 0);
+            CGContextRef dstCtx = CGBitmapContextCreate(
+                resampledBGRA.data(), dstW, dstH, 8, size_t(dstW) * 4u, cs, bmpInfo);
+            CGColorSpaceRelease(cs);
+            if (srcImg && dstCtx) {
+                CGContextSetInterpolationQuality(dstCtx, kCGInterpolationHigh);
+                CGContextDrawImage(dstCtx, CGRectMake(0, 0, dstW, dstH), srcImg);
+                uploadPtr = resampledBGRA.data();
+            }
+            if (dstCtx) CGContextRelease(dstCtx);
+            if (srcImg) CGImageRelease(srcImg);
         }
         id<MTLDevice> dev = (__bridge id<MTLDevice>)_ctx->mtl_device();
         MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                      width:w
-                                                                                     height:hh
+                                                                                      width:dstW
+                                                                                     height:dstH
                                                                                   mipmapped:NO];
         td.usage = MTLTextureUsageShaderRead;
         id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
         if (!tex) return nil;
-        [tex replaceRegion:MTLRegionMake2D(0, 0, w, hh)
+        [tex replaceRegion:MTLRegionMake2D(0, 0, dstW, dstH)
                mipmapLevel:0
-                 withBytes:bgra.data()
-               bytesPerRow:w * 4u];
+                 withBytes:uploadPtr
+               bytesPerRow:dstW * 4u];
         _cachedGTTex = tex;
         _cachedGTCamIndex = idx;
+        _cachedGTW = dstW;
+        _cachedGTH = dstH;
         return tex;
     } catch (...) {
         return nil;
@@ -1621,8 +1848,16 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
         if (targetCount == 0 || targetCount >= curData.count) return YES;
         igs_metal::OwnedGaussianData dec;
         igs_metal::decimate_gaussians(make_export_view(curData), targetCount, dec, _ctx.get());
+        // Bake the accumulated edit similarity transform into stored cameras before resetting _edit.cur to identity.
+        const auto bakedR = _edit.cur.rot;
+        const auto bakedT = _edit.cur.trans;
+        const double bakedS = double(_edit.cur.scale);
+        for (auto& ce : _model.train_cameras) ce = transform_camera_entry(ce, bakedR, bakedT, bakedS);
+        for (auto& ce : _model.test_cameras)  ce = transform_camera_entry(ce, bakedR, bakedT, bakedS);
+        _model.cameras_extent *= bakedS;
         _edit.init_from_owned(dec, _edit.compact_box_mult, _edit.source_path);
         [self _uploadEditToRasterizer];
+        [self _syncAtomics];
         return YES;
     } catch (const std::exception& e) {
         set_error(error, 11, e.what());
@@ -1797,24 +2032,9 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
         mh.reserve(_model.train_cameras.size());
 
         for (const auto& e : _model.train_cameras) {
-            igs::CameraEntry etx = e;
-            if (!_live && _edit.has_base) {
-                const auto& R = _edit.cur.rot;
-                const auto& t = _edit.cur.trans;
-                const double s = double(_edit.cur.scale);
-                const double px = e.position[0] * s;
-                const double py = e.position[1] * s;
-                const double pz = e.position[2] * s;
-                etx.position[0] = R[0]*px + R[1]*py + R[2]*pz + t[0];
-                etx.position[1] = R[3]*px + R[4]*py + R[5]*pz + t[1];
-                etx.position[2] = R[6]*px + R[7]*py + R[8]*pz + t[2];
-                for (int r = 0; r < 3; ++r)
-                    for (int c = 0; c < 3; ++c)
-                        etx.rotation[r * 3 + c] =
-                            R[r * 3 + 0] * e.rotation[0 * 3 + c] +
-                            R[r * 3 + 1] * e.rotation[1 * 3 + c] +
-                            R[r * 3 + 2] * e.rotation[2 * 3 + c];
-            }
+            igs::CameraEntry etx = (!_live && _edit.has_base)
+                ? transform_camera_entry(e, _edit.cur.rot, _edit.cur.trans, double(_edit.cur.scale))
+                : e;
             const int ew = std::max(1, etx.width);
             const int eh = std::max(1, etx.height);
             const float sc = (std::max(ew, eh) > 640) ? (640.0f / float(std::max(ew, eh))) : 1.0f;

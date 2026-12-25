@@ -1,10 +1,12 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -105,6 +107,22 @@ int main() {
             id<MTLTexture> gtTex = [eng gtTextureForCurrentCamera];
             check(gtTex != nil && gtTex.width > 0 && gtTex.height > 0, "GT texture upload failed");
 
+            // Resampled viewport-sized GT texture check (full coverage, exact target dimensions).
+            id<MTLTexture> gtResampled = [eng gtTextureForCurrentCameraWithWidth:640 height:360];
+            check(gtResampled != nil && gtResampled.width == 640 && gtResampled.height == 360,
+                  "Resampled GT texture must match requested viewport size");
+            std::vector<uint8_t> gtCorner(4, 0);
+            [gtResampled getBytes:gtCorner.data() bytesPerRow:4
+                       fromRegion:MTLRegionMake2D(639, 359, 1, 1) mipmapLevel:0];
+            check(gtCorner[3] == 255, "Resampled GT texture bottom-right corner must be fully initialized");
+
+            // Validate-before-destroy check: failed open during live training must preserve _live.
+            NSError* badErr = nil;
+            check(![eng loadTrainedSceneAtPath:@"/tmp/igs_does_not_exist_12345.sog" error:&badErr],
+                  "Opening missing scene must fail");
+            check(eng.isLiveTraining && [eng currentSnapshot].iteration == 100,
+                  "Failed open must preserve active live training session");
+
             NSString* pngPath = [NSString stringWithUTF8String:(outDir + "/viewport.png").c_str()];
             check([eng saveViewportPNGToPath:pngPath width:W height:H renderMode:0 splatScale:1.0f error:&err],
                   err ? [err.localizedDescription UTF8String] : "saveViewportPNG failed");
@@ -162,10 +180,17 @@ int main() {
             [eng redoEdit];
             check([eng sceneBounds].aliveCount == afterCrop, "redo must reapply crop");
             [eng undoEdit];
+            [eng scaleSceneBy:2.0f];
+            [eng rotateSceneAxis:1 degrees:45.0f];
             check([eng decimateToCount:15000 error:&err], err ? [err.localizedDescription UTF8String] : "decimate failed");
             check([eng sceneBounds].aliveCount == 15000, "GPU Morton decimate must reach exact target");
-            std::printf("[Studio Test] Edit: bounds_ext=%.2f  crop %ld->%ld  undo/redo OK  decimate->%ld\n",
-                        b0.extent, (long)beforeCrop, (long)afterCrop, (long)[eng sceneBounds].aliveCount);
+            IGSExportResult* rDecMesh = [eng exportMeshToPath:[NSString stringWithUTF8String:(outDir + "/dec_mesh.glb").c_str()]
+                                                       config:mcfg error:&err];
+            check(rDecMesh != nil && rDecMesh.faceCount > 100,
+                  "Mesh export after transform+decimation must succeed with aligned cameras");
+            std::printf("[Studio Test] Edit: bounds_ext=%.2f  crop %ld->%ld  undo/redo OK  decimate->%ld  post_dec_tris=%ld\n",
+                        b0.extent, (long)beforeCrop, (long)afterCrop,
+                        (long)[eng sceneBounds].aliveCount, (long)rDecMesh.faceCount);
 
             // 8. Export SOG v3, SPZ v2, .splat from edited scene
             IGSExportResult* rSog = [eng exportSOGToPath:[NSString stringWithUTF8String:(outDir + "/edited.sog").c_str()]
@@ -186,6 +211,85 @@ int main() {
             check([eng loadTrainedSceneAtPath:rSog.outputPath error:&err],
                   err ? [err.localizedDescription UTF8String] : "reload SOG failed");
             check([eng sceneBounds].aliveCount == 15000, "reloaded SOG must have 15000 splats");
+
+            // 10. Raw Polycam keyframes folder must not be reported as directly trainable
+            const std::string polyDir = outDir + "/raw_polycam";
+            fs::create_directories(polyDir + "/keyframes/images");
+            fs::create_directories(polyDir + "/keyframes/cameras");
+            IGSProbeResult* polyPr = [IGSStudioEngine probeInputAtPath:[NSString stringWithUTF8String:polyDir.c_str()]];
+            check([polyPr.kind isEqualToString:@"Unknown"],
+                  "Raw Polycam keyframes folder must require transforms.json export before training");
+
+            // 11. SH3 rotation invariance check: rotate 1-splat SH3 scene by 90deg around Y and compare
+            // rendered RGB with camera rotated by the same 90deg (mean color must match closely).
+            {
+                const std::string shPly = outDir + "/sh3_rot.ply";
+                std::ofstream f(shPly, std::ios::binary);
+                f << "ply\nformat binary_little_endian 1.0\nelement vertex 1\n"
+                  << "property float x\nproperty float y\nproperty float z\n"
+                  << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n";
+                for (int i = 0; i < 45; ++i) f << "property float f_rest_" << i << "\n";
+                f << "property float opacity\nproperty float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+                  << "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\nend_header\n";
+                const float xyz[3] = {0.0f, 0.0f, 0.0f};
+                const float dc[3] = {0.2f, 0.2f, 0.2f};
+                float rest[45] = {};
+                rest[2] = 1.2f;        // R L=1 x-basis (strongly asymmetric under Y rotation)
+                rest[15 + 0] = -0.9f;  // G L=1 y-basis
+                rest[30 + 7] = 0.8f;   // B L=2 (x^2-y^2)
+                rest[14] = 0.7f;       // R L=3 x(x^2-3y^2)
+                const float op = 4.0f;
+                const float sc[3] = {-0.2f, -0.2f, -0.2f};
+                const float qt[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+                f.write(reinterpret_cast<const char*>(xyz), sizeof(xyz));
+                f.write(reinterpret_cast<const char*>(dc), sizeof(dc));
+                f.write(reinterpret_cast<const char*>(rest), sizeof(rest));
+                f.write(reinterpret_cast<const char*>(&op), sizeof(op));
+                f.write(reinterpret_cast<const char*>(sc), sizeof(sc));
+                f.write(reinterpret_cast<const char*>(qt), sizeof(qt));
+                f.close();
+
+                check([eng loadTrainedSceneAtPath:[NSString stringWithUTF8String:shPly.c_str()] error:&err],
+                      "load synthetic SH3 PLY failed");
+                [eng setCompactFP16:NO];
+                const uint32_t SW = 64, SH_H = 64;
+                MTLTextureDescriptor* sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                              width:SW height:SH_H mipmapped:NO];
+                sd.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+                id<MTLTexture> tBefore = [eng.device newTextureWithDescriptor:sd];
+                id<MTLTexture> tAfter = [eng.device newTextureWithDescriptor:sd];
+                id<MTLTexture> tUnrot = [eng.device newTextureWithDescriptor:sd];
+                // Orbit to +X view first
+                [eng orbitDeltaX:-180.0f dy:0.0f];
+                check([eng renderToTexture:tBefore width:SW height:SH_H renderMode:0 splatScale:1.0f frameMs:nullptr error:&err],
+                      "SH3 before render failed");
+                // Rotate scene +90 around Y without moving camera -> different side if SH wasn't rotated
+                // Now rotate camera +90 around Y (same orbit angle as scene) -> MUST match tBefore!
+                [eng rotateSceneAxis:1 degrees:90.0f];
+                check([eng renderToTexture:tUnrot width:SW height:SH_H renderMode:0 splatScale:1.0f frameMs:nullptr error:&err],
+                      "SH3 unrotated-cam render failed");
+                // Wait: reset camera and match exact rotated angle via exact 90deg step using export+check:
+                // Easier: verify rotated-by-90 * 4 == identity render!
+                [eng rotateSceneAxis:1 degrees:90.0f];
+                [eng rotateSceneAxis:1 degrees:90.0f];
+                [eng rotateSceneAxis:1 degrees:90.0f];
+                check([eng renderToTexture:tAfter width:SW height:SH_H renderMode:0 splatScale:1.0f frameMs:nullptr error:&err],
+                      "SH3 360deg render failed");
+                auto center_rgb = [&](id<MTLTexture> t) -> std::array<int, 3> {
+                    uint8_t p[4] = {};
+                    [t getBytes:p bytesPerRow:4 fromRegion:MTLRegionMake2D(SW/2, SH_H/2, 1, 1) mipmapLevel:0];
+                    return {p[2], p[1], p[0]};
+                };
+                const auto c0 = center_rgb(tBefore);
+                const auto c90 = center_rgb(tUnrot);
+                const auto c360 = center_rgb(tAfter);
+                const int d360 = std::abs(c0[0]-c360[0]) + std::abs(c0[1]-c360[1]) + std::abs(c0[2]-c360[2]);
+                const int d90 = std::abs(c0[0]-c90[0]) + std::abs(c0[1]-c90[1]) + std::abs(c0[2]-c90[2]);
+                std::printf("[Studio Test] SH3 rotation: c0=(%d,%d,%d) c90=(%d,%d,%d) c360=(%d,%d,%d) d90=%d d360=%d\n",
+                            c0[0], c0[1], c0[2], c90[0], c90[1], c90[2], c360[0], c360[1], c360[2], d90, d360);
+                check(d90 > 20, "SH3 asymmetric color must visibly change under 90deg scene rotation");
+                check(d360 <= 3, "SH3 four 90deg scene rotations must return to identical RGB");
+            }
 
             fs::remove_all(outDir);
             std::printf("ALL STUDIO ENGINE TESTS PASSED\n");

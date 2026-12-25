@@ -214,11 +214,16 @@ final class StudioViewModel: ObservableObject {
         exportSelection.outputDir = pr.recommendedOutputDir
         exportSelection.baseName = url.deletingPathExtension().lastPathComponent
         preprocessedDepthsDir = ""
+        params.depthsDir = ""
+        params.masksDir = ""
 
         if pr.hasSensorDepth {
             params.useDepthSupervision = true
             params.depthMode = 1
             params.lambdaDepth = 0.1
+        } else {
+            params.useDepthSupervision = false
+            params.depthMode = 3
         }
         log(.info, "Loaded input '\(url.lastPathComponent)' — \(pr.kind): \(pr.detailSummary)")
         statusMessage = "\(pr.kind) · \(pr.detailSummary)"
@@ -297,6 +302,55 @@ final class StudioViewModel: ObservableObject {
         return nil
     }
 
+    private func findTrainBinary() -> String? {
+        let fm = FileManager.default
+        let appParent = Bundle.main.bundleURL.deletingLastPathComponent()
+        let execParent = Bundle.main.executableURL?.deletingLastPathComponent()
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
+        var cands: [String] = [
+            appParent.appendingPathComponent("instantgs-train").path,
+            cwd.appendingPathComponent("build/instantgs-train").path,
+            "/opt/homebrew/bin/instantgs-train",
+            "/usr/local/bin/instantgs-train",
+        ]
+        if let ep = execParent {
+            cands.insert(ep.appendingPathComponent("instantgs-train").path, at: 0)
+        }
+        if let found = cands.first(where: { fm.isExecutableFile(atPath: $0) }) {
+            return found
+        }
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                let p = String(dir) + "/instantgs-train"
+                if fm.isExecutableFile(atPath: p) { return p }
+            }
+        }
+        return nil
+    }
+
+    nonisolated private func launchInProcessGroup(executable: String, arguments: [String]) -> Process {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        // Use a tiny Python trampoline so the pipeline and all child subprocesses (ffmpeg/COLMAP/train)
+        // share a dedicated session/process group that cancelPreprocess() can terminate atomically.
+        let trampoline = """
+        import os, signal, subprocess, sys
+        os.setsid()
+        child = subprocess.Popen(sys.argv[1:])
+        def _fwd(signum, frame):
+            try:
+                os.killpg(os.getpgid(child.pid), signal.SIGTERM)
+            except OSError:
+                pass
+        signal.signal(signal.SIGTERM, _fwd)
+        signal.signal(signal.SIGINT, _fwd)
+        rc = child.wait()
+        sys.exit(rc)
+        """
+        proc.arguments = ["-c", trampoline, executable] + arguments
+        return proc
+    }
+
     func runDA3MonoDepthOnly() {
         guard let src = selectedURL else { return }
         guard let py = findPythonBinary(), let script = findCaptureScript() else {
@@ -312,8 +366,6 @@ final class StudioViewModel: ObservableObject {
 
         let opts = preprocess
         workerQueue.async { [weak self] in
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: py)
             let code = """
             import sys
             from pathlib import Path
@@ -329,7 +381,7 @@ final class StudioViewModel: ObservableObject {
             )
             print('DA3_OUT_DIR=' + (str(out) if out else ''))
             """
-            proc.arguments = ["-c", code]
+            guard let proc = self?.launchInProcessGroup(executable: py, arguments: ["-c", code]) else { return }
             let pipe = Pipe()
             proc.standardOutput = pipe
             proc.standardError = pipe
@@ -388,12 +440,18 @@ final class StudioViewModel: ObservableObject {
             log(.error, lastError!)
             return
         }
+        guard let trainBin = findTrainBinary() else {
+            lastError = "Could not locate instantgs-train binary next to InstantGSStudio.app or in PATH."
+            log(.error, lastError!)
+            return
+        }
         let outDir = params.outputDir.isEmpty ? (probe?.recommendedOutputDir ?? src.path + "_instantgs") : params.outputDir
         isPreprocessing = true
         showLogDrawer = true
         statusMessage = "Running capture_to_splat.py on video..."
         var args = [
             script, src.path, "-o", outDir,
+            "--train-bin", trainBin,
             "--iterations", "\(params.iterations)",
             "-r", "\(params.resolution)",
             "--video-fps", "\(preprocess.videoFPS)",
@@ -407,11 +465,9 @@ final class StudioViewModel: ObservableObject {
         if !params.useBilaGrid { args.append("--no-bilagrid") }
         if exportSelection.exportUSDZ { args += ["--mesh-texture", "--mesh-faces", "\(exportSelection.meshTargetFaces)"] }
 
-        log(.info, "Launching capture_to_splat.py...")
+        log(.info, "Launching capture_to_splat.py (train-bin: \(trainBin))...")
         workerQueue.async { [weak self] in
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: py)
-            proc.arguments = args
+            guard let proc = self?.launchInProcessGroup(executable: py, arguments: args) else { return }
             let pipe = Pipe()
             proc.standardOutput = pipe
             proc.standardError = pipe
@@ -456,11 +512,30 @@ final class StudioViewModel: ObservableObject {
     }
 
     func cancelPreprocess() {
-        preprocessTask?.terminate()
-        preprocessTask = nil
-        isPreprocessing = false
-        statusMessage = "Preprocessing cancelled"
-        log(.warning, "Preprocessing cancelled by user")
+        guard let proc = preprocessTask else { return }
+        statusMessage = "Stopping pipeline subprocesses..."
+        log(.warning, "Cancelling pipeline process group (PID \(proc.processIdentifier))...")
+        let pid = proc.processIdentifier
+        if pid > 0 {
+            kill(-pid, SIGTERM)
+        }
+        proc.terminate()
+        // Keep isPreprocessing = true until the worker queue observes waitUntilExit() complete,
+        // preventing another job from overwriting the same output directory while children exit.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let deadline = Date().addingTimeInterval(3.0)
+            while proc.isRunning && Date() < deadline {
+                usleep(50_000)
+            }
+            if proc.isRunning && pid > 0 {
+                kill(-pid, SIGKILL)
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.statusMessage = "Preprocessing cancelled"
+                self.log(.warning, "Preprocessing process group stopped")
+            }
+        }
     }
 
     nonisolated private func pyQuote(_ s: String) -> String {
@@ -475,6 +550,11 @@ final class StudioViewModel: ObservableObject {
     func startTraining() {
         guard let src = selectedURL else {
             lastError = "Select a capture dataset first."
+            return
+        }
+        if probe?.kind == "Unknown" {
+            lastError = probe?.detailSummary ?? "Unsupported capture format."
+            log(.error, lastError!)
             return
         }
         if probe?.isVideo == true {
