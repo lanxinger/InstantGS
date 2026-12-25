@@ -1,8 +1,8 @@
 class InstantgsMetal < Formula
   desc "Apple Silicon (Metal 4.1, macOS 27+) port of InstantGS 3D Gaussian Splatting trainer & viewer"
   homepage "https://github.com/lanxinger/InstantGS"
-  url "https://github.com/lanxinger/InstantGS/archive/refs/tags/v0.5.0-metal.tar.gz"
-  sha256 "48234ef2168b8861fc1467c7b28c6bf9db3dc7911384fdfec146c3cc0708f6b1"
+  url "https://github.com/lanxinger/InstantGS/archive/refs/tags/v0.6.0-metal.tar.gz"
+  sha256 "ea4a17cff2d1e8b3be94b478f7269bdf46aedf318ef3d04575d4405beeb5ace3"
   head "https://github.com/lanxinger/InstantGS.git", branch: "main"
   license "Apache-2.0"
 
@@ -10,6 +10,7 @@ class InstantgsMetal < Formula
   depends_on :macos
   depends_on "cmake" => :build
   depends_on "ninja" => :build
+  depends_on "webp" => :build
   depends_on "glfw"
 
   def install

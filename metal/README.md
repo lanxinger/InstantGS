@@ -298,7 +298,7 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (`1,000` iterations, `--eval
 *Note: `Test LPIPS` uses real AlexNet LPIPS (`lpips 0.1.4` on PyTorch MPS) evaluated over held-out `i % 8 == 0` views. On `playroom`, held-out test quality peaks around 3k–7k iterations before mildly overfitting at 30k (`35.66 dB` train vs `28.53 dB` test).*
 
 ### Releases & Continuous Integration
-- Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.5.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.5.0-metal) (`instantgs-metal-v0.5.0-macos-arm64.tar.gz`, `instantgs_metal-0.5.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal).
+- Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.6.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.6.0-metal) (`instantgs-metal-v0.6.0-macos-arm64.tar.gz`, `instantgs_metal-0.6.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
 
 ### Running Verification Suites
