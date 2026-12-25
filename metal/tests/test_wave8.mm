@@ -714,7 +714,7 @@ void test_6_2dgs_planar_densification(MetalContext& ctx) {
         st.grad_accum = 1.0f;
         st.grad_abs_accum = 1.0f;
         st.denom = 1u;
-        st.ever_visible = 1u;
+        st.max_screen_extent = 0.0f;
         *const_cast<MetalBuffer&>(dm.densification_stats_buf()).data_as<DensificationStats>() = st;
 
         TrainConfig cfg{};
@@ -776,7 +776,7 @@ void test_6_2dgs_planar_densification(MetalContext& ctx) {
         ds.grad_accum = 1.0f;
         ds.grad_abs_accum = 1.0f;
         ds.denom = 1u;
-        ds.ever_visible = 1u;
+        ds.max_screen_extent = 0.0f;
         *const_cast<MetalBuffer&>(dm.densification_stats_buf()).data_as<DensificationStats>() = ds;
 
         const auto ev = dm.run_structure_densify(cfg, 1.0f);

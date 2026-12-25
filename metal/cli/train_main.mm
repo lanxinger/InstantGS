@@ -29,13 +29,14 @@ namespace {
 
 constexpr const char* kUsage =
     "instantgs-train -s SOURCE_PATH -m MODEL_PATH [-i images] [-r RES] "
-    "[--iterations N] [--eval] [--white_background] [--compact_box_mult M] "
+    "[--iterations N] [--quality | --fast_preset] [--fast_ssim] [--no_anneal_cbm] [--bg_noise F] "
+    "[--eval] [--white_background] [--compact_box_mult M] "
     "[--lambda_dssim D] [--lambda_opacity_reg F] [--lambda_scale_reg F] "
     "[--max_gaussians K] [--prune_max_scale F] [--densify_until_iter N] "
     "[--batch_size B] [--progressive | --no_progressive] [--fp32_sh_moments] [--sh_degree D] "
     "[--masks DIR|none] [--alpha_masks] [--invert_masks] [--no_undistort] "
     "[--appearance] [--appearance_lr F] [--appearance_reg F] "
-    "[--mip_splatting] [--mip_3d_filter_size F] [--filter_2d_var F] "
+    "[--mip_splatting | --no_mip_splatting] [--mip_3d_filter_size F] [--filter_2d_var F] "
     "[--depths DIR|none] [--depth_mode inv|metric|pearson|pearson_disp] "
     "[--lambda_depth F] [--depth_decay F] [--depth_scale F] "
     "[--async_pipeline | --no_async_pipeline] "
@@ -111,7 +112,7 @@ int main(int argc, char** argv) {
         uint32_t mesh_atlas_res = 2048;
         bool lambda_normal_explicit = false;
         bool lambda_distort_explicit = false;
-        bool opacity_reg_explicit = false;
+        igs_metal::ScheduleOverrides sched_ov{};
         igs_metal::SceneLoadOptions load_opts{};
         int progressive_override = -1;
         bool batch_size_explicit = false;
@@ -151,20 +152,34 @@ int main(int argc, char** argv) {
                 load_opts.image_cache_mb = static_cast<size_t>(std::max(0, std::stoi(next())));
             } else if (a == "--iterations") {
                 cfg.iterations = static_cast<uint32_t>(std::max(1, std::stoi(next())));
+            } else if (a == "--quality") {
+                cfg.quality_preset = igs_metal::QualityPreset::Quality;
+            } else if (a == "--fast_preset") {
+                cfg.quality_preset = igs_metal::QualityPreset::Fast;
+            } else if (a == "--fast_ssim") {
+                cfg.use_ssim_11x11 = false;
+                sched_ov.ssim_explicit = true;
+            } else if (a == "--no_anneal_cbm") {
+                sched_ov.no_anneal_cbm = true;
+            } else if (a == "--bg_noise") {
+                cfg.bg_noise = std::clamp(std::stof(next()), 0.0f, 0.5f);
+                sched_ov.bg_noise_explicit = true;
             } else if (a == "--densify_until_iter") {
                 cfg.densify_until_iter = static_cast<uint32_t>(std::max(0, std::stoi(next())));
+                sched_ov.densify_until_explicit = true;
             } else if (a == "--eval") {
                 load_opts.eval_split = true;
             } else if (a == "--white_background" || a == "-w") {
                 cfg.white_background = true;
             } else if (a == "--compact_box_mult") {
                 cfg.compact_box_mult = std::stof(next());
+                sched_ov.compact_box_mult_explicit = true;
             } else if (a == "--lambda_dssim") {
                 cfg.lambda_dssim = std::stof(next());
                 cfg.lambda_l1 = 1.0f - cfg.lambda_dssim;
             } else if (a == "--lambda_opacity_reg") {
                 cfg.lambda_opacity_reg = std::max(0.0f, std::stof(next()));
-                opacity_reg_explicit = true;
+                sched_ov.opacity_reg_explicit = true;
             } else if (a == "--lambda_scale_reg") {
                 cfg.lambda_scale_reg = std::max(0.0f, std::stof(next()));
             } else if (a == "--prune_max_scale") {
@@ -177,6 +192,10 @@ int main(int argc, char** argv) {
                 cfg.appearance_reg = std::max(0.0f, std::stof(next()));
             } else if (a == "--mip_splatting") {
                 cfg.use_mip_splatting = true;
+                sched_ov.mip_explicit = true;
+            } else if (a == "--no_mip_splatting") {
+                cfg.use_mip_splatting = false;
+                sched_ov.mip_explicit = true;
             } else if (a == "--mip_3d_filter_size") {
                 cfg.mip_3d_filter_size = std::max(0.0f, std::stof(next()));
             } else if (a == "--filter_2d_var") {
@@ -296,8 +315,9 @@ int main(int argc, char** argv) {
             cfg.lambda_distort = 2.0f;
         }
         if (cfg.use_mcmc) {
-            if (!opacity_reg_explicit) cfg.lambda_opacity_reg = 5.0e-4f;
+            if (!sched_ov.opacity_reg_explicit) cfg.lambda_opacity_reg = 5.0e-4f;
         }
+        igs_metal::apply_training_schedule(cfg, sched_ov);
         if (cfg.use_bilagrid && cfg.use_appearance) {
             std::cerr << "Note: both --bilagrid and --appearance set; using --bilagrid.\n";
             cfg.use_appearance = false;
@@ -320,10 +340,14 @@ int main(int argc, char** argv) {
         const auto t_loaded = std::chrono::steady_clock::now();
         const uint32_t init_P = static_cast<uint32_t>(scene.points_xyz.size() / 3u);
         std::printf("Loaded %s scene: %zu train, %zu test, %u pts, extent=%.3f "
-                    "(masked=%zu, depths=%zu, undistorted=%zu, progressive=%s, fp16_sh=%s, "
+                    "(preset=%s, ssim=%s, cbm=%.2f->%.2f, bg_noise=%.2f, densify_until=%u, "
+                    "masked=%zu, depths=%zu, undistorted=%zu, progressive=%s, fp16_sh=%s, "
                     "app=%s, bilagrid=%s, 2dgs=%s, ln=%.3f, mip=%s, f2d=%.2f, async=%s, cache=%zuMB)\n",
                     scene.dataset_type.c_str(),
                     scene.train_views.size(), scene.test_views.size(), init_P, scene.cameras_extent,
+                    igs_metal::effective_quality_mode(cfg) ? "quality" : "fast",
+                    cfg.use_ssim_11x11 ? "11x11" : "3x3",
+                    cfg.compact_box_mult, cfg.compact_box_mult_final, cfg.bg_noise, cfg.densify_until_iter,
                     scene.masked_view_count, scene.depth_view_count, scene.undistorted_view_count,
                     progressive ? "on" : "off", fp16_sh ? "on" : "off",
                     cfg.use_appearance ? "on" : "off",
@@ -416,19 +440,22 @@ int main(int argc, char** argv) {
         }
         const std::array<float, 3> bg = cfg.white_background ? std::array<float, 3>{1, 1, 1}
                                                              : std::array<float, 3>{0, 0, 0};
-        igs_metal::LossConfig loss_cfg{cfg.lambda_l1, cfg.lambda_dssim, cfg.lambda_l2, 1e-4f, 9e-4f};
+        igs_metal::LossConfig loss_cfg{cfg.lambda_l1, cfg.lambda_dssim, cfg.lambda_l2, 1e-4f, 9e-4f, cfg.use_ssim_11x11};
 
         const auto t_init = std::chrono::steady_clock::now();
         std::mt19937 rng(42);
         std::uniform_int_distribution<size_t> view_dist(0, scene.train_views.size() - 1);
+        std::uniform_real_distribution<float> bg_jitter(-1.0f, 1.0f);
 
-        const uint32_t quarter_end = cfg.iterations * 4u / 10u;
-        const uint32_t half_end = cfg.iterations * 6u / 10u;
+        uint32_t quarter_end = 0u, half_end = 0u;
+        igs_metal::progressive_mip_ends(cfg.iterations, quarter_end, half_end);
+        const uint32_t mip_freeze_iter = static_cast<uint32_t>(float(cfg.iterations) * cfg.mip_freeze_fraction);
         int prev_lvl = -1;
         bool released_q = false, released_h = false, released_st = false;
 
         for (uint32_t iter = 1; iter <= cfg.iterations; ++iter) @autoreleasepool {
             rast.set_sh_degree(igs_metal::sh_degree_at_iter(iter, cfg));
+            rast.set_compact_box_mult(igs_metal::compact_box_mult_at_iter(iter, cfg));
 
             int lvl = 0;
             uint32_t B = cfg.batch_size;
@@ -488,7 +515,14 @@ int main(int argc, char** argv) {
             ac.beta2 = cfg.adam_beta2;
             ac.eps = cfg.adam_eps;
             ac.scale_reg = (iter <= cfg.densify_until_iter) ? cfg.lambda_scale_reg : 0.0f;
-            ac.opacity_reg = cfg.lambda_opacity_reg;
+            if (cfg.continuous_opacity_decay && cfg.lambda_opacity_reg > 0.0f) {
+                const float decay_t = (cfg.densify_until_iter > 0u)
+                    ? std::clamp(float(iter) / float(cfg.densify_until_iter), 0.0f, 1.0f) : 1.0f;
+                ac.opacity_reg = (iter <= cfg.densify_until_iter)
+                    ? (cfg.lambda_opacity_reg * (1.0f - decay_t)) : 0.0f;
+            } else {
+                ac.opacity_reg = cfg.lambda_opacity_reg;
+            }
             ac.appearance_lr = cfg.appearance_lr;
             ac.appearance_reg = cfg.appearance_reg;
             ac.bilagrid_lr = cfg.bilagrid_lr;
@@ -579,8 +613,14 @@ int main(int argc, char** argv) {
                 };
             }
 
+            std::array<float, 3> bg_iter = bg;
+            if (cfg.bg_noise > 0.0f) {
+                for (int k = 0; k < 3; ++k) {
+                    bg_iter[k] = std::clamp(bg[k] + bg_jitter(rng) * cfg.bg_noise, 0.0f, 1.0f);
+                }
+            }
             const auto res = trainer.train_batch_step_ex(
-                batch_cams, batch_targets, batch_w, batch_h, bg, loss_cfg, ac, opts);
+                batch_cams, batch_targets, batch_w, batch_h, bg_iter, loss_cfg, ac, opts);
 
             if (use_pose_iter && pose_grads.size() == batch_ids.size()) {
                 const float pose_lr = igs_metal::exp_lr_decay(
@@ -614,6 +654,9 @@ int main(int argc, char** argv) {
                     if (ds.cloned || ds.split_children || ds.pruned) { density.reorder_morton(); topology_changed = true; }
                 } else if (in_density && iter % cfg.densification_interval == 0) {
                     trainer.flush_async();
+                    if (cfg.replace_dead_splats) {
+                        density.replace_dead_splats_step(cfg, iter * 4099u + 7u);
+                    }
                     const auto ds = density.run_long_axis_split(cfg, static_cast<float>(scene.cameras_extent), true, true);
                     if (ds.split_children || ds.pruned) { density.reorder_morton(); topology_changed = true; }
                 }
@@ -631,7 +674,8 @@ int main(int argc, char** argv) {
                     topology_changed = true;
                 }
             }
-            if (cfg.use_mip_splatting && (topology_changed || (iter <= cfg.densify_until_iter && iter % 100 == 0))) {
+            if (cfg.use_mip_splatting &&
+                (topology_changed || (iter <= mip_freeze_iter && iter <= cfg.densify_until_iter && iter % 100 == 0))) {
                 trainer.flush_async();
                 recompute_3d_filter();
             }
@@ -640,9 +684,9 @@ int main(int argc, char** argv) {
                 trainer.flush_async();
                 const double elapsed = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - t_init).count();
-                std::printf("[%4u/%4u] loss=%.5f  gaussians=%u  sh=%u  lvl=%d  bs=%u  train_t=%.2fs\n",
+                std::printf("[%4u/%4u] loss=%.5f  gaussians=%u  sh=%u  cbm=%.2f  lvl=%d  bs=%u  train_t=%.2fs\n",
                             iter, cfg.iterations, trainer.last_completed_loss(),
-                            rast.gaussian_count(), rast.sh_degree(),
+                            rast.gaussian_count(), rast.sh_degree(), rast.compact_box_mult(),
                             lvl, B, elapsed);
                 (void)res;
             }
@@ -678,7 +722,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        igs_metal::save_instantgs_metadata(model_path, scene, cfg.compact_box_mult, cfg.white_background, load_opts.eval_split);
+        igs_metal::save_instantgs_metadata(model_path, scene, rast.compact_box_mult(), cfg.white_background, load_opts.eval_split);
         const std::string ply_out = model_path + "/point_cloud/iteration_" + std::to_string(cfg.iterations) + "/point_cloud.ply";
         trainer.export_ply(ply_out);
         const double ply_mb = double(std::filesystem::file_size(ply_out)) / (1024.0 * 1024.0);

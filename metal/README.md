@@ -153,7 +153,12 @@ Example:
 | `--depth_scale` | `0` (auto) | Divisor converting raw depth values to scene units (e.g. `1000` for mm→m; `0` uses JSON `depth_unit_scale_factor` or defaults) |
 | `--async_pipeline` / `--no_async_pipeline` | on | Double-buffer `B=1` GPU training steps in flight (`--no_async_pipeline` forces sync) |
 | `--low_vram` / `--image_cache_mb N` | off (`0`) | Stream full-res images via bounded LRU cache (`--low_vram` = `384 MB`) |
-| `--densify_until_iter` | `700` | Stop densification after iteration `N` |
+| `--densify_until_iter` | auto | Stop densification after iteration `N` (Quality mode scales to `min(iters*0.6, 15000)`) |
+| `--quality` / `--fast_preset` | auto (`>= 2500`) | Force Quality (Brush-inspired calmer Adam, `11×11` D-SSIM, scaled schedule, `cbm→1.0`) or Fast (legacy 1k) profile |
+| `--fast_ssim` | off (`11×11` ON) | Use faster `3×3` fused D-SSIM loss instead of separable `11×11` Gaussian D-SSIM (`σ=1.5`) |
+| `--no_anneal_cbm` | off (anneal ON) | Keep `compact_box_mult` fixed instead of annealing `0.25 → 1.0` over the final `[80%, 95%]` of steps |
+| `--no_mip_splatting` | off | Explicitly disable default 3D Mip-Splatting in Quality mode |
+| `--bg_noise F` | `0.05` (Quality) | Per-step uniform background jitter amplitude in `[0, 0.5]` during training (clean background at eval) |
 | `--prune_max_scale` | `0.0` | Prune Gaussians larger than `F * cameras_extent` (`0` = disabled) |
 | `--max_gaussians` | `2000000` | Hard cap on Gaussian count during densification |
 | `--batch_size` | auto | Fixed mini-batch size (`1..8`); overrides progressive batch schedule |
@@ -228,7 +233,7 @@ open build/InstantGSStudio.app
 ```
 
 - **1. Ingest**: drag-and-drop or browse videos (`.mov`/`.mp4`), COLMAP, Polycam, ARKit / Nerfstudio `transforms.json`, or trained splat scenes (`.sog`/`.spz`/`.splat`/`.ply` / model folder); auto-probing with thumbnail filmstrip, workspace dataset quick-open, video extraction controls, Depth Anything V3 mono-depth runner (`capture_to_splat.py`), and **BiRefNet foreground auto-masking** (`auto_mask.py` with `BiRefNet`, `BiRefNet_lite`, and `BiRefNet_HR` presets, resolution/threshold/dilate/erode controls).
-- **2. Configure**: 4 tuned presets (*Fast Preview*, *Balanced 3DGS*, *Surface & Mesh 2DGS*, *Compact MCMC*), resolution/SH/progressive/low-VRAM controls, Mip-Splatting, Bilateral Grid, affine appearance, 2DGS + normal + Welford L2 depth distortion, gradient-weighted MCMC, depth supervision, and lens undistortion/masks.
+- **2. Configure**: 5 tuned presets (*Fast Preview*, *Balanced 3DGS*, *High Quality (7k)*, *Surface & Mesh 2DGS*, *Compact MCMC*), Quality Profile (`Auto` / `Fast` / `Quality`), `11×11` Gaussian D-SSIM toggle, Standard-3DGS tail annealing (`cbm → 1.0`), resolution/SH/progressive/low-VRAM controls, Mip-Splatting, Bilateral Grid, affine appearance, 2DGS + normal + Welford L2 depth distortion, gradient-weighted MCMC, depth supervision, and lens undistortion/masks.
 - **3. Live Train**: zero-copy Metal 4.1 `MTKView` viewport (`RGB` / `Depth` + pixel-locked draggable `Split GT` compare), floating `.ultraThinMaterial` HUD, live SwiftUI `Charts` (Loss / PSNR / Gaussian count), KPI tiles & ETA, Pause/Resume (`Space`), and on-demand GPU Train/Test PSNR & 11×11 SSIM evaluation.
 - **4. Inspect & Edit**: seamless Live → Edit handoff (baking 3D Mip & 2DGS flattening), FP16 compact toggle (`24 B/G`), Splat Scale / FOV sliders, PCA Auto-Level, Recenter, Scale/Rotate, AABB & Sphere crops, GPU Morton decimation, 10-level Undo/Redo (`Cmd+Z` / `Cmd+Shift+Z`), turntable, and 1080p PNG snapshots.
 - **5. Export Studio**: batch or single export to PlayCanvas **SOG v3**, Scaniverse **SPZ v2**, `.splat`, full PLY checkpoint (or standalone `.ply`), and photo-projected TSDF textured `.usdz` / `.glb` / `.obj` meshes, with inline **Quick Look**, **Reveal in Finder**, and **Copy Path**.
@@ -400,6 +405,28 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (macOS 27.4 / Metal 4.1):
 - **Metal 4.1 Joint Camera SE(3) Pose Optimization (`--opt_poses`)**: Exact analytical left-multiplicative SE(3) camera pose gradients in `backward_preprocess` + `backward_add_normal_grad` (covering position, covariance, SH view direction, and 2DGS normal consistency) with per-view Adam + Rodrigues retraction (`--opt_poses --pose_lr 1e-4 --pose_from_iter 100`).
 - **Extended Lens Distortion & Native Raw Captures**: Added `FULL_OPENCV` (rational `k1..k6, p1, p2`), `SIMPLE_RADIAL_FISHEYE`, and `RADIAL_FISHEYE` undistortion for RGB/masks/depth, plus direct zero-conversion C++ loaders for raw **Polycam `keyframes/`** (preferring `corrected_images`/`corrected_cameras` + LiDAR PNG depth) and **Record3D** (`metadata` + `rgbd/` with native macOS `libcompression` LZFSE `.depth` decoding and metric point-cloud init).
 
+### Wave 13: Quality Profile, `11×11` D-SSIM & Standard-3DGS Portability Benchmarks
+Measured on **Apple M4 Pro (24 GB unified memory)** (macOS 27.4 / Metal 4.1) using unified native-GT evaluation at **standard unclipped 3DGS tails (`compact_box_mult = 1.0`)**:
+- Added auto-scaled **Quality Profile** (default for `iterations >= 2500`, override via `--quality` / `--fast_preset`), separable **`11×11` Gaussian D-SSIM (`σ=1.5`)** with exact masked adjoints (`--fast_ssim` keeps `3×3`), **`compact_box_mult` tail annealing (`0.25 → 1.0` over `[80%, 95%]`)**, **never-upscale** loader clamping (e.g., `truck -r 1` loads exact `979×546` instead of upscaling `1957×1091`), **Brush-style refinement** (oversized screen-extent split, mass-conserving opacity `1 - (1 - α)^(1/√2)`, dead-splat slot replacement, gradient-ranked per-step growth cap, continuous opacity decay), and **FP16 SH Adam stability guards** (`eps >= 1e-6` + non-finite guard).
+
+| Scene | Engine / Run | Final P | Train (s) | it/s | Peak RSS | Self-Eval PSNR / SSIM | Native-GT `cbm=1.0` PSNR / SSIM |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `playroom` (`1264×832`) | Baseline InstantGS 3k | 543,982 | 36.92 | 81.3 | 1,538 MB | 29.73 / 0.8954 | 29.29 / 0.8978 |
+| `playroom` (`1264×832`) | **Wave 13 InstantGS 3k** | **459,284** | **25.29** | **118.6** | **1,229 MB** | 29.71 / 0.8962 | **29.92 / 0.9035** (`+0.63 dB`) |
+| `playroom` (`1264×832`) | Baseline InstantGS 7k | 550,325 | 94.27 | 74.3 | 1,546 MB | 29.75 / 0.8922 | 29.33 / 0.8978 |
+| `playroom` (`1264×832`) | Brush v1.0.0 7k (`f2d=0.3`) | 586,697 | 163.0 | 42.9 | 2,017 MB | 30.04 / 0.9104 | 29.95 / 0.9103 |
+| `playroom` (`1264×832`) | **Wave 13 InstantGS 7k** | **873,252** | **73.28** | **95.5** | **1,757 MB** | **30.20 / 0.9027** | **30.42 / 0.9099** (`+1.09 dB` vs base, **`+0.47 dB` & `2.22×` faster** vs Brush 7k) |
+| `playroom` (`1264×832`) | **Wave 13 InstantGS 15k** | **740,130** | **137.46** | **109.1** | **1,557 MB** | **30.31 / 0.9051** | **30.54 / 0.9124** (`+1.21 dB` vs base, **`+0.12 dB` vs Brush 15k peak**) |
+| `truck` (`979×546`) | Baseline InstantGS `-r2` 3k | 391,986 | 42.64 | 70.4 | 1,069 MB | 24.83 / 0.8719 | 23.60 / 0.8420 |
+| `truck` (`979×546`) | Wave 13 InstantGS `-r1` 3k | 595,537 | **36.94** | **81.2** | 1,230 MB | 23.34 / 0.8441 | 23.35 / 0.8448 |
+| `truck` (`979×546`) | Baseline InstantGS `-r2` 7k | 394,753 | 103.97 | 67.3 | 1,073 MB | 25.43 / 0.8812 | 24.02 / 0.8521 |
+| `truck` (`979×546`) | Brush v1.0.0 7k (`f2d=0.3`) | 1,193,262 | 242.0 | 28.9 | 2,305 MB | 25.04 / 0.8829 | 24.34 / 0.8639 |
+| `truck` (`979×546`) | **Wave 13 InstantGS `-r1` 7k** | **994,543** | **92.94** | **75.3** | **1,733 MB** | 24.29 / 0.8720 | **24.31 / 0.8727** (`+0.29 dB / +0.0206 SSIM` vs base, **`2.60×` faster** vs Brush 7k) |
+| `truck` (`979×546`) | Baseline InstantGS `-r2` 15k | 395,471 | 226.46 | 66.2 | 1,074 MB | 25.53 / 0.8823 | 23.81 / 0.8516 |
+| `truck` (`979×546`) | **Wave 13 InstantGS `-r1` 15k** | **877,534** | **170.29** | **88.1** | **1,608 MB** | **24.69 / 0.8781** | **24.71 / 0.8788** (`+0.90 dB / +0.0272 SSIM` vs base, **`+0.37 dB` & faster than Brush 7k**) |
+
+*Note: Scaling `iters > 8000` to ~9 structure-densify waves (`structure_densification_interval = 1000` @ 15k / `1600` @ 30k, `densification_interval = 200`, `max_growth_ratio_per_step = 0.25`) keeps `15k` runs under `900k` splats at `88–109 it/s` with zero overfitting on `playroom` (`30.54 dB / 0.9124`).*
+
 ### Releases & Continuous Integration
 - Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.7.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.7.0-metal) (`instantgs-metal-v0.7.0-macos-arm64.tar.gz`, `InstantGS-v0.7.0-macos-arm64.app.zip`, `instantgs_metal-0.7.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
@@ -417,6 +444,9 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (macOS 27.4 / Metal 4.1):
 ./build/instantgs-metal-wave9-test
 ./build/instantgs-metal-wave10-test
 ./build/instantgs-metal-wave11-test
+./build/instantgs-metal-wave12-test
+./build/instantgs-metal-wave13-test
+./build/instantgs-studio-test
 ```
 
 ## Python & PyTorch MPS Bindings

@@ -59,6 +59,8 @@ public:
     DensityEventStats run_mcmc_step(const TrainConfig& cfg, uint32_t seed);
     void inject_mcmc_noise(float lr_xyz, float noise_lr, uint32_t seed,
                            float opacity_thresh = 0.005f, float sharpness = 100.0f);
+    // Wave 13: Brush-style dead-splat slot replacement via mass-conserving 2-way splits.
+    DensityEventStats replace_dead_splats_step(const TrainConfig& cfg, uint32_t seed);
     const MetalBuffer& densification_stats_buf() const { return densification_stats_; }
 
 private:

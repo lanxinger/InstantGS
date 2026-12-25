@@ -10,6 +10,7 @@ kernel void adam_step_fp32(
 {
     if (i >= u.count) return;
     const float g = grad[i];
+    if (!isfinite(g)) return;
     const float p = param[i];
 
     const float m_new = u.beta1 * m[i] + (1.0f - u.beta1) * g;
@@ -42,7 +43,7 @@ inline void adam_update_elem(
     float inv_bc2_sqrt,
     float scale_reg)
 {
-    if (lr == 0.0f) return;
+    if (lr == 0.0f || !isfinite(grad)) return;
     const float m_new = beta1 * m + (1.0f - beta1) * grad;
     const float v_new = beta2 * v + (1.0f - beta2) * (grad * grad);
     m = m_new;
@@ -119,6 +120,7 @@ kernel void adam_step_sh_rest_fp16(
     constexpr float kInvMomentScale = 1.0f / 1024.0f;
 
     const float g = grad[i];
+    if (!isfinite(g)) return;
     const float p = param[i];
     const float m_old = float(m_h[i]) * kInvMomentScale;
     const float rms_old = float(rms_h[i]) * kInvMomentScale;
@@ -132,8 +134,10 @@ kernel void adam_step_sh_rest_fp16(
     rms_h[i] = half(clamp(rms_new * kMomentScale, 0.0f, 65000.0f));
 
     const float m_hat = m_new * u.inv_bc1;
-    const float denom = rms_new * u.inv_bc2_sqrt + u.eps;
-    param[i] = p - u.lr * (m_hat / denom);
+    const float safe_eps = max(u.eps, 1.0e-6f);
+    const float denom = rms_new * u.inv_bc2_sqrt + safe_eps;
+    const float step_val = clamp(m_hat / denom, -100.0f, 100.0f);
+    param[i] = p - u.lr * step_val;
 }
 
 inline uint32_t mcmc_pcg(uint32_t v) {

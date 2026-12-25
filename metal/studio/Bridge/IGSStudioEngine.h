@@ -51,6 +51,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) float depthScale;
 @property (nonatomic, assign) float lambdaOpacityReg;
 @property (nonatomic, assign) uint32_t batchSize;        // 0 = auto/progressive
+@property (nonatomic, assign) uint32_t qualityPreset;    // 0 = Auto, 1 = Fast, 2 = Quality
+@property (nonatomic, assign) BOOL useSSIM11x11;
+@property (nonatomic, assign) BOOL annealCompactBox;
+@property (nonatomic, assign) float bgNoise;             // < 0 = auto (preset default)
 @end
 
 @interface IGSTrainingSnapshot : NSObject

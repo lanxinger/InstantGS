@@ -1542,8 +1542,19 @@ void decode_raw_view(
 
         const uint32_t img_w = static_cast<uint32_t>(CGImageGetWidth(img));
         const uint32_t img_h = static_cast<uint32_t>(CGImageGetHeight(img));
-        const uint32_t W = keep_native_size ? img_w : req_w;
-        const uint32_t H = keep_native_size ? img_h : req_h;
+        uint32_t W = keep_native_size ? img_w : req_w;
+        uint32_t H = keep_native_size ? img_h : req_h;
+        if (!keep_native_size && (W > img_w || H > img_h)) {
+            if (W >= img_w && H >= img_h) {
+                W = img_w;
+                H = img_h;
+            } else {
+                const double s = std::min(double(img_w) / double(std::max(1u, W)),
+                                          double(img_h) / double(std::max(1u, H)));
+                W = std::max(1u, std::min(img_w, static_cast<uint32_t>(std::lround(double(W) * s))));
+                H = std::max(1u, std::min(img_h, static_cast<uint32_t>(std::lround(double(H) * s))));
+            }
+        }
         out_w = W;
         out_h = H;
 

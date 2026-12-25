@@ -32,6 +32,7 @@ struct LossConfig {
     float lambda_l2 = 0.0f;
     float C1 = 0.01f * 0.01f;
     float C2 = 0.03f * 0.03f;
+    bool ssim_11x11 = false;
 };
 
 struct AdamConfig {
@@ -338,6 +339,7 @@ private:
         AdamConfig adam_cfg{};
         DepthLossConfig depth_cfg{};
         float scale_modifier = 1.0f;
+        float compact_box_mult = 0.25f;
         bool use_app = false;
         bool use_bilagrid = false;
         bool use_depth = false;
@@ -386,6 +388,7 @@ private:
     MetalBuffer depth_stats_buf_;
     MetalBuffer dummy_mask_buf_;
     MetalBuffer dL_dapp_;
+    MetalBuffer ssim_dm_;
     MetalBuffer loss_accum_;  // [0] = loss, [1] = mse
 
     MetalBuffer projected_grads_;

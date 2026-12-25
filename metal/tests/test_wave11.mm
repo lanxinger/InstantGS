@@ -501,7 +501,7 @@ void test_3_grad_weighted_mcmc(MetalContext& ctx) {
         for (uint32_t i = dead_n; i < P; ++i) {
             ds[i].denom = zero_denom ? 0u : 10u;
             ds[i].grad_abs_accum = (i >= 250u) ? 10.0f : 1.0f;
-            ds[i].ever_visible = 1u;
+            ds[i].max_screen_extent = 0.0f;
         }
         TrainConfig cfg{};
         cfg.use_mcmc = true;

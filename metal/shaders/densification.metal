@@ -17,6 +17,11 @@ inline float d_child_opacity_logit(float parent_logit, float scale) {
     return d_logit(d_sigmoid(parent_logit) * scale);
 }
 
+inline float d_mass_conserving_opacity_logit(float parent_logit) {
+    const float a = clamp(d_sigmoid(parent_logit), 1.0e-5f, 1.0f - 1.0e-5f);
+    return d_logit(1.0f - pow(1.0f - a, 0.7071067811865475f));
+}
+
 // World-space local principal axes (columns of R(q), matching preprocess.metal where Sigma = R S^2 R^T).
 inline void d_quat_to_local_axes(float4 q_raw, thread float3& a0, thread float3& a1, thread float3& a2) {
     const float inv_n = rsqrt(max(dot(q_raw, q_raw), 1.0e-24f));
@@ -74,7 +79,8 @@ kernel void accumulate_densification_stats(
     device const uint8_t* visible_mask     [[buffer(0)]],
     device const float* projected_grads    [[buffer(1)]],
     device DensificationStats* stats       [[buffer(2)]],
-    constant DensityStatsUniforms& u       [[buffer(3)]],
+    device const Mean2DConicOpacity* proj  [[buffer(3)]],
+    constant DensityStatsUniforms& u       [[buffer(4)]],
     uint idx                               [[thread_position_in_grid]])
 {
     if (idx >= u.count) return;
@@ -89,11 +95,26 @@ kernel void accumulate_densification_stats(
     const float ax = projected_grads[gbase + IGS_GRAD_ABS_MEAN_X] * sx;
     const float ay = projected_grads[gbase + IGS_GRAD_ABS_MEAN_Y] * sy;
 
+    // Recover 2D covariance major eigenvalue from positive scaled conic (a, b, c).
+    const Mean2DConicOpacity pg = proj[idx];
+    const float inv_s = 2.0f / IGS_LOG2E;
+    const float A = pg.conic_a * inv_s;
+    const float B = pg.conic_b * inv_s;
+    const float C = pg.conic_c * inv_s;
+    const float det_con = max(A * C - B * B, 1.0e-12f);
+    const float cov_xx = C / det_con;
+    const float cov_xy = -B / det_con;
+    const float cov_yy = A / det_con;
+    const float mid = 0.5f * (cov_xx + cov_yy);
+    const float half_diff = 0.5f * (cov_xx - cov_yy);
+    const float lam_max = mid + sqrt(max(0.0f, half_diff * half_diff + cov_xy * cov_xy));
+    const float ext_norm = (6.0f * sqrt(max(lam_max, 0.0f))) / float(max(u.width, u.height));
+
     DensificationStats s = stats[idx];
     s.grad_accum += sqrt(gx * gx + gy * gy);
     s.grad_abs_accum += sqrt(ax * ax + ay * ay);
     s.denom += 1u;
-    s.ever_visible = 1u;
+    s.max_screen_extent = max(s.max_screen_extent, ext_norm);
     stats[idx] = s;
 }
 
@@ -244,9 +265,13 @@ kernel void select_long_axis_parents(
     const float x2 = x * x, x4 = x2 * x2, x8 = x4 * x4;
     const float w = u.score_base + u.score_weight * ((x8 * x4) * (x2 * x));
     const float score = fabs(grads_abs) * w;
-    bool sel = (score >= u.grad_threshold);
+    const bool oversized = (u.screen_extent_threshold > 0.0f && s.max_screen_extent >= u.screen_extent_threshold);
+    bool sel = (score >= u.grad_threshold) || oversized;
     if (u.opacity_gate != 0u && sel) {
-        sel = d_sigmoid(d_child_opacity_logit(opacities[idx], u.child_opacity_scale)) >= u.prune_min_opacity;
+        const float child_op_logit = (u.mass_conserving != 0u)
+            ? d_mass_conserving_opacity_logit(opacities[idx])
+            : d_child_opacity_logit(opacities[idx], u.child_opacity_scale);
+        sel = d_sigmoid(child_op_logit) >= u.prune_min_opacity;
     }
     parent_flags[idx] = sel ? 1u : 0u;
 }
@@ -297,7 +322,7 @@ kernel void select_structure_densify(
         children = (prod > 1u) ? prod : 2u;
     }
 
-    bool prune = ((low_ratio > u.prune_ratio_threshold) && valid) || (s.ever_visible == 0u);
+    bool prune = ((low_ratio > u.prune_ratio_threshold) && valid) || (s.denom == 0u);
     if (d_sigmoid(opacities[idx]) < u.prune_min_opacity) prune = true;
     if (u.max_scale_gate != 0u && max_s > u.prune_max_scale) prune = true;
     // Note: split parents are marked pruned on the host ONLY if all split children fit under max_gaussians.
@@ -341,7 +366,9 @@ kernel void apply_long_axis_split(
     const float ns0 = s0 + (axis == 0 ? u.log_long_axis_scale : u.log_other_axis_scale);
     const float ns1 = s1 + (axis == 1 ? u.log_long_axis_scale : u.log_other_axis_scale);
     const float ns2 = s2 + (axis == 2 ? u.log_long_axis_scale : u.log_other_axis_scale);
-    const float new_op = d_child_opacity_logit(opacities[pidx], u.child_opacity_scale);
+    const float new_op = ((u.flags & 1u) != 0u)
+        ? d_mass_conserving_opacity_logit(opacities[pidx])
+        : d_child_opacity_logit(opacities[pidx], u.child_opacity_scale);
 
     const float4 q = float4(rotations[pidx * 4u], rotations[pidx * 4u + 1u],
                             rotations[pidx * 4u + 2u], rotations[pidx * 4u + 3u]);

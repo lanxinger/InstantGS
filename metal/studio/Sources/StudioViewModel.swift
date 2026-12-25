@@ -842,6 +842,10 @@ final class StudioViewModel: ObservableObject {
         cfg.depthScale = Float(max(0.0, params.depthScale))
         cfg.lambdaOpacityReg = Float(max(0.0, params.lambdaOpacityReg))
         cfg.batchSize = UInt32(max(0, params.batchSize))
+        cfg.qualityPreset = UInt32(min(2, max(0, params.qualityPreset)))
+        cfg.useSSIM11x11 = params.useSSIM11x11
+        cfg.annealCompactBox = params.annealCompactBox
+        cfg.bgNoise = -1.0
 
         let eng = engine
         workerQueue.async { [weak self] in
