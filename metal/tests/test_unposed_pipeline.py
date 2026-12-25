@@ -390,7 +390,7 @@ class TestUnposedPipeline(unittest.TestCase):
                      "--no-depths", "--opt-poses", "--pose-from-iter", "50", "--pose-reg", "0.002",
                      "--sog-palette", "4096", "--invert-masks", "--alpha-masks",
                      "--no-undistort", "--batch-size", "2", "--sh-degree", "2",
-                     "--lambda-opacity-reg", "0.01", "--no-usdz",
+                     "--mcmc", "--lambda-opacity-reg", "0", "--no-usdz",
                  ]):
                 rc = c2s.main()
             self.assertEqual(rc, 0)
@@ -405,6 +405,7 @@ class TestUnposedPipeline(unittest.TestCase):
             self.assertIn("--batch_size", captured_cmd)
             self.assertIn("--sh_degree", captured_cmd)
             self.assertIn("--lambda_opacity_reg", captured_cmd)
+            self.assertEqual(captured_cmd[captured_cmd.index("--lambda_opacity_reg") + 1], "0.0")
 
 
 if __name__ == "__main__":

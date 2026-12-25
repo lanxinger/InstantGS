@@ -220,6 +220,7 @@ struct TrainingParams {
             useMCMC = false
             lambdaNormal = 0.0
             lambdaDistort = 0.0
+            lambdaOpacityReg = 0.0
         case .balanced3DGS:
             iterations = 3000
             resolution = 2
@@ -229,6 +230,7 @@ struct TrainingParams {
             useMCMC = false
             lambdaNormal = 0.0
             lambdaDistort = 0.0
+            lambdaOpacityReg = 0.0
         case .surface2DGS:
             iterations = 3000
             resolution = 2
@@ -238,6 +240,7 @@ struct TrainingParams {
             useMCMC = false
             lambdaNormal = 0.05
             lambdaDistort = 2.0
+            lambdaOpacityReg = 0.0
         case .compactMCMC:
             iterations = 3000
             resolution = 2
@@ -249,6 +252,7 @@ struct TrainingParams {
             mcmcGradWeight = 1.0
             lambdaNormal = 0.0
             lambdaDistort = 0.0
+            lambdaOpacityReg = 0.0005
         }
     }
 }

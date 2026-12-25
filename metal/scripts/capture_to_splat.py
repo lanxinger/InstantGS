@@ -977,7 +977,7 @@ def main() -> int:
                     help="Explicit depth supervision mode override")
     ap.add_argument("--depth-scale", type=float, default=0.0, help="Optional depth unit scale override (0=auto)")
     ap.add_argument("--lambda-distort", type=float, default=None, help="Optional 2DGS depth-distortion weight")
-    ap.add_argument("--lambda-opacity-reg", type=float, default=0.0, help="Optional opacity regularization weight")
+    ap.add_argument("--lambda-opacity-reg", type=float, default=None, help="Optional opacity regularization weight")
     ap.add_argument("--masks", default=None, help="Optional masks directory or 'none'")
     ap.add_argument("--alpha-masks", action="store_true", help="Use image alpha channel as training mask")
     ap.add_argument("--invert-masks", action="store_true", help="Invert training masks")
@@ -1106,7 +1106,7 @@ def main() -> int:
         cmd.extend(["--lambda_normal", str(args.lambda_normal)])
     if args.lambda_distort is not None:
         cmd.extend(["--lambda_distort", str(args.lambda_distort)])
-    if args.lambda_opacity_reg > 0.0:
+    if args.lambda_opacity_reg is not None:
         cmd.extend(["--lambda_opacity_reg", str(args.lambda_opacity_reg)])
     if args.masks is not None:
         cmd.extend(["--masks", args.masks])
