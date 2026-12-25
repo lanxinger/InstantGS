@@ -106,6 +106,39 @@ inline void quat_to_rot_cols(float4 q, thread float3& c0, thread float3& c1, thr
     c2 = float3(2.0f * (x * z - r * y), 2.0f * (y * z + r * x), 1.0f - 2.0f * (x * x + y * y));
 }
 
+kernel void compute_3d_smoothing_filter(
+    device const float* means3D              [[buffer(0)]],
+    device const MipCameraInfo* cameras      [[buffer(1)]],
+    device float* filter_3d_var              [[buffer(2)]],
+    constant MipFilter3DUniforms& u          [[buffer(3)]],
+    uint idx                                 [[thread_position_in_grid]])
+{
+    if (idx >= u.num_gaussians) return;
+    const float3 p_orig = float3(means3D[idx * 3u], means3D[idx * 3u + 1u], means3D[idx * 3u + 2u]);
+
+    bool visible = false;
+    float min_pixel_size = 1.0e30f;
+    float min_fallback = 1.0e30f;
+    for (uint32_t k = 0; k < u.num_cameras; ++k) {
+        const MipCameraInfo cam = cameras[k];
+        const float pz = cam.viewmatrix[2] * p_orig.x + cam.viewmatrix[6] * p_orig.y + cam.viewmatrix[10] * p_orig.z + cam.viewmatrix[14];
+        const float max_f = max(cam.focal_x, cam.focal_y);
+        const float3 cp = float3(cam.cam_pos[0], cam.cam_pos[1], cam.cam_pos[2]);
+        const float fallback_d = max(length(p_orig - cp), IGS_NEAR_PLANE);
+        min_fallback = min(min_fallback, fallback_d / max(max_f, 1.0e-5f));
+        if (!(pz > IGS_NEAR_PLANE)) continue;
+        const float px = cam.viewmatrix[0] * p_orig.x + cam.viewmatrix[4] * p_orig.y + cam.viewmatrix[8] * p_orig.z + cam.viewmatrix[12];
+        const float py = cam.viewmatrix[1] * p_orig.x + cam.viewmatrix[5] * p_orig.y + cam.viewmatrix[9] * p_orig.z + cam.viewmatrix[13];
+        const float inv_z = 1.0f / pz;
+        if (fabs(px * inv_z) <= 1.15f * cam.tan_fovx && fabs(py * inv_z) <= 1.15f * cam.tan_fovy) {
+            min_pixel_size = min(min_pixel_size, pz / max(max_f, 1.0e-5f));
+            visible = true;
+        }
+    }
+    const float pix_sz = visible ? min_pixel_size : (u.num_cameras > 0u ? min_fallback : 0.0f);
+    filter_3d_var[idx] = u.filter_size * pix_sz * pix_sz;
+}
+
 kernel void preprocess_gaussians(
     device const float* means3D              [[buffer(0)]],
     device const float* scales_raw           [[buffer(1)]],
@@ -117,7 +150,8 @@ kernel void preprocess_gaussians(
     device Mean2DConicOpacity* projected     [[buffer(7)]],
     device RGBOpacity* rgb_opacity           [[buffer(8)]],
     device uint32_t* tiles_touched           [[buffer(9)]],
-    constant PreprocessUniforms& u           [[buffer(10)]],
+    device const float* filter_3d_var        [[buffer(10)]],
+    constant PreprocessUniforms& u           [[buffer(11)]],
     uint idx                                 [[thread_position_in_grid]])
 {
     if (idx >= u.num_gaussians) return;
@@ -136,10 +170,15 @@ kernel void preprocess_gaussians(
         fma(u.focal_x * px, inv_z, u.image_centre_x),
         fma(u.focal_y * py, inv_z, u.image_centre_y));
 
-    const float3 scale = float3(
+    const float3 s_raw = float3(
         exp(scales_raw[idx * 3u]) * u.scale_modifier,
         exp(scales_raw[idx * 3u + 1u]) * u.scale_modifier,
         exp(scales_raw[idx * 3u + 2u]) * u.scale_modifier);
+    const float s3d_sq = (u.has_filter_3d != 0u) ? max(filter_3d_var[idx], 0.0f) : 0.0f;
+    const float3 s_eff = (s3d_sq > 0.0f) ? sqrt(s_raw * s_raw + s3d_sq) : s_raw;
+    const float filter_3d_factor = (s3d_sq > 0.0f)
+        ? ((s_raw.x / s_eff.x) * (s_raw.y / s_eff.y) * (s_raw.z / s_eff.z))
+        : 1.0f;
 
     const float4 q = float4(
         rotations_raw[idx * 4u],
@@ -169,16 +208,17 @@ kernel void preprocess_gaussians(
         u.viewmatrix[5] * J11 + u.viewmatrix[6] * J12,
         u.viewmatrix[9] * J11 + u.viewmatrix[10] * J12);
 
-    const float3 u0 = scale * (R0 * T0.x + R1 * T0.y + R2 * T0.z);
-    const float3 u1 = scale * (R0 * T1.x + R1 * T1.y + R2 * T1.z);
+    const float3 u0 = s_eff * (R0 * T0.x + R1 * T0.y + R2 * T0.z);
+    const float3 u1 = s_eff * (R0 * T1.x + R1 * T1.y + R2 * T1.z);
 
     const float cov_xx_raw = dot(u0, u0);
     const float cov_xy = dot(u0, u1);
     const float cov_yy_raw = dot(u1, u1);
     const float det_unfiltered = max(IGS_DETERMINANT_FLOOR, cov_xx_raw * cov_yy_raw - cov_xy * cov_xy);
 
-    const float cov_xx = cov_xx_raw + IGS_FILTER_VARIANCE;
-    const float cov_yy = cov_yy_raw + IGS_FILTER_VARIANCE;
+    const float f2d = max(u.filter_2d_var, 0.0f);
+    const float cov_xx = cov_xx_raw + (f2d > 0.0f ? f2d : 1.0e-6f);
+    const float cov_yy = cov_yy_raw + (f2d > 0.0f ? f2d : 1.0e-6f);
     const float det = cov_xx * cov_yy - cov_xy * cov_xy;
     if (!(det > 0.0f) || !isfinite(det)) return;
 
@@ -191,9 +231,9 @@ kernel void preprocess_gaussians(
 
     const float sigmoid_op = 1.0f / (1.0f + exp(-opacities_raw[idx]));
     if (u.min_opacity_cutoff > 0.0f && sigmoid_op < u.min_opacity_cutoff) return;
-    if (u.max_scale_cutoff > 0.0f && max(scale.x, max(scale.y, scale.z)) > u.max_scale_cutoff) return;
-    const float filter_factor = sqrt(det_unfiltered * det_inv);
-    const float opacity = sigmoid_op * filter_factor;
+    if (u.max_scale_cutoff > 0.0f && max(s_eff.x, max(s_eff.y, s_eff.z)) > u.max_scale_cutoff) return;
+    const float filter_factor = (f2d > 0.0f) ? sqrt(det_unfiltered * det_inv) : 1.0f;
+    const float opacity = sigmoid_op * filter_3d_factor * filter_factor;
     if (!(opacity >= (1.0f / IGS_INV_MIN_ALPHA))) return;
 
     const float2 last_pixel = float2(u.last_pixel_x, u.last_pixel_y);
@@ -243,7 +283,8 @@ kernel void preprocess_gaussians_training(
     device uint32_t* tiles_touched           [[buffer(9)]],
     device uint8_t* clamped_mask             [[buffer(10)]],
     device uint8_t* visible_mask             [[buffer(11)]],
-    constant PreprocessUniforms& u           [[buffer(12)]],
+    device const float* filter_3d_var        [[buffer(12)]],
+    constant PreprocessUniforms& u           [[buffer(13)]],
     uint idx                                 [[thread_position_in_grid]])
 {
     if (idx >= u.num_gaussians) return;
@@ -262,10 +303,15 @@ kernel void preprocess_gaussians_training(
         fma(u.focal_x * px, inv_z, u.image_centre_x),
         fma(u.focal_y * py, inv_z, u.image_centre_y));
 
-    const float3 scale = float3(
+    const float3 s_raw = float3(
         exp(scales_raw[idx * 3u]) * u.scale_modifier,
         exp(scales_raw[idx * 3u + 1u]) * u.scale_modifier,
         exp(scales_raw[idx * 3u + 2u]) * u.scale_modifier);
+    const float s3d_sq = (u.has_filter_3d != 0u) ? max(filter_3d_var[idx], 0.0f) : 0.0f;
+    const float3 s_eff = (s3d_sq > 0.0f) ? sqrt(s_raw * s_raw + s3d_sq) : s_raw;
+    const float filter_3d_factor = (s3d_sq > 0.0f)
+        ? ((s_raw.x / s_eff.x) * (s_raw.y / s_eff.y) * (s_raw.z / s_eff.z))
+        : 1.0f;
 
     const float4 q = float4(
         rotations_raw[idx * 4u],
@@ -294,16 +340,17 @@ kernel void preprocess_gaussians_training(
         u.viewmatrix[5] * J11 + u.viewmatrix[6] * J12,
         u.viewmatrix[9] * J11 + u.viewmatrix[10] * J12);
 
-    const float3 u0 = scale * (R0 * T0.x + R1 * T0.y + R2 * T0.z);
-    const float3 u1 = scale * (R0 * T1.x + R1 * T1.y + R2 * T1.z);
+    const float3 u0 = s_eff * (R0 * T0.x + R1 * T0.y + R2 * T0.z);
+    const float3 u1 = s_eff * (R0 * T1.x + R1 * T1.y + R2 * T1.z);
 
     const float cov_xx_raw = dot(u0, u0);
     const float cov_xy = dot(u0, u1);
     const float cov_yy_raw = dot(u1, u1);
     const float det_unfiltered = max(IGS_DETERMINANT_FLOOR, cov_xx_raw * cov_yy_raw - cov_xy * cov_xy);
 
-    const float cov_xx = cov_xx_raw + IGS_FILTER_VARIANCE;
-    const float cov_yy = cov_yy_raw + IGS_FILTER_VARIANCE;
+    const float f2d = max(u.filter_2d_var, 0.0f);
+    const float cov_xx = cov_xx_raw + (f2d > 0.0f ? f2d : 1.0e-6f);
+    const float cov_yy = cov_yy_raw + (f2d > 0.0f ? f2d : 1.0e-6f);
     const float det = cov_xx * cov_yy - cov_xy * cov_xy;
     if (!(det > 0.0f) || !isfinite(det)) return;
 
@@ -315,8 +362,8 @@ kernel void preprocess_gaussians_training(
         conic_scale * (cov_xx * det_inv));
 
     const float sigmoid_op = 1.0f / (1.0f + exp(-opacities_raw[idx]));
-    const float filter_factor = sqrt(det_unfiltered * det_inv);
-    const float opacity = sigmoid_op * filter_factor;
+    const float filter_factor = (f2d > 0.0f) ? sqrt(det_unfiltered * det_inv) : 1.0f;
+    const float opacity = sigmoid_op * filter_3d_factor * filter_factor;
     if (!(opacity >= (1.0f / IGS_INV_MIN_ALPHA))) return;
 
     const float2 last_pixel = float2(u.last_pixel_x, u.last_pixel_y);

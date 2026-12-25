@@ -7,10 +7,24 @@
 #include <string>
 #include <vector>
 
+#include "metal/cli/colmap_loader.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
 
 namespace igs_metal {
+
+enum class DepthMode : uint32_t {
+    Inv = 0,
+    Metric = 1,
+    Pearson = 2,
+    PearsonDisp = 3,
+};
+
+struct DepthLossConfig {
+    float lambda_depth = 0.0f;
+    DepthMode mode = DepthMode::Inv;
+    float min_depth = 0.05f;
+};
 
 struct LossConfig {
     float lambda_l1 = 0.8f;
@@ -40,10 +54,14 @@ struct BatchOptions {
     const std::vector<const MetalBuffer*>* masks = nullptr;
     const std::vector<uint32_t>* valid_pixels = nullptr;
     const std::vector<uint32_t>* view_ids = nullptr;
+    const std::vector<const MetalBuffer*>* depths = nullptr;
+    DepthLossConfig depth_cfg{};
     float scale_modifier = 1.0f;
     std::function<void(void* encoder, uint32_t v_idx, uint32_t vw, uint32_t vh)> encode_step_stats;
     std::function<void(uint32_t v_idx, uint32_t vw, uint32_t vh)> post_view_stats;
     bool fuse_single_view = true;
+    bool async_pipeline = false;
+    std::vector<ViewImageCache::Handle> pinned_handles;
 };
 
 struct TrainStepResult {
@@ -62,7 +80,12 @@ struct TrainStepResult {
 class MetalTrainer {
 public:
     MetalTrainer(MetalContext& ctx, MetalRasterizer& rasterizer);
-    ~MetalTrainer() = default;
+    ~MetalTrainer();
+
+    // Waits for any async-committed B=1 training step to finish and updates last loss/PSNR.
+    void flush_async() const;
+    float last_completed_loss() const { flush_async(); return last_completed_loss_; }
+    float last_completed_psnr() const { flush_async(); return last_completed_psnr_; }
 
     // Allocates/zeros gradient and Adam moment buffers for the currently uploaded Gaussian count.
     void reset_optimizer();
@@ -115,7 +138,27 @@ public:
         const MetalBuffer* mask_u8 = nullptr,
         uint32_t valid_pixels = 0u);
 
-    float last_mse() const { return loss_accum_.data_as<float>()[1]; }
+    float last_mse() const { flush_async(); return loss_accum_.data_as<float>()[1]; }
+
+    // Wave 6: Depth supervision losses (inv, metric, pearson, pearson_disp).
+    void encode_depth_loss(
+        void* encoder,
+        const MetalBuffer& pred_depth,
+        const MetalBuffer& gt_depth,
+        const MetalBuffer& final_T,
+        uint32_t width, uint32_t height,
+        const DepthLossConfig& cfg,
+        MetalBuffer& dL_ddepth_out,
+        const MetalBuffer* mask_u8 = nullptr);
+
+    float compute_depth_loss(
+        const MetalBuffer& pred_depth,
+        const MetalBuffer& gt_depth,
+        const MetalBuffer& final_T,
+        uint32_t width, uint32_t height,
+        const DepthLossConfig& cfg,
+        MetalBuffer& dL_ddepth_out,
+        const MetalBuffer* mask_u8 = nullptr);
 
     // Evaluates exact PSNR and standard 3DGS 11x11 Gaussian-window SSIM on GPU (optional mask).
     void eval_psnr_ssim(
@@ -215,7 +258,10 @@ public:
     void export_spz(const std::string& path, uint8_t fractional_bits = 12) const;
 
     MetalBuffer& pred_buf() { return pred_chw_; }
+    MetalBuffer& pred_depth_buf() { return pred_depth_; }
     MetalBuffer& dL_dpixels_buf() { return dL_dpixels_; }
+    MetalBuffer& dL_ddepth_buf() { return dL_ddepth_; }
+    MetalBuffer& grad_depth_proj_buf() { return grad_depth_proj_; }
     MetalBuffer& projected_grads_buf() { return projected_grads_; }
     MetalBuffer& grad_means3D_buf() { return grad_means3D_; }
     MetalBuffer& grad_scales_buf() { return grad_scales_; }
@@ -240,8 +286,13 @@ private:
     bool fp16_sh_moments_ = true;
 
     MetalBuffer pred_chw_;
+    MetalBuffer pred_depth_;
     MetalBuffer pred_app_chw_;
     MetalBuffer dL_dpixels_;
+    MetalBuffer dL_ddepth_;
+    MetalBuffer grad_depth_proj_;
+    MetalBuffer depth_stats_buf_;
+    MetalBuffer dummy_mask_buf_;
     MetalBuffer dL_dapp_;
     MetalBuffer loss_accum_;  // [0] = loss, [1] = mse
 
@@ -269,6 +320,13 @@ private:
     MetalBuffer app_v_;
     MetalBuffer app_grad_;
     std::vector<uint32_t> app_steps_;
+
+    // Wave 6: async B=1 in-flight command buffer state.
+    mutable void* pending_cb2_ = nullptr;
+    mutable std::vector<ViewImageCache::Handle> pending_handles_;
+    mutable float last_completed_loss_ = 0.0f;
+    mutable float last_completed_psnr_ = 0.0f;
+    mutable double last_completed_cb2_ms_ = 0.0;
 };
 
 }  // namespace igs_metal

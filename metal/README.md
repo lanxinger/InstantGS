@@ -15,7 +15,7 @@ All Metal port code lives under `metal/` (plus `CMakeLists.txt` and ImGui's Meta
 | `metal/cli/` | Unified COLMAP (`.bin`/`.txt`/`points3D.ply`) + Nerfstudio/Instant-NGP `transforms.json` loader (lens undistortion, binary/alpha masks, conservative mask mips, `ViewImageCache` LRU) and standalone `instantgs-train` CLI |
 | `metal/viewer/` | Native `instantgs-viewer` (Splats / Depth / Initial Points / Ellipsoids, direct `.spz`/`.splat`/`.ply` opening, drag-and-drop hot-reload, exposure/gamma controls, `[B]` keyframe path editor + `--keyframes`, camera frustums, headless PNG & MP4 export, zero-copy live training with masks/appearance/low-VRAM, live loss/PSNR sparkline, split-screen GT comparison, `[M]` Quant8/FP32 toggle, VRAM readout, opacity/scale filters) |
 | `metal/homebrew/` | Homebrew formula (`instantgs-metal.rb`) for macOS arm64 |
-| `metal/tests/` | Five native verification & benchmark suites (Phases 1–4 + Wave 5 masks/undistortion/`transforms.json`/appearance/opacity-reg/LRU) and Python/PyTorch MPS tests |
+| `metal/tests/` | Six native verification & benchmark suites (Phases 1–4 + Wave 5 masks/undistortion/`transforms.json`/appearance/opacity-reg/LRU + Wave 6 Mip-Splatting/depth/async) and Python/PyTorch MPS tests |
 | `metal/common/` | Pure-C++ InstantGS block-quantized `sh_rest` encoder/decoder and `.splat` / Niantic `.spz` v2 exporters & loaders |
 | `metal/python/` | Installable package (`pyproject.toml` + `setup.py`) with pybind11 bindings (`_instantgs_metal`) and zero-copy PyTorch MPS `MetalGaussianRasterizer` autograd wrapper |
 | `metal/scripts/` | Selective HTTP Range dataset downloader (`fetch_tandt_db.py`), multi-scene benchmark runner (`benchmark_scenes.py`), and PyTorch MPS trainer (`train_mps.py`) |
@@ -33,7 +33,10 @@ Key optimizations for Apple Silicon:
   - **Masked training & evaluation**: external binary masks (`--masks DIR|none`), RGBA alpha masks (`--alpha_masks` with un-premultiply), and `--invert_masks`, backed by exact 3-state zero-leakage fused L1 + 3×3 D-SSIM + L2 loss, masked 11×11 SSIM/PSNR, masked `accumulate_freq_stats`, conservative 2×2 erosion mask mips, and zero-grad tile/pixel early-exit in `backward_render` (`kSubBatch = 32` + `sg_geom_mask`).
   - **Per-camera affine appearance & decoupled opacity regularization**: optional per-view 3×4 affine color compensation (`--appearance`) and AdamW-style decoupled opacity regularization (`--lambda_opacity_reg`).
   - **`@autoreleasepool` draining & low-VRAM mode**: drains autoreleased `MTLCommandBuffer`/`MTLComputeCommandEncoder` objects per dispatch/iteration, compacts/reorders large SH buffers sequentially in 2 stages, computes structure-tensor maps lazily per view, fuses `B = 1` steps into one encoder, and adds `--low_vram` / `--image_cache_mb` LRU streaming — cutting `truck -r 1 3000` peak RSS by **72–74%** (`10,833 MB → 2,824–3,016 MB`) and `playroom -r 2 3000` to **`578 MB`**.
-- **Zero-copy PyTorch MPS interop**: `MetalGaussianRasterizer` extracts `untyped_storage().data_ptr()` + `storage_offset() * element_size()` directly into `MetalBuffer::wrap_external` (2.12× faster fwd+bwd than CPU NumPy staging, with zero `libtorch` C++ linkage).
+- **Wave 6 quality, Apple capture & async runtime**:
+  - **Mip-Splatting anti-aliased rendering**: configurable 2D Mip filter (`--filter_2d_var`, default `0.1`, viewer selector `Mip 0.1` | `EWA 0.3` | `Off`) + 3D smoothing filter (`--mip_splatting`, `--mip_3d_filter_size`, exact backward scale + opacity compensation gradients, and baked export into `.ply`/`.splat`/`.spz`).
+  - **Depth supervision (`--depths`)**: ingests iPhone LiDAR / Polycam / ARKit / Depth Anything maps alongside `transforms.json` (`depth_file_path`, `depth_unit_scale_factor`) and COLMAP (16-bit PNG/TIFF via raw `CGDataProviderCopyData`, `.npy`, `.pfm`, discontinuity-safe downscale/mips/undistortion, LRU streaming), with differentiable expected depth rendering and 4 loss modes (`inv`, `metric`, `pearson`, `pearson_disp`), masked zero-leakage, and exponential weight decay.
+  - **Async `B=1` GPU pipelining**: overlaps `cb2(t)` execution with CPU view selection/decoding and `cb1(t+1)` submission (`--async_pipeline` ON by default, `--no_async_pipeline` opt-out; `flush_async()` at all sync boundaries).
 - **4× smaller training image footprint**: `ColmapView` targets and progressive mips are stored as `uint8_t` CHW and decoded on the fly in `loss_fused_l1_ssim_u8`, `eval_ssim_11x11_u8`, and `st_u8_to_f32`, unlocking full-resolution (`-r 1`, `1957×1091`) training on 24 GB unified memory.
 - **Compressed export formats**: `.splat` (32 B/Gaussian web-viewer format, importance-sorted) and Niantic Scaniverse `.spz` v2 (gzip-compressed fixed-point + bucket-quantized SH via system `libz`), both directly viewable in `instantgs-viewer`.
 
@@ -64,6 +67,7 @@ Built targets under `build/`:
 - `instantgs-metal-phase3-test` — Phase 3 GPU 3-NN KNN, structure tensor, prune/Morton/split invariants & dynamic training
 - `instantgs-metal-phase4-test` — Phase 4 GPU SH packer, fused loss, FP16 SH3 Adam, hardened COLMAP `.txt` mixed-res test & benchmarks
 - `instantgs-metal-wave5-test` — Wave 5 masked loss/SSIM/training, `OPENCV` undistortion + border mask, `transforms.json` + mask mips, affine appearance FD, decoupled opacity reg & low-VRAM LRU parity
+- `instantgs-metal-wave6-test` — Wave 6 Mip-Splatting 3D+2D FD & baked PLY reload, expected depth forward + 4-mode FD + mask zero-leakage, depth-supervised convergence, PNG16/NPY/PFM loader + LRU + OOB checks, and async `B=1` parity & throughput
 
 ## Training CLI (`instantgs-train`)
 
@@ -97,6 +101,15 @@ Example:
 | `--invert_masks` | off | Invert binary/alpha masks (`0` = valid, `255` = ignore) |
 | `--no_undistort` | off | Disable automatic lens undistortion and use pinhole approximation |
 | `--appearance` | off | Enable per-camera 3×4 affine color compensation (`--appearance_lr`, `--appearance_reg`) |
+| `--mip_splatting` | off | Enable 3D Mip-Splatting smoothing filter (baked into exported `.ply`/`.splat`/`.spz`) |
+| `--mip_3d_filter_size` | `0.2` | 3D smoothing filter kernel variance multiplier |
+| `--filter_2d_var` | `0.1` | 2D screen-space Mip/EWA low-pass variance (`0.1` Mip, `0.3` EWA, `0` off) |
+| `--depths DIR\|none` | off | Depth map directory (16-bit PNG/TIFF, `.npy`, `.pfm`) or `transforms.json` `depth_file_path` |
+| `--depth_mode` | `inv` | Depth loss mode: `inv`, `metric`, `pearson`, or `pearson_disp` |
+| `--lambda_depth` | `0.0` | Initial depth loss weight (decays exponentially via `--depth_decay`) |
+| `--depth_decay` | `0.1` | Final-to-initial weight ratio for exponential decay toward `lambda_depth * depth_decay` over the run |
+| `--depth_scale` | `0` (auto) | Divisor converting raw depth values to scene units (e.g. `1000` for mm→m; `0` uses JSON `depth_unit_scale_factor` or defaults) |
+| `--async_pipeline` / `--no_async_pipeline` | on | Double-buffer `B=1` GPU training steps in flight (`--no_async_pipeline` forces sync) |
 | `--low_vram` / `--image_cache_mb N` | off (`0`) | Stream full-res images via bounded LRU cache (`--low_vram` = `384 MB`) |
 | `--densify_until_iter` | `700` | Stop densification after iteration `N` |
 | `--prune_max_scale` | `0.0` | Prune Gaussians larger than `F * cameras_extent` (`0` = disabled) |
@@ -126,7 +139,7 @@ Headless PNG export, Turbo depth view, tone controls, & camera-path MP4 export (
 ./build/instantgs-viewer ./out/truck.spz --keyframes keyframes.json --export-video custom_path.mp4 --num-frames 120 --video-fps 30
 ```
 
-Zero-copy live training (orbit and inspect in real time while training runs on unified memory, with live loss/PSNR sparkline, one-click `.ply`/`.spz`/`.splat` export, split-screen Ground Truth comparison, and Wave 5 `--masks`/`--alpha_masks`/`--invert_masks`/`--no_undistort`/`--appearance`/`--lambda_opacity_reg`/`--low_vram` flags):
+Zero-copy live training (orbit and inspect in real time while training runs on unified memory, with live loss/PSNR sparkline, one-click `.ply`/`.spz`/`.splat` export, split-screen Ground Truth comparison, Wave 5 `--masks`/`--alpha_masks`/`--invert_masks`/`--no_undistort`/`--appearance`/`--lambda_opacity_reg`/`--low_vram`, and Wave 6 `--mip_splatting`/`--mip_3d_filter_size`/`--filter_2d_var`/`--depths`/`--depth_mode`/`--lambda_depth`/`--depth_decay`/`--depth_scale`/`--async_pipeline`/`--no_async_pipeline` flags):
 ```bash
 ./build/instantgs-viewer --train -s /path/to/truck -m ./out/truck_live -r 2 --iterations 1000 --steps-per-frame 2 --eval
 ```
@@ -138,7 +151,7 @@ Headless split-screen Ground Truth comparison PNG:
 
 Controls:
 - **Camera**: `W A S D` move, `Q / E` down/up, `RMB + drag` look, `RMB + wheel` speed, `Shift` faster, `U / O` roll
-- **Modes & inspection**: `V` Free/Follow camera, `Space` pause follow, `Left / Right` step camera, `P` snap nearest, `C` toggle camera frustums, `Mode` dropdown (`Splats` / `Depth` / `Initial Points` / `Ellipsoids`), `M` toggle Quant8/FP32 SH precision (with live VRAM readout), `Min α` / `Max scale` filters (`--min-opacity`, `--max-scale`), `Exposure` / `Gamma` sliders (`--exposure`, `--gamma`)
+- **Modes & inspection**: `V` Free/Follow camera, `Space` pause follow, `Left / Right` step camera, `P` snap nearest, `C` toggle camera frustums, `Mode` dropdown (`Splats` / `Depth` / `Initial Points` / `Ellipsoids`), `2D Filter` selector (`Mip 0.1` / `EWA 0.3` / `Off`), `M` toggle Quant8/FP32 SH precision (with live VRAM readout), `Min α` / `Max scale` filters (`--min-opacity`, `--max-scale`), `Exposure` / `Gamma` sliders (`--exposure`, `--gamma`)
 - **Keyframes & drag-and-drop**: `B` add camera keyframe (`Play`, `Save JSON`, `Clear`, `Export MP4` in panel; load via `--keyframes PATH.json`), drag-and-drop `.spz` / `.splat` / `.ply` / model folder onto the window to hot-reload
 - **Live training**: `T` pause/resume training, `G` toggle split-screen Ground Truth comparison (drag divider with LMB), `K` save checkpoint PLY (`+1` step, `steps/frame` cycle `1/2/4/8`, `Save SPZ`, and `Save Splat` in UI panel)
 - **General**: `H` hide UI, `F11` fullscreen, `Esc` quit
@@ -220,6 +233,20 @@ Measured on **Apple M4 Pro (24 GB unified memory)** after draining autoreleased 
 | `train -r 2 3k --appearance` | 420,004 | **54.45** | **55.1** | **1,238 MB** (`-84%` vs `7,924`) | 22.68 / 0.8217 | **21.10 / 0.7934** (`+0.10 dB`) |
 | `playroom -r 2 3k --lambda_opacity_reg 0.02` | **234,337** | **19.09** | **157.2** | **578 MB** (`-84%` vs `3,545`) | 34.17 / 0.9499 | **30.15 / 0.9091** (`+0.39 dB`, `-9.6%` G) |
 
+### Wave 6 Quality, Capture & Async Benchmarks (Mip-Splatting & Async `B=1` Pipelining)
+Measured on **Apple M4 Pro (24 GB unified memory)** (`1,000` iterations, `--eval`):
+
+| Scene / Flags | Final P | Train (s) | it/s | Peak RSS | Train PSNR / SSIM | Test PSNR / SSIM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `truck -r 1 1k` (`--no_async_pipeline`) | 1,107,382 | 22.11 | 45.2 | 3,123.2 MB | 24.81 / 0.8758 | 24.07 / 0.8646 |
+| `truck -r 1 1k` (`async` default ON) | 1,105,676 | **22.06** | **45.3** | **3,121.1 MB** | 24.81 / 0.8756 | **24.07 / 0.8646** |
+| `truck -r 1 1k --low_vram --no_async_pipeline` | 1,108,426 | 26.61 | 37.6 | 1,766.1 MB | 24.82 / 0.8756 | 24.08 / 0.8644 |
+| `truck -r 1 1k --low_vram` (`async` default ON) | 1,101,540 | **26.54** | **37.7** | **1,758.6 MB** | 24.82 / 0.8758 | **24.10 / 0.8647** |
+| `truck -r 1 1k --mip_splatting` | 1,102,266 | 22.21 | 45.0 | 3,119.5 MB | 24.80 / 0.8755 | 24.06 / 0.8643 |
+| `playroom -r 2 1k --mip_splatting` | 328,804 | **5.47** | **182.7** | **638.3 MB** | 31.63 / 0.9305 | **29.07 / 0.8962** |
+
+*Synthetic `B=1` async pipelining (`instantgs-metal-wave6-test` Test 5): `482.5 → 545.1 it/s` (`+13.0%`), `loss_diff = 0.00e+00`, `param_diff = 7.15e-07`.*
+
 *Note: `Test LPIPS` uses real AlexNet LPIPS (`lpips 0.1.4` on PyTorch MPS) evaluated over held-out `i % 8 == 0` views. On `playroom`, held-out test quality peaks around 3k–7k iterations before mildly overfitting at 30k (`35.66 dB` train vs `28.53 dB` test).*
 
 ### Releases & Continuous Integration
@@ -233,6 +260,7 @@ Measured on **Apple M4 Pro (24 GB unified memory)** after draining autoreleased 
 ./build/instantgs-metal-phase3-test
 ./build/instantgs-metal-phase4-test
 ./build/instantgs-metal-wave5-test
+./build/instantgs-metal-wave6-test
 ```
 
 ## Python & PyTorch MPS Bindings

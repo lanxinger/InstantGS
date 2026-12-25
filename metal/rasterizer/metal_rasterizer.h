@@ -118,11 +118,31 @@ public:
         RenderTimings* timings = nullptr,
         bool profile_stages = false);
 
+    // Async-safe split prepare API for overlapping GPU cb2(t-1) with cb1(t) submission.
+    void* forward_training_prepare_submit_async(
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        float scale_modifier);
+
+    uint32_t forward_training_prepare_finish_async(
+        void* cb1,
+        uint32_t width, uint32_t height,
+        MetalBuffer& out_chw_buf,
+        RenderTimings* timings = nullptr);
+
     void encode_forward_training_render(
         void* encoder,
         uint32_t width, uint32_t height,
         const std::array<float, 3>& bg,
         MetalBuffer& out_chw_buf,
+        RenderTimings* timings = nullptr);
+
+    void encode_forward_training_render_depth(
+        void* encoder,
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        MetalBuffer& out_chw_buf,
+        MetalBuffer& out_depth_buf,
         RenderTimings* timings = nullptr);
 
     void encode_backward_render(
@@ -131,6 +151,16 @@ public:
         const std::array<float, 3>& bg,
         const MetalBuffer& dL_dpixels_buf,
         MetalBuffer& projected_grads_buf);
+
+    void encode_backward_render_depth(
+        void* encoder,
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        const MetalBuffer& dL_dpixels_buf,
+        const MetalBuffer& dL_ddepth_buf,
+        const MetalBuffer& rendered_depth_buf,
+        MetalBuffer& projected_grads_buf,
+        MetalBuffer& grad_depth_proj_buf);
 
     void encode_backward_preprocess(
         void* encoder,
@@ -143,7 +173,21 @@ public:
         MetalBuffer& grad_rotations,
         MetalBuffer& grad_opacities,
         MetalBuffer& grad_sh_dc,
-        MetalBuffer& grad_sh_rest);
+        MetalBuffer& grad_sh_rest,
+        const MetalBuffer* grad_depth_proj = nullptr);
+
+    // Wave 6: Mip-Splatting 2D screen-space low-pass filter & 3D smoothing filter.
+    void set_filter_2d_var(float v) { filter_2d_var_ = v; }
+    float filter_2d_var() const { return filter_2d_var_; }
+    bool has_filter_3d() const { return has_filter_3d_; }
+    void set_filter_3d_enabled(bool enabled) { has_filter_3d_ = enabled && filter_3d_var_.valid(); }
+    const MetalBuffer& filter_3d_var_buf() const { return filter_3d_var_; }
+    void set_filter_3d_values(const float* sigma3d_sq, uint32_t count);
+    void compute_3d_filter(
+        const std::vector<CameraParams>& cams,
+        const std::vector<uint32_t>& widths,
+        const std::vector<uint32_t>& heights,
+        float filter_size = 0.2f);
 
     // Packs FP32 sh_rest_f_ on GPU into InstantGS quantized int8 blocks.
     void quantize_sh_rest_gpu(MetalBuffer& out_q);
@@ -177,7 +221,8 @@ public:
         MetalBuffer& grad_opacities,
         MetalBuffer& grad_sh_dc,
         MetalBuffer& grad_sh_rest,
-        void* external_cmd_buf = nullptr);
+        void* external_cmd_buf = nullptr,
+        const MetalBuffer* grad_depth_proj = nullptr);
 
     // Direct GPU parameter buffer accessors (for in-place Adam, densification, and PLY export).
     uint32_t sh_degree() const { return sh_degree_; }
@@ -194,6 +239,7 @@ public:
     MetalBuffer& sh_rest_f_buf() { return sh_rest_f_; }
     MetalBuffer& projected_buf() { return projected_; }
     MetalBuffer& visible_mask_buf() { return visible_mask_; }
+    const MetalBuffer& final_T_buf() const { return final_T_; }
 
     // Low-level GPU primitives exposed for unit testing.
     uint32_t exclusive_scan(MetalBuffer& input, MetalBuffer& output, uint32_t count, void* cmd_buf = nullptr);
@@ -273,7 +319,11 @@ private:
     float compact_box_mult_ = 0.25f;
     float min_opacity_cutoff_ = 0.0f;
     float max_scale_cutoff_ = 0.0f;
+    float filter_2d_var_ = 0.1f;
+    bool has_filter_3d_ = false;
     bool sh_rest_is_float_ = false;
+    MetalBuffer filter_3d_var_;
+    MetalBuffer mip_cameras_buf_;
     MetalBuffer means3D_;
     MetalBuffer scales_raw_;
     MetalBuffer rotations_;

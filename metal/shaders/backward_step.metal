@@ -92,7 +92,9 @@ kernel void backward_preprocess(
     device float* grad_opacities             [[buffer(12)]],
     device float* grad_sh_dc                 [[buffer(13)]],
     device float* grad_sh_rest               [[buffer(14)]],
-    constant BackwardPreprocessUniforms& u   [[buffer(15)]],
+    device const float* filter_3d_var        [[buffer(15)]],
+    device const float* grad_depth_proj      [[buffer(16)]],
+    constant BackwardPreprocessUniforms& u   [[buffer(17)]],
     uint idx                                 [[thread_position_in_grid]])
 {
     if (idx >= u.num_gaussians) return;
@@ -175,10 +177,16 @@ kernel void backward_preprocess(
     const float tx = clamp(rx, -u.limx, u.limx) * pz;
     const float ty = clamp(ry, -u.limy, u.limy) * pz;
 
-    const float3 scale = float3(
+    const float3 s_raw = float3(
         exp(scales_raw[i3]) * u.scale_modifier,
         exp(scales_raw[i3 + 1u]) * u.scale_modifier,
         exp(scales_raw[i3 + 2u]) * u.scale_modifier);
+    const float s3d_sq = (u.has_filter_3d != 0u) ? max(filter_3d_var[idx], 0.0f) : 0.0f;
+    const float3 s_sq = s_raw * s_raw;
+    const float3 s_eff = (s3d_sq > 0.0f) ? sqrt(s_sq + s3d_sq) : s_raw;
+    const float filter_3d_factor = (s3d_sq > 0.0f)
+        ? ((s_raw.x / s_eff.x) * (s_raw.y / s_eff.y) * (s_raw.z / s_eff.z))
+        : 1.0f;
 
     const float4 q_raw = float4(rotations_raw[i4], rotations_raw[i4 + 1u], rotations_raw[i4 + 2u], rotations_raw[i4 + 3u]);
     const float n2 = dot(q_raw, q_raw);
@@ -203,8 +211,8 @@ kernel void backward_preprocess(
         u.viewmatrix[1] * J11 + u.viewmatrix[2] * J12,
         u.viewmatrix[5] * J11 + u.viewmatrix[6] * J12,
         u.viewmatrix[9] * J11 + u.viewmatrix[10] * J12);
-    const float3 u0 = scale * (R0 * T0.x + R1 * T0.y + R2 * T0.z);
-    const float3 u1 = scale * (R0 * T1.x + R1 * T1.y + R2 * T1.z);
+    const float3 u0 = s_eff * (R0 * T0.x + R1 * T0.y + R2 * T0.z);
+    const float3 u1 = s_eff * (R0 * T1.x + R1 * T1.y + R2 * T1.z);
 
     const float cov_xx_raw = dot(u0, u0);
     const float cov_xy = dot(u0, u1);
@@ -213,17 +221,18 @@ kernel void backward_preprocess(
     const float det_raw = max(IGS_DETERMINANT_FLOOR, det_raw_val);
     const bool det_raw_active = (det_raw_val > IGS_DETERMINANT_FLOOR);
 
-    const float a = cov_xx_raw + IGS_FILTER_VARIANCE;
+    const float f2d = max(u.filter_2d_var, 0.0f);
+    const float a = cov_xx_raw + (f2d > 0.0f ? f2d : 1.0e-6f);
     const float b = cov_xy;
-    const float c = cov_yy_raw + IGS_FILTER_VARIANCE;
+    const float c = cov_yy_raw + (f2d > 0.0f ? f2d : 1.0e-6f);
     const float det = a * c - b * b;
     const float det_inv = 1.0f / det;
     const float det2_inv = det_inv * det_inv;
 
-    // Opacity logit gradient: log(sigmoid(op_raw) * filter) -> d/d(op_raw) = 1 - sigmoid(op_raw).
+    // Opacity logit gradient: log(sigmoid(op_raw) * filter_3d * filter_2d) -> d/d(op_raw) = 1 - sigmoid(op_raw).
     const float sig = 1.0f / (1.0f + exp(-opacities_raw[idx]));
-    const float filter_factor = sqrt(det_raw * det_inv);
-    const float eff_opacity_grad = (sig * filter_factor < IGS_MAX_ALPHA) ? dL_dopw : 0.0f;
+    const float filter_factor = (f2d > 0.0f) ? sqrt(det_raw * det_inv) : 1.0f;
+    const float eff_opacity_grad = (sig * filter_3d_factor * filter_factor < IGS_MAX_ALPHA) ? dL_dopw : 0.0f;
     grad_opacities[idx] = eff_opacity_grad * (1.0f - sig);
 
     // Conic inverse derivative: A = c/det, B = -b/det, C = a/det.
@@ -231,8 +240,8 @@ kernel void backward_preprocess(
     float dL_db = det2_inv * (2.0f * b * c * dA - (det + 2.0f * b * b) * dB + 2.0f * a * b * dC);
     float dL_dc = det2_inv * (-b * b * dA + a * b * dB - a * a * dC);
 
-    // Antialiasing filter factor derivative: d(log(sqrt(det_raw / det))) / d(a, b, c).
-    if (eff_opacity_grad != 0.0f) {
+    // 2D antialiasing filter factor derivative: d(log(sqrt(det_raw / det))) / d(a, b, c).
+    if (f2d > 0.0f && eff_opacity_grad != 0.0f) {
         const float r_det_inv = det_raw_active ? (1.0f / det_raw) : 0.0f;
         dL_da += 0.5f * eff_opacity_grad * (cov_yy_raw * r_det_inv - c * det_inv);
         dL_db += eff_opacity_grad * (b * det_inv - cov_xy * r_det_inv);
@@ -248,19 +257,22 @@ kernel void backward_preprocess(
     const float3 gM1 = dL_du0 * T0.y + dL_du1 * T1.y;
     const float3 gM2 = dL_du0 * T0.z + dL_du1 * T1.z;
 
-    // Exact gradient w.r.t. raw log-scale (u0[r] = scale[r] * (R*T0)[r]).
-    // gM[c][r] = dL / d(scale[r] * R[r][c]), so G[r][c] = dL / dR[r][c] = gM[c][r] * scale[r].
-    const float3 G_r0 = float3(gM0.x, gM1.x, gM2.x) * scale.x;  // row 0 of dL/dR
-    const float3 G_r1 = float3(gM0.y, gM1.y, gM2.y) * scale.y;  // row 1 of dL/dR
-    const float3 G_r2 = float3(gM0.z, gM1.z, gM2.z) * scale.z;  // row 2 of dL/dR
+    // Exact gradient w.r.t. s_eff and chained through 3D smoothing filter + opacity compensation.
+    const float3 G_r0 = float3(gM0.x, gM1.x, gM2.x) * s_eff.x;  // row 0 of dL/dR
+    const float3 G_r1 = float3(gM0.y, gM1.y, gM2.y) * s_eff.y;  // row 1 of dL/dR
+    const float3 G_r2 = float3(gM0.z, gM1.z, gM2.z) * s_eff.z;  // row 2 of dL/dR
 
     const float3 R_row0 = float3(R0.x, R1.x, R2.x);
     const float3 R_row1 = float3(R0.y, R1.y, R2.y);
     const float3 R_row2 = float3(R0.z, R1.z, R2.z);
 
-    grad_scales_raw[i3 + 0u] = dot(R_row0, G_r0);
-    grad_scales_raw[i3 + 1u] = dot(R_row1, G_r1);
-    grad_scales_raw[i3 + 2u] = dot(R_row2, G_r2);
+    const float3 inv_seff_sq = 1.0f / max(s_eff * s_eff, float3(1.0e-24f));
+    const float3 ratio_sq = (s3d_sq > 0.0f) ? (s_sq * inv_seff_sq) : float3(1.0f);
+    const float3 c3d_grad = (s3d_sq > 0.0f) ? (eff_opacity_grad * (s3d_sq * inv_seff_sq)) : float3(0.0f);
+
+    grad_scales_raw[i3 + 0u] = dot(R_row0, G_r0) * ratio_sq.x + c3d_grad.x;
+    grad_scales_raw[i3 + 1u] = dot(R_row1, G_r1) * ratio_sq.y + c3d_grad.y;
+    grad_scales_raw[i3 + 2u] = dot(R_row2, G_r2) * ratio_sq.z + c3d_grad.z;
 
     // Exact quaternion backward matching preprocess.metal quat_to_rot_cols (verified to 1e-10).
     // R[r][c]:
@@ -289,8 +301,8 @@ kernel void backward_preprocess(
     grad_rotations[i4 + 2u] = dL_dq_raw.z;
     grad_rotations[i4 + 3u] = dL_dq_raw.w;
 
-    // World position gradient from projection mean + Jacobian J + SH view direction.
-    const float3 depth_axis = scale * (R0 * u.viewmatrix[2] + R1 * u.viewmatrix[6] + R2 * u.viewmatrix[10]);
+    // World position gradient from projection mean + Jacobian J + SH view direction + depth supervision.
+    const float3 depth_axis = s_eff * (R0 * u.viewmatrix[2] + R1 * u.viewmatrix[6] + R2 * u.viewmatrix[10]);
     const float dL_dJ02 = dot(depth_axis, dL_du0);
     const float dL_dJ12 = dot(depth_axis, dL_du1);
     const float inv_z2 = inv_z * inv_z;
@@ -300,7 +312,8 @@ kernel void backward_preprocess(
     const float dL_dtx = x_grad_mul * (-u.focal_x * inv_z2 * dL_dJ02) + gx * inv_z;
     const float dL_dty = y_grad_mul * (-u.focal_y * inv_z2 * dL_dJ12) + gy * inv_z;
     const float radial = cov_xx_raw * dL_da + cov_xy * dL_db + cov_yy_raw * dL_dc;
-    const float dL_dtz = -2.0f * inv_z * radial - (rx * dL_dtx + ry * dL_dty);
+    float dL_dtz = -2.0f * inv_z * radial - (rx * dL_dtx + ry * dL_dty);
+    if (u.has_depth_grad != 0u) dL_dtz += grad_depth_proj[idx];
 
     const float3 dL_dp_cam = float3(dL_dtx, dL_dty, dL_dtz);
     const float3 dL_dp_world = float3(

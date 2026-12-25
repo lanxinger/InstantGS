@@ -42,6 +42,18 @@ struct TrainConfig {
     float appearance_lr = 1.0e-3f;
     float appearance_reg = 1.0e-2f;
 
+    // Wave 6: Mip-Splatting anti-aliasing, depth supervision, and async GPU pipelining.
+    bool use_mip_splatting = false;
+    float mip_3d_filter_size = 0.2f;
+    float filter_2d_var = 0.1f;
+
+    float lambda_depth = 0.0f;
+    float depth_decay = 0.1f;   // final weight = lambda_depth * depth_decay
+    uint32_t depth_mode = 0u;   // 0=inv, 1=metric, 2=pearson, 3=pearson_disp
+    float depth_min = 0.05f;
+
+    bool async_pipeline = true;
+
     // Densification & pruning.
     uint32_t densify_from_iter = 60;
     uint32_t densify_until_iter = 700;

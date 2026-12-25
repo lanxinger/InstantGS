@@ -257,6 +257,22 @@ void* MetalContext::begin_command_buffer() const {
     }
 }
 
+void MetalContext::commit_async(void* cmd_buf) {
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd_buf;
+        [cb commit];
+    }
+}
+
+double MetalContext::wait_completed(void* cmd_buf) {
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)cmd_buf;
+        [cb waitUntilCompleted];
+        check_cmd_error(cb);
+        return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    }
+}
+
 double MetalContext::commit_and_wait(void* cmd_buf) {
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)cmd_buf;

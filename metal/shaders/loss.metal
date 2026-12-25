@@ -1214,3 +1214,240 @@ kernel void adam_step_appearance(
     const float denom = sqrt(v_new) * u.inv_bc2_sqrt + u.eps;
     app_params[idx] = p - u.lr * (m_hat / denom);
 }
+
+// --- Wave 6: Depth Supervision Losses (inv, metric, pearson, pearson_disp) ---
+
+inline bool depth_pixel_valid(
+    uint64_t p,
+    device const float* gt_depth,
+    device const float* final_T,
+    device const uint8_t* mask_u8,
+    constant DepthLossUniforms& u)
+{
+    const float gt = gt_depth[p];
+    if (!(gt > 0.0f) || !isfinite(gt)) return false;
+    if ((1.0f - final_T[p]) <= 1.0e-4f) return false;
+    if (u.has_mask != 0u && mask_u8[p] == 0u) return false;
+    return true;
+}
+
+kernel void depth_count_valid(
+    device const float* pred_depth       [[buffer(0)]],
+    device const float* gt_depth         [[buffer(1)]],
+    device const float* final_T          [[buffer(2)]],
+    device const uint8_t* mask_u8        [[buffer(3)]],
+    device atomic<float>* stats_out      [[buffer(4)]],
+    constant DepthLossUniforms& u        [[buffer(5)]],
+    uint2 gid                            [[thread_position_in_grid]],
+    uint local_rank                      [[thread_index_in_threadgroup]],
+    uint sg_id                           [[simdgroup_index_in_threadgroup]],
+    uint lane                            [[thread_index_in_simdgroup]])
+{
+    threadgroup float sg_c[4];
+    threadgroup float sg_x[4];
+    threadgroup float sg_y[4];
+
+    const bool inside = (gid.x < u.width && gid.y < u.height);
+    float c = 0.0f, sx = 0.0f, sy = 0.0f;
+    if (inside) {
+        const uint64_t p = uint64_t(gid.y) * uint64_t(u.width) + uint64_t(gid.x);
+        if (depth_pixel_valid(p, gt_depth, final_T, mask_u8, u)) {
+            c = 1.0f;
+            if (u.mode >= 2u) {
+                const float d = pred_depth[p];
+                sx = (u.mode == 3u) ? (1.0f / max(d, u.min_depth)) : d;
+                sy = gt_depth[p];
+            }
+        }
+    }
+
+    const float sc = simd_sum(c);
+    const float ssx = simd_sum(sx);
+    const float ssy = simd_sum(sy);
+    if (lane == 0u) {
+        sg_c[sg_id] = sc;
+        sg_x[sg_id] = ssx;
+        sg_y[sg_id] = ssy;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (local_rank == 0u) {
+        const float tc = (sg_c[0] + sg_c[1]) + (sg_c[2] + sg_c[3]);
+        if (tc > 0.0f) {
+            atomic_fetch_add_explicit(&stats_out[0], tc, memory_order_relaxed);
+            if (u.mode >= 2u) {
+                const float tx = (sg_x[0] + sg_x[1]) + (sg_x[2] + sg_x[3]);
+                const float ty = (sg_y[0] + sg_y[1]) + (sg_y[2] + sg_y[3]);
+                if (tx != 0.0f) atomic_fetch_add_explicit(&stats_out[1], tx, memory_order_relaxed);
+                if (ty != 0.0f) atomic_fetch_add_explicit(&stats_out[2], ty, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+kernel void loss_depth_l1_pointwise(
+    device const float* pred_depth       [[buffer(0)]],
+    device const float* gt_depth         [[buffer(1)]],
+    device const float* final_T          [[buffer(2)]],
+    device const uint8_t* mask_u8        [[buffer(3)]],
+    device const DepthPearsonStats* st   [[buffer(4)]],
+    device float* dL_ddepth              [[buffer(5)]],
+    device atomic<float>* loss_accum     [[buffer(6)]],
+    constant DepthLossUniforms& u        [[buffer(7)]],
+    uint2 gid                            [[thread_position_in_grid]],
+    uint local_rank                      [[thread_index_in_threadgroup]],
+    uint sg_id                           [[simdgroup_index_in_threadgroup]],
+    uint lane                            [[thread_index_in_simdgroup]])
+{
+    threadgroup float sg_loss[4];
+    const bool inside = (gid.x < u.width && gid.y < u.height);
+    const float valid_cnt = st[0].count;
+    float pix_loss = 0.0f;
+
+    if (inside) {
+        const uint64_t p = uint64_t(gid.y) * uint64_t(u.width) + uint64_t(gid.x);
+        float grad = 0.0f;
+        if (valid_cnt >= 1.0f && u.lambda_depth > 0.0f &&
+            depth_pixel_valid(p, gt_depth, final_T, mask_u8, u)) {
+            const float w = u.lambda_depth / valid_cnt;
+            const float D = pred_depth[p];
+            const float G = gt_depth[p];
+            if (u.mode == 0u) {
+                const float Dc = max(D, u.min_depth);
+                const float Gc = max(G, u.min_depth);
+                const float diff = (1.0f / Dc) - (1.0f / Gc);
+                pix_loss = w * fabs(diff);
+                if (D > u.min_depth && diff != 0.0f) {
+                    const float sgn = (diff > 0.0f) ? 1.0f : -1.0f;
+                    grad = w * sgn * (-1.0f / (Dc * Dc));
+                }
+            } else {
+                const float diff = D - G;
+                pix_loss = w * fabs(diff);
+                if (diff != 0.0f) {
+                    const float sgn = (diff > 0.0f) ? 1.0f : -1.0f;
+                    grad = w * sgn;
+                }
+            }
+        }
+        dL_ddepth[p] = grad;
+    }
+
+    const float sl = simd_sum(pix_loss);
+    if (lane == 0u) sg_loss[sg_id] = sl;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (local_rank == 0u) {
+        const float tl = (sg_loss[0] + sg_loss[1]) + (sg_loss[2] + sg_loss[3]);
+        if (tl != 0.0f) {
+            atomic_fetch_add_explicit(&loss_accum[0], tl, memory_order_relaxed);
+        }
+    }
+}
+
+kernel void depth_pearson_cov(
+    device const float* pred_depth       [[buffer(0)]],
+    device const float* gt_depth         [[buffer(1)]],
+    device const float* final_T          [[buffer(2)]],
+    device const uint8_t* mask_u8        [[buffer(3)]],
+    device atomic<float>* stats_inout    [[buffer(4)]],
+    constant DepthLossUniforms& u        [[buffer(5)]],
+    uint2 gid                            [[thread_position_in_grid]],
+    uint local_rank                      [[thread_index_in_threadgroup]],
+    uint sg_id                           [[simdgroup_index_in_threadgroup]],
+    uint lane                            [[thread_index_in_simdgroup]])
+{
+    threadgroup float sg_xx[4];
+    threadgroup float sg_yy[4];
+    threadgroup float sg_xy[4];
+
+    const float cnt = atomic_load_explicit(&stats_inout[0], memory_order_relaxed);
+    if (cnt < 2.0f) return;
+    const float inv_n = 1.0f / cnt;
+    const float mean_x = atomic_load_explicit(&stats_inout[1], memory_order_relaxed) * inv_n;
+    const float mean_y = atomic_load_explicit(&stats_inout[2], memory_order_relaxed) * inv_n;
+
+    float dxx = 0.0f, dyy = 0.0f, dxy = 0.0f;
+    if (gid.x < u.width && gid.y < u.height) {
+        const uint64_t p = uint64_t(gid.y) * uint64_t(u.width) + uint64_t(gid.x);
+        if (depth_pixel_valid(p, gt_depth, final_T, mask_u8, u)) {
+            const float d = pred_depth[p];
+            const float x = (u.mode == 3u) ? (1.0f / max(d, u.min_depth)) : d;
+            const float y = gt_depth[p];
+            const float dx = x - mean_x;
+            const float dy = y - mean_y;
+            dxx = dx * dx;
+            dyy = dy * dy;
+            dxy = dx * dy;
+        }
+    }
+
+    const float sxx = simd_sum(dxx);
+    const float syy = simd_sum(dyy);
+    const float sxy = simd_sum(dxy);
+    if (lane == 0u) {
+        sg_xx[sg_id] = sxx;
+        sg_yy[sg_id] = syy;
+        sg_xy[sg_id] = sxy;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (local_rank == 0u) {
+        const float txx = (sg_xx[0] + sg_xx[1]) + (sg_xx[2] + sg_xx[3]);
+        const float tyy = (sg_yy[0] + sg_yy[1]) + (sg_yy[2] + sg_yy[3]);
+        const float txy = (sg_xy[0] + sg_xy[1]) + (sg_xy[2] + sg_xy[3]);
+        if (txx != 0.0f) atomic_fetch_add_explicit(&stats_inout[3], txx, memory_order_relaxed);
+        if (tyy != 0.0f) atomic_fetch_add_explicit(&stats_inout[4], tyy, memory_order_relaxed);
+        if (txy != 0.0f) atomic_fetch_add_explicit(&stats_inout[5], txy, memory_order_relaxed);
+    }
+}
+
+kernel void depth_pearson_grad(
+    device const float* pred_depth       [[buffer(0)]],
+    device const float* gt_depth         [[buffer(1)]],
+    device const float* final_T          [[buffer(2)]],
+    device const uint8_t* mask_u8        [[buffer(3)]],
+    device const DepthPearsonStats* st   [[buffer(4)]],
+    device float* dL_ddepth              [[buffer(5)]],
+    device atomic<float>* loss_accum     [[buffer(6)]],
+    constant DepthLossUniforms& u        [[buffer(7)]],
+    uint2 gid                            [[thread_position_in_grid]])
+{
+    if (gid.x >= u.width || gid.y >= u.height) return;
+    const uint64_t p = uint64_t(gid.y) * uint64_t(u.width) + uint64_t(gid.x);
+
+    const DepthPearsonStats s = st[0];
+    const bool valid_stats = (s.count >= 2.0f && s.sum_dx2 >= 1.0e-12f && s.sum_dy2 >= 1.0e-12f && u.lambda_depth > 0.0f);
+    if (!valid_stats) {
+        dL_ddepth[p] = 0.0f;
+        return;
+    }
+
+    const float eps = 1.0e-8f;
+    const float vx = s.sum_dx2 + eps;
+    const float vy = s.sum_dy2 + eps;
+    const float denom = sqrt(vx * vy);
+    const float r = clamp(s.sum_dxdy / denom, -1.0f, 1.0f);
+
+    if (gid.x == 0u && gid.y == 0u) {
+        const float loss_val = u.lambda_depth * (1.0f - r);
+        atomic_fetch_add_explicit(&loss_accum[0], loss_val, memory_order_relaxed);
+    }
+
+    if (!depth_pixel_valid(p, gt_depth, final_T, mask_u8, u)) {
+        dL_ddepth[p] = 0.0f;
+        return;
+    }
+
+    const float inv_n = 1.0f / s.count;
+    const float mean_x = s.sum_x * inv_n;
+    const float mean_y = s.sum_y * inv_n;
+    const float D = pred_depth[p];
+    const float x = (u.mode == 3u) ? (1.0f / max(D, u.min_depth)) : D;
+    const float y = gt_depth[p];
+    const float dx = x - mean_x;
+    const float dy = y - mean_y;
+    const float dL_dx = -u.lambda_depth * ((dy * vx - dx * s.sum_dxdy) / (vx * denom));
+    if (u.mode == 3u) {
+        dL_ddepth[p] = (D > u.min_depth) ? (-dL_dx / (D * D)) : 0.0f;
+    } else {
+        dL_ddepth[p] = dL_dx;
+    }
+}

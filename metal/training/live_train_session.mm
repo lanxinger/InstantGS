@@ -65,7 +65,18 @@ LiveTrainSession::LiveTrainSession(
     gs.opacities = ops.data();
     gs.sh_dc = dc.data();
     gs.sh_rest_f = rest.data();
+    rast_.set_filter_2d_var(cfg_.filter_2d_var);
     rast_.upload_gaussians(gs);
+
+    all_train_cams_.reserve(scene_.train_views.size());
+    all_train_w_.reserve(scene_.train_views.size());
+    all_train_h_.reserve(scene_.train_views.size());
+    for (const auto& v : scene_.train_views) {
+        all_train_cams_.push_back(v.camera);
+        all_train_w_.push_back(v.width);
+        all_train_h_.push_back(v.height);
+    }
+    recompute_3d_filter();
 
     trainer_ = std::make_unique<MetalTrainer>(ctx_, rast_);
     trainer_->set_fp16_sh_moments(fp16_sh_moments);
@@ -76,6 +87,12 @@ LiveTrainSession::LiveTrainSession(
 
     bg_ = cfg_.white_background ? std::array<float, 3>{1, 1, 1} : std::array<float, 3>{0, 0, 0};
     loss_cfg_ = LossConfig{cfg_.lambda_l1, cfg_.lambda_dssim, cfg_.lambda_l2, 1e-4f, 9e-4f};
+}
+
+void LiveTrainSession::recompute_3d_filter() {
+    if (cfg_.use_mip_splatting) {
+        rast_.compute_3d_filter(all_train_cams_, all_train_w_, all_train_h_, cfg_.mip_3d_filter_size);
+    }
 }
 
 void LiveTrainSession::ensure_st_view(int lvl, size_t vi, const MetalBuffer& img_buf,
@@ -113,24 +130,29 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         last_lvl_ = lvl;
         last_bs_ = B;
         if (progressive_ && lvl < 2 && !released_q_) {
+            trainer_->flush_async();
             for (auto& v : scene_.train_views) {
                 v.image_chw_quarter = MetalBuffer{};
                 v.mask_chw_quarter = MetalBuffer{};
+                v.depth_f32_quarter = MetalBuffer{};
             }
             st_maps_[2].clear();
             st_maps_[2].shrink_to_fit();
             released_q_ = true;
         }
         if (progressive_ && lvl < 1 && !released_h_) {
+            trainer_->flush_async();
             for (auto& v : scene_.train_views) {
                 v.image_chw_half = MetalBuffer{};
                 v.mask_chw_half = MetalBuffer{};
+                v.depth_f32_half = MetalBuffer{};
             }
             st_maps_[1].clear();
             st_maps_[1].shrink_to_fit();
             released_h_ = true;
         }
         if (!released_st_ && iter > cfg_.densify_until_iter) {
+            trainer_->flush_async();
             for (auto& st : st_maps_) {
                 if (!st.empty()) { st.clear(); st.shrink_to_fit(); }
             }
@@ -159,14 +181,18 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         std::vector<ViewImageCache::Handle> batch_handles;
         std::vector<const MetalBuffer*> batch_targets;
         std::vector<const MetalBuffer*> batch_masks;
+        std::vector<const MetalBuffer*> batch_depths;
         std::vector<uint32_t> batch_vp;
         std::vector<uint32_t> batch_w, batch_h;
         batch_ids.reserve(B); view_ids_u32.reserve(B); batch_cams.reserve(B);
         batch_handles.reserve(B);
-        batch_targets.reserve(B); batch_masks.reserve(B); batch_vp.reserve(B);
+        batch_targets.reserve(B); batch_masks.reserve(B); batch_depths.reserve(B);
+        batch_vp.reserve(B);
         batch_w.reserve(B); batch_h.reserve(B);
 
+        const bool use_depth_iter = (cfg_.lambda_depth > 0.0f && scene_.depth_view_count > 0u);
         const bool record_freq = (iter <= cfg_.densify_until_iter && iter % cfg_.freq_stats_interval == 0);
+        if (record_freq) trainer_->flush_async();
         for (uint32_t b = 0; b < B; ++b) {
             const size_t vi = view_dist_(rng_);
             const auto& v = scene_.train_views[vi];
@@ -176,12 +202,14 @@ bool LiveTrainSession::step(uint32_t num_steps) {
             if (lvl == 2) {
                 batch_targets.push_back(&v.image_chw_quarter);
                 batch_masks.push_back(v.has_mask ? &v.mask_chw_quarter : nullptr);
+                batch_depths.push_back((use_depth_iter && v.has_depth) ? &v.depth_f32_quarter : nullptr);
                 batch_vp.push_back(v.valid_pixels_quarter);
                 batch_w.push_back(v.width_quarter);
                 batch_h.push_back(v.height_quarter);
             } else if (lvl == 1) {
                 batch_targets.push_back(&v.image_chw_half);
                 batch_masks.push_back(v.has_mask ? &v.mask_chw_half : nullptr);
+                batch_depths.push_back((use_depth_iter && v.has_depth) ? &v.depth_f32_half : nullptr);
                 batch_vp.push_back(v.valid_pixels_half);
                 batch_w.push_back(v.width_half);
                 batch_h.push_back(v.height_half);
@@ -190,6 +218,7 @@ bool LiveTrainSession::step(uint32_t num_steps) {
                 const auto& h = batch_handles.back();
                 batch_targets.push_back(h.img);
                 batch_masks.push_back(h.mask);
+                batch_depths.push_back(use_depth_iter ? h.depth : nullptr);
                 batch_vp.push_back(h.valid_pixels);
                 batch_w.push_back(v.width);
                 batch_h.push_back(v.height);
@@ -199,9 +228,19 @@ bool LiveTrainSession::step(uint32_t num_steps) {
 
         BatchOptions opts{};
         opts.masks = &batch_masks;
+        opts.depths = use_depth_iter ? &batch_depths : nullptr;
+        if (use_depth_iter) {
+            opts.depth_cfg.lambda_depth = (cfg_.depth_decay < 1.0f && cfg_.depth_decay > 0.0f)
+                ? exp_lr_decay(iter, cfg_.iterations, cfg_.lambda_depth, cfg_.lambda_depth * cfg_.depth_decay)
+                : cfg_.lambda_depth;
+            opts.depth_cfg.mode = static_cast<DepthMode>(cfg_.depth_mode);
+            opts.depth_cfg.min_depth = cfg_.depth_min;
+        }
         opts.valid_pixels = &batch_vp;
         opts.view_ids = cfg_.use_appearance ? &view_ids_u32 : nullptr;
         opts.fuse_single_view = !record_freq;
+        opts.async_pipeline = cfg_.async_pipeline && !record_freq;
+        if (opts.async_pipeline) opts.pinned_handles = std::move(batch_handles);
         if (iter <= cfg_.densify_until_iter) {
             opts.encode_step_stats = [&](void* enc, uint32_t /*bv*/, uint32_t vw, uint32_t vh) {
                 density_->encode_accumulate_step_stats(enc, vw, vh);
@@ -221,25 +260,38 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         last_psnr_ = res.psnr;
 
         const bool in_density = (iter >= cfg_.densify_from_iter && iter <= cfg_.densify_until_iter);
+        bool topology_changed = false;
         if (in_density && iter % cfg_.structure_densification_interval == 0) {
+            trainer_->flush_async();
             const auto ds = density_->run_structure_densify(cfg_, static_cast<float>(scene_.cameras_extent));
-            if (ds.cloned || ds.split_children || ds.pruned) density_->reorder_morton();
+            if (ds.cloned || ds.split_children || ds.pruned) { density_->reorder_morton(); topology_changed = true; }
         } else if (in_density && iter % cfg_.densification_interval == 0) {
+            trainer_->flush_async();
             const auto ds = density_->run_long_axis_split(cfg_, static_cast<float>(scene_.cameras_extent), true, true);
-            if (ds.split_children || ds.pruned) density_->reorder_morton();
+            if (ds.split_children || ds.pruned) { density_->reorder_morton(); topology_changed = true; }
         }
         if (in_density && cfg_.opacity_reset_after_structure_densify > 0 &&
             iter > cfg_.opacity_reset_after_structure_densify &&
             (iter - cfg_.opacity_reset_after_structure_densify) % cfg_.structure_densification_interval == 0) {
+            trainer_->flush_async();
             density_->apply_opacity_decay(cfg_.opacity_reset_decay);
         }
         if (std::find(cfg_.prune_iterations.begin(), cfg_.prune_iterations.end(), iter) != cfg_.prune_iterations.end()) {
+            trainer_->flush_async();
             density_->run_prune(cfg_.prune_min_opacity,
                                 cfg_.prune_max_scale > 0.0f ? cfg_.prune_max_scale * float(scene_.cameras_extent) : 0.0f);
             density_->reorder_morton();
+            topology_changed = true;
+        }
+        if (cfg_.use_mip_splatting && (topology_changed || (iter <= cfg_.densify_until_iter && iter % 100 == 0))) {
+            trainer_->flush_async();
+            recompute_3d_filter();
         }
     }
 
+    trainer_->flush_async();
+    last_loss_ = trainer_->last_completed_loss();
+    last_psnr_ = trainer_->last_completed_psnr();
     train_elapsed_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return iter_ < cfg_.iterations;
 }

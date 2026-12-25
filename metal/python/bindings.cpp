@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -265,6 +266,7 @@ struct PyTrainer {
     igs_metal::MetalContext& ctx;
     igs_metal::MetalTrainer trainer;
     igs_metal::MetalBuffer pred_buf, targ_buf, mask_buf, grad_buf;
+    igs_metal::MetalBuffer pdepth_buf, gtdepth_buf, finalT_buf, gdepth_buf;
 
     PyTrainer(igs_metal::MetalContext& c, PyRasterizer& r, bool fp16_sh_moments)
         : ctx(c), trainer(c, r.rast) {
@@ -342,6 +344,48 @@ struct PyTrainer {
         float psnr = 0.0f, ssim = 0.0f;
         trainer.eval_psnr_ssim(pred_buf, targ_buf, W, H, psnr, ssim, mp, vp);
         return py::make_tuple(psnr, ssim);
+    }
+
+    py::tuple compute_depth_loss(
+        FArray pred_depth, FArray gt_depth,
+        const py::object& final_T_obj,
+        const std::string& mode,
+        float lambda_depth,
+        float min_depth,
+        const py::object& mask_obj) {
+        if (pred_depth.ndim() != 2)
+            throw std::invalid_argument("pred_depth must have shape [H, W]");
+        const uint32_t H = static_cast<uint32_t>(pred_depth.shape(0));
+        const uint32_t W = static_cast<uint32_t>(pred_depth.shape(1));
+        const size_t n = size_t(H) * W;
+        if (gt_depth.size() != ssize_t(n))
+            throw std::invalid_argument("gt_depth must match pred_depth shape");
+
+        pdepth_buf.upload(ctx.mtl_device(), pred_depth.data(), n * sizeof(float));
+        gtdepth_buf.upload(ctx.mtl_device(), gt_depth.data(), n * sizeof(float));
+        if (final_T_obj.is_none()) {
+            std::vector<float> zt(n, 0.0f);
+            finalT_buf.upload(ctx.mtl_device(), zt.data(), n * sizeof(float));
+        } else {
+            FArray ft = final_T_obj.cast<FArray>();
+            if (ft.size() != ssize_t(n)) throw std::invalid_argument("final_T must match pred_depth shape");
+            finalT_buf.upload(ctx.mtl_device(), ft.data(), n * sizeof(float));
+        }
+        uint32_t vp = 0u;
+        const auto* mp = upload_optional_mask(mask_obj, W, H, vp);
+        igs_metal::DepthLossConfig dc{};
+        dc.lambda_depth = lambda_depth;
+        dc.min_depth = min_depth;
+        if (mode == "inv") dc.mode = igs_metal::DepthMode::Inv;
+        else if (mode == "metric") dc.mode = igs_metal::DepthMode::Metric;
+        else if (mode == "pearson") dc.mode = igs_metal::DepthMode::Pearson;
+        else if (mode == "pearson_disp") dc.mode = igs_metal::DepthMode::PearsonDisp;
+        else throw std::invalid_argument("mode must be inv|metric|pearson|pearson_disp");
+
+        const float loss = trainer.compute_depth_loss(pdepth_buf, gtdepth_buf, finalT_buf, W, H, dc, gdepth_buf, mp);
+        py::array_t<float> g({ssize_t(H), ssize_t(W)});
+        std::memcpy(g.mutable_data(), gdepth_buf.data(), n * sizeof(float));
+        return py::make_tuple(loss, std::move(g));
     }
 
     py::dict train_step(
@@ -456,7 +500,20 @@ PYBIND11_MODULE(_instantgs_metal, m) {
         .def("gaussian_count", [](const PyRasterizer& r) { return r.rast.gaussian_count(); })
         .def("sh_degree", [](const PyRasterizer& r) { return r.rast.sh_degree(); })
         .def("set_sh_degree", [](PyRasterizer& r, uint32_t d) { r.rast.set_sh_degree(d); })
-        .def("set_compact_box_mult", [](PyRasterizer& r, float c) { r.rast.set_compact_box_mult(c); });
+        .def("set_compact_box_mult", [](PyRasterizer& r, float c) { r.rast.set_compact_box_mult(c); })
+        .def("set_filter_2d_var", [](PyRasterizer& r, float v) { r.rast.set_filter_2d_var(v); })
+        .def("filter_2d_var", [](const PyRasterizer& r) { return r.rast.filter_2d_var(); })
+        .def("has_filter_3d", [](const PyRasterizer& r) { return r.rast.has_filter_3d(); })
+        .def("compute_3d_filter",
+             [](PyRasterizer& r,
+                const std::vector<igs_metal::CameraParams>& cams,
+                const std::vector<uint32_t>& widths,
+                const std::vector<uint32_t>& heights,
+                float filter_size) {
+                 r.rast.compute_3d_filter(cams, widths, heights, filter_size);
+             },
+             py::arg("cameras"), py::arg("widths"), py::arg("heights"),
+             py::arg("filter_size") = 0.2f);
 
     py::class_<PyTrainer>(m, "MetalTrainer")
         .def(py::init<igs_metal::MetalContext&, PyRasterizer&, bool>(),
@@ -468,6 +525,13 @@ PYBIND11_MODULE(_instantgs_metal, m) {
              py::arg("mask") = py::none())
         .def("eval_psnr_ssim", &PyTrainer::eval_psnr_ssim,
              py::arg("pred_chw"), py::arg("target_chw"), py::arg("mask") = py::none())
+        .def("compute_depth_loss", &PyTrainer::compute_depth_loss,
+             py::arg("pred_depth"), py::arg("gt_depth"),
+             py::arg("final_T") = py::none(),
+             py::arg("mode") = "inv",
+             py::arg("lambda_depth") = 1.0f,
+             py::arg("min_depth") = 0.05f,
+             py::arg("mask") = py::none())
         .def("train_step", &PyTrainer::train_step,
              py::arg("camera"), py::arg("target_chw"),
              py::arg("bg") = py::make_tuple(0.0f, 0.0f, 0.0f),
@@ -515,10 +579,23 @@ PYBIND11_MODULE(_instantgs_metal, m) {
              bool undistort,
              bool appearance,
              float lambda_opacity_reg,
-             size_t image_cache_mb) {
+             size_t image_cache_mb,
+             bool mip_splatting,
+             float mip_3d_filter_size,
+             float filter_2d_var,
+             const std::string& depths_dir,
+             const std::string& depth_mode,
+             std::optional<float> lambda_depth,
+             float depth_scale,
+             bool async_pipeline) {
+              const float resolved_ld = lambda_depth.has_value()
+                  ? std::max(0.0f, *lambda_depth)
+                  : ((!depths_dir.empty() && depths_dir != "none") ? 0.1f : 0.0f);
               igs_metal::SceneLoadOptions opts{};
               opts.images_dir = images;
               opts.masks_dir = masks_dir;
+              opts.depths_dir = (resolved_ld <= 0.0f && depths_dir.empty()) ? "none" : depths_dir;
+              opts.depth_scale = depth_scale;
               opts.resolution = resolution;
               opts.eval_split = eval_split;
               opts.undistort = undistort;
@@ -531,6 +608,16 @@ PYBIND11_MODULE(_instantgs_metal, m) {
               cfg.white_background = white_background;
               cfg.use_appearance = appearance;
               cfg.lambda_opacity_reg = lambda_opacity_reg;
+              cfg.use_mip_splatting = mip_splatting;
+              cfg.mip_3d_filter_size = mip_3d_filter_size;
+              cfg.filter_2d_var = filter_2d_var;
+              cfg.lambda_depth = resolved_ld;
+              if (depth_mode == "inv") cfg.depth_mode = 0u;
+              else if (depth_mode == "metric") cfg.depth_mode = 1u;
+              else if (depth_mode == "pearson") cfg.depth_mode = 2u;
+              else if (depth_mode == "pearson_disp") cfg.depth_mode = 3u;
+              else throw std::invalid_argument("depth_mode must be inv|metric|pearson|pearson_disp");
+              cfg.async_pipeline = async_pipeline;
               return std::make_unique<igs_metal::LiveTrainSession>(
                   ctx, rast.rast, std::move(scene), cfg, progressive, fp16_sh_moments, eval_split,
                   false, image_cache_mb);
@@ -544,5 +631,13 @@ PYBIND11_MODULE(_instantgs_metal, m) {
           py::arg("invert_masks") = false, py::arg("undistort") = true,
           py::arg("appearance") = false, py::arg("lambda_opacity_reg") = 0.0f,
           py::arg("image_cache_mb") = size_t(0),
+          py::arg("mip_splatting") = false,
+          py::arg("mip_3d_filter_size") = 0.2f,
+          py::arg("filter_2d_var") = 0.1f,
+          py::arg("depths_dir") = "",
+          py::arg("depth_mode") = "inv",
+          py::arg("lambda_depth") = py::none(),
+          py::arg("depth_scale") = 0.0f,
+          py::arg("async_pipeline") = true,
           py::keep_alive<0, 1>(), py::keep_alive<0, 2>());
 }

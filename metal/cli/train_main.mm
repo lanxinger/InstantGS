@@ -32,6 +32,10 @@ constexpr const char* kUsage =
     "[--batch_size B] [--progressive | --no_progressive] [--fp32_sh_moments] [--sh_degree D] "
     "[--masks DIR|none] [--alpha_masks] [--invert_masks] [--no_undistort] "
     "[--appearance] [--appearance_lr F] [--appearance_reg F] "
+    "[--mip_splatting] [--mip_3d_filter_size F] [--filter_2d_var F] "
+    "[--depths DIR|none] [--depth_mode inv|metric|pearson|pearson_disp] "
+    "[--lambda_depth F] [--depth_decay F] [--depth_scale F] "
+    "[--async_pipeline | --no_async_pipeline] "
     "[--low_vram] [--image_cache_mb N] "
     "[--export_splat PATH] [--export_spz PATH]";
 
@@ -92,6 +96,8 @@ int main(int argc, char** argv) {
         int progressive_override = -1;
         bool batch_size_explicit = false;
         bool fp16_sh = true;
+        bool lambda_depth_explicit = false;
+        bool depths_flag_explicit = false;
         igs_metal::TrainConfig cfg;
 
         for (int i = 1; i < argc; ++i) {
@@ -148,6 +154,33 @@ int main(int argc, char** argv) {
                 cfg.appearance_lr = std::max(0.0f, std::stof(next()));
             } else if (a == "--appearance_reg") {
                 cfg.appearance_reg = std::max(0.0f, std::stof(next()));
+            } else if (a == "--mip_splatting") {
+                cfg.use_mip_splatting = true;
+            } else if (a == "--mip_3d_filter_size") {
+                cfg.mip_3d_filter_size = std::max(0.0f, std::stof(next()));
+            } else if (a == "--filter_2d_var") {
+                cfg.filter_2d_var = std::max(0.0f, std::stof(next()));
+            } else if (a == "--depths") {
+                load_opts.depths_dir = next();
+                depths_flag_explicit = (load_opts.depths_dir != "none");
+            } else if (a == "--depth_mode") {
+                const std::string dm = next();
+                if (dm == "inv") cfg.depth_mode = 0u;
+                else if (dm == "metric") cfg.depth_mode = 1u;
+                else if (dm == "pearson") cfg.depth_mode = 2u;
+                else if (dm == "pearson_disp") cfg.depth_mode = 3u;
+                else throw std::runtime_error("Unknown --depth_mode (expected inv|metric|pearson|pearson_disp): " + dm);
+            } else if (a == "--lambda_depth") {
+                cfg.lambda_depth = std::max(0.0f, std::stof(next()));
+                lambda_depth_explicit = true;
+            } else if (a == "--depth_decay") {
+                cfg.depth_decay = std::clamp(std::stof(next()), 0.0f, 1.0f);
+            } else if (a == "--depth_scale") {
+                load_opts.depth_scale = std::max(0.0f, std::stof(next()));
+            } else if (a == "--async_pipeline") {
+                cfg.async_pipeline = true;
+            } else if (a == "--no_async_pipeline") {
+                cfg.async_pipeline = false;
             } else if (a == "--max_gaussians") {
                 cfg.max_gaussians = static_cast<uint32_t>(std::max(1, std::stoi(next())));
             } else if (a == "--batch_size") {
@@ -174,24 +207,35 @@ int main(int argc, char** argv) {
             return 2;
         }
 
+        if (depths_flag_explicit && !lambda_depth_explicit) {
+            cfg.lambda_depth = 0.1f;
+        }
+        // Only decode depth files if depth supervision is actually enabled.
+        if (cfg.lambda_depth <= 0.0f && load_opts.depths_dir.empty()) {
+            load_opts.depths_dir = "none";
+        }
         const bool progressive = (progressive_override == 1) ||
                                  (progressive_override == -1 && cfg.iterations >= 800u);
 
         const auto t_start = std::chrono::steady_clock::now();
         igs_metal::MetalContext ctx;
         igs_metal::MetalRasterizer rast(ctx);
+        rast.set_filter_2d_var(cfg.filter_2d_var);
 
         std::printf("InstantGS Metal Trainer on %s\n", ctx.device_name().c_str());
         auto scene = igs_metal::load_scene(ctx, source_path, load_opts);
         const auto t_loaded = std::chrono::steady_clock::now();
         const uint32_t init_P = static_cast<uint32_t>(scene.points_xyz.size() / 3u);
         std::printf("Loaded %s scene: %zu train, %zu test, %u pts, extent=%.3f "
-                    "(masked=%zu, undistorted=%zu, progressive=%s, fp16_sh=%s, app=%s, cache=%zuMB)\n",
+                    "(masked=%zu, depths=%zu, undistorted=%zu, progressive=%s, fp16_sh=%s, "
+                    "app=%s, mip=%s, f2d=%.2f, async=%s, cache=%zuMB)\n",
                     scene.dataset_type.c_str(),
                     scene.train_views.size(), scene.test_views.size(), init_P, scene.cameras_extent,
-                    scene.masked_view_count, scene.undistorted_view_count,
+                    scene.masked_view_count, scene.depth_view_count, scene.undistorted_view_count,
                     progressive ? "on" : "off", fp16_sh ? "on" : "off",
-                    cfg.use_appearance ? "on" : "off", load_opts.image_cache_mb);
+                    cfg.use_appearance ? "on" : "off",
+                    cfg.use_mip_splatting ? "on" : "off", cfg.filter_2d_var,
+                    cfg.async_pipeline ? "on" : "off", load_opts.image_cache_mb);
         if (!scene.train_views.empty()) {
             std::printf("  Base resolution (view 0): %ux%u (half %ux%u, quarter %ux%u)\n",
                         scene.train_views[0].width, scene.train_views[0].height,
@@ -246,6 +290,23 @@ int main(int argc, char** argv) {
         gs.sh_rest_f = rest.data();
         rast.upload_gaussians(gs);
 
+        std::vector<igs_metal::CameraParams> all_train_cams;
+        std::vector<uint32_t> all_train_w, all_train_h;
+        all_train_cams.reserve(scene.train_views.size());
+        all_train_w.reserve(scene.train_views.size());
+        all_train_h.reserve(scene.train_views.size());
+        for (const auto& v : scene.train_views) {
+            all_train_cams.push_back(v.camera);
+            all_train_w.push_back(v.width);
+            all_train_h.push_back(v.height);
+        }
+        auto recompute_3d_filter = [&]() {
+            if (cfg.use_mip_splatting) {
+                rast.compute_3d_filter(all_train_cams, all_train_w, all_train_h, cfg.mip_3d_filter_size);
+            }
+        };
+        recompute_3d_filter();
+
         igs_metal::MetalTrainer trainer(ctx, rast);
         trainer.set_fp16_sh_moments(fp16_sh);
         if (cfg.use_appearance) {
@@ -283,25 +344,31 @@ int main(int argc, char** argv) {
                 }
             }
             if (prev_lvl != -1 && prev_lvl != lvl) {
+                trainer.flush_async();
                 st_maps[prev_lvl].clear();
                 st_maps[prev_lvl].shrink_to_fit();
             }
             prev_lvl = lvl;
             if (progressive && !released_q && iter > quarter_end) {
+                trainer.flush_async();
                 for (auto& v : scene.train_views) {
                     v.image_chw_quarter = igs_metal::MetalBuffer{};
                     v.mask_chw_quarter = igs_metal::MetalBuffer{};
+                    v.depth_f32_quarter = igs_metal::MetalBuffer{};
                 }
                 released_q = true;
             }
             if (progressive && !released_h && iter > half_end) {
+                trainer.flush_async();
                 for (auto& v : scene.train_views) {
                     v.image_chw_half = igs_metal::MetalBuffer{};
                     v.mask_chw_half = igs_metal::MetalBuffer{};
+                    v.depth_f32_half = igs_metal::MetalBuffer{};
                 }
                 released_h = true;
             }
             if (!released_st && iter > cfg.densify_until_iter) {
+                trainer.flush_async();
                 for (auto& st : st_maps) { st.clear(); st.shrink_to_fit(); }
                 released_st = true;
             }
@@ -330,14 +397,18 @@ int main(int argc, char** argv) {
             std::vector<igs_metal::ViewImageCache::Handle> batch_handles;
             std::vector<const igs_metal::MetalBuffer*> batch_targets;
             std::vector<const igs_metal::MetalBuffer*> batch_masks;
+            std::vector<const igs_metal::MetalBuffer*> batch_depths;
             std::vector<uint32_t> batch_vp;
             std::vector<uint32_t> batch_w, batch_h;
             batch_ids.reserve(B); view_ids_u32.reserve(B); batch_cams.reserve(B);
             batch_handles.reserve(B);
-            batch_targets.reserve(B); batch_masks.reserve(B); batch_vp.reserve(B);
+            batch_targets.reserve(B); batch_masks.reserve(B); batch_depths.reserve(B);
+            batch_vp.reserve(B);
             batch_w.reserve(B); batch_h.reserve(B);
 
+            const bool use_depth_iter = (cfg.lambda_depth > 0.0f && scene.depth_view_count > 0u);
             const bool record_freq = (iter <= cfg.densify_until_iter && iter % cfg.freq_stats_interval == 0);
+            if (record_freq) trainer.flush_async();
             for (uint32_t b = 0; b < B; ++b) {
                 const size_t vi = view_dist(rng);
                 const auto& v = scene.train_views[vi];
@@ -347,12 +418,14 @@ int main(int argc, char** argv) {
                 if (lvl == 2) {
                     batch_targets.push_back(&v.image_chw_quarter);
                     batch_masks.push_back(v.has_mask ? &v.mask_chw_quarter : nullptr);
+                    batch_depths.push_back((use_depth_iter && v.has_depth) ? &v.depth_f32_quarter : nullptr);
                     batch_vp.push_back(v.valid_pixels_quarter);
                     batch_w.push_back(v.width_quarter);
                     batch_h.push_back(v.height_quarter);
                 } else if (lvl == 1) {
                     batch_targets.push_back(&v.image_chw_half);
                     batch_masks.push_back(v.has_mask ? &v.mask_chw_half : nullptr);
+                    batch_depths.push_back((use_depth_iter && v.has_depth) ? &v.depth_f32_half : nullptr);
                     batch_vp.push_back(v.valid_pixels_half);
                     batch_w.push_back(v.width_half);
                     batch_h.push_back(v.height_half);
@@ -361,6 +434,7 @@ int main(int argc, char** argv) {
                     const auto& h = batch_handles.back();
                     batch_targets.push_back(h.img);
                     batch_masks.push_back(h.mask);
+                    batch_depths.push_back(use_depth_iter ? h.depth : nullptr);
                     batch_vp.push_back(h.valid_pixels);
                     batch_w.push_back(v.width);
                     batch_h.push_back(v.height);
@@ -370,9 +444,19 @@ int main(int argc, char** argv) {
 
             igs_metal::BatchOptions opts{};
             opts.masks = &batch_masks;
+            opts.depths = use_depth_iter ? &batch_depths : nullptr;
+            if (use_depth_iter) {
+                opts.depth_cfg.lambda_depth = (cfg.depth_decay < 1.0f && cfg.depth_decay > 0.0f)
+                    ? igs_metal::exp_lr_decay(iter, cfg.iterations, cfg.lambda_depth, cfg.lambda_depth * cfg.depth_decay)
+                    : cfg.lambda_depth;
+                opts.depth_cfg.mode = static_cast<igs_metal::DepthMode>(cfg.depth_mode);
+                opts.depth_cfg.min_depth = cfg.depth_min;
+            }
             opts.valid_pixels = &batch_vp;
             opts.view_ids = cfg.use_appearance ? &view_ids_u32 : nullptr;
             opts.fuse_single_view = !record_freq;
+            opts.async_pipeline = cfg.async_pipeline && !record_freq;
+            if (opts.async_pipeline) opts.pinned_handles = std::move(batch_handles);
             if (iter <= cfg.densify_until_iter) {
                 opts.encode_step_stats = [&](void* enc, uint32_t /*bv*/, uint32_t vw, uint32_t vh) {
                     density.encode_accumulate_step_stats(enc, vw, vh);
@@ -390,33 +474,47 @@ int main(int argc, char** argv) {
                 batch_cams, batch_targets, batch_w, batch_h, bg, loss_cfg, ac, opts);
 
             const bool in_density = (iter >= cfg.densify_from_iter && iter <= cfg.densify_until_iter);
+            bool topology_changed = false;
             if (in_density && iter % cfg.structure_densification_interval == 0) {
+                trainer.flush_async();
                 const auto ds = density.run_structure_densify(cfg, static_cast<float>(scene.cameras_extent));
-                if (ds.cloned || ds.split_children || ds.pruned) density.reorder_morton();
+                if (ds.cloned || ds.split_children || ds.pruned) { density.reorder_morton(); topology_changed = true; }
             } else if (in_density && iter % cfg.densification_interval == 0) {
+                trainer.flush_async();
                 const auto ds = density.run_long_axis_split(cfg, static_cast<float>(scene.cameras_extent), true, true);
-                if (ds.split_children || ds.pruned) density.reorder_morton();
+                if (ds.split_children || ds.pruned) { density.reorder_morton(); topology_changed = true; }
             }
             if (in_density && cfg.opacity_reset_after_structure_densify > 0 &&
                 iter > cfg.opacity_reset_after_structure_densify &&
                 (iter - cfg.opacity_reset_after_structure_densify) % cfg.structure_densification_interval == 0) {
+                trainer.flush_async();
                 density.apply_opacity_decay(cfg.opacity_reset_decay);
             }
             if (std::find(cfg.prune_iterations.begin(), cfg.prune_iterations.end(), iter) != cfg.prune_iterations.end()) {
+                trainer.flush_async();
                 density.run_prune(cfg.prune_min_opacity,
                                   cfg.prune_max_scale > 0.0f ? cfg.prune_max_scale * float(scene.cameras_extent) : 0.0f);
                 density.reorder_morton();
+                topology_changed = true;
+            }
+            if (cfg.use_mip_splatting && (topology_changed || (iter <= cfg.densify_until_iter && iter % 100 == 0))) {
+                trainer.flush_async();
+                recompute_3d_filter();
             }
 
             if (iter == 1 || iter % 100 == 0 || iter == cfg.iterations) {
+                trainer.flush_async();
                 const double elapsed = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - t_init).count();
                 std::printf("[%4u/%4u] loss=%.5f  gaussians=%u  sh=%u  lvl=%d  bs=%u  train_t=%.2fs\n",
-                            iter, cfg.iterations, res.loss, rast.gaussian_count(), rast.sh_degree(),
+                            iter, cfg.iterations, trainer.last_completed_loss(),
+                            rast.gaussian_count(), rast.sh_degree(),
                             lvl, B, elapsed);
+                (void)res;
             }
         }
 
+        trainer.flush_async();
         const auto t_trained = std::chrono::steady_clock::now();
         const EvalMetrics train_m = eval_views_metrics(ctx, rast, trainer, img_cache, scene.train_views, bg);
         const EvalMetrics test_m = eval_views_metrics(ctx, rast, trainer, img_cache, scene.test_views, bg);

@@ -37,10 +37,18 @@ struct ColmapView {
     MetalBuffer mask_chw;               // optional uint8_t [height, width] (0=ignore, 255=valid)
     MetalBuffer mask_chw_half;
     MetalBuffer mask_chw_quarter;
+    MetalBuffer depth_f32;              // optional float32 [height, width] in meters (0=invalid)
+    MetalBuffer depth_f32_half;
+    MetalBuffer depth_f32_quarter;
     uint32_t valid_pixels = 0;
     uint32_t valid_pixels_half = 0;
     uint32_t valid_pixels_quarter = 0;
     bool has_mask = false;
+    bool has_depth = false;
+    std::string depth_path;
+    float depth_scale = 0.0f;           // explicit override (0 = auto)
+    float json_depth_unit_scale = 0.0f; // Nerfstudio depth_unit_scale_factor (e.g. 0.001)
+    float json_depth_scale = 0.0f;      // divisor convention (e.g. 1000.0)
 
     // Decode & undistortion metadata (allows on-demand re-decoding in low-VRAM mode).
     int dist_model_id = 1;              // 0=SIMPLE_PINHOLE, 1=PINHOLE, 2=SIMPLE_RADIAL, 3=RADIAL, 4=OPENCV, 5=OPENCV_FISHEYE
@@ -60,6 +68,8 @@ struct ColmapView {
 struct SceneLoadOptions {
     std::string images_dir = "images";
     std::string masks_dir;              // "" = auto-detect source_path/masks or mask_path; "none" = disable
+    std::string depths_dir;             // "" = auto-detect transforms depth_file_path or source_path/depths; "none" = disable
+    float depth_scale = 0.0f;           // 0 = auto (uint16: mm->m or JSON scale; float: meters)
     int resolution = -1;
     bool eval_split = false;
     bool undistort = true;
@@ -76,17 +86,20 @@ struct ColmapScene {
     double cameras_extent = 1.0;
     std::string dataset_type = "COLMAP";
     size_t masked_view_count = 0;
+    size_t depth_view_count = 0;
     size_t undistorted_view_count = 0;
 };
 
-// Re-decodes (and undistorts/masks) a view's full-resolution image and optional mask.
+// Re-decodes (and undistorts/masks) a view's full-resolution image, optional mask, and optional depth.
 void decode_view_full_res(
     MetalContext& ctx,
     const ColmapView& v,
     MetalBuffer& out_img,
     MetalBuffer& out_mask,
     uint32_t& out_valid_pixels,
-    bool* out_has_mask = nullptr);
+    bool* out_has_mask = nullptr,
+    MetalBuffer* out_depth = nullptr,
+    bool* out_has_depth = nullptr);
 
 // Bounded LRU cache for full-resolution training/test images when image_cache_mb > 0.
 // Callers building multi-view batches should retain the returned Handle until the batch finishes.
@@ -95,8 +108,10 @@ private:
     struct Entry {
         MetalBuffer img;
         MetalBuffer mask;
+        MetalBuffer depth;
         uint32_t valid_pixels = 0;
         bool has_mask = false;
+        bool has_depth = false;
         size_t bytes = 0;
     };
 
@@ -104,6 +119,7 @@ public:
     struct Handle {
         const MetalBuffer* img = nullptr;
         const MetalBuffer* mask = nullptr;
+        const MetalBuffer* depth = nullptr;
         uint32_t valid_pixels = 0;
         std::shared_ptr<const Entry> pin;  // keeps evicted cache entries alive for the batch
     };

@@ -33,16 +33,40 @@ float compute_psnr(const float* pred, const float* target, size_t n) {
 MetalTrainer::MetalTrainer(MetalContext& ctx, MetalRasterizer& rasterizer)
     : ctx_(ctx), rast_(rasterizer) {
     loss_accum_ = ctx_.make_buffer(2u * sizeof(float));
+    depth_stats_buf_ = ctx_.make_buffer(sizeof(DepthPearsonStats));
+    dummy_mask_buf_ = ctx_.make_buffer(4u);
+    std::memset(dummy_mask_buf_.data(), 255, 4u);
     reset_optimizer();
+}
+
+MetalTrainer::~MetalTrainer() {
+    try {
+        flush_async();
+    } catch (...) {
+    }
+}
+
+void MetalTrainer::flush_async() const {
+    if (!pending_cb2_) return;
+    void* cb = pending_cb2_;
+    pending_cb2_ = nullptr;
+    last_completed_cb2_ms_ = MetalContext::wait_completed(cb);
+    pending_handles_.clear();
+    const float* acc = loss_accum_.data_as<float>();
+    last_completed_loss_ = acc[0];
+    const float mse = acc[1];
+    last_completed_psnr_ = mse > 0.0f ? static_cast<float>(-10.0 * std::log10(static_cast<double>(mse))) : 99.0f;
 }
 
 void MetalTrainer::set_fp16_sh_moments(bool enabled) {
     if (fp16_sh_moments_ == enabled) return;
+    flush_async();
     fp16_sh_moments_ = enabled;
     reset_optimizer();
 }
 
 void MetalTrainer::release_batch_accumulators() {
+    flush_async();
     acc_xyz_ = MetalBuffer{};
     acc_sc_ = MetalBuffer{};
     acc_rot_ = MetalBuffer{};
@@ -77,11 +101,13 @@ void MetalTrainer::init_appearance(uint32_t num_views) {
 }
 
 void MetalTrainer::set_appearance_params(uint32_t view_idx, const float params[12]) {
+    flush_async();
     if (view_idx >= appearance_views_) throw std::out_of_range("appearance view_idx out of range");
     std::memcpy(app_params_.data_as<float>() + size_t(view_idx) * 12u, params, 12u * sizeof(float));
 }
 
 void MetalTrainer::get_appearance_params(uint32_t view_idx, float out_params[12]) const {
+    flush_async();
     if (view_idx >= appearance_views_) throw std::out_of_range("appearance view_idx out of range");
     std::memcpy(out_params, app_params_.data_as<float>() + size_t(view_idx) * 12u, 12u * sizeof(float));
 }
@@ -143,6 +169,7 @@ void MetalTrainer::encode_appearance_adam(void* encoder, uint32_t view_idx, cons
 void MetalTrainer::apply_appearance_forward(
     const MetalBuffer& pred_raw_chw, uint32_t view_idx, uint32_t width, uint32_t height,
     MetalBuffer& pred_app_out) {
+    flush_async();
     void* cb = ctx_.begin_command_buffer();
     void* enc = ctx_.begin_compute_encoder(cb);
     encode_appearance_forward(enc, view_idx, width, height, pred_raw_chw, pred_app_out);
@@ -154,6 +181,7 @@ void MetalTrainer::apply_appearance_backward(
     const MetalBuffer& pred_raw_chw, const MetalBuffer& dL_dapp_chw,
     uint32_t view_idx, uint32_t width, uint32_t height,
     MetalBuffer& dL_draw_out, float out_grad_params[12]) {
+    flush_async();
     void* cb = ctx_.begin_command_buffer();
     void* enc = ctx_.begin_compute_encoder(cb);
     encode_appearance_backward(enc, view_idx, width, height, pred_raw_chw, dL_dapp_chw, dL_draw_out);
@@ -163,6 +191,7 @@ void MetalTrainer::apply_appearance_backward(
 }
 
 void MetalTrainer::reset_optimizer() {
+    flush_async();
     step_ = 0;
     const uint32_t P = rast_.gaussian_count();
     if (P == 0u) return;
@@ -264,12 +293,97 @@ float MetalTrainer::compute_loss(
     double* out_ms,
     const MetalBuffer* mask_u8,
     uint32_t valid_pixels) {
+    flush_async();
     void* cb = ctx_.begin_command_buffer();
     void* enc = ctx_.begin_compute_encoder(cb);
     encode_loss(enc, pred_chw, target_chw, width, height, cfg, dL_dpixels_out, mask_u8, valid_pixels);
     MetalContext::end_compute_encoder(enc);
     const double ms = MetalContext::commit_and_wait(cb);
     if (out_ms) *out_ms = ms;
+    return loss_accum_.data_as<float>()[0];
+}
+
+void MetalTrainer::encode_depth_loss(
+    void* encoder,
+    const MetalBuffer& pred_depth,
+    const MetalBuffer& gt_depth,
+    const MetalBuffer& final_T,
+    uint32_t width, uint32_t height,
+    const DepthLossConfig& cfg,
+    MetalBuffer& dL_ddepth_out,
+    const MetalBuffer* mask_u8) {
+    const size_t pixels = static_cast<size_t>(width) * height;
+    dL_ddepth_out.resize(ctx_.mtl_device(), pixels * sizeof(float));
+    if (width == 0u || height == 0u || cfg.lambda_depth <= 0.0f) {
+        const uint32_t n_u32 = static_cast<uint32_t>(pixels);
+        ctx_.encode_compute(encoder, "clear_float_buffer",
+                            {dL_ddepth_out.binding()}, {{&n_u32, sizeof(n_u32)}},
+                            n_u32, 1, 1, 256, 1, 1);
+        return;
+    }
+
+    const uint32_t eight = 8u;
+    ctx_.encode_compute(encoder, "clear_float_buffer",
+                        {depth_stats_buf_.binding()}, {{&eight, sizeof(eight)}},
+                        8, 1, 1, 8, 1, 1);
+
+    const bool has_mask = (mask_u8 != nullptr && mask_u8->valid());
+    const BufferBinding mask_b = has_mask ? mask_u8->binding() : dummy_mask_buf_.binding();
+
+    DepthLossUniforms du{};
+    du.width = width;
+    du.height = height;
+    du.has_mask = has_mask ? 1u : 0u;
+    du.mode = static_cast<uint32_t>(cfg.mode);
+    du.lambda_depth = cfg.lambda_depth;
+    du.min_depth = std::max(cfg.min_depth, 1.0e-4f);
+
+    ctx_.encode_compute(encoder, "depth_count_valid",
+                        {pred_depth.binding(), gt_depth.binding(), final_T.binding(),
+                         mask_b, depth_stats_buf_.binding()},
+                        {{&du, sizeof(du)}},
+                        width, height, 1, IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+
+    if (cfg.mode == DepthMode::Inv || cfg.mode == DepthMode::Metric) {
+        ctx_.encode_compute(encoder, "loss_depth_l1_pointwise",
+                            {pred_depth.binding(), gt_depth.binding(), final_T.binding(),
+                             mask_b, depth_stats_buf_.binding(), dL_ddepth_out.binding(),
+                             loss_accum_.binding()},
+                            {{&du, sizeof(du)}},
+                            width, height, 1, IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+    } else {
+        ctx_.encode_compute(encoder, "depth_pearson_cov",
+                            {pred_depth.binding(), gt_depth.binding(), final_T.binding(),
+                             mask_b, depth_stats_buf_.binding()},
+                            {{&du, sizeof(du)}},
+                            width, height, 1, IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+        ctx_.encode_compute(encoder, "depth_pearson_grad",
+                            {pred_depth.binding(), gt_depth.binding(), final_T.binding(),
+                             mask_b, depth_stats_buf_.binding(), dL_ddepth_out.binding(),
+                             loss_accum_.binding()},
+                            {{&du, sizeof(du)}},
+                            width, height, 1, IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+    }
+}
+
+float MetalTrainer::compute_depth_loss(
+    const MetalBuffer& pred_depth,
+    const MetalBuffer& gt_depth,
+    const MetalBuffer& final_T,
+    uint32_t width, uint32_t height,
+    const DepthLossConfig& cfg,
+    MetalBuffer& dL_ddepth_out,
+    const MetalBuffer* mask_u8) {
+    flush_async();
+    void* cb = ctx_.begin_command_buffer();
+    void* enc = ctx_.begin_compute_encoder(cb);
+    const uint32_t two = 2u;
+    ctx_.encode_compute(enc, "clear_float_buffer",
+                        {loss_accum_.binding()}, {{&two, sizeof(two)}},
+                        2, 1, 1, 2, 1, 1);
+    encode_depth_loss(enc, pred_depth, gt_depth, final_T, width, height, cfg, dL_ddepth_out, mask_u8);
+    MetalContext::end_compute_encoder(enc);
+    MetalContext::commit_and_wait(cb);
     return loss_accum_.data_as<float>()[0];
 }
 
@@ -281,6 +395,7 @@ void MetalTrainer::eval_psnr_ssim(
     float& out_ssim,
     const MetalBuffer* mask_u8,
     uint32_t valid_pixels) {
+    flush_async();
     if (width == 0u || height == 0u) {
         out_psnr = 0.0f;
         out_ssim = 0.0f;
@@ -427,6 +542,7 @@ TrainStepResult MetalTrainer::train_step(
     bool profile_stages,
     const MetalBuffer* mask_u8,
     uint32_t valid_pixels) {
+    flush_async();
     TrainStepResult res{};
     if (profile_stages) {
         const auto fwd_t = rast_.forward_training(cam, width, height, bg, scale_modifier, pred_chw_, true);
@@ -473,6 +589,7 @@ TrainStepResult MetalTrainer::train_step(
 }
 
 void MetalTrainer::resize_grad_buffers(uint32_t count) {
+    flush_async();
     if (count == 0u) return;
     void* dev = ctx_.mtl_device();
     const size_t P = static_cast<size_t>(count);
@@ -502,20 +619,38 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
     const bool use_app = appearance_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
 
     if (B == 1u) {
-        if (acc_rest_.valid()) release_batch_accumulators();
+        if (acc_rest_.valid()) {
+            flush_async();
+            release_batch_accumulators();
+        }
         const uint32_t vw = widths[0], vh = heights[0];
         const MetalBuffer* mask_ptr = (opts.masks && opts.masks->size() == 1u) ? (*opts.masks)[0] : nullptr;
+        const MetalBuffer* depth_ptr = (opts.depths && opts.depths->size() == 1u) ? (*opts.depths)[0] : nullptr;
+        const bool use_depth = (depth_ptr != nullptr && depth_ptr->valid() && opts.depth_cfg.lambda_depth > 0.0f);
         const uint32_t vp = (opts.valid_pixels && opts.valid_pixels->size() == 1u) ? (*opts.valid_pixels)[0] : 0u;
         const uint32_t view_id = use_app ? (*opts.view_ids)[0] : 0u;
+        const bool can_fuse_all = opts.fuse_single_view && !opts.post_view_stats;
+        const bool use_async = opts.async_pipeline && can_fuse_all;
 
         RenderTimings ft{};
-        rast_.forward_training_prepare(cams[0], vw, vh, opts.scale_modifier, pred_chw_, &ft, false);
-        res.pairs = ft.total_pairs;
+        void* cb1 = nullptr;
+        if (use_async) {
+            cb1 = rast_.forward_training_prepare_submit_async(cams[0], vw, vh, opts.scale_modifier);
+            flush_async();
+            res.pairs = rast_.forward_training_prepare_finish_async(cb1, vw, vh, pred_chw_, &ft);
+        } else {
+            flush_async();
+            rast_.forward_training_prepare(cams[0], vw, vh, opts.scale_modifier, pred_chw_, &ft, false);
+            res.pairs = ft.total_pairs;
+        }
 
-        const bool can_fuse_all = opts.fuse_single_view && !opts.post_view_stats;
         void* cb = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb);
-        rast_.encode_forward_training_render(enc, vw, vh, bg, pred_chw_, &ft);
+        if (use_depth) {
+            rast_.encode_forward_training_render_depth(enc, vw, vh, bg, pred_chw_, pred_depth_, &ft);
+        } else {
+            rast_.encode_forward_training_render(enc, vw, vh, bg, pred_chw_, &ft);
+        }
         if (use_app) {
             encode_appearance_forward(enc, view_id, vw, vh, pred_chw_, pred_app_chw_);
             encode_loss(enc, pred_app_chw_, *targets[0], vw, vh, loss_cfg, dL_dapp_, mask_ptr, vp);
@@ -523,20 +658,45 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         } else {
             encode_loss(enc, pred_chw_, *targets[0], vw, vh, loss_cfg, dL_dpixels_, mask_ptr, vp);
         }
-        rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_);
-        rast_.encode_backward_preprocess(enc, cams[0], vw, vh, opts.scale_modifier, projected_grads_,
-                                         grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
-                                         grad_sh_dc_, grad_sh_rest_);
+        if (use_depth) {
+            encode_depth_loss(enc, pred_depth_, *depth_ptr, rast_.final_T_buf(), vw, vh,
+                              opts.depth_cfg, dL_ddepth_, mask_ptr);
+            rast_.encode_backward_render_depth(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
+                                               pred_depth_, projected_grads_, grad_depth_proj_);
+            rast_.encode_backward_preprocess(enc, cams[0], vw, vh, opts.scale_modifier, projected_grads_,
+                                             grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
+                                             grad_sh_dc_, grad_sh_rest_, &grad_depth_proj_);
+        } else {
+            rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_);
+            rast_.encode_backward_preprocess(enc, cams[0], vw, vh, opts.scale_modifier, projected_grads_,
+                                             grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
+                                             grad_sh_dc_, grad_sh_rest_);
+        }
         if (opts.encode_step_stats) opts.encode_step_stats(enc, 0u, vw, vh);
         if (can_fuse_all) {
             apply_adam_on_encoder(enc, adam_cfg);
             if (use_app) encode_appearance_adam(enc, view_id, adam_cfg);
         }
         MetalContext::end_compute_encoder(enc);
+
+        if (use_async) {
+            MetalContext::commit_async(cb);
+            pending_cb2_ = cb;
+            pending_handles_ = std::move(const_cast<BatchOptions&>(opts).pinned_handles);
+            res.loss = last_completed_loss_;
+            res.psnr = last_completed_psnr_;
+            res.forward_ms = ft.preprocess_ms + last_completed_cb2_ms_;
+            res.total_ms = res.forward_ms;
+            return res;
+        }
+
         const double fused_ms = MetalContext::commit_and_wait(cb);
-        res.loss = loss_accum_.data_as<float>()[0];
+        last_completed_loss_ = loss_accum_.data_as<float>()[0];
         const float mse = loss_accum_.data_as<float>()[1];
-        res.psnr = mse > 0.0f ? static_cast<float>(-10.0 * std::log10(static_cast<double>(mse))) : 99.0f;
+        last_completed_psnr_ = mse > 0.0f ? static_cast<float>(-10.0 * std::log10(static_cast<double>(mse))) : 99.0f;
+        last_completed_cb2_ms_ = fused_ms;
+        res.loss = last_completed_loss_;
+        res.psnr = last_completed_psnr_;
         res.forward_ms = ft.preprocess_ms + fused_ms;
 
         if (!can_fuse_all) {
@@ -552,6 +712,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         return res;
     }
 
+    flush_async();
     void* dev = ctx_.mtl_device();
     const uint32_t c3 = P * 3u, c4 = P * 4u, c1 = P, c45 = P * IGS_SH_REST_VALUES;
     acc_xyz_.resize(dev, size_t(c3) * sizeof(float));
@@ -569,6 +730,8 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         const uint32_t vw = widths[v];
         const uint32_t vh = heights[v];
         const MetalBuffer* mask_ptr = (opts.masks && opts.masks->size() == B) ? (*opts.masks)[v] : nullptr;
+        const MetalBuffer* depth_ptr = (opts.depths && opts.depths->size() == B) ? (*opts.depths)[v] : nullptr;
+        const bool use_depth = (depth_ptr != nullptr && depth_ptr->valid() && opts.depth_cfg.lambda_depth > 0.0f);
         const uint32_t vp = (opts.valid_pixels && opts.valid_pixels->size() == B) ? (*opts.valid_pixels)[v] : 0u;
         const uint32_t view_id = use_app ? (*opts.view_ids)[v] : 0u;
 
@@ -578,7 +741,11 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
 
         void* cb = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb);
-        rast_.encode_forward_training_render(enc, vw, vh, bg, pred_chw_, &ft);
+        if (use_depth) {
+            rast_.encode_forward_training_render_depth(enc, vw, vh, bg, pred_chw_, pred_depth_, &ft);
+        } else {
+            rast_.encode_forward_training_render(enc, vw, vh, bg, pred_chw_, &ft);
+        }
         if (use_app) {
             encode_appearance_forward(enc, view_id, vw, vh, pred_chw_, pred_app_chw_);
             encode_loss(enc, pred_app_chw_, *targets[v], vw, vh, loss_cfg, dL_dapp_, mask_ptr, vp);
@@ -586,14 +753,22 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         } else {
             encode_loss(enc, pred_chw_, *targets[v], vw, vh, loss_cfg, dL_dpixels_, mask_ptr, vp);
         }
-        rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_);
+        if (use_depth) {
+            encode_depth_loss(enc, pred_depth_, *depth_ptr, rast_.final_T_buf(), vw, vh,
+                              opts.depth_cfg, dL_ddepth_, mask_ptr);
+            rast_.encode_backward_render_depth(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
+                                               pred_depth_, projected_grads_, grad_depth_proj_);
+        } else {
+            rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_);
+        }
+        const MetalBuffer* dg_ptr = use_depth ? &grad_depth_proj_ : nullptr;
         if (v == 0u) {
             rast_.encode_backward_preprocess(enc, cams[v], vw, vh, opts.scale_modifier, projected_grads_,
-                                             acc_xyz_, acc_sc_, acc_rot_, acc_op_, acc_dc_, acc_rest_);
+                                             acc_xyz_, acc_sc_, acc_rot_, acc_op_, acc_dc_, acc_rest_, dg_ptr);
         } else {
             rast_.encode_backward_preprocess(enc, cams[v], vw, vh, opts.scale_modifier, projected_grads_,
                                              grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
-                                             grad_sh_dc_, grad_sh_rest_);
+                                             grad_sh_dc_, grad_sh_rest_, dg_ptr);
             auto accum = [&](MetalBuffer& dst, MetalBuffer& src, uint32_t n) {
                 ctx_.encode_compute(enc, "accumulate_float_buffer",
                                     {dst.binding(), src.binding()},
@@ -640,6 +815,8 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
     res.loss = static_cast<float>(loss_sum * double(inv_B));
     const double mean_mse = mse_sum * double(inv_B);
     res.psnr = mean_mse > 0.0 ? static_cast<float>(-10.0 * std::log10(mean_mse)) : 99.0f;
+    last_completed_loss_ = res.loss;
+    last_completed_psnr_ = res.psnr;
     res.total_ms = res.backward_render_ms + res.adam_ms;
     return res;
 }
@@ -661,7 +838,34 @@ TrainStepResult MetalTrainer::train_batch_multi(
     return train_batch_step_ex(cams, targets, widths, heights, bg, loss_cfg, adam_cfg, opts);
 }
 
+void bake_3d_filter_for_export(
+    const MetalRasterizer& rast,
+    std::vector<float>& out_scales_baked,
+    std::vector<float>& out_opacities_baked) {
+    const uint32_t P = rast.gaussian_count();
+    if (!rast.has_filter_3d() || P == 0u) return;
+    const float* sc = const_cast<MetalRasterizer&>(rast).scales_raw_buf().data_as<float>();
+    const float* op = const_cast<MetalRasterizer&>(rast).opacities_buf().data_as<float>();
+    const float* f3d = rast.filter_3d_var_buf().data_as<float>();
+    out_scales_baked.resize(size_t(P) * 3u);
+    out_opacities_baked.resize(P);
+    for (uint32_t i = 0; i < P; ++i) {
+        const float s3d_sq = std::max(f3d[i], 0.0f);
+        float c3d = 1.0f;
+        for (uint32_t k = 0; k < 3u; ++k) {
+            const float sr = std::exp(sc[3u * i + k]);
+            const float se = (s3d_sq > 0.0f) ? std::sqrt(sr * sr + s3d_sq) : sr;
+            out_scales_baked[3u * i + k] = std::log(std::max(se, 1.0e-12f));
+            if (s3d_sq > 0.0f) c3d *= (sr / se);
+        }
+        const float sig = 1.0f / (1.0f + std::exp(-op[i]));
+        const float sig_b = std::clamp(sig * c3d, 1.0e-6f, 1.0f - 1.0e-6f);
+        out_opacities_baked[i] = std::log(sig_b / (1.0f - sig_b));
+    }
+}
+
 void MetalTrainer::export_ply(const std::string& path) const {
+    flush_async();
     const uint32_t P = rast_.gaussian_count();
     const auto parent = std::filesystem::path(path).parent_path();
     if (!parent.empty()) std::filesystem::create_directories(parent);
@@ -682,11 +886,13 @@ void MetalTrainer::export_ply(const std::string& path) const {
       << "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
       << "end_header\n";
 
+    std::vector<float> sc_baked, op_baked;
+    bake_3d_filter_for_export(rast_, sc_baked, op_baked);
     const float* xyz = rast_.means3D_buf().data_as<float>();
     const float* dc = rast_.sh_dc_buf().data_as<float>();
     const float* rest = rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr;
-    const float* op = rast_.opacities_buf().data_as<float>();
-    const float* sc = rast_.scales_raw_buf().data_as<float>();
+    const float* op = op_baked.empty() ? rast_.opacities_buf().data_as<float>() : op_baked.data();
+    const float* sc = sc_baked.empty() ? rast_.scales_raw_buf().data_as<float>() : sc_baked.data();
     const float* rot = rast_.rotations_buf().data_as<float>();
     const float zeros[IGS_SH_REST_VALUES] = {};
 
@@ -703,26 +909,32 @@ void MetalTrainer::export_ply(const std::string& path) const {
 }
 
 void MetalTrainer::export_splat(const std::string& path) const {
+    flush_async();
+    std::vector<float> sc_baked, op_baked;
+    bake_3d_filter_for_export(rast_, sc_baked, op_baked);
     ExportGaussianData d{};
     d.count = rast_.gaussian_count();
     d.sh_degree = rast_.sh_degree();
     d.means3D = rast_.means3D_buf().data_as<float>();
-    d.scales_raw = rast_.scales_raw_buf().data_as<float>();
+    d.scales_raw = sc_baked.empty() ? rast_.scales_raw_buf().data_as<float>() : sc_baked.data();
     d.rotations = rast_.rotations_buf().data_as<float>();
-    d.opacities = rast_.opacities_buf().data_as<float>();
+    d.opacities = op_baked.empty() ? rast_.opacities_buf().data_as<float>() : op_baked.data();
     d.sh_dc = rast_.sh_dc_buf().data_as<float>();
     d.sh_rest_f = rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr;
     igs_metal::export_splat(path, d);
 }
 
 void MetalTrainer::export_spz(const std::string& path, uint8_t fractional_bits) const {
+    flush_async();
+    std::vector<float> sc_baked, op_baked;
+    bake_3d_filter_for_export(rast_, sc_baked, op_baked);
     ExportGaussianData d{};
     d.count = rast_.gaussian_count();
     d.sh_degree = rast_.sh_degree();
     d.means3D = rast_.means3D_buf().data_as<float>();
-    d.scales_raw = rast_.scales_raw_buf().data_as<float>();
+    d.scales_raw = sc_baked.empty() ? rast_.scales_raw_buf().data_as<float>() : sc_baked.data();
     d.rotations = rast_.rotations_buf().data_as<float>();
-    d.opacities = rast_.opacities_buf().data_as<float>();
+    d.opacities = op_baked.empty() ? rast_.opacities_buf().data_as<float>() : op_baked.data();
     d.sh_dc = rast_.sh_dc_buf().data_as<float>();
     d.sh_rest_f = rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr;
     igs_metal::export_spz(path, d, fractional_bits);

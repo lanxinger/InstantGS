@@ -121,6 +121,13 @@ if(INSTANTGS_BUILD_TESTS)
     )
     target_compile_options(instantgs-metal-wave5-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(instantgs-metal-wave5-test PRIVATE instantgs_metal)
+
+    # Wave 6 verification executable (Mip-Splatting, depth supervision/loader, async B=1 pipelining).
+    add_executable(instantgs-metal-wave6-test
+        metal/tests/test_wave6.mm
+    )
+    target_compile_options(instantgs-metal-wave6-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(instantgs-metal-wave6-test PRIVATE instantgs_metal)
 endif()
 
 if(INSTANTGS_BUILD_CLI)

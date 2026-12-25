@@ -78,6 +78,10 @@ public:
 
     // Creates a new command buffer (autoreleased / bridged).
     void* begin_command_buffer() const;
+    // Commits a command buffer without waiting (caller retains ownership until wait_completed).
+    static void commit_async(void* cmd_buf);
+    // Waits for an async-committed command buffer to finish, releases it, and returns GPU ms.
+    static double wait_completed(void* cmd_buf);
     // Commits a command buffer, waits until completed, and returns GPU duration in ms.
     static double commit_and_wait(void* cmd_buf);
 

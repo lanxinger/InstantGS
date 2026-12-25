@@ -438,6 +438,493 @@ std::string resolve_mask_path(const fs::path& masks_folder, const std::string& r
     return p;
 }
 
+std::string resolve_depth_path(const fs::path& depths_folder, const std::string& raw_name) {
+    if (depths_folder.empty() || !fs::is_directory(depths_folder)) return "";
+    std::string p = resolve_file_case_insensitive(depths_folder, raw_name, false);
+    if (!p.empty()) return p;
+    const std::string stem = fs::path(raw_name).stem().string();
+    const std::string parent = fs::path(raw_name).parent_path().string();
+    const char* exts[] = {".npy", ".pfm", ".png", ".tiff", ".tif"};
+    for (const char* ext : exts) {
+        const std::string cand = parent.empty() ? (stem + ext) : (parent + "/" + stem + ext);
+        p = resolve_file_case_insensitive(depths_folder, cand, false);
+        if (!p.empty()) return p;
+    }
+    return resolve_file_case_insensitive(depths_folder, raw_name, true);
+}
+
+uint16_t bswap16(uint16_t v) { return static_cast<uint16_t>((v >> 8) | (v << 8)); }
+uint32_t bswap32(uint32_t v) {
+    return ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) |
+           ((v & 0x00FF0000u) >> 8)  | ((v & 0xFF000000u) >> 24);
+}
+uint64_t bswap64(uint64_t v) {
+    return ((v & 0x00000000000000FFull) << 56) | ((v & 0x000000000000FF00ull) << 40) |
+           ((v & 0x0000000000FF0000ull) << 24) | ((v & 0x00000000FF000000ull) << 8)  |
+           ((v & 0x000000FF00000000ull) >> 8)  | ((v & 0x0000FF0000000000ull) >> 24) |
+           ((v & 0x00FF000000000000ull) >> 40) | ((v & 0xFF00000000000000ull) >> 56);
+}
+
+float fp16_bits_to_f32(uint16_t h) {
+    const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t out = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            out = sign;
+        } else {
+            exp = 1u;
+            while ((mant & 0x0400u) == 0u) { mant <<= 1u; --exp; }
+            mant &= 0x03FFu;
+            out = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &out, sizeof(f));
+    return f;
+}
+
+float sanitize_depth(float v) {
+    return (std::isfinite(v) && v > 0.0f) ? v : 0.0f;
+}
+
+float int_depth_to_meters(float raw_val, float override_scale, float json_unit_scale, float json_depth_scale) {
+    if (override_scale > 0.0f) return raw_val / override_scale;
+    if (json_unit_scale > 0.0f) return raw_val * json_unit_scale;
+    if (json_depth_scale > 0.0f) return raw_val / json_depth_scale;
+    return raw_val / 1000.0f;  // Default mm -> m (Polycam/ARKit/Nerfstudio).
+}
+
+void decode_depth_npy(
+    const std::string& path,
+    float override_scale, float json_unit_scale, float json_depth_scale,
+    uint32_t& out_w, uint32_t& out_h, std::vector<float>& out_f32) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("Failed to open depth .npy: " + path);
+    char magic[6] = {};
+    if (!f.read(magic, 6) || std::memcmp(magic, "\x93NUMPY", 6) != 0) {
+        throw std::runtime_error("Invalid .npy magic in: " + path);
+    }
+    uint8_t ver[2] = {};
+    if (!f.read(reinterpret_cast<char*>(ver), 2)) throw std::runtime_error("Truncated .npy header: " + path);
+    uint32_t hdr_len = 0u;
+    if (ver[0] == 1) {
+        uint16_t l16 = 0;
+        if (!f.read(reinterpret_cast<char*>(&l16), 2)) throw std::runtime_error("Truncated .npy v1 header: " + path);
+        hdr_len = l16;
+    } else if (ver[0] == 2) {
+        if (!f.read(reinterpret_cast<char*>(&hdr_len), 4)) throw std::runtime_error("Truncated .npy v2 header: " + path);
+    } else {
+        throw std::runtime_error("Unsupported .npy version in: " + path);
+    }
+    std::string hdr(hdr_len, '\0');
+    if (!f.read(hdr.data(), hdr_len)) throw std::runtime_error("Truncated .npy header dict: " + path);
+
+    if (hdr.find("'fortran_order': True") != std::string::npos ||
+        hdr.find("'fortran_order':True") != std::string::npos) {
+        throw std::runtime_error("Fortran-order .npy depth maps are unsupported: " + path);
+    }
+    auto descr_pos = hdr.find("'descr'");
+    if (descr_pos == std::string::npos) throw std::runtime_error("Missing descr in .npy header: " + path);
+    auto q1 = hdr.find('\'', descr_pos + 7);
+    auto q2 = (q1 != std::string::npos) ? hdr.find('\'', q1 + 1) : std::string::npos;
+    if (q1 == std::string::npos || q2 == std::string::npos) throw std::runtime_error("Malformed descr in .npy: " + path);
+    const std::string descr = hdr.substr(q1 + 1, q2 - q1 - 1);
+
+    auto sh_pos = hdr.find("'shape'");
+    auto lp = (sh_pos != std::string::npos) ? hdr.find('(', sh_pos) : std::string::npos;
+    auto rp = (lp != std::string::npos) ? hdr.find(')', lp) : std::string::npos;
+    if (lp == std::string::npos || rp == std::string::npos) throw std::runtime_error("Missing shape in .npy: " + path);
+    std::vector<size_t> dims;
+    {
+        std::string ss = hdr.substr(lp + 1, rp - lp - 1);
+        for (char& ch : ss) if (ch == ',') ch = ' ';
+        std::istringstream iss(ss);
+        size_t d = 0;
+        while (iss >> d) dims.push_back(d);
+    }
+    if (!((dims.size() == 2) || (dims.size() == 3 && dims[2] == 1))) {
+        throw std::runtime_error("Expected 2D depth shape (H, W) or (H, W, 1) in .npy: " + path);
+    }
+    out_h = static_cast<uint32_t>(dims[0]);
+    out_w = static_cast<uint32_t>(dims[1]);
+    const size_t n = size_t(out_w) * out_h;
+    out_f32.assign(n, 0.0f);
+
+    const bool big_endian = (!descr.empty() && descr[0] == '>');
+    const std::string kind = (descr.size() >= 3) ? descr.substr(1) : descr;
+    if (kind == "f4") {
+        std::vector<uint32_t> raw(n);
+        if (!f.read(reinterpret_cast<char*>(raw.data()), n * 4u)) throw std::runtime_error("Truncated .npy f4 data: " + path);
+        const float div = (override_scale > 0.0f) ? override_scale : 1.0f;
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t b = big_endian ? bswap32(raw[i]) : raw[i];
+            float v = 0.0f; std::memcpy(&v, &b, 4);
+            out_f32[i] = sanitize_depth(v / div);
+        }
+    } else if (kind == "f2") {
+        std::vector<uint16_t> raw(n);
+        if (!f.read(reinterpret_cast<char*>(raw.data()), n * 2u)) throw std::runtime_error("Truncated .npy f2 data: " + path);
+        const float div = (override_scale > 0.0f) ? override_scale : 1.0f;
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t b = big_endian ? bswap16(raw[i]) : raw[i];
+            out_f32[i] = sanitize_depth(fp16_bits_to_f32(b) / div);
+        }
+    } else if (kind == "f8") {
+        std::vector<uint64_t> raw(n);
+        if (!f.read(reinterpret_cast<char*>(raw.data()), n * 8u)) throw std::runtime_error("Truncated .npy f8 data: " + path);
+        const double div = (override_scale > 0.0f) ? double(override_scale) : 1.0;
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t b = big_endian ? bswap64(raw[i]) : raw[i];
+            double v = 0.0; std::memcpy(&v, &b, 8);
+            out_f32[i] = sanitize_depth(static_cast<float>(v / div));
+        }
+    } else if (kind == "u2") {
+        std::vector<uint16_t> raw(n);
+        if (!f.read(reinterpret_cast<char*>(raw.data()), n * 2u)) throw std::runtime_error("Truncated .npy u2 data: " + path);
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t b = big_endian ? bswap16(raw[i]) : raw[i];
+            out_f32[i] = sanitize_depth(int_depth_to_meters(float(b), override_scale, json_unit_scale, json_depth_scale));
+        }
+    } else if (kind == "i2") {
+        std::vector<uint16_t> raw(n);
+        if (!f.read(reinterpret_cast<char*>(raw.data()), n * 2u)) throw std::runtime_error("Truncated .npy i2 data: " + path);
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t b = big_endian ? bswap16(raw[i]) : raw[i];
+            int16_t sv = 0; std::memcpy(&sv, &b, 2);
+            out_f32[i] = (sv > 0) ? sanitize_depth(int_depth_to_meters(float(sv), override_scale, json_unit_scale, json_depth_scale)) : 0.0f;
+        }
+    } else if (kind == "u1") {
+        std::vector<uint8_t> raw(n);
+        if (!f.read(reinterpret_cast<char*>(raw.data()), n)) throw std::runtime_error("Truncated .npy u1 data: " + path);
+        const float div = (override_scale > 0.0f) ? override_scale : 255.0f;
+        for (size_t i = 0; i < n; ++i) out_f32[i] = sanitize_depth(float(raw[i]) / div);
+    } else {
+        throw std::runtime_error("Unsupported .npy depth dtype '" + descr + "' in: " + path);
+    }
+}
+
+void decode_depth_pfm(
+    const std::string& path, float override_scale,
+    uint32_t& out_w, uint32_t& out_h, std::vector<float>& out_f32) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("Failed to open depth .pfm: " + path);
+    std::string magic;
+    if (!(f >> magic) || magic != "Pf") {
+        throw std::runtime_error("Expected grayscale PFM ('Pf') in: " + path);
+    }
+    int w = 0, h = 0;
+    float scale = 0.0f;
+    if (!(f >> w >> h >> scale) || w <= 0 || h <= 0) {
+        throw std::runtime_error("Invalid PFM header in: " + path);
+    }
+    char ws = 0;
+    f.get(ws);
+    const bool big_endian = (scale > 0.0f);
+    const float abs_scale = std::fabs(scale);
+    const float factor = (override_scale > 0.0f) ? (1.0f / override_scale) : (abs_scale > 0.0f ? abs_scale : 1.0f);
+    out_w = static_cast<uint32_t>(w);
+    out_h = static_cast<uint32_t>(h);
+    const size_t n = size_t(out_w) * out_h;
+    std::vector<uint32_t> raw(n);
+    if (!f.read(reinterpret_cast<char*>(raw.data()), n * 4u)) {
+        throw std::runtime_error("Truncated PFM pixel data in: " + path);
+    }
+    out_f32.assign(n, 0.0f);
+    for (uint32_t y = 0; y < out_h; ++y) {
+        const size_t src_row = size_t(out_h - 1u - y) * out_w;
+        const size_t dst_row = size_t(y) * out_w;
+        for (uint32_t x = 0; x < out_w; ++x) {
+            uint32_t b = big_endian ? bswap32(raw[src_row + x]) : raw[src_row + x];
+            float v = 0.0f; std::memcpy(&v, &b, 4);
+            out_f32[dst_row + x] = sanitize_depth(v * factor);
+        }
+    }
+}
+
+void decode_depth_imageio_raw(
+    const std::string& path,
+    float override_scale, float json_unit_scale, float json_depth_scale,
+    uint32_t& out_w, uint32_t& out_h, std::vector<float>& out_f32) {
+    @autoreleasepool {
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+        if (!src) throw std::runtime_error("ImageIO failed to open depth map: " + path);
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+        CFRelease(src);
+        if (!img) throw std::runtime_error("ImageIO failed to decode depth map: " + path);
+
+        const size_t W = CGImageGetWidth(img);
+        const size_t H = CGImageGetHeight(img);
+        const size_t bpc = CGImageGetBitsPerComponent(img);
+        const size_t bpp = CGImageGetBitsPerPixel(img);
+        const size_t bpr = CGImageGetBytesPerRow(img);
+        const CGBitmapInfo bi = CGImageGetBitmapInfo(img);
+        const bool is_float = (bi & kCGBitmapFloatComponents) != 0;
+        const CGBitmapInfo order = bi & kCGBitmapByteOrderMask;
+        const bool be16 = (order == kCGBitmapByteOrder16Big) ||
+                          (order == kCGBitmapByteOrderDefault && !is_float && bpc == 16);
+        const bool be32 = (order == kCGBitmapByteOrder32Big);
+        const size_t pix_bytes = bpp / 8u;
+
+        CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(img));
+        CGImageRelease(img);
+        if (!data) throw std::runtime_error("Failed to access raw depth pixels: " + path);
+        const uint8_t* ptr = CFDataGetBytePtr(data);
+        const size_t data_len = static_cast<size_t>(CFDataGetLength(data));
+
+        out_w = static_cast<uint32_t>(W);
+        out_h = static_cast<uint32_t>(H);
+        out_f32.assign(W * H, 0.0f);
+
+        for (size_t y = 0; y < H; ++y) {
+            const size_t row_off = y * bpr;
+            if (row_off + W * pix_bytes > data_len) {
+                CFRelease(data);
+                throw std::runtime_error("Truncated raw depth buffer in: " + path);
+            }
+            for (size_t x = 0; x < W; ++x) {
+                const uint8_t* p = ptr + row_off + x * pix_bytes;
+                float val = 0.0f;
+                if (bpc == 32 && is_float) {
+                    uint32_t b = 0; std::memcpy(&b, p, 4);
+                    if (be32) b = bswap32(b);
+                    std::memcpy(&val, &b, 4);
+                    val = (override_scale > 0.0f) ? (val / override_scale) : val;
+                } else if (bpc == 16 && !is_float) {
+                    uint16_t b = 0; std::memcpy(&b, p, 2);
+                    if (be16) b = bswap16(b);
+                    val = int_depth_to_meters(float(b), override_scale, json_unit_scale, json_depth_scale);
+                } else if (bpc == 8 && !is_float) {
+                    const float div = (override_scale > 0.0f) ? override_scale : 255.0f;
+                    val = float(p[0]) / div;
+                } else {
+                    CFRelease(data);
+                    throw std::runtime_error("Unsupported depth image format (bpc=" + std::to_string(bpc) + "): " + path);
+                }
+                out_f32[y * W + x] = sanitize_depth(val);
+            }
+        }
+        CFRelease(data);
+    }
+}
+
+void decode_depth_raw_f32(
+    const std::string& path,
+    float override_scale, float json_unit_scale, float json_depth_scale,
+    uint32_t& out_w, uint32_t& out_h, std::vector<float>& out_f32) {
+    const std::string ext = to_lower(fs::path(path).extension().string());
+    if (ext == ".npy") {
+        decode_depth_npy(path, override_scale, json_unit_scale, json_depth_scale, out_w, out_h, out_f32);
+    } else if (ext == ".pfm") {
+        decode_depth_pfm(path, override_scale, out_w, out_h, out_f32);
+    } else {
+        decode_depth_imageio_raw(path, override_scale, json_unit_scale, json_depth_scale, out_w, out_h, out_f32);
+    }
+}
+
+void resample_depth_f32(
+    const float* src, uint32_t sw, uint32_t sh,
+    uint32_t dw, uint32_t dh,
+    std::vector<float>& dst) {
+    dst.assign(size_t(dw) * dh, 0.0f);
+    if (sw == dw && sh == dh) {
+        std::memcpy(dst.data(), src, size_t(dw) * dh * sizeof(float));
+        return;
+    }
+    const double scale_x = double(sw) / double(dw);
+    const double scale_y = double(sh) / double(dh);
+    for (uint32_t dy = 0; dy < dh; ++dy) {
+        const double sy0 = double(dy) * scale_y;
+        const double sy1 = double(dy + 1u) * scale_y;
+        const uint32_t y0 = static_cast<uint32_t>(std::clamp(std::floor(sy0), 0.0, double(sh - 1u)));
+        const uint32_t y1 = static_cast<uint32_t>(std::clamp(std::floor(std::max(sy0, sy1 - 1.0e-12)), 0.0, double(sh - 1u)));
+        const uint32_t ny = static_cast<uint32_t>(std::clamp(std::lround((double(dy) + 0.5) * scale_y - 0.5), 0l, long(sh - 1u)));
+        for (uint32_t dx = 0; dx < dw; ++dx) {
+            const double sx0 = double(dx) * scale_x;
+            const double sx1 = double(dx + 1u) * scale_x;
+            const uint32_t x0 = static_cast<uint32_t>(std::clamp(std::floor(sx0), 0.0, double(sw - 1u)));
+            const uint32_t x1 = static_cast<uint32_t>(std::clamp(std::floor(std::max(sx0, sx1 - 1.0e-12)), 0.0, double(sw - 1u)));
+            const uint32_t nx = static_cast<uint32_t>(std::clamp(std::lround((double(dx) + 0.5) * scale_x - 0.5), 0l, long(sw - 1u)));
+
+            bool all_valid = true;
+            float min_d = std::numeric_limits<float>::max();
+            float max_d = 0.0f;
+            double sum_w = 0.0, sum_d = 0.0;
+            for (uint32_t sy = y0; sy <= y1; ++sy) {
+                const double wy = (dw <= sw || dh <= sh)
+                    ? std::max(0.0, std::min(sy1, double(sy + 1u)) - std::max(sy0, double(sy)))
+                    : 1.0;
+                if (wy <= 0.0) continue;
+                for (uint32_t sx = x0; sx <= x1; ++sx) {
+                    const double wx = (dw <= sw || dh <= sh)
+                        ? std::max(0.0, std::min(sx1, double(sx + 1u)) - std::max(sx0, double(sx)))
+                        : 1.0;
+                    const double w = wx * wy;
+                    if (w <= 0.0) continue;
+                    const float d = src[size_t(sy) * sw + sx];
+                    if (!(d > 0.0f)) { all_valid = false; break; }
+                    min_d = std::min(min_d, d);
+                    max_d = std::max(max_d, d);
+                    sum_w += w;
+                    sum_d += w * double(d);
+                }
+                if (!all_valid) break;
+            }
+            if (all_valid && sum_w > 0.0 && max_d <= 1.15f * min_d) {
+                dst[size_t(dy) * dw + dx] = static_cast<float>(sum_d / sum_w);
+            } else {
+                const float nd = src[size_t(ny) * sw + nx];
+                dst[size_t(dy) * dw + dx] = (nd > 0.0f) ? nd : 0.0f;
+            }
+        }
+    }
+}
+
+void distort_normalized(int model_id, const std::array<double, 4>& d, double x, double y, double& xd, double& yd);
+
+void undistort_depth_f32(
+    const float* src, uint32_t W, uint32_t H,
+    int model_id, double fx, double fy, double cx, double cy,
+    const std::array<double, 4>& dist_params,
+    std::vector<float>& out_f32) {
+    out_f32.assign(size_t(W) * H, 0.0f);
+    const double out_cx = 0.5 * double(W - 1u);
+    const double out_cy = 0.5 * double(H - 1u);
+    for (uint32_t v = 0; v < H; ++v) {
+        const double y = (double(v) - out_cy) / fy;
+        for (uint32_t u = 0; u < W; ++u) {
+            const double x = (double(u) - out_cx) / fx;
+            double xd = 0.0, yd = 0.0;
+            distort_normalized(model_id, dist_params, x, y, xd, yd);
+            const double us = fx * xd + cx;
+            const double vs = fy * yd + cy;
+            if (!(us >= 0.0 && us <= double(W - 1u) && vs >= 0.0 && vs <= double(H - 1u))) continue;
+            const int x0 = static_cast<int>(std::floor(us));
+            const int y0 = static_cast<int>(std::floor(vs));
+            const int x1 = std::min(x0 + 1, int(W - 1u));
+            const int y1 = std::min(y0 + 1, int(H - 1u));
+            const float d00 = src[size_t(y0) * W + x0];
+            const float d01 = src[size_t(y0) * W + x1];
+            const float d10 = src[size_t(y1) * W + x0];
+            const float d11 = src[size_t(y1) * W + x1];
+            if (!(d00 > 0.0f && d01 > 0.0f && d10 > 0.0f && d11 > 0.0f)) continue;
+            const float min_d = std::min({d00, d01, d10, d11});
+            const float max_d = std::max({d00, d01, d10, d11});
+            if (max_d > 1.15f * min_d) continue;
+            const double wx = us - double(x0);
+            const double wy = vs - double(y0);
+            const double val = (1.0 - wx) * (1.0 - wy) * d00 + wx * (1.0 - wy) * d01
+                             + (1.0 - wx) * wy * d10 + wx * wy * d11;
+            out_f32[size_t(v) * W + u] = static_cast<float>(val);
+        }
+    }
+}
+
+void downsample_2x_depth(
+    const float* src, uint32_t sw, uint32_t sh,
+    MetalContext& ctx, MetalBuffer& dst_buf, uint32_t dw, uint32_t dh) {
+    const size_t d_plane = size_t(dw) * dh;
+    dst_buf.resize(ctx.mtl_device(), d_plane * sizeof(float));
+    float* dst = dst_buf.data_as<float>();
+    bool src_any = false;
+    uint32_t dst_valid = 0u;
+    for (uint32_t y = 0; y < dh; ++y) {
+        const uint32_t sy0 = std::min(sh - 1u, y * 2u);
+        const uint32_t sy1 = std::min(sh - 1u, sy0 + 1u);
+        for (uint32_t x = 0; x < dw; ++x) {
+            const uint32_t sx0 = std::min(sw - 1u, x * 2u);
+            const uint32_t sx1 = std::min(sw - 1u, sx0 + 1u);
+            const float d[4] = {
+                src[size_t(sy0) * sw + sx0], src[size_t(sy0) * sw + sx1],
+                src[size_t(sy1) * sw + sx0], src[size_t(sy1) * sw + sx1],
+            };
+            bool all_ok = true;
+            float min_d = std::numeric_limits<float>::max(), max_d = 0.0f, sum = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                if (d[k] > 0.0f) {
+                    src_any = true;
+                    min_d = std::min(min_d, d[k]);
+                    max_d = std::max(max_d, d[k]);
+                    sum += d[k];
+                } else {
+                    all_ok = false;
+                }
+            }
+            if (all_ok && max_d <= 1.15f * min_d) {
+                dst[size_t(y) * dw + x] = 0.25f * sum;
+                ++dst_valid;
+            } else {
+                dst[size_t(y) * dw + x] = 0.0f;
+            }
+        }
+    }
+    if (dst_valid == 0u && src_any) {
+        for (uint32_t y = 0; y < dh; ++y) {
+            const uint32_t sy0 = std::min(sh - 1u, y * 2u);
+            const uint32_t sy1 = std::min(sh - 1u, sy0 + 1u);
+            for (uint32_t x = 0; x < dw; ++x) {
+                const uint32_t sx0 = std::min(sw - 1u, x * 2u);
+                const uint32_t sx1 = std::min(sw - 1u, sx0 + 1u);
+                const float d[4] = {
+                    src[size_t(sy0) * sw + sx0], src[size_t(sy0) * sw + sx1],
+                    src[size_t(sy1) * sw + sx0], src[size_t(sy1) * sw + sx1],
+                };
+                float chosen = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    if (d[k] > 0.0f) { chosen = d[k]; break; }
+                }
+                dst[size_t(y) * dw + x] = chosen;
+            }
+        }
+    }
+}
+
+void decode_and_align_depth(
+    MetalContext& ctx,
+    const std::string& depth_path,
+    float override_scale, float json_unit_scale, float json_depth_scale,
+    uint32_t W, uint32_t H,
+    bool needs_undistort, int model_id,
+    uint32_t raw_w, uint32_t raw_h,
+    double raw_fx, double raw_fy, double raw_cx, double raw_cy,
+    const std::array<double, 4>& dist_params,
+    const uint8_t* final_mask_u8,
+    MetalBuffer& out_depth,
+    bool& out_has_depth) {
+    if (depth_path.empty()) {
+        out_depth = MetalBuffer{};
+        out_has_depth = false;
+        return;
+    }
+    uint32_t dw_raw = 0u, dh_raw = 0u;
+    std::vector<float> raw_d, res_d, final_d;
+    decode_depth_raw_f32(depth_path, override_scale, json_unit_scale, json_depth_scale, dw_raw, dh_raw, raw_d);
+    resample_depth_f32(raw_d.data(), dw_raw, dh_raw, W, H, res_d);
+    if (needs_undistort) {
+        const double sx = double(W) / double(std::max(1u, raw_w));
+        const double sy = double(H) / double(std::max(1u, raw_h));
+        undistort_depth_f32(res_d.data(), W, H, model_id,
+                            raw_fx * sx, raw_fy * sy, raw_cx * sx, raw_cy * sy,
+                            dist_params, final_d);
+    } else {
+        final_d = std::move(res_d);
+    }
+    const size_t plane = size_t(W) * H;
+    if (final_mask_u8 != nullptr) {
+        for (size_t i = 0; i < plane; ++i) {
+            if (final_mask_u8[i] == 0u) final_d[i] = 0.0f;
+        }
+    }
+    out_depth.upload(ctx.mtl_device(), final_d.data(), plane * sizeof(float));
+    out_has_depth = true;
+}
+
 void downsample_2x_box_chw(
     const uint8_t* src, uint32_t sw, uint32_t sh,
     MetalContext& ctx, MetalBuffer& dst_buf, uint32_t& dw, uint32_t& dh) {
@@ -848,10 +1335,17 @@ void build_view_mips_and_maybe_release(
             tv.valid_pixels_half = tv.width_half * tv.height_half;
             tv.valid_pixels_quarter = tv.width_quarter * tv.height_quarter;
         }
+        if (tv.has_depth) {
+            downsample_2x_depth(tv.depth_f32.data_as<float>(), tv.width, tv.height,
+                                ctx, tv.depth_f32_half, tv.width_half, tv.height_half);
+            downsample_2x_depth(tv.depth_f32_half.data_as<float>(), tv.width_half, tv.height_half,
+                                ctx, tv.depth_f32_quarter, tv.width_quarter, tv.height_quarter);
+        }
     }
     if (image_cache_mb > 0) {
         tv.image_chw = MetalBuffer{};
         tv.mask_chw = MetalBuffer{};
+        tv.depth_f32 = MetalBuffer{};
     }
 }
 
@@ -1060,6 +1554,19 @@ fs::path resolve_masks_dir(const fs::path& root, const SceneLoadOptions& opts) {
     return fs::is_directory(auto_dir) ? auto_dir : fs::path{};
 }
 
+fs::path resolve_depths_dir(const fs::path& root, const SceneLoadOptions& opts) {
+    if (opts.depths_dir == "none") return {};
+    if (!opts.depths_dir.empty()) {
+        const fs::path rel = root / opts.depths_dir;
+        if (fs::is_directory(rel)) return rel;
+        const fs::path abs(opts.depths_dir);
+        if (fs::is_directory(abs)) return abs;
+        throw std::runtime_error("Depths directory not found: " + opts.depths_dir);
+    }
+    const fs::path auto_dir = root / "depths";
+    return fs::is_directory(auto_dir) ? auto_dir : fs::path{};
+}
+
 ColmapScene load_colmap_impl(
     MetalContext& ctx,
     const std::string& source_path,
@@ -1088,6 +1595,7 @@ ColmapScene load_colmap_impl(
         }
     }
     const fs::path masks_folder = resolve_masks_dir(root, opts);
+    const fs::path depths_folder = resolve_depths_dir(root, opts);
 
     ColmapScene scene;
     scene.dataset_type = "COLMAP";
@@ -1159,6 +1667,8 @@ ColmapScene load_colmap_impl(
             }
             v.image_path = resolve_image_path(img_folder, im.name);
             v.mask_path = resolve_mask_path(masks_folder, im.name);
+            v.depth_path = resolve_depth_path(depths_folder, im.name);
+            v.depth_scale = opts.depth_scale;
             v.dist_model_id = rc.model_id;
             v.needs_undistort = do_undistort;
             v.use_alpha_mask = opts.alpha_masks;
@@ -1177,7 +1687,15 @@ ColmapScene load_colmap_impl(
                             v.needs_undistort, v.dist_model_id,
                             v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
                             v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels);
+            if (!v.depth_path.empty()) {
+                decode_and_align_depth(ctx, v.depth_path, v.depth_scale, v.json_depth_unit_scale, v.json_depth_scale,
+                                       v.width, v.height, v.needs_undistort, v.dist_model_id,
+                                       v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
+                                       v.has_mask ? v.mask_chw.data_as<uint8_t>() : nullptr,
+                                       v.depth_f32, v.has_depth);
+            }
             if (v.has_mask) ++scene.masked_view_count;
+            if (v.has_depth) ++scene.depth_view_count;
             if (v.needs_undistort) ++scene.undistorted_view_count;
 
             v.fx = raw_fx * (double(v.width) / double(rc.width));
@@ -1227,6 +1745,7 @@ void append_views_from_transforms_json(
     MetalContext& ctx,
     const fs::path& json_path,
     const fs::path& masks_folder,
+    const fs::path& depths_folder,
     const SceneLoadOptions& opts,
     ViewSplitMode split_mode,
     std::string& out_ply_file,
@@ -1235,6 +1754,7 @@ void append_views_from_transforms_json(
     std::set<std::string>& seen_paths,
     std::set<std::string>& used_stems,
     size_t& masked_count,
+    size_t& depth_count,
     size_t& undistorted_count,
     bool& warned_distortion) {
     @autoreleasepool {
@@ -1272,6 +1792,8 @@ void append_views_from_transforms_json(
         const double g_p2 = json_num(root_dict, @"p2", 0.0);
         const double g_k3 = json_num(root_dict, @"k3", 0.0);
         const double g_k4 = json_num(root_dict, @"k4", 0.0);
+        const double g_depth_unit_scale = json_num(root_dict, @"depth_unit_scale_factor", 0.0);
+        const double g_depth_scale = json_num(root_dict, @"depth_scale", 0.0);
 
         id frames_obj = root_dict[@"frames"];
         if (![frames_obj isKindOfClass:[NSArray class]]) {
@@ -1282,6 +1804,7 @@ void append_views_from_transforms_json(
         struct ParsedFrame {
             std::string file_path;
             std::string mask_path;
+            std::string depth_path;
             std::string stem;
             NSDictionary* dict;
         };
@@ -1297,6 +1820,8 @@ void append_views_from_transforms_json(
             ParsedFrame pf{};
             pf.file_path = fp;
             pf.mask_path = json_str(fd, @"mask_path");
+            pf.depth_path = json_str(fd, @"depth_file_path");
+            if (pf.depth_path.empty()) pf.depth_path = json_str(fd, @"depth_path");
             pf.stem = fs::path(fp).stem().string();
             pf.dict = fd;
             sorted_frames.push_back(std::move(pf));
@@ -1423,6 +1948,18 @@ void append_views_from_transforms_json(
                     }
                 }
 
+                std::string depth_full;
+                if (opts.depths_dir != "none") {
+                    if (!pf.depth_path.empty()) {
+                        const fs::path dp_rel = root_dir / pf.depth_path;
+                        if (fs::is_regular_file(dp_rel)) depth_full = dp_rel.string();
+                        else if (fs::is_regular_file(pf.depth_path)) depth_full = pf.depth_path;
+                        else throw std::runtime_error("Depth file listed in transforms.json not found: " + pf.depth_path);
+                    } else {
+                        depth_full = resolve_depth_path(depths_folder, fs::path(pf.file_path).filename().string());
+                    }
+                }
+
                 const std::string canon_img = fs::weakly_canonical(resolved_img).string();
                 if (!seen_paths.insert(canon_img).second) {
                     throw std::runtime_error("Duplicate image path in transforms.json: " + resolved_img);
@@ -1442,6 +1979,10 @@ void append_views_from_transforms_json(
                 v.stem = stem_candidate;
                 v.image_path = resolved_img;
                 v.mask_path = mask_full;
+                v.depth_path = depth_full;
+                v.depth_scale = opts.depth_scale;
+                v.json_depth_unit_scale = static_cast<float>(json_num(fd, @"depth_unit_scale_factor", g_depth_unit_scale));
+                v.json_depth_scale = static_cast<float>(json_num(fd, @"depth_scale", g_depth_scale));
                 v.dist_model_id = model_id;
                 v.needs_undistort = do_undistort;
                 v.use_alpha_mask = opts.alpha_masks;
@@ -1460,7 +2001,15 @@ void append_views_from_transforms_json(
                                 v.needs_undistort, v.dist_model_id,
                                 v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
                                 v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels);
+                if (!v.depth_path.empty()) {
+                    decode_and_align_depth(ctx, v.depth_path, v.depth_scale, v.json_depth_unit_scale, v.json_depth_scale,
+                                           v.width, v.height, v.needs_undistort, v.dist_model_id,
+                                           v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
+                                           v.has_mask ? v.mask_chw.data_as<uint8_t>() : nullptr,
+                                           v.depth_f32, v.has_depth);
+                }
                 if (v.has_mask) ++masked_count;
+                if (v.has_depth) ++depth_count;
                 if (v.needs_undistort) ++undistorted_count;
 
                 v.fx = fx * (double(v.width) / double(raw_w));
@@ -1499,6 +2048,7 @@ ColmapScene load_transforms_impl(
     }
 
     const fs::path masks_folder = resolve_masks_dir(root, opts);
+    const fs::path depths_folder = resolve_depths_dir(root, opts);
     ColmapScene scene;
     scene.dataset_type = "transforms.json";
     std::string ply_file;
@@ -1508,20 +2058,20 @@ ColmapScene load_transforms_impl(
     std::vector<ColmapView> train_views, test_views;
 
     if (paired_split) {
-        append_views_from_transforms_json(ctx, train_json, masks_folder, opts, ViewSplitMode::AllTrain,
+        append_views_from_transforms_json(ctx, train_json, masks_folder, depths_folder, opts, ViewSplitMode::AllTrain,
                                           ply_file, train_views, test_views,
                                           seen_paths, used_stems, scene.masked_view_count,
-                                          scene.undistorted_view_count, warned_distortion);
-        append_views_from_transforms_json(ctx, test_json, masks_folder, opts, ViewSplitMode::AllTest,
+                                          scene.depth_view_count, scene.undistorted_view_count, warned_distortion);
+        append_views_from_transforms_json(ctx, test_json, masks_folder, depths_folder, opts, ViewSplitMode::AllTest,
                                           ply_file, train_views, test_views,
                                           seen_paths, used_stems, scene.masked_view_count,
-                                          scene.undistorted_view_count, warned_distortion);
+                                          scene.depth_view_count, scene.undistorted_view_count, warned_distortion);
     } else {
-        append_views_from_transforms_json(ctx, train_json, masks_folder, opts,
+        append_views_from_transforms_json(ctx, train_json, masks_folder, depths_folder, opts,
                                           opts.eval_split ? ViewSplitMode::EvalEvery8 : ViewSplitMode::AllTrain,
                                           ply_file, train_views, test_views,
                                           seen_paths, used_stems, scene.masked_view_count,
-                                          scene.undistorted_view_count, warned_distortion);
+                                          scene.depth_view_count, scene.undistorted_view_count, warned_distortion);
     }
 
     finalize_scene_extent(scene, std::move(train_views), std::move(test_views));
@@ -1562,7 +2112,9 @@ void decode_view_full_res(
     MetalBuffer& out_img,
     MetalBuffer& out_mask,
     uint32_t& out_valid_pixels,
-    bool* out_has_mask) {
+    bool* out_has_mask,
+    MetalBuffer* out_depth,
+    bool* out_has_depth) {
     uint32_t w = 0, h = 0;
     bool has_mask = false;
     decode_raw_view(ctx, v.image_path, v.mask_path, v.width, v.height,
@@ -1571,6 +2123,19 @@ void decode_view_full_res(
                     v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
                     w, h, out_img, out_mask, has_mask, out_valid_pixels);
     if (out_has_mask) *out_has_mask = has_mask;
+    if (out_depth) {
+        bool has_depth = false;
+        if (!v.depth_path.empty()) {
+            decode_and_align_depth(ctx, v.depth_path, v.depth_scale, v.json_depth_unit_scale, v.json_depth_scale,
+                                   w, h, v.needs_undistort, v.dist_model_id,
+                                   v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
+                                   has_mask ? out_mask.data_as<uint8_t>() : nullptr,
+                                   *out_depth, has_depth);
+        } else {
+            *out_depth = MetalBuffer{};
+        }
+        if (out_has_depth) *out_has_depth = has_depth;
+    }
 }
 
 void ViewImageCache::evict_if_needed() {
@@ -1587,6 +2152,7 @@ ViewImageCache::Handle ViewImageCache::acquire_full_res(MetalContext& ctx, const
     if (v.image_chw.valid()) {
         h.img = &v.image_chw;
         h.mask = v.has_mask ? &v.mask_chw : nullptr;
+        h.depth = v.has_depth ? &v.depth_f32 : nullptr;
         h.valid_pixels = v.valid_pixels;
         return h;
     }
@@ -1597,14 +2163,16 @@ ViewImageCache::Handle ViewImageCache::acquire_full_res(MetalContext& ctx, const
         const auto& e = it->second->second;
         h.img = &e->img;
         h.mask = e->has_mask ? &e->mask : nullptr;
+        h.depth = e->has_depth ? &e->depth : nullptr;
         h.valid_pixels = e->valid_pixels;
         h.pin = e;
         return h;
     }
 
     auto e = std::make_shared<Entry>();
-    decode_view_full_res(ctx, v, e->img, e->mask, e->valid_pixels, &e->has_mask);
-    e->bytes = e->img.size_bytes() + (e->has_mask ? e->mask.size_bytes() : 0u);
+    decode_view_full_res(ctx, v, e->img, e->mask, e->valid_pixels, &e->has_mask, &e->depth, &e->has_depth);
+    e->bytes = e->img.size_bytes() + (e->has_mask ? e->mask.size_bytes() : 0u)
+             + (e->has_depth ? e->depth.size_bytes() : 0u);
     used_bytes_ += e->bytes;
     lru_.emplace_front(&v, e);
     map_[&v] = lru_.begin();
@@ -1612,6 +2180,7 @@ ViewImageCache::Handle ViewImageCache::acquire_full_res(MetalContext& ctx, const
 
     h.img = &e->img;
     h.mask = e->has_mask ? &e->mask : nullptr;
+    h.depth = e->has_depth ? &e->depth : nullptr;
     h.valid_pixels = e->valid_pixels;
     h.pin = std::move(e);
     return h;
