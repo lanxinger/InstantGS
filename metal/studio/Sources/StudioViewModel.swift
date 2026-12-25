@@ -47,6 +47,7 @@ final class StudioViewModel: ObservableObject {
     private var sampleCounter: Int = 0
     private var lastChartSampleTime: TimeInterval = 0
     private var trainingEpoch: UInt64 = 0
+    private var trainingSessionEpoch: UInt64 = 0
     private var trainingBatchInFlight: Bool = false
 
     // Viewport state
@@ -241,6 +242,7 @@ final class StudioViewModel: ObservableObject {
         isLoadingScene = true
         isRunningTraining = false
         trainingEpoch &+= 1
+        trainingSessionEpoch &+= 1
         lastError = nil
         statusMessage = "Opening \(url.lastPathComponent)..."
         let eng = engine
@@ -576,6 +578,7 @@ final class StudioViewModel: ObservableObject {
         isLoadingScene = true
         isRunningTraining = false
         trainingEpoch &+= 1
+        trainingSessionEpoch &+= 1
         hasFinishedTraining = false
         evalResult = nil
         metricsHistory = []
@@ -644,7 +647,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     func togglePauseTraining() {
-        guard snapshot.isLiveTraining && !snapshot.isFinished else { return }
+        guard snapshot.isLiveTraining && !snapshot.isFinished && !isEvaluating && !isLoadingScene && !isProcessingEdit else { return }
         isRunningTraining.toggle()
         if !isRunningTraining {
             trainingEpoch &+= 1
@@ -656,9 +659,10 @@ final class StudioViewModel: ObservableObject {
     }
 
     private func scheduleTrainingBatch() {
-        guard isRunningTraining && !trainingBatchInFlight else { return }
+        guard isRunningTraining && !trainingBatchInFlight && !isLoadingScene && !isEvaluating && !isProcessingEdit else { return }
         trainingBatchInFlight = true
         let epoch = trainingEpoch
+        let sessionEpoch = trainingSessionEpoch
         let eng = engine
         workerQueue.async { [weak self] in
             var stepErr: String?
@@ -678,6 +682,14 @@ final class StudioViewModel: ObservableObject {
                         self.lastError = "Training step failed: \(stepErr)"
                         self.statusMessage = "Training halted (error)"
                         self.log(.error, self.lastError!)
+                    } else if self.isRunningTraining && !self.isLoadingScene && !self.isEvaluating && !self.isProcessingEdit {
+                        self.scheduleTrainingBatch()
+                    }
+                    return
+                }
+                if sessionEpoch != self.trainingSessionEpoch {
+                    if self.isRunningTraining && !self.isLoadingScene && !self.isEvaluating && !self.isProcessingEdit {
+                        self.scheduleTrainingBatch()
                     }
                     return
                 }
@@ -707,7 +719,7 @@ final class StudioViewModel: ObservableObject {
                     self.statusMessage = String(format: "Finished %u iters in %.2fs (%.1f it/s)",
                                                 snap.iteration, snap.elapsedSec, snap.itersPerSec)
                     self.log(.success, self.statusMessage)
-                } else if self.isRunningTraining && !self.isLoadingScene {
+                } else if self.isRunningTraining && !self.isLoadingScene && !self.isEvaluating && !self.isProcessingEdit {
                     self.scheduleTrainingBatch()
                 }
             }
@@ -717,6 +729,7 @@ final class StudioViewModel: ObservableObject {
     func runEvaluation() {
         guard snapshot.isLiveTraining else { return }
         let wasRunning = isRunningTraining
+        let evalSession = trainingSessionEpoch
         isRunningTraining = false
         trainingEpoch &+= 1
         isEvaluating = true
@@ -733,6 +746,7 @@ final class StudioViewModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isEvaluating = false
+                guard evalSession == self.trainingSessionEpoch else { return }
                 if let res {
                     self.evalResult = res
                     self.statusMessage = String(format: "Test PSNR %.2f dB · SSIM %.4f", res.testPSNR, res.testSSIM)
@@ -760,6 +774,7 @@ final class StudioViewModel: ObservableObject {
         }
         isRunningTraining = false
         trainingEpoch &+= 1
+        trainingSessionEpoch &+= 1
         isProcessingEdit = true
         statusMessage = "Handing off to Edit Scene..."
         let eng = engine
