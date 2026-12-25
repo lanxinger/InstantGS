@@ -987,6 +987,8 @@ def main() -> int:
                     help="Hugging Face model ID for BiRefNet MPS backend")
     ap.add_argument("--mask-coreml", type=Path, default=None,
                     help="Optional path to a BiRefNet CoreML .mlpackage")
+    ap.add_argument("--mask-coreml-output", choices=("logits", "probs"), default="logits",
+                    help="CoreML BiRefNet output semantics: 'logits' (apply sigmoid) or 'probs' (already in [0,1])")
     ap.add_argument("--mask-res", type=int, default=1024,
                     help="BiRefNet inference resolution (multiple of 32)")
     ap.add_argument("--mask-batch", type=int, default=2,
@@ -1119,6 +1121,7 @@ def main() -> int:
                     mode=args.auto_mask,
                     model_id=args.mask_model,
                     coreml_path=args.mask_coreml,
+                    coreml_output=args.mask_coreml_output,
                     resolution=args.mask_res,
                     batch_size=args.mask_batch,
                     threshold=args.mask_threshold,

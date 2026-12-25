@@ -200,8 +200,16 @@ def iter_birefnet_coreml(
     image_paths: list[Path],
     coreml_path: Path,
     resolution: int = 1024,
+    output_kind: str = "logits",
 ) -> Iterator[np.ndarray]:
-    """Yields BiRefNet CoreML probability mattes one image at a time (bounded memory)."""
+    """Yields BiRefNet CoreML probability mattes one image at a time (bounded memory).
+
+    Args:
+        output_kind: Explicit model output contract: "logits" (default, applies sigmoid)
+            or "probs" (already in [0, 1]).
+    """
+    if output_kind not in ("logits", "probs"):
+        raise ValueError(f"coreml output_kind must be 'logits' or 'probs', got {output_kind!r}")
     try:
         import coremltools as ct  # type: ignore
     except ImportError as exc:
@@ -242,7 +250,7 @@ def iter_birefnet_coreml(
         raw = np.asarray(pred[out_name], dtype=np.float32).squeeze()
         if raw.ndim != 2:
             raise RuntimeError(f"Unexpected CoreML BiRefNet output shape: {raw.shape}")
-        if float(np.nanmin(raw)) < -0.01 or float(np.nanmax(raw)) > 1.01:
+        if output_kind == "logits":
             raw = _sigmoid_np(raw)
         raw = np.clip(np.where(np.isfinite(raw), raw, 0.0), 0.0, 1.0).astype(np.float32)
         yield np.ascontiguousarray(raw)
@@ -252,9 +260,10 @@ def run_birefnet_coreml(
     image_paths: list[Path],
     coreml_path: Path,
     resolution: int = 1024,
+    output_kind: str = "logits",
 ) -> list[np.ndarray]:
     """Runs BiRefNet inference through a CoreML .mlpackage / .mlmodelc."""
-    return list(iter_birefnet_coreml(image_paths, coreml_path=coreml_path, resolution=resolution))
+    return list(iter_birefnet_coreml(image_paths, coreml_path=coreml_path, resolution=resolution, output_kind=output_kind))
 
 
 def _import_c2s_helpers():
@@ -299,18 +308,24 @@ def _resolve_case_insensitive_image(base_dir: Path, raw_fp: str) -> Optional[Pat
     return None
 
 
-def _discover_mask_dataset_images(dataset_dir: Path, fallback_discover) -> list[tuple[str, Path]]:
-    """Discovers the union of all images loaded by colmap_loader.mm (including paired train/test splits)."""
-    tf_names = [n for n in ("transforms_train.json", "transforms_test.json") if (dataset_dir / n).is_file()]
-    if not tf_names and (dataset_dir / "transforms.json").is_file():
-        tf_names = ["transforms.json"]
-    if tf_names:
-        ds_abs = os.path.normpath(os.path.abspath(str(dataset_dir)))
+def _discover_mask_dataset_images(dataset_path: Path, fallback_discover) -> list[tuple[str, Path]]:
+    """Discovers the union of all images loaded by colmap_loader.mm (including explicit JSON & eval splits)."""
+    if dataset_path.is_file() and dataset_path.suffix.lower() == ".json":
+        base_dir = dataset_path.parent
+        tf_files = [dataset_path]
+    else:
+        base_dir = dataset_path
+        tf_files = [base_dir / n for n in ("transforms_train.json", "transforms_test.json") if (base_dir / n).is_file()]
+        if not tf_files and (base_dir / "transforms.json").is_file():
+            tf_files = [base_dir / "transforms.json"]
+
+    if tf_files:
+        ds_abs = os.path.normpath(os.path.abspath(str(base_dir)))
         results: list[tuple[str, Path]] = []
         seen_paths: set[Path] = set()
         seen_keys: set[str] = set()
-        for name in tf_names:
-            tf = json.loads((dataset_dir / name).read_text())
+        for tf_path in tf_files:
+            tf = json.loads(tf_path.read_text())
             for f in tf.get("frames", []):
                 fp = f.get("file_path", "")
                 if not fp:
@@ -320,7 +335,7 @@ def _discover_mask_dataset_images(dataset_dir: Path, fallback_discover) -> list[
                     logical_p = Path(os.path.normpath(os.path.abspath(str(raw_p))))
                 else:
                     logical_p = Path(os.path.normpath(os.path.join(ds_abs, fp)))
-                p = _resolve_case_insensitive_image(dataset_dir, fp)
+                p = _resolve_case_insensitive_image(base_dir, fp)
                 if p is None:
                     continue
                 canon = p.resolve()
@@ -341,20 +356,19 @@ def _discover_mask_dataset_images(dataset_dir: Path, fallback_discover) -> list[
                 results.append((rel_stem, p))
         if results:
             return results
-    found = fallback_discover(dataset_dir)
-    if found:
-        return found
-    for cand_name in ("images_4", "images_8"):
-        img_dir = dataset_dir / cand_name
+
+    supported_exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".heic", ".heif"}
+    for cand_name in ("images", "images_2", "images_4", "images_8"):
+        img_dir = base_dir / cand_name
         if img_dir.is_dir():
             results = []
             for p in sorted(img_dir.rglob("*")):
-                if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}:
+                if p.is_file() and p.suffix.lower() in supported_exts:
                     rel = p.relative_to(img_dir).with_suffix("").as_posix()
                     results.append((rel, p))
             if results:
                 return results
-    return []
+    return fallback_discover(base_dir)
 
 
 def generate_birefnet_masks(
@@ -363,6 +377,7 @@ def generate_birefnet_masks(
     mode: str = "on",
     model_id: str = DEFAULT_BIREFNET_MODEL,
     coreml_path: Optional[Path] = None,
+    coreml_output: str = "logits",
     resolution: int = 1024,
     batch_size: int = 2,
     threshold: float = 0.5,
@@ -378,8 +393,6 @@ def generate_birefnet_masks(
     """
     if mode == "off":
         return None
-    if dataset_dir.is_file() and dataset_dir.suffix.lower() == ".json":
-        dataset_dir = dataset_dir.parent
 
     discover_images, file_sig, coreml_sig, write_manifest = _import_c2s_helpers()
     image_paths: list[tuple[str, Path]] = _discover_mask_dataset_images(dataset_dir, discover_images)
@@ -400,6 +413,7 @@ def generate_birefnet_masks(
         "backend": backend_kind,
         "model_id": model_id if backend_kind != "coreml" else "",
         "coreml": coreml_sig(coreml_path) if (coreml_path is not None and coreml_path.exists()) else None,
+        "coreml_output": coreml_output if backend_kind == "coreml" else "",
         "resolution": res_snapped,
         "threshold": round(float(threshold), 6),
         "dilate_px": int(dilate_px),
@@ -490,7 +504,12 @@ def generate_birefnet_masks(
         elif coreml_path is not None:
             if not coreml_path.exists():
                 raise FileNotFoundError(f"BiRefNet CoreML package not found: {coreml_path}")
-            matte_iter = iter_birefnet_coreml(missing_paths, coreml_path, resolution=res_snapped)
+            matte_iter = iter_birefnet_coreml(
+                missing_paths,
+                coreml_path,
+                resolution=res_snapped,
+                output_kind=coreml_output,
+            )
         else:
             matte_iter = iter_birefnet_mps(
                 missing_paths,
@@ -556,6 +575,8 @@ def main() -> int:
     ap.add_argument("-o", "--out", type=Path, required=True, help="Output root directory for _birefnet_masks/")
     ap.add_argument("--model", default=DEFAULT_BIREFNET_MODEL, help="Hugging Face model ID for BiRefNet")
     ap.add_argument("--coreml", type=Path, default=None, help="Optional path to a BiRefNet CoreML .mlpackage")
+    ap.add_argument("--coreml-output", choices=("logits", "probs"), default="logits",
+                    help="CoreML model output semantics: 'logits' (apply sigmoid) or 'probs' (already in [0,1])")
     ap.add_argument("--res", type=int, default=1024, help="Inference resolution (rounded to multiple of 32)")
     ap.add_argument("--batch-size", type=int, default=2, help="Batch size for MPS inference")
     ap.add_argument("--threshold", type=float, default=0.5, help="Binary foreground threshold in [0, 1]")
@@ -567,8 +588,6 @@ def main() -> int:
     args = ap.parse_args()
 
     ds = args.dataset_dir.resolve()
-    if ds.is_file() and ds.suffix.lower() == ".json":
-        ds = ds.parent
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
@@ -578,6 +597,7 @@ def main() -> int:
         mode=args.mode,
         model_id=args.model,
         coreml_path=args.coreml,
+        coreml_output=args.coreml_output,
         resolution=args.res,
         batch_size=args.batch_size,
         threshold=args.threshold,

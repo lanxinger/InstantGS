@@ -419,6 +419,84 @@ class TestBiRefNetMasking(unittest.TestCase):
             self.assertTrue((mask_dir_ext / "images" / "frame_a.png").is_file())
             self.assertTrue((mask_dir_ext / "images" / "frame_b.png").is_file())
 
+    def test_explicit_json_selection_colmap_webp_and_coreml_output_kind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Explicit transforms.json overrides sibling transforms_train.json
+            ds = Path(td) / "multi_tf"
+            out = Path(td) / "out_tf"
+            _write_solid_rgb(ds / "images" / "selected.png", 24, 24, (100, 100, 100))
+            _write_solid_rgb(ds / "images" / "other_train.png", 24, 24, (120, 120, 120))
+            (ds / "transforms.json").write_text(json.dumps({
+                "w": 24, "h": 24, "fl_x": 20.0, "fl_y": 20.0,
+                "frames": [{"file_path": "images/selected.png", "transform_matrix": np.eye(4).tolist()}],
+            }))
+            (ds / "transforms_train.json").write_text(json.dumps({
+                "w": 24, "h": 24, "fl_x": 20.0, "fl_y": 20.0,
+                "frames": [{"file_path": "images/other_train.png", "transform_matrix": np.eye(4).tolist()}],
+            }))
+            mask_dir = am.generate_birefnet_masks(
+                ds / "transforms.json", out, mode="on",
+                predict_fn=lambda ps: [np.full((24, 24), 0.9, dtype=np.float32) for _ in ps],
+            )
+            assert mask_dir is not None
+            self.assertTrue((mask_dir / "images" / "selected.png").is_file())
+            self.assertFalse((mask_dir / "images" / "other_train.png").exists())
+
+            # 2) COLMAP images/ mixing .png and .webp discovers both
+            col = Path(td) / "colmap_webp"
+            out_w = Path(td) / "out_w"
+            (col / "sparse" / "0").mkdir(parents=True)
+            _write_solid_rgb(col / "images" / "a.png", 24, 24, (100, 120, 140))
+            _write_solid_rgb(col / "images" / "b.webp", 24, 24, (140, 120, 100))
+            md_w = am.generate_birefnet_masks(
+                col, out_w, mode="on",
+                predict_fn=lambda ps: [np.full((24, 24), 0.9, dtype=np.float32) for _ in ps],
+            )
+            assert md_w is not None
+            self.assertTrue((md_w / "a.png").is_file())
+            self.assertTrue((md_w / "b.png").is_file())
+
+            # 3) CoreML output_kind='logits' applies sigmoid even when values lie inside [0, 1]
+            class _FakeSpec:
+                class _InDesc:
+                    name = "image"
+                    class _Type:
+                        def HasField(self, k: str) -> bool:
+                            return k == "imageType"
+                        class _ImgType:
+                            width = 16
+                            height = 16
+                        imageType = _ImgType()
+                    type = _Type()
+                class _OutDesc:
+                    name = "mask"
+                class description:
+                    input = None
+                    output = None
+                def __init__(self) -> None:
+                    self.description.input = [self._InDesc()]
+                    self.description.output = [self._OutDesc()]
+
+            class _FakeMLModel:
+                def __init__(self, path: str, compute_units=None) -> None:
+                    pass
+                def get_spec(self):
+                    return _FakeSpec()
+                def predict(self, feed):
+                    return {"mask": np.full((1, 1, 16, 16), 0.2, dtype=np.float32)}
+
+            class _FakeCT:
+                class ComputeUnit:
+                    ALL = 0
+                class models:
+                    MLModel = _FakeMLModel
+
+            with mock.patch.dict(sys.modules, {"coremltools": _FakeCT}):
+                logits_out = am.run_birefnet_coreml([col / "images" / "a.png"], Path("/fake.mlpackage"), output_kind="logits")
+                probs_out = am.run_birefnet_coreml([col / "images" / "a.png"], Path("/fake.mlpackage"), output_kind="probs")
+            self.assertGreater(float(logits_out[0].mean()), 0.54)  # sigmoid(0.2) ≈ 0.5498 -> foreground!
+            self.assertAlmostEqual(float(probs_out[0].mean()), 0.2, places=5)  # raw prob 0.2 -> background!
+
 
 if __name__ == "__main__":
     unittest.main()

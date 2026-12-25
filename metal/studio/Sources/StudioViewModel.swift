@@ -36,6 +36,7 @@ final class StudioViewModel: ObservableObject {
     @Published var preprocessedMasksDir: String = ""
     @Published var localTools: [String: Bool] = [:]
     private var preprocessTask: Process?
+    private var inputEpoch: UInt64 = 0
 
     // Training config & telemetry
     @Published var params = TrainingParams()
@@ -259,6 +260,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     func ingest(url: URL) {
+        inputEpoch &+= 1
         lastError = nil
         selectedURL = url
         let pr = IGSStudioEngine.probeInput(atPath: url.path)
@@ -512,7 +514,7 @@ final class StudioViewModel: ObservableObject {
             return
         }
         let outDir = params.outputDir.isEmpty ? (probe?.recommendedOutputDir ?? src.path + "_instantgs") : params.outputDir
-        let datasetURL = (src.pathExtension.lowercased() == "json") ? src.deletingLastPathComponent() : src
+        let jobEpoch = inputEpoch
         lastError = nil
         isPreprocessing = true
         showLogDrawer = true
@@ -520,7 +522,7 @@ final class StudioViewModel: ObservableObject {
         log(.info, "Starting BiRefNet auto-masking (\(preprocess.maskModel), \(preprocess.maskRes)px) on \(src.lastPathComponent)...")
 
         var args = [
-            script, datasetURL.path, "-o", outDir,
+            script, src.path, "-o", outDir,
             "--mode", "on",
             "--model", preprocess.maskModel,
             "--res", "\(preprocess.maskRes)",
@@ -560,6 +562,10 @@ final class StudioViewModel: ObservableObject {
                     guard let self else { return }
                     self.isPreprocessing = false
                     self.preprocessTask = nil
+                    guard jobEpoch == self.inputEpoch else {
+                        self.log(.warning, "Discarded stale BiRefNet result for previous input")
+                        return
+                    }
                     if rc == 0 && !discoveredDir.isEmpty {
                         self.preprocessedMasksDir = discoveredDir
                         self.params.masksDir = discoveredDir
@@ -582,6 +588,10 @@ final class StudioViewModel: ObservableObject {
                     guard let self else { return }
                     self.isPreprocessing = false
                     self.preprocessTask = nil
+                    guard jobEpoch == self.inputEpoch else {
+                        self.log(.warning, "Discarded stale BiRefNet error for previous input")
+                        return
+                    }
                     let expectedMaskDir = URL(fileURLWithPath: outDir).appendingPathComponent("_birefnet_masks").path
                     if self.params.masksDir == self.preprocessedMasksDir || self.params.masksDir == expectedMaskDir {
                         self.params.masksDir = ""
