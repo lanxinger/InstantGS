@@ -65,6 +65,8 @@ struct BatchOptions {
     std::function<void(uint32_t v_idx, uint32_t vw, uint32_t vh)> post_view_stats;
     bool fuse_single_view = true;
     bool async_pipeline = false;
+    bool compute_pose_grads = false;
+    std::vector<std::array<float, 6>>* out_pose_grads = nullptr;
     std::vector<ViewImageCache::Handle> pinned_handles;
 };
 
@@ -422,6 +424,7 @@ private:
     MetalBuffer dL_dnormal_;
     MetalBuffer grad_normal_proj_;
     MetalBuffer normal_valid_count_;
+    MetalBuffer grad_cam_pose_;
 
     // Wave 6/7: async B=1 in-flight command buffer state.
     mutable void* pending_cb2_ = nullptr;

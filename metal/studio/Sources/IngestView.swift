@@ -49,9 +49,9 @@ struct IngestCanvasView: View {
                                 .foregroundStyle(isDropTargeted ? Color.igsAccent : Color.secondary)
 
                             VStack(spacing: 4) {
-                                Text("Drop a capture folder, video, or trained splat scene")
+                                Text("Drop unposed photos, a capture folder, video, or trained splat scene")
                                     .font(.headline)
-                                Text("COLMAP · Polycam · ARKit / Nerfstudio transforms.json · .mov / .mp4 · .sog · .spz · .splat · .ply")
+                                Text("Unposed Photos (.jpg/.png/.heic) · COLMAP · Polycam · Record3D · transforms.json · .mov / .mp4 · .sog · .spz · .ply")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -75,10 +75,24 @@ struct IngestCanvasView: View {
                     }
                     .frame(maxWidth: 740)
                     .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                        guard let p = providers.first else { return false }
-                        _ = p.loadObject(ofClass: URL.self) { url, _ in
-                            guard let url else { return }
-                            Task { @MainActor in vm.ingest(url: url) }
+                        guard !providers.isEmpty else { return false }
+                        let group = DispatchGroup()
+                        let lock = NSLock()
+                        var collected: [URL] = []
+                        for p in providers {
+                            group.enter()
+                            _ = p.loadObject(ofClass: URL.self) { url, _ in
+                                if let url {
+                                    lock.lock()
+                                    collected.append(url)
+                                    lock.unlock()
+                                }
+                                group.leave()
+                            }
+                        }
+                        group.notify(queue: .main) {
+                            let sorted = collected.sorted { $0.lastPathComponent < $1.lastPathComponent }
+                            Task { @MainActor in vm.ingestMultiple(urls: sorted) }
                         }
                         return true
                     }
@@ -275,7 +289,7 @@ struct IngestInspectorView: View {
                                 Label("Depth maps ready", systemImage: "checkmark.circle.fill")
                                     .font(.caption)
                                     .foregroundStyle(Color.igsAccent)
-                            } else if vm.probe?.isVideo == false {
+                            } else if vm.probe?.isVideo == false && vm.probe?.isUnposedImages == false {
                                 Button {
                                     vm.runDA3MonoDepthOnly()
                                 } label: {

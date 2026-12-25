@@ -87,6 +87,9 @@ LiveTrainSession::LiveTrainSession(
         trainer_->init_appearance(static_cast<uint32_t>(scene_.train_views.size()));
     }
     density_ = std::make_unique<DensityManager>(ctx_, rast_, *trainer_);
+    if (cfg_.opt_poses) {
+        pose_opt_.init(scene_.train_views);
+    }
 
     bg_ = cfg_.white_background ? std::array<float, 3>{1, 1, 1} : std::array<float, 3>{0, 0, 0};
     loss_cfg_ = LossConfig{cfg_.lambda_l1, cfg_.lambda_dssim, cfg_.lambda_l2, 1e-4f, 9e-4f};
@@ -245,8 +248,12 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         opts.view_ids = (cfg_.use_bilagrid || cfg_.use_appearance) ? &view_ids_u32 : nullptr;
         opts.lambda_normal = (cfg_.lambda_normal > 0.0f && iter >= cfg_.normal_from_iter) ? cfg_.lambda_normal : 0.0f;
         opts.lambda_distort = (cfg_.lambda_distort > 0.0f && iter >= cfg_.distort_from_iter) ? cfg_.lambda_distort : 0.0f;
+        const bool use_pose_iter = cfg_.opt_poses && pose_opt_.initialized() && iter >= cfg_.pose_from_iter;
+        std::vector<std::array<float, 6>> pose_grads;
+        opts.compute_pose_grads = use_pose_iter;
+        opts.out_pose_grads = use_pose_iter ? &pose_grads : nullptr;
         opts.fuse_single_view = !record_freq;
-        opts.async_pipeline = cfg_.async_pipeline && !record_freq;
+        opts.async_pipeline = cfg_.async_pipeline && !record_freq && !use_pose_iter;
         if (opts.async_pipeline) opts.pinned_handles = std::move(batch_handles);
         if (iter <= cfg_.densify_until_iter) {
             opts.encode_step_stats = [&](void* enc, uint32_t /*bv*/, uint32_t vw, uint32_t vh) {
@@ -265,6 +272,19 @@ bool LiveTrainSession::step(uint32_t num_steps) {
             batch_cams, batch_targets, batch_w, batch_h, bg_, loss_cfg_, ac, opts);
         last_loss_ = res.loss;
         last_psnr_ = res.psnr;
+
+        if (use_pose_iter && pose_grads.size() == batch_ids.size()) {
+            const float pose_lr = exp_lr_decay(
+                iter - cfg_.pose_from_iter + 1u,
+                std::max(1u, cfg_.iterations - cfg_.pose_from_iter + 1u),
+                cfg_.pose_lr_init, cfg_.pose_lr_final);
+            const float lr_trans = pose_lr * static_cast<float>(scene_.cameras_extent);
+            for (size_t b = 0; b < batch_ids.size(); ++b) {
+                const uint32_t vi = static_cast<uint32_t>(batch_ids[b]);
+                pose_opt_.step_view(vi, pose_grads[b], pose_lr, lr_trans, cfg_.pose_reg,
+                                    scene_.train_views[vi], all_train_cams_[vi]);
+            }
+        }
 
         const bool in_density = (iter >= cfg_.densify_from_iter && iter <= cfg_.densify_until_iter);
         bool topology_changed = false;

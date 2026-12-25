@@ -4,6 +4,8 @@
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <mach/mach.h>
+#include <unistd.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <array>
@@ -75,6 +77,9 @@ namespace fs = std::filesystem;
         _alphaMasks = NO;
         _invertMasks = NO;
         _maxSHDegree = 3;
+        _optPoses = NO;
+        _poseLR = 1.0e-4f;
+        _poseFromIter = 100;
     }
     return self;
 }
@@ -497,13 +502,42 @@ void write_ply_file(const std::string& path, const igs_metal::ExportGaussianData
     if (!f) throw std::runtime_error("Failed while writing PLY: " + path);
 }
 
+bool is_image_ext(const std::string& ext) {
+    return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp" ||
+           ext == ".tif" || ext == ".tiff" || ext == ".heic" || ext == ".heif";
+}
+
+bool tool_available(const char* name) {
+    const std::string s(name);
+    const std::string cands[] = {
+        "/opt/homebrew/bin/" + s,
+        "/usr/local/bin/" + s,
+        "/usr/bin/" + s,
+    };
+    for (const auto& c : cands) {
+        if (access(c.c_str(), X_OK) == 0) return true;
+    }
+    const char* path_env = std::getenv("PATH");
+    if (!path_env) return false;
+    std::stringstream ss(path_env);
+    std::string dir;
+    while (std::getline(ss, dir, ':')) {
+        if (dir.empty()) continue;
+        std::string full = dir + "/" + s;
+        if (access(full.c_str(), X_OK) == 0) return true;
+    }
+    return false;
+}
+
 void collect_preview_images(const fs::path& dir, std::vector<std::string>& out, size_t max_count = 16) {
     if (!fs::is_directory(dir) || out.size() >= max_count) return;
     std::vector<fs::path> imgs;
     for (const auto& e : fs::directory_iterator(dir)) {
         if (!e.is_regular_file()) continue;
+        const std::string fname = e.path().filename().string();
+        if (!fname.empty() && fname[0] == '.') continue;
         const std::string ext = to_lower(e.path().extension().string());
-        if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp") {
+        if (is_image_ext(ext)) {
             imgs.push_back(e.path());
         }
     }
@@ -521,8 +555,10 @@ size_t count_images_in(const fs::path& dir) {
     size_t n = 0;
     for (const auto& e : fs::directory_iterator(dir)) {
         if (!e.is_regular_file()) continue;
+        const std::string fname = e.path().filename().string();
+        if (!fname.empty() && fname[0] == '.') continue;
         const std::string ext = to_lower(e.path().extension().string());
-        if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp" || ext == ".tif" || ext == ".tiff") {
+        if (is_image_ext(ext)) {
             ++n;
         }
     }
@@ -958,6 +994,15 @@ void populate_transforms_probe(
     return _compactFP16Atomic.load(std::memory_order_relaxed);
 }
 
++ (NSDictionary<NSString *, NSNumber *> *)detectLocalTools {
+    return @{
+        @"glomap": @(tool_available("glomap")),
+        @"colmap": @(tool_available("colmap")),
+        @"ffmpeg": @(tool_available("ffmpeg")),
+        @"sips": @(tool_available("sips")),
+    };
+}
+
 + (IGSProbeResult *)probeInputAtPath:(NSString *)path {
     IGSProbeResult* res = [[IGSProbeResult alloc] init];
     if (!path || path.length == 0) return res;
@@ -1034,30 +1079,66 @@ void populate_transforms_probe(
         collect_preview_images(imgDir, previews);
         res.hasSparsePoints = fs::is_regular_file(p / "sparse" / "0" / "points3D.bin") ||
                               fs::is_regular_file(p / "sparse" / "0" / "points3D.txt") ||
+                              fs::is_regular_file(p / "sparse" / "0" / "points3D.ply") ||
                               fs::is_regular_file(p / "points3D.ply");
         res.hasMasks = fs::is_directory(p / "masks");
         res.hasSensorDepth = fs::is_directory(p / "depths") || fs::is_directory(p / "depth");
         res.detailSummary = [NSString stringWithFormat:@"COLMAP dataset · %ld images", (long)res.viewCount];
-    } else if (fs::is_directory(p / "keyframes" / "images") && fs::is_directory(p / "keyframes" / "cameras")) {
-        res.kind = @"Unknown";
-        res.viewCount = static_cast<NSInteger>(count_images_in(p / "keyframes" / "images"));
-        collect_preview_images(p / "keyframes" / "images", previews);
+    } else if ((fs::is_directory(p / "keyframes" / "corrected_images") && fs::is_directory(p / "keyframes" / "corrected_cameras")) ||
+               (fs::is_directory(p / "keyframes" / "images") && fs::is_directory(p / "keyframes" / "cameras"))) {
+        const bool corrected = fs::is_directory(p / "keyframes" / "corrected_images") &&
+                               fs::is_directory(p / "keyframes" / "corrected_cameras");
+        const fs::path imgDir = corrected ? (p / "keyframes" / "corrected_images") : (p / "keyframes" / "images");
+        res.kind = @"Polycam";
+        res.viewCount = static_cast<NSInteger>(count_images_in(imgDir));
+        collect_preview_images(imgDir, previews);
         res.hasSensorDepth = fs::is_directory(p / "keyframes" / "depth");
-        res.detailSummary = [NSString stringWithFormat:@"Raw Polycam keyframes (%ld views) — export as Nerfstudio / transforms.json first",
-                             (long)res.viewCount];
+        res.hasSparsePoints = fs::is_regular_file(p / "points3D.ply");
+        res.detailSummary = [NSString stringWithFormat:@"Polycam %@keyframes · %ld views%@",
+                             corrected ? @"corrected " : @"",
+                             (long)res.viewCount,
+                             res.hasSensorDepth ? @" + LiDAR depth" : @""];
+    } else if (fs::is_regular_file(p / "metadata") && fs::is_directory(p / "rgbd")) {
+        res.kind = @"Record3D";
+        res.viewCount = static_cast<NSInteger>(count_images_in(p / "rgbd"));
+        collect_preview_images(p / "rgbd", previews);
+        bool hasLzfse = false;
+        for (const auto& e : fs::directory_iterator(p / "rgbd")) {
+            if (e.is_regular_file() && to_lower(e.path().extension().string()) == ".depth") {
+                hasLzfse = true;
+                break;
+            }
+        }
+        res.hasSensorDepth = hasLzfse;
+        res.detailSummary = [NSString stringWithFormat:@"Record3D RGB-D capture · %ld views%@",
+                             (long)res.viewCount,
+                             hasLzfse ? @" + LZFSE LiDAR depth" : @""];
     } else if (fs::is_regular_file(p / "transforms.json") || fs::is_regular_file(p / "transforms_train.json")) {
         const fs::path tf = fs::is_regular_file(p / "transforms.json") ? (p / "transforms.json") : (p / "transforms_train.json");
         populate_transforms_probe(tf, p, res, previews);
     } else if (fs::is_directory(p / "images")) {
-        res.viewCount = static_cast<NSInteger>(count_images_in(p / "images"));
+        const size_t n = count_images_in(p / "images");
+        res.viewCount = static_cast<NSInteger>(n);
         collect_preview_images(p / "images", previews);
-        res.detailSummary = [NSString stringWithFormat:@"Image folder (%ld images, no camera poses yet)", (long)res.viewCount];
+        if (n >= 2) {
+            res.kind = @"UnposedImages";
+            res.isUnposedImages = YES;
+            res.detailSummary = [NSString stringWithFormat:@"Unposed photo folder · %ld images (auto SfM / neural pose ready)", (long)res.viewCount];
+        } else {
+            res.detailSummary = [NSString stringWithFormat:@"Image folder (%ld image — need at least 2 images for pose estimation)", (long)res.viewCount];
+        }
     } else {
         const size_t direct = count_images_in(p);
-        if (direct > 0) {
+        if (direct >= 2) {
+            res.kind = @"UnposedImages";
+            res.isUnposedImages = YES;
             res.viewCount = static_cast<NSInteger>(direct);
             collect_preview_images(p, previews);
-            res.detailSummary = [NSString stringWithFormat:@"Image folder (%ld images, no camera poses yet)", (long)res.viewCount];
+            res.detailSummary = [NSString stringWithFormat:@"Unposed photo folder · %ld images (auto SfM / neural pose ready)", (long)res.viewCount];
+        } else if (direct == 1) {
+            res.viewCount = 1;
+            collect_preview_images(p, previews);
+            res.detailSummary = @"Image folder (1 image — need at least 2 images for pose estimation)";
         } else {
             res.detailSummary = @"Unrecognized folder layout";
         }
@@ -1263,6 +1344,10 @@ void populate_transforms_probe(
         tc.mcmc_grad_weight = config.mcmcGradWeight;
         tc.depth_mode = std::min(3u, config.depthMode);
         tc.lambda_depth = config.lambdaDepth;
+        tc.opt_poses = config.optPoses;
+        tc.pose_lr_init = config.poseLR > 0.0f ? config.poseLR : 1.0e-4f;
+        tc.pose_lr_final = tc.pose_lr_init * 0.01f;
+        tc.pose_from_iter = config.poseFromIter;
         tc.async_pipeline = true;
 
         _rast->set_2dgs(tc.use_2dgs);
@@ -1432,6 +1517,14 @@ void populate_transforms_probe(
         _rast->flush_pending_texture();
         const bool is_2d = _rast->is_2dgs();
         const float cbm = _live->config().compact_box_mult;
+        // Propagate any refined camera poses from --opt-poses into _model.train_cameras.
+        const auto& tv = _live->scene().train_views;
+        if (tv.size() == _model.train_cameras.size()) {
+            for (size_t i = 0; i < tv.size(); ++i) {
+                _model.train_cameras[i].position = tv[i].position;
+                _model.train_cameras[i].rotation = tv[i].rotation;
+            }
+        }
         igs_metal::OwnedGaussianData owned = read_rasterizer_owned(*_rast, is_2d);
         _live.reset();
         _cachedGTTex = nil;
@@ -1671,7 +1764,13 @@ void populate_transforms_probe(
 }
 
 - (igs::CameraEntry)_activeCameraEntryAtIndex:(size_t)idx {
-    const auto& e = _model.train_cameras[idx];
+    igs::CameraEntry e = _model.train_cameras[idx];
+    if (_live && idx < _live->scene().train_views.size()) {
+        const auto& v = _live->scene().train_views[idx];
+        e.position = v.position;
+        e.rotation = v.rotation;
+        return e;
+    }
     if (!_live && _edit.has_base) {
         return transform_camera_entry(e, _edit.cur.rot, _edit.cur.trans, double(_edit.cur.scale));
     }

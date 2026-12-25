@@ -3,6 +3,7 @@
 #include "metal/common/mesh_export.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
+#include "metal/training/camera_pose_optimizer.h"
 #include "metal/training/metal_densification.h"
 #include "metal/training/metal_knn.h"
 #include "metal/training/metal_structure_tensor.h"
@@ -41,6 +42,7 @@ constexpr const char* kUsage =
     "[--bilagrid] [--bilagrid_lr F] [--bilagrid_tv F] "
     "[--2dgs] [--lambda_normal F] [--normal_from_iter N] [--lambda_distort F] [--distort_from_iter N] "
     "[--mcmc] [--mcmc_cap N] [--mcmc_noise_lr F] [--mcmc_grad_weight F] "
+    "[--opt_poses] [--pose_lr F] [--pose_lr_final F] [--pose_from_iter N] [--pose_reg F] "
     "[--low_vram] [--image_cache_mb N] "
     "[--export_splat PATH] [--export_spz PATH] [--export_sog PATH] [--sog_palette N] [--decimate N] "
     "[--export_mesh PATH] [--export_usdz PATH] [--mesh_res N] [--mesh_views N] "
@@ -249,6 +251,16 @@ int main(int argc, char** argv) {
                 cfg.mcmc_noise_lr = std::max(0.0f, std::stof(next()));
             } else if (a == "--mcmc_grad_weight") {
                 cfg.mcmc_grad_weight = std::max(0.0f, std::stof(next()));
+            } else if (a == "--opt_poses" || a == "--opt-poses") {
+                cfg.opt_poses = true;
+            } else if (a == "--pose_lr" || a == "--pose-lr") {
+                cfg.pose_lr_init = std::max(0.0f, std::stof(next()));
+            } else if (a == "--pose_lr_final") {
+                cfg.pose_lr_final = std::max(0.0f, std::stof(next()));
+            } else if (a == "--pose_from_iter") {
+                cfg.pose_from_iter = static_cast<uint32_t>(std::max(0, std::stoi(next())));
+            } else if (a == "--pose_reg") {
+                cfg.pose_reg = std::max(0.0f, std::stof(next()));
             } else if (a == "--export_mesh") {
                 export_mesh_path = next();
             } else if (a == "--export_usdz") {
@@ -398,6 +410,10 @@ int main(int argc, char** argv) {
             trainer.init_appearance(static_cast<uint32_t>(scene.train_views.size()));
         }
         igs_metal::DensityManager density(ctx, rast, trainer);
+        igs_metal::CameraPoseOptimizer pose_opt;
+        if (cfg.opt_poses) {
+            pose_opt.init(scene.train_views);
+        }
         const std::array<float, 3> bg = cfg.white_background ? std::array<float, 3>{1, 1, 1}
                                                              : std::array<float, 3>{0, 0, 0};
         igs_metal::LossConfig loss_cfg{cfg.lambda_l1, cfg.lambda_dssim, cfg.lambda_l2, 1e-4f, 9e-4f};
@@ -543,8 +559,12 @@ int main(int argc, char** argv) {
             opts.view_ids = (cfg.use_bilagrid || cfg.use_appearance) ? &view_ids_u32 : nullptr;
             opts.lambda_normal = (cfg.lambda_normal > 0.0f && iter >= cfg.normal_from_iter) ? cfg.lambda_normal : 0.0f;
             opts.lambda_distort = (cfg.lambda_distort > 0.0f && iter >= cfg.distort_from_iter) ? cfg.lambda_distort : 0.0f;
+            const bool use_pose_iter = cfg.opt_poses && pose_opt.initialized() && iter >= cfg.pose_from_iter;
+            std::vector<std::array<float, 6>> pose_grads;
+            opts.compute_pose_grads = use_pose_iter;
+            opts.out_pose_grads = use_pose_iter ? &pose_grads : nullptr;
             opts.fuse_single_view = !record_freq;
-            opts.async_pipeline = cfg.async_pipeline && !record_freq;
+            opts.async_pipeline = cfg.async_pipeline && !record_freq && !use_pose_iter;
             if (opts.async_pipeline) opts.pinned_handles = std::move(batch_handles);
             if (iter <= cfg.densify_until_iter) {
                 opts.encode_step_stats = [&](void* enc, uint32_t /*bv*/, uint32_t vw, uint32_t vh) {
@@ -561,6 +581,19 @@ int main(int argc, char** argv) {
 
             const auto res = trainer.train_batch_step_ex(
                 batch_cams, batch_targets, batch_w, batch_h, bg, loss_cfg, ac, opts);
+
+            if (use_pose_iter && pose_grads.size() == batch_ids.size()) {
+                const float pose_lr = igs_metal::exp_lr_decay(
+                    iter - cfg.pose_from_iter + 1u,
+                    std::max(1u, cfg.iterations - cfg.pose_from_iter + 1u),
+                    cfg.pose_lr_init, cfg.pose_lr_final);
+                const float lr_trans = pose_lr * static_cast<float>(scene.cameras_extent);
+                for (size_t b = 0; b < batch_ids.size(); ++b) {
+                    const uint32_t vi = static_cast<uint32_t>(batch_ids[b]);
+                    pose_opt.step_view(vi, pose_grads[b], pose_lr, lr_trans, cfg.pose_reg,
+                                       scene.train_views[vi], all_train_cams[vi]);
+                }
+            }
 
             const bool in_density = (iter >= cfg.densify_from_iter && iter <= cfg.densify_until_iter);
             bool topology_changed = false;

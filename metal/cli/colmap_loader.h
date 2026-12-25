@@ -51,18 +51,20 @@ struct ColmapView {
     float json_depth_scale = 0.0f;      // divisor convention (e.g. 1000.0)
 
     // Decode & undistortion metadata (allows on-demand re-decoding in low-VRAM mode).
-    int dist_model_id = 1;              // 0=SIMPLE_PINHOLE, 1=PINHOLE, 2=SIMPLE_RADIAL, 3=RADIAL, 4=OPENCV, 5=OPENCV_FISHEYE
+    int dist_model_id = 1;              // 0=SIMPLE_PINHOLE, 1=PINHOLE, 2=SIMPLE_RADIAL, 3=RADIAL, 4=OPENCV, 5=OPENCV_FISHEYE, 6=FULL_OPENCV, 8=SIMPLE_RADIAL_FISHEYE, 9=RADIAL_FISHEYE
     bool needs_undistort = false;
     bool use_alpha_mask = false;
     bool invert_mask = false;
     bool keep_native_size = false;
     uint32_t raw_width = 0;
     uint32_t raw_height = 0;
+    uint32_t raw_depth_w = 0;           // explicit depth dims for headerless LZFSE .depth (Record3D)
+    uint32_t raw_depth_h = 0;
     double raw_fx = 0.0;
     double raw_fy = 0.0;
     double raw_cx = 0.0;
     double raw_cy = 0.0;
-    std::array<double, 4> dist_params{};  // k1, k2, p1/k3, p2/k4
+    std::array<double, 8> dist_params{};  // k1, k2, p1/k3, p2/k4, k3, k4, k5, k6
 };
 
 struct SceneLoadOptions {

@@ -31,6 +31,7 @@ LINK_ARGS=(
     -Xlinker -force_load -Xlinker "${BRIDGE_LIB}"
     -lc++
     -lz
+    -lcompression
     -framework SwiftUI
     -framework Charts
     -framework Metal
@@ -83,7 +84,8 @@ chmod +x "${MACOS}/InstantGSStudio"
 cp "${METALLIB}" "${MACOS}/instantgs_metal.metallib"
 cp "${STUDIO_DIR}/Resources/Info.plist" "${APP}/Contents/Info.plist"
 cp "${SRC_DIR}/metal/scripts/capture_to_splat.py" "${RESOURCES}/capture_to_splat.py"
-chmod +x "${RESOURCES}/capture_to_splat.py"
+cp "${SRC_DIR}/metal/scripts/neural_pose.py" "${RESOURCES}/neural_pose.py"
+chmod +x "${RESOURCES}/capture_to_splat.py" "${RESOURCES}/neural_pose.py"
 
 if [[ -f "${BUILD_DIR}/InstantGS.app/Contents/Resources/AppIcon.icns" ]]; then
     cp "${BUILD_DIR}/InstantGS.app/Contents/Resources/AppIcon.icns" "${RESOURCES}/AppIcon.icns"

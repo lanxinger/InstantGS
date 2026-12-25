@@ -33,6 +33,7 @@ final class StudioViewModel: ObservableObject {
     @Published var preprocess = PreprocessOptions()
     @Published var isPreprocessing: Bool = false
     @Published var preprocessedDepthsDir: String = ""
+    @Published var localTools: [String: Bool] = [:]
     private var preprocessTask: Process?
 
     // Training config & telemetry
@@ -92,6 +93,10 @@ final class StudioViewModel: ObservableObject {
             let eng = try IGSStudioEngine(metallibPath: nil)
             self.engine = eng
             self.compactFP16 = eng.compactFP16
+            let rawTools = IGSStudioEngine.detectLocalTools()
+            var tools: [String: Bool] = [:]
+            for (k, v) in rawTools { tools[k] = v.boolValue }
+            self.localTools = tools
             self.log(.info, "Initialized Metal 4.1 engine on \(eng.deviceName)")
             self.discoverLocalDatasets()
         } catch {
@@ -177,17 +182,61 @@ final class StudioViewModel: ObservableObject {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.message = "Select a capture folder (COLMAP, Polycam, transforms.json), video, or trained splat scene"
+        panel.allowsMultipleSelection = true
+        panel.message = "Select a capture folder, unposed photos, video, or trained splat scene"
         panel.allowedContentTypes = [
-            .folder, .json, .movie, .mpeg4Movie, .quickTimeMovie,
+            .folder, .image, .json, .movie, .mpeg4Movie, .quickTimeMovie,
+            UTType(filenameExtension: "heic") ?? .image,
             UTType(filenameExtension: "sog") ?? .data,
             UTType(filenameExtension: "spz") ?? .data,
             UTType(filenameExtension: "splat") ?? .data,
             UTType(filenameExtension: "ply") ?? .data,
         ]
-        if panel.runModal() == .OK, let url = panel.url {
-            ingest(url: url)
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            ingestMultiple(urls: panel.urls)
+        }
+    }
+
+    func ingestMultiple(urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if urls.count == 1 {
+            ingest(url: urls[0])
+            return
+        }
+        let imageExts: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "webp", "tif", "tiff"]
+        let imgURLs = urls.filter { imageExts.contains($0.pathExtension.lowercased()) }
+        guard imgURLs.count >= 2 else {
+            ingest(url: urls[0])
+            return
+        }
+        let fm = FileManager.default
+        let stamp = Int(Date().timeIntervalSince1970)
+        let stageDir = fm.temporaryDirectory.appendingPathComponent("InstantGS_Photos_\(stamp)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+            var usedStems = Set<String>()
+            for (idx, u) in imgURLs.enumerated() {
+                let ext = u.pathExtension
+                let stem = u.deletingPathExtension().lastPathComponent
+                var candStem = stem
+                if usedStems.contains(candStem.lowercased()) {
+                    candStem = "\(stem)_\(idx)"
+                    var dup = 1
+                    while usedStems.contains(candStem.lowercased()) {
+                        candStem = "\(stem)_\(idx)_\(dup)"
+                        dup += 1
+                    }
+                }
+                usedStems.insert(candStem.lowercased())
+                let name = ext.isEmpty ? candStem : "\(candStem).\(ext)"
+                let dst = stageDir.appendingPathComponent(name)
+                try fm.createSymbolicLink(at: dst, withDestinationURL: u.standardizedFileURL)
+            }
+            log(.info, "Staged \(imgURLs.count) selected photos -> \(stageDir.path)")
+            ingest(url: stageDir)
+        } catch {
+            lastError = "Failed to stage selected images: \(error.localizedDescription)"
+            log(.error, lastError!)
         }
     }
 
@@ -440,52 +489,59 @@ final class StudioViewModel: ObservableObject {
         }
     }
 
-    func runVideoPipelineCLI() {
+    func runPosePreparationAndTrain() {
         guard let src = selectedURL else { return }
         guard let py = findPythonBinary(), let script = findCaptureScript() else {
             lastError = "Could not locate Python or capture_to_splat.py."
             log(.error, lastError!)
             return
         }
-        guard let trainBin = findTrainBinary() else {
-            lastError = "Could not locate instantgs-train binary next to InstantGSStudio.app or in PATH."
-            log(.error, lastError!)
-            return
-        }
         let outDir = params.outputDir.isEmpty ? (probe?.recommendedOutputDir ?? src.path + "_instantgs") : params.outputDir
+        let isVideo = probe?.isVideo == true
+        lastError = nil
         isPreprocessing = true
         showLogDrawer = true
-        statusMessage = "Running capture_to_splat.py on video..."
+        stage = .train
+        statusMessage = isVideo
+            ? "Extracting frames & estimating camera poses..."
+            : "Estimating camera poses for \(probe?.viewCount ?? 0) unposed photos..."
+
         var args = [
             script, src.path, "-o", outDir,
-            "--train-bin", trainBin,
-            "--iterations", "\(params.iterations)",
-            "-r", "\(params.resolution)",
+            "--prepare-only",
+            "--pose-backend", preprocess.poseBackend.rawValue,
+            "--camera-model", preprocess.sfmCameraModel.rawValue,
+            "--matcher", preprocess.sfmMatcher.rawValue,
             "--video-fps", "\(preprocess.videoFPS)",
             "--max-frames", "\(preprocess.maxFrames)",
+            "--photo-max-frames", "\(preprocess.photoMaxFrames)",
+            "--neural-max-points", "\(preprocess.neuralMaxPoints)",
+            "--neural-conf-percentile", "\(preprocess.neuralConfPercentile)",
             "--mono-depth", preprocess.monoDepthMode.rawValue,
             "--depth-model", preprocess.depthModel,
         ]
+        if !preprocess.sfmSharedIntrinsics { args.append("--per-image-intrinsics") }
+        if preprocess.sfmBlurFilter { args.append("--blur-filter") }
+        if !preprocess.neuralModel.isEmpty { args += ["--neural-model", preprocess.neuralModel] }
         if !preprocess.coremlPath.isEmpty { args += ["--depth-coreml", preprocess.coremlPath] }
-        if params.evalSplit { args.append("--eval") }
-        if params.lowVramMB > 0 { args.append("--low-vram") }
-        if params.use2DGS { args += ["--2dgs", "--lambda-normal", "\(params.lambdaNormal)", "--lambda-distort", "\(params.lambdaDistort)"] }
-        if params.useMCMC { args.append("--mcmc") }
-        if !params.useBilaGrid { args.append("--no-bilagrid") }
-        if exportSelection.exportUSDZ { args += ["--mesh-texture", "--mesh-faces", "\(exportSelection.meshTargetFaces)"] }
 
-        log(.info, "Launching capture_to_splat.py (train-bin: \(trainBin))...")
+        log(.info, "Launching pose estimation (\(preprocess.poseBackend.rawValue)) via capture_to_splat.py --prepare-only...")
         workerQueue.async { [weak self] in
             guard let proc = self?.launchInProcessGroup(executable: py, arguments: args) else { return }
             let pipe = Pipe()
             proc.standardOutput = pipe
             proc.standardError = pipe
             Task { @MainActor [weak self] in self?.preprocessTask = proc }
+            var preparedJsonPath = ""
             pipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
                 let data = fh.availableData
                 guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
                 for line in text.split(separator: "\n") {
-                    Task { @MainActor [weak self] in self?.log(.info, String(line)) }
+                    let s = String(line)
+                    if s.hasPrefix("PREPARED_JSON=") {
+                        preparedJsonPath = String(s.dropFirst("PREPARED_JSON=".count))
+                    }
+                    Task { @MainActor [weak self] in self?.log(.info, s) }
                 }
             }
             do {
@@ -498,17 +554,39 @@ final class StudioViewModel: ObservableObject {
                     self.isPreprocessing = false
                     self.preprocessTask = nil
                     if rc == 0 {
-                        let modelDir = URL(fileURLWithPath: outDir).appendingPathComponent("model")
-                        let sog = URL(fileURLWithPath: outDir).appendingPathComponent("scene.sog")
-                        self.log(.success, "Video pipeline completed -> \(outDir)")
-                        // Prefer model/ folder so camera poses are preserved for Edit -> USDZ/GLB/OBJ mesh export.
-                        if FileManager.default.fileExists(atPath: modelDir.appendingPathComponent("config.json").path) {
-                            self.loadTrainedScene(url: modelDir)
-                        } else if FileManager.default.fileExists(atPath: sog.path) {
-                            self.loadTrainedScene(url: sog)
+                        let jsonURL = preparedJsonPath.isEmpty
+                            ? URL(fileURLWithPath: outDir).appendingPathComponent("_prepared_dataset.json")
+                            : URL(fileURLWithPath: preparedJsonPath)
+                        guard let data = try? Data(contentsOf: jsonURL),
+                              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              let dsPath = obj["dataset_dir"] as? String else {
+                            self.lastError = "Pose preparation finished but _prepared_dataset.json was missing."
+                            self.stage = .configure
+                            self.log(.error, self.lastError!)
+                            return
                         }
+                        let dsURL = URL(fileURLWithPath: dsPath)
+                        let newProbe = IGSStudioEngine.probeInput(atPath: dsPath)
+                        self.selectedURL = dsURL
+                        self.probe = newProbe
+                        if let depPath = obj["depths_dir"] as? String, !depPath.isEmpty {
+                            self.preprocessedDepthsDir = depPath
+                            self.params.depthsDir = depPath
+                            self.params.useDepthSupervision = true
+                            let dm = (obj["depth_mode"] as? String) ?? "pearson_disp"
+                            self.params.depthMode = (dm == "metric") ? 1 : 3
+                        }
+                        if let recOpt = obj["recommend_opt_poses"] as? Bool, recOpt {
+                            self.params.optPoses = true
+                        }
+                        let kindStr = (obj["capture_kind"] as? String) ?? newProbe.kind
+                        let reg = (obj["registered_views"] as? Int) ?? newProbe.viewCount
+                        self.log(.success, "Pose estimation complete (\(kindStr), \(reg) views) -> handing off to Live Metal 4.1 training")
+                        self.startLiveTraining(at: dsURL)
                     } else {
-                        self.lastError = "Video pipeline exited with status \(rc). See logs."
+                        self.lastError = "Pose estimation exited with status \(rc). See Log Drawer for details."
+                        self.stage = .configure
+                        self.statusMessage = "Pose estimation failed"
                         self.log(.error, self.lastError!)
                     }
                 }
@@ -517,6 +595,7 @@ final class StudioViewModel: ObservableObject {
                 Task { @MainActor [weak self] in
                     self?.isPreprocessing = false
                     self?.preprocessTask = nil
+                    self?.stage = .configure
                     self?.lastError = error.localizedDescription
                     self?.log(.error, error.localizedDescription)
                 }
@@ -570,10 +649,14 @@ final class StudioViewModel: ObservableObject {
             log(.error, lastError!)
             return
         }
-        if probe?.isVideo == true {
-            runVideoPipelineCLI()
+        if probe?.isVideo == true || probe?.isUnposedImages == true {
+            runPosePreparationAndTrain()
             return
         }
+        startLiveTraining(at: src)
+    }
+
+    private func startLiveTraining(at src: URL) {
         lastError = nil
         isLoadingScene = true
         isRunningTraining = false
@@ -613,6 +696,9 @@ final class StudioViewModel: ObservableObject {
         cfg.undistort = params.undistort
         cfg.alphaMasks = params.alphaMasks
         cfg.invertMasks = params.invertMasks
+        cfg.optPoses = params.optPoses
+        cfg.poseLR = Float(params.poseLR)
+        cfg.poseFromIter = UInt32(max(0, params.poseFromIter))
 
         let eng = engine
         workerQueue.async { [weak self] in

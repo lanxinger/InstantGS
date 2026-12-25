@@ -1,6 +1,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#include <compression.h>
 
 #include "metal/cli/colmap_loader.h"
 
@@ -62,19 +63,29 @@ int camera_model_id_from_name(const std::string& name) {
     if (name == "RADIAL") return 3;
     if (name == "OPENCV") return 4;
     if (name == "OPENCV_FISHEYE") return 5;
+    if (name == "FULL_OPENCV") return 6;
+    if (name == "SIMPLE_RADIAL_FISHEYE") return 8;
+    if (name == "RADIAL_FISHEYE") return 9;
     throw std::runtime_error("Unsupported camera model: " + name);
 }
 
 int camera_model_num_params(int model_id) {
     switch (model_id) {
-        case 0: return 3;  // SIMPLE_PINHOLE: f, cx, cy
-        case 1: return 4;  // PINHOLE: fx, fy, cx, cy
-        case 2: return 4;  // SIMPLE_RADIAL: f, cx, cy, k
-        case 3: return 5;  // RADIAL: f, cx, cy, k1, k2
-        case 4: return 8;  // OPENCV: fx, fy, cx, cy, k1, k2, p1, p2
-        case 5: return 8;  // OPENCV_FISHEYE: fx, fy, cx, cy, k1, k2, k3, k4
+        case 0: return 3;   // SIMPLE_PINHOLE: f, cx, cy
+        case 1: return 4;   // PINHOLE: fx, fy, cx, cy
+        case 2: return 4;   // SIMPLE_RADIAL: f, cx, cy, k
+        case 3: return 5;   // RADIAL: f, cx, cy, k1, k2
+        case 4: return 8;   // OPENCV: fx, fy, cx, cy, k1, k2, p1, p2
+        case 5: return 8;   // OPENCV_FISHEYE: fx, fy, cx, cy, k1, k2, k3, k4
+        case 6: return 12;  // FULL_OPENCV: fx, fy, cx, cy, k1, k2, p1, p2, k3, k4, k5, k6
+        case 8: return 4;   // SIMPLE_RADIAL_FISHEYE: f, cx, cy, k1
+        case 9: return 5;   // RADIAL_FISHEYE: f, cx, cy, k1, k2
         default: throw std::runtime_error("Unsupported COLMAP camera model id: " + std::to_string(model_id));
     }
+}
+
+bool is_fisheye_model(int model_id) {
+    return model_id == 5 || model_id == 8 || model_id == 9;
 }
 
 bool has_sparse_colmap(const fs::path& root, std::string& out_dir, bool& out_is_binary) {
@@ -714,12 +725,47 @@ void decode_depth_imageio_raw(
     }
 }
 
+void decode_depth_lzfse_f32(
+    const std::string& path,
+    uint32_t expected_w, uint32_t expected_h,
+    float override_scale,
+    uint32_t& out_w, uint32_t& out_h, std::vector<float>& out_f32) {
+    if (expected_w == 0u || expected_h == 0u) {
+        throw std::runtime_error("Record3D LZFSE depth missing dimensions for: " + path);
+    }
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("Failed to open LZFSE depth file: " + path);
+    std::vector<uint8_t> comp((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (comp.empty()) throw std::runtime_error("Empty LZFSE depth file: " + path);
+
+    const size_t n = size_t(expected_w) * expected_h;
+    const size_t expected_bytes = n * sizeof(float);
+    std::vector<uint8_t> raw(expected_bytes);
+    const size_t decoded = compression_decode_buffer(
+        raw.data(), raw.size(), comp.data(), comp.size(), nullptr, COMPRESSION_LZFSE);
+    if (decoded != expected_bytes) {
+        throw std::runtime_error("LZFSE depth decode size mismatch (" + std::to_string(decoded) +
+                                 " vs " + std::to_string(expected_bytes) + ") in: " + path);
+    }
+    out_w = expected_w;
+    out_h = expected_h;
+    out_f32.resize(n);
+    const float* fp = reinterpret_cast<const float*>(raw.data());
+    const float inv_scale = (override_scale > 0.0f) ? (1.0f / override_scale) : 1.0f;
+    for (size_t i = 0; i < n; ++i) {
+        out_f32[i] = sanitize_depth(fp[i] * inv_scale);
+    }
+}
+
 void decode_depth_raw_f32(
     const std::string& path,
     float override_scale, float json_unit_scale, float json_depth_scale,
-    uint32_t& out_w, uint32_t& out_h, std::vector<float>& out_f32) {
+    uint32_t& out_w, uint32_t& out_h, std::vector<float>& out_f32,
+    uint32_t raw_depth_w = 0u, uint32_t raw_depth_h = 0u) {
     const std::string ext = to_lower(fs::path(path).extension().string());
-    if (ext == ".npy") {
+    if (ext == ".depth") {
+        decode_depth_lzfse_f32(path, raw_depth_w, raw_depth_h, override_scale, out_w, out_h, out_f32);
+    } else if (ext == ".npy") {
         decode_depth_npy(path, override_scale, json_unit_scale, json_depth_scale, out_w, out_h, out_f32);
     } else if (ext == ".pfm") {
         decode_depth_pfm(path, override_scale, out_w, out_h, out_f32);
@@ -786,12 +832,12 @@ void resample_depth_f32(
     }
 }
 
-void distort_normalized(int model_id, const std::array<double, 4>& d, double x, double y, double& xd, double& yd);
+void distort_normalized(int model_id, const std::array<double, 8>& d, double x, double y, double& xd, double& yd);
 
 void undistort_depth_f32(
     const float* src, uint32_t W, uint32_t H,
     int model_id, double fx, double fy, double cx, double cy,
-    const std::array<double, 4>& dist_params,
+    const std::array<double, 8>& dist_params,
     std::vector<float>& out_f32) {
     out_f32.assign(size_t(W) * H, 0.0f);
     const double out_cx = 0.5 * double(W - 1u);
@@ -893,10 +939,12 @@ void decode_and_align_depth(
     bool needs_undistort, int model_id,
     uint32_t raw_w, uint32_t raw_h,
     double raw_fx, double raw_fy, double raw_cx, double raw_cy,
-    const std::array<double, 4>& dist_params,
+    const std::array<double, 8>& dist_params,
     const uint8_t* final_mask_u8,
     MetalBuffer& out_depth,
-    bool& out_has_depth) {
+    bool& out_has_depth,
+    uint32_t raw_depth_w = 0u,
+    uint32_t raw_depth_h = 0u) {
     if (depth_path.empty()) {
         out_depth = MetalBuffer{};
         out_has_depth = false;
@@ -904,7 +952,8 @@ void decode_and_align_depth(
     }
     uint32_t dw_raw = 0u, dh_raw = 0u;
     std::vector<float> raw_d, res_d, final_d;
-    decode_depth_raw_f32(depth_path, override_scale, json_unit_scale, json_depth_scale, dw_raw, dh_raw, raw_d);
+    decode_depth_raw_f32(depth_path, override_scale, json_unit_scale, json_depth_scale,
+                         dw_raw, dh_raw, raw_d, raw_depth_w, raw_depth_h);
     resample_depth_f32(raw_d.data(), dw_raw, dh_raw, W, H, res_d);
     if (needs_undistort) {
         const double sx = double(W) / double(std::max(1u, raw_w));
@@ -1055,8 +1104,9 @@ void decode_external_mask_u8(const std::string& path, uint32_t target_w, uint32_
     }
 }
 
-void distort_normalized(int model_id, const std::array<double, 4>& d, double x, double y, double& xd, double& yd) {
+void distort_normalized(int model_id, const std::array<double, 8>& d, double x, double y, double& xd, double& yd) {
     const double k1 = d[0], k2 = d[1], p1 = d[2], p2 = d[3];
+    const double k3 = d[4], k4 = d[5], k5 = d[6], k6 = d[7];
     if (model_id == 2) {
         const double r2 = x * x + y * y;
         const double rad = 1.0 + k1 * r2;
@@ -1073,7 +1123,22 @@ void distort_normalized(int model_id, const std::array<double, 4>& d, double x, 
         const double rad = 1.0 + k1 * r2 + k2 * r4;
         xd = x * rad + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
         yd = y * rad + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
-    } else if (model_id == 5) {
+    } else if (model_id == 6) {
+        // FULL_OPENCV: rational radial model (k1..k6) + tangential (p1, p2).
+        const double r2 = x * x + y * y;
+        const double r4 = r2 * r2;
+        const double r6 = r4 * r2;
+        const double denom = 1.0 + k4 * r2 + k5 * r4 + k6 * r6;
+        if (std::fabs(denom) < 1.0e-6) {
+            xd = 1.0e9;
+            yd = 1.0e9;
+            return;
+        }
+        const double rad = (1.0 + k1 * r2 + k2 * r4 + k3 * r6) / denom;
+        xd = x * rad + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
+        yd = y * rad + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
+    } else if (model_id == 5 || model_id == 8 || model_id == 9) {
+        // Equidistant fisheye: OPENCV_FISHEYE (5: k1..k4), SIMPLE_RADIAL_FISHEYE (8: k1), RADIAL_FISHEYE (9: k1,k2).
         const double r = std::sqrt(x * x + y * y);
         if (r < 1.0e-8) {
             xd = x;
@@ -1082,10 +1147,15 @@ void distort_normalized(int model_id, const std::array<double, 4>& d, double x, 
             const double th = std::atan(r);
             const double th2 = th * th;
             const double th4 = th2 * th2;
-            const double th6 = th4 * th2;
-            const double th8 = th4 * th4;
-            const double thd = th * (1.0 + k1 * th2 + k2 * th4 + p1 * th6 + p2 * th8);
-            const double s = thd / r;
+            double poly = 1.0 + k1 * th2;
+            if (model_id == 9) {
+                poly += k2 * th4;
+            } else if (model_id == 5) {
+                const double th6 = th4 * th2;
+                const double th8 = th4 * th4;
+                poly += k2 * th4 + p1 * th6 + p2 * th8;
+            }
+            const double s = (th * poly) / r;
             xd = x * s;
             yd = y * s;
         }
@@ -1101,7 +1171,7 @@ void undistort_image_and_mask(
     uint32_t W, uint32_t H,
     int model_id,
     double fx, double fy, double cx, double cy,
-    const std::array<double, 4>& dist_params,
+    const std::array<double, 8>& dist_params,
     MetalContext& ctx,
     MetalBuffer& out_img,
     MetalBuffer& out_mask,
@@ -1195,9 +1265,11 @@ void compute_target_dims(uint32_t raw_w, uint32_t raw_h, int resolution_arg, boo
     }
 }
 
-bool has_nonzero_distortion(const std::array<double, 4>& d) {
-    return std::fabs(d[0]) > 1.0e-5 || std::fabs(d[1]) > 1.0e-5 ||
-           std::fabs(d[2]) > 1.0e-5 || std::fabs(d[3]) > 1.0e-5;
+bool has_nonzero_distortion(const std::array<double, 8>& d) {
+    for (double v : d) {
+        if (std::fabs(v) > 1.0e-5) return true;
+    }
+    return false;
 }
 
 bool has_offcenter_principal_point(uint32_t raw_w, uint32_t raw_h, double raw_cx, double raw_cy) {
@@ -1385,7 +1457,7 @@ void decode_raw_view(
     int dist_model_id,
     uint32_t raw_w, uint32_t raw_h,
     double raw_fx, double raw_fy, double raw_cx, double raw_cy,
-    const std::array<double, 4>& dist_params,
+    const std::array<double, 8>& dist_params,
     uint32_t& out_w, uint32_t& out_h,
     MetalBuffer& out_img,
     MetalBuffer& out_mask,
@@ -1625,18 +1697,23 @@ ColmapScene load_colmap_impl(
             if (cit == raw_cams.end()) throw std::runtime_error("Missing camera_id in cameras file");
             const RawCamera& rc = cit->second;
 
+            const bool two_focal = (rc.model_id == 1 || rc.model_id == 4 || rc.model_id == 5 || rc.model_id == 6);
             const double raw_fx = rc.params[0];
-            const double raw_fy = (rc.model_id == 1 || rc.model_id == 4 || rc.model_id == 5) ? rc.params[1] : rc.params[0];
-            const double raw_cx = (rc.model_id == 1 || rc.model_id == 4 || rc.model_id == 5) ? rc.params[2] : rc.params[1];
-            const double raw_cy = (rc.model_id == 1 || rc.model_id == 4 || rc.model_id == 5) ? rc.params[3] : rc.params[2];
-            std::array<double, 4> dp{0.0, 0.0, 0.0, 0.0};
-            if (rc.model_id == 2 && rc.params.size() >= 4) { dp[0] = rc.params[3]; }
-            else if (rc.model_id == 3 && rc.params.size() >= 5) { dp[0] = rc.params[3]; dp[1] = rc.params[4]; }
-            else if ((rc.model_id == 4 || rc.model_id == 5) && rc.params.size() >= 8) {
+            const double raw_fy = two_focal ? rc.params[1] : rc.params[0];
+            const double raw_cx = two_focal ? rc.params[2] : rc.params[1];
+            const double raw_cy = two_focal ? rc.params[3] : rc.params[2];
+            std::array<double, 8> dp{0, 0, 0, 0, 0, 0, 0, 0};
+            if ((rc.model_id == 2 || rc.model_id == 8) && rc.params.size() >= 4) {
+                dp[0] = rc.params[3];
+            } else if ((rc.model_id == 3 || rc.model_id == 9) && rc.params.size() >= 5) {
+                dp[0] = rc.params[3]; dp[1] = rc.params[4];
+            } else if ((rc.model_id == 4 || rc.model_id == 5) && rc.params.size() >= 8) {
                 dp[0] = rc.params[4]; dp[1] = rc.params[5]; dp[2] = rc.params[6]; dp[3] = rc.params[7];
+            } else if (rc.model_id == 6 && rc.params.size() >= 12) {
+                for (int k = 0; k < 8; ++k) dp[k] = rc.params[4 + k];
             }
 
-            const bool needs_remap = (rc.model_id == 5) || has_nonzero_distortion(dp) ||
+            const bool needs_remap = is_fisheye_model(rc.model_id) || has_nonzero_distortion(dp) ||
                                      has_offcenter_principal_point(rc.width, rc.height, raw_cx, raw_cy);
             const bool do_undistort = opts.undistort && needs_remap;
             if (!opts.undistort && needs_remap && !warned_distortion) {
@@ -1729,12 +1806,19 @@ std::string json_str(NSDictionary* d, NSString* key) {
     return "";
 }
 
-int parse_transforms_camera_model(const std::string& model_str, const std::array<double, 4>& dp) {
+int parse_transforms_camera_model(const std::string& model_str, const std::array<double, 8>& dp) {
     if (model_str == "OPENCV_FISHEYE" || model_str == "FISHEYE") return 5;
+    if (model_str == "SIMPLE_RADIAL_FISHEYE") return 8;
+    if (model_str == "RADIAL_FISHEYE") return 9;
+    if (model_str == "FULL_OPENCV") return 6;
     if (model_str == "OPENCV") return 4;
     if (model_str == "RADIAL") return 3;
     if (model_str == "SIMPLE_RADIAL") return 2;
     if (model_str == "SIMPLE_PINHOLE") return 0;
+    if (std::fabs(dp[4]) > 1.0e-5 || std::fabs(dp[5]) > 1.0e-5 ||
+        std::fabs(dp[6]) > 1.0e-5 || std::fabs(dp[7]) > 1.0e-5) {
+        return 6;
+    }
     if (has_nonzero_distortion(dp)) return 4;
     return 1;
 }
@@ -1821,6 +1905,8 @@ void append_views_from_transforms_json(
         const double g_p2 = json_num(root_dict, @"p2", 0.0);
         const double g_k3 = json_num(root_dict, @"k3", 0.0);
         const double g_k4 = json_num(root_dict, @"k4", 0.0);
+        const double g_k5 = json_num(root_dict, @"k5", 0.0);
+        const double g_k6 = json_num(root_dict, @"k6", 0.0);
         const double g_depth_unit_scale = json_num(root_dict, @"depth_unit_scale_factor", 0.0);
         const double g_depth_scale = json_num(root_dict, @"depth_scale", 0.0);
 
@@ -1903,22 +1989,29 @@ void append_views_from_transforms_json(
 
                 std::string f_model = json_str(fd, @"camera_model");
                 if (f_model.empty()) f_model = g_model;
-                const bool is_fisheye = (f_model == "OPENCV_FISHEYE" || f_model == "FISHEYE");
-                std::array<double, 4> dp{
+                const bool is_fisheye = (f_model == "OPENCV_FISHEYE" || f_model == "FISHEYE" ||
+                                         f_model == "SIMPLE_RADIAL_FISHEYE" || f_model == "RADIAL_FISHEYE");
+                std::array<double, 8> dp{
                     json_num(fd, @"k1", g_k1),
                     json_num(fd, @"k2", g_k2),
                     is_fisheye ? json_num(fd, @"k3", g_k3) : json_num(fd, @"p1", g_p1),
                     is_fisheye ? json_num(fd, @"k4", g_k4) : json_num(fd, @"p2", g_p2),
+                    is_fisheye ? 0.0 : json_num(fd, @"k3", g_k3),
+                    is_fisheye ? 0.0 : json_num(fd, @"k4", g_k4),
+                    is_fisheye ? 0.0 : json_num(fd, @"k5", g_k5),
+                    is_fisheye ? 0.0 : json_num(fd, @"k6", g_k6),
                 };
                 const int model_id = parse_transforms_camera_model(f_model, dp);
                 if (model_id == 0 || model_id == 1) {
-                    dp = {0.0, 0.0, 0.0, 0.0};
-                } else if (model_id == 2) {
-                    dp[1] = dp[2] = dp[3] = 0.0;
-                } else if (model_id == 3) {
-                    dp[2] = dp[3] = 0.0;
+                    dp = {0, 0, 0, 0, 0, 0, 0, 0};
+                } else if (model_id == 2 || model_id == 8) {
+                    for (int k = 1; k < 8; ++k) dp[k] = 0.0;
+                } else if (model_id == 3 || model_id == 9) {
+                    for (int k = 2; k < 8; ++k) dp[k] = 0.0;
+                } else if (model_id == 4 || model_id == 5) {
+                    for (int k = 4; k < 8; ++k) dp[k] = 0.0;
                 }
-                const bool needs_remap = (model_id == 5) || has_nonzero_distortion(dp) ||
+                const bool needs_remap = is_fisheye_model(model_id) || has_nonzero_distortion(dp) ||
                                          has_offcenter_principal_point(raw_w, raw_h, cx, cy);
                 const bool do_undistort = opts.undistort && needs_remap;
                 if (!opts.undistort && needs_remap && !warned_distortion) {
@@ -2163,6 +2256,406 @@ ColmapScene load_transforms_impl(
     return scene;
 }
 
+void init_points_from_depth_or_random(ColmapScene& scene, size_t target_pts = 16000) {
+    // Unproject valid metric sensor depth from loaded views (preferring full-res, else half/quarter) when available.
+    std::vector<float> xyz, rgb;
+    if (scene.depth_view_count > 0 && !scene.train_views.empty()) {
+        const size_t per_view = std::max<size_t>(64, target_pts / scene.train_views.size());
+        for (const auto& v : scene.train_views) {
+            if (!v.has_depth) continue;
+            const float* dptr = nullptr;
+            const uint8_t* cptr = nullptr;
+            uint32_t w = 0, h = 0;
+            if (v.depth_f32.valid() && v.image_chw.valid()) {
+                dptr = v.depth_f32.data_as<float>();
+                cptr = v.image_chw.data_as<uint8_t>();
+                w = v.width; h = v.height;
+            } else if (v.depth_f32_half.valid() && v.image_chw_half.valid()) {
+                dptr = v.depth_f32_half.data_as<float>();
+                cptr = v.image_chw_half.data_as<uint8_t>();
+                w = v.width_half; h = v.height_half;
+            } else if (v.depth_f32_quarter.valid() && v.image_chw_quarter.valid()) {
+                dptr = v.depth_f32_quarter.data_as<float>();
+                cptr = v.image_chw_quarter.data_as<uint8_t>();
+                w = v.width_quarter; h = v.height_quarter;
+            }
+            if (!dptr || !cptr || w == 0 || h == 0) continue;
+            const double fx = double(w) / (2.0 * double(v.camera.tan_fovx));
+            const double fy = double(h) / (2.0 * double(v.camera.tan_fovy));
+            const double cx = 0.5 * double(w - 1u);
+            const double cy = 0.5 * double(h - 1u);
+            const size_t plane = size_t(w) * h;
+            const uint32_t step = std::max(1u, static_cast<uint32_t>(std::sqrt(double(plane) / double(per_view))));
+            // C2W rotation is v.rotation (row-major), camera center is v.position.
+            const auto& Rc = v.rotation;
+            const auto& pos = v.position;
+            for (uint32_t y = step / 2u; y < h; y += step) {
+                for (uint32_t x = step / 2u; x < w; x += step) {
+                    const size_t idx = size_t(y) * w + x;
+                    const float z = dptr[idx];
+                    if (!(z > 0.05f && z < 50.0f)) continue;
+                    const double xc = (double(x) - cx) / fx * double(z);
+                    const double yc = (double(y) - cy) / fy * double(z);
+                    const double zc = double(z);
+                    xyz.push_back(static_cast<float>(Rc[0] * xc + Rc[1] * yc + Rc[2] * zc + pos[0]));
+                    xyz.push_back(static_cast<float>(Rc[3] * xc + Rc[4] * yc + Rc[5] * zc + pos[1]));
+                    xyz.push_back(static_cast<float>(Rc[6] * xc + Rc[7] * yc + Rc[8] * zc + pos[2]));
+                    rgb.push_back(float(cptr[idx]) / 255.0f);
+                    rgb.push_back(float(cptr[plane + idx]) / 255.0f);
+                    rgb.push_back(float(cptr[2u * plane + idx]) / 255.0f);
+                }
+            }
+        }
+    }
+    if (xyz.size() >= 300u) {
+        scene.points_xyz = std::move(xyz);
+        scene.points_rgb = std::move(rgb);
+        return;
+    }
+    constexpr size_t kInitPts = 10000;
+    double mean[3] = {0, 0, 0};
+    if (!scene.train_views.empty()) {
+        for (const auto& v : scene.train_views) {
+            for (int k = 0; k < 3; ++k) mean[k] += v.position[k];
+        }
+        for (int k = 0; k < 3; ++k) mean[k] /= double(scene.train_views.size());
+    }
+    const float radius = static_cast<float>(0.5 * scene.cameras_extent);
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-radius, radius);
+    scene.points_xyz.resize(kInitPts * 3u);
+    scene.points_rgb.assign(kInitPts * 3u, 0.5f);
+    for (size_t i = 0; i < kInitPts; ++i) {
+        scene.points_xyz[3u * i + 0u] = static_cast<float>(mean[0]) + dist(rng);
+        scene.points_xyz[3u * i + 1u] = static_cast<float>(mean[1]) + dist(rng);
+        scene.points_xyz[3u * i + 2u] = static_cast<float>(mean[2]) + dist(rng);
+    }
+}
+
+bool has_polycam_keyframes(const fs::path& root, fs::path& out_img_dir, fs::path& out_cam_dir, fs::path& out_dep_dir) {
+    const fs::path kf = root / "keyframes";
+    if (!fs::is_directory(kf)) return false;
+    if (fs::is_directory(kf / "corrected_images") && fs::is_directory(kf / "corrected_cameras")) {
+        out_img_dir = kf / "corrected_images";
+        out_cam_dir = kf / "corrected_cameras";
+    } else if (fs::is_directory(kf / "images") && fs::is_directory(kf / "cameras")) {
+        out_img_dir = kf / "images";
+        out_cam_dir = kf / "cameras";
+    } else {
+        return false;
+    }
+    out_dep_dir = fs::is_directory(kf / "depth") ? (kf / "depth") : fs::path{};
+    return true;
+}
+
+ColmapScene load_polycam_keyframes_impl(
+    MetalContext& ctx,
+    const fs::path& root,
+    const SceneLoadOptions& opts) {
+    fs::path img_dir, cam_dir, dep_dir;
+    if (!has_polycam_keyframes(root, img_dir, cam_dir, dep_dir)) {
+        throw std::runtime_error("Invalid Polycam keyframes layout at: " + root.string());
+    }
+    const fs::path masks_folder = resolve_masks_dir(root, opts);
+    const fs::path explicit_depths = (!opts.depths_dir.empty()) ? resolve_depths_dir(root, opts) : dep_dir;
+
+    std::vector<fs::path> cam_files;
+    for (const auto& e : fs::directory_iterator(cam_dir)) {
+        if (e.is_regular_file() && to_lower(e.path().extension().string()) == ".json") {
+            cam_files.push_back(e.path());
+        }
+    }
+    std::sort(cam_files.begin(), cam_files.end());
+    if (cam_files.empty()) {
+        throw std::runtime_error("No camera JSON files found in Polycam keyframes: " + cam_dir.string());
+    }
+
+    ColmapScene scene;
+    scene.dataset_type = "Polycam";
+    std::vector<ColmapView> train_views, test_views;
+
+    for (size_t i = 0; i < cam_files.size(); ++i) {
+        @autoreleasepool {
+            const fs::path& cf = cam_files[i];
+            const std::string stem = cf.stem().string();
+            fs::path img_path;
+            for (const char* ext : {".jpg", ".jpeg", ".png"}) {
+                fs::path cand = img_dir / (stem + ext);
+                if (fs::is_regular_file(cand)) { img_path = cand; break; }
+            }
+            if (img_path.empty()) continue;
+
+            NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:cf.c_str()]];
+            if (!data) continue;
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if (![obj isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary* d = (NSDictionary*)obj;
+
+            const uint32_t raw_w = static_cast<uint32_t>(json_num(d, @"width", 0.0));
+            const uint32_t raw_h = static_cast<uint32_t>(json_num(d, @"height", 0.0));
+            const double fx = json_num(d, @"fx", 0.0);
+            const double fy = json_num(d, @"fy", fx);
+            const double cx = json_num(d, @"cx", 0.5 * double(raw_w));
+            const double cy = json_num(d, @"cy", 0.5 * double(raw_h));
+            if (raw_w == 0u || raw_h == 0u || !(fx > 1.0) || !(fy > 1.0)) continue;
+
+            // Polycam t_00..t_23 is OpenGL camera-to-world [R | pos] (right +X, up +Y, back +Z).
+            const double c2w[3][4] = {
+                {json_num(d, @"t_00", 1.0), json_num(d, @"t_01", 0.0), json_num(d, @"t_02", 0.0), json_num(d, @"t_03", 0.0)},
+                {json_num(d, @"t_10", 0.0), json_num(d, @"t_11", 1.0), json_num(d, @"t_12", 0.0), json_num(d, @"t_13", 0.0)},
+                {json_num(d, @"t_20", 0.0), json_num(d, @"t_21", 0.0), json_num(d, @"t_22", 1.0), json_num(d, @"t_23", 0.0)},
+            };
+            const double R_c2w[3][3] = {
+                {c2w[0][0], -c2w[0][1], -c2w[0][2]},
+                {c2w[1][0], -c2w[1][1], -c2w[1][2]},
+                {c2w[2][0], -c2w[2][1], -c2w[2][2]},
+            };
+            const double pos[3] = {c2w[0][3], c2w[1][3], c2w[2][3]};
+            double Rwc[3][3] = {};
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    Rwc[r][c] = R_c2w[c][r];
+            const double twc[3] = {
+                -(Rwc[0][0] * pos[0] + Rwc[0][1] * pos[1] + Rwc[0][2] * pos[2]),
+                -(Rwc[1][0] * pos[0] + Rwc[1][1] * pos[1] + Rwc[1][2] * pos[2]),
+                -(Rwc[2][0] * pos[0] + Rwc[2][1] * pos[1] + Rwc[2][2] * pos[2]),
+            };
+
+            uint32_t req_w = raw_w, req_h = raw_h;
+            compute_target_dims(raw_w, raw_h, opts.resolution, false, req_w, req_h);
+            const bool needs_remap = has_offcenter_principal_point(raw_w, raw_h, cx, cy);
+            const bool do_undistort = opts.undistort && needs_remap;
+
+            ColmapView v;
+            v.id = static_cast<int>(train_views.size() + test_views.size());
+            v.name = img_path.filename().string();
+            v.stem = stem;
+            v.image_path = img_path.string();
+            v.mask_path = resolve_mask_path(masks_folder, v.name);
+            if (!explicit_depths.empty()) {
+                v.depth_path = resolve_depth_path(explicit_depths, v.name);
+            }
+            v.depth_scale = opts.depth_scale;
+            v.json_depth_unit_scale = 0.001f;  // Polycam uint16 PNG depth is millimeters.
+            v.dist_model_id = 1;
+            v.needs_undistort = do_undistort;
+            v.use_alpha_mask = opts.alpha_masks;
+            v.invert_mask = opts.invert_masks;
+            v.raw_width = raw_w;
+            v.raw_height = raw_h;
+            v.raw_fx = fx;
+            v.raw_fy = fy;
+            v.raw_cx = cx;
+            v.raw_cy = cy;
+
+            decode_raw_view(ctx, v.image_path, v.mask_path, req_w, req_h,
+                            false, v.use_alpha_mask, v.invert_mask,
+                            v.needs_undistort, v.dist_model_id,
+                            v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
+                            v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels);
+            if (!v.depth_path.empty()) {
+                decode_and_align_depth(ctx, v.depth_path, v.depth_scale, v.json_depth_unit_scale, v.json_depth_scale,
+                                       v.width, v.height, v.needs_undistort, v.dist_model_id,
+                                       v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
+                                       v.has_mask ? v.mask_chw.data_as<uint8_t>() : nullptr,
+                                       v.depth_f32, v.has_depth);
+            }
+            if (v.has_mask) ++scene.masked_view_count;
+            if (v.has_depth) ++scene.depth_view_count;
+            if (v.needs_undistort) ++scene.undistorted_view_count;
+
+            v.fx = fx * (double(v.width) / double(raw_w));
+            v.fy = fy * (double(v.height) / double(raw_h));
+            write_viewmatrix_from_Rwc_t(Rwc, twc, v);
+
+            const bool is_test = opts.eval_split && (v.id % 8 == 0);
+            build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb);
+            if (is_test) test_views.push_back(std::move(v));
+            else train_views.push_back(std::move(v));
+        }
+    }
+
+    if (train_views.empty()) {
+        throw std::runtime_error("No usable RGB+camera pairs found in Polycam capture: " + root.string());
+    }
+    finalize_scene_extent(scene, std::move(train_views), std::move(test_views));
+    if (fs::is_regular_file(root / "points3D.ply")) {
+        read_points3d_ply((root / "points3D.ply").string(), scene.points_xyz, scene.points_rgb);
+    } else {
+        init_points_from_depth_or_random(scene);
+    }
+    return scene;
+}
+
+ColmapScene load_record3d_impl(
+    MetalContext& ctx,
+    const fs::path& root,
+    const SceneLoadOptions& opts) {
+    const fs::path meta_path = root / "metadata";
+    const fs::path rgbd_dir = root / "rgbd";
+    if (!fs::is_regular_file(meta_path) || !fs::is_directory(rgbd_dir)) {
+        throw std::runtime_error("Invalid Record3D layout (expected metadata + rgbd/): " + root.string());
+    }
+    const fs::path masks_folder = resolve_masks_dir(root, opts);
+    const fs::path explicit_depths = (!opts.depths_dir.empty()) ? resolve_depths_dir(root, opts) : fs::path{};
+
+    ColmapScene scene;
+    scene.dataset_type = "Record3D";
+    std::vector<ColmapView> train_views, test_views;
+
+    @autoreleasepool {
+        NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:meta_path.c_str()]];
+        if (!data) throw std::runtime_error("Failed to read Record3D metadata: " + meta_path.string());
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![obj isKindOfClass:[NSDictionary class]]) {
+            throw std::runtime_error("Invalid Record3D metadata JSON: " + meta_path.string());
+        }
+        NSDictionary* meta = (NSDictionary*)obj;
+        const uint32_t raw_w = static_cast<uint32_t>(json_num(meta, @"w", 0.0));
+        const uint32_t raw_h = static_cast<uint32_t>(json_num(meta, @"h", 0.0));
+        const uint32_t dw = static_cast<uint32_t>(json_num(meta, @"dw", double(raw_w)));
+        const uint32_t dh = static_cast<uint32_t>(json_num(meta, @"dh", double(raw_h)));
+
+        id k_obj = meta[@"K"];
+        if (![k_obj isKindOfClass:[NSArray class]] || [k_obj count] < 9) {
+            throw std::runtime_error("Record3D metadata missing 3x3 column-major K matrix");
+        }
+        NSArray* k_arr = (NSArray*)k_obj;
+        const double fx = [k_arr[0] doubleValue];
+        const double fy = [k_arr[4] doubleValue];
+        const double cx = [k_arr[6] doubleValue];
+        const double cy = [k_arr[7] doubleValue];
+        if (raw_w == 0u || raw_h == 0u || !(fx > 1.0) || !(fy > 1.0)) {
+            throw std::runtime_error("Record3D metadata has invalid image size or intrinsics");
+        }
+
+        id poses_obj = meta[@"poses"];
+        if (![poses_obj isKindOfClass:[NSArray class]] || [poses_obj count] == 0) {
+            throw std::runtime_error("Record3D metadata missing 'poses' array");
+        }
+        NSArray* poses = (NSArray*)poses_obj;
+
+        uint32_t req_w = raw_w, req_h = raw_h;
+        compute_target_dims(raw_w, raw_h, opts.resolution, false, req_w, req_h);
+        const bool needs_remap = has_offcenter_principal_point(raw_w, raw_h, cx, cy);
+        const bool do_undistort = opts.undistort && needs_remap;
+
+        for (NSUInteger i = 0; i < [poses count]; ++i) {
+            @autoreleasepool {
+                fs::path img_path;
+                const std::string idx_str = std::to_string(i);
+                for (const char* ext : {".jpg", ".jpeg", ".png"}) {
+                    fs::path cand = rgbd_dir / (idx_str + ext);
+                    if (fs::is_regular_file(cand)) { img_path = cand; break; }
+                }
+                if (img_path.empty()) continue;
+
+                id p_obj = poses[i];
+                if (![p_obj isKindOfClass:[NSArray class]] || [p_obj count] < 7) continue;
+                NSArray* p = (NSArray*)p_obj;
+                double qx = [p[0] doubleValue], qy = [p[1] doubleValue];
+                double qz = [p[2] doubleValue], qw = [p[3] doubleValue];
+                const double pos[3] = {[p[4] doubleValue], [p[5] doubleValue], [p[6] doubleValue]};
+                const double qn = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+                if (qn > 1.0e-12) { qx /= qn; qy /= qn; qz /= qn; qw /= qn; }
+                else { qx = qy = qz = 0.0; qw = 1.0; }
+
+                // OpenGL c2w rotation from (qx, qy, qz, qw), then negate columns 1 & 2 for OpenCV c2w.
+                const double R_gl[3][3] = {
+                    {1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw),     2 * (qx * qz + qy * qw)},
+                    {2 * (qx * qy + qz * qw),     1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)},
+                    {2 * (qx * qz - qy * qw),     2 * (qy * qz + qx * qw),     1 - 2 * (qx * qx + qy * qy)},
+                };
+                const double R_c2w[3][3] = {
+                    {R_gl[0][0], -R_gl[0][1], -R_gl[0][2]},
+                    {R_gl[1][0], -R_gl[1][1], -R_gl[1][2]},
+                    {R_gl[2][0], -R_gl[2][1], -R_gl[2][2]},
+                };
+                double Rwc[3][3] = {};
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        Rwc[r][c] = R_c2w[c][r];
+                const double twc[3] = {
+                    -(Rwc[0][0] * pos[0] + Rwc[0][1] * pos[1] + Rwc[0][2] * pos[2]),
+                    -(Rwc[1][0] * pos[0] + Rwc[1][1] * pos[1] + Rwc[1][2] * pos[2]),
+                    -(Rwc[2][0] * pos[0] + Rwc[2][1] * pos[1] + Rwc[2][2] * pos[2]),
+                };
+
+                ColmapView v;
+                v.id = static_cast<int>(train_views.size() + test_views.size());
+                v.name = img_path.filename().string();
+                v.stem = idx_str;
+                v.image_path = img_path.string();
+                v.mask_path = resolve_mask_path(masks_folder, v.name);
+                if (opts.depths_dir != "none") {
+                    if (!explicit_depths.empty()) {
+                        fs::path dep_cand = explicit_depths / (idx_str + ".depth");
+                        if (fs::is_regular_file(dep_cand)) {
+                            v.depth_path = dep_cand.string();
+                        } else {
+                            v.depth_path = resolve_depth_path(explicit_depths, v.name);
+                        }
+                        if (to_lower(fs::path(v.depth_path).extension().string()) == ".depth") {
+                            v.raw_depth_w = dw;
+                            v.raw_depth_h = dh;
+                        }
+                    } else {
+                        fs::path dep_cand = rgbd_dir / (idx_str + ".depth");
+                        if (fs::is_regular_file(dep_cand)) {
+                            v.depth_path = dep_cand.string();
+                            v.raw_depth_w = dw;
+                            v.raw_depth_h = dh;
+                        }
+                    }
+                }
+                v.depth_scale = opts.depth_scale;
+                v.dist_model_id = 1;
+                v.needs_undistort = do_undistort;
+                v.use_alpha_mask = opts.alpha_masks;
+                v.invert_mask = opts.invert_masks;
+                v.raw_width = raw_w;
+                v.raw_height = raw_h;
+                v.raw_fx = fx;
+                v.raw_fy = fy;
+                v.raw_cx = cx;
+                v.raw_cy = cy;
+
+                decode_raw_view(ctx, v.image_path, v.mask_path, req_w, req_h,
+                                false, v.use_alpha_mask, v.invert_mask,
+                                v.needs_undistort, v.dist_model_id,
+                                v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
+                                v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels);
+                if (!v.depth_path.empty()) {
+                    decode_and_align_depth(ctx, v.depth_path, v.depth_scale, v.json_depth_unit_scale, v.json_depth_scale,
+                                           v.width, v.height, v.needs_undistort, v.dist_model_id,
+                                           v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
+                                           v.has_mask ? v.mask_chw.data_as<uint8_t>() : nullptr,
+                                           v.depth_f32, v.has_depth, v.raw_depth_w, v.raw_depth_h);
+                }
+                if (v.has_mask) ++scene.masked_view_count;
+                if (v.has_depth) ++scene.depth_view_count;
+                if (v.needs_undistort) ++scene.undistorted_view_count;
+
+                v.fx = fx * (double(v.width) / double(raw_w));
+                v.fy = fy * (double(v.height) / double(raw_h));
+                write_viewmatrix_from_Rwc_t(Rwc, twc, v);
+
+                const bool is_test = opts.eval_split && (v.id % 8 == 0);
+                build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb);
+                if (is_test) test_views.push_back(std::move(v));
+                else train_views.push_back(std::move(v));
+            }
+        }
+    }
+
+    if (train_views.empty()) {
+        throw std::runtime_error("No usable RGB frames found in Record3D export: " + root.string());
+    }
+    finalize_scene_extent(scene, std::move(train_views), std::move(test_views));
+    init_points_from_depth_or_random(scene);
+    return scene;
+}
+
 }  // namespace
 
 void decode_view_full_res(
@@ -2189,7 +2682,7 @@ void decode_view_full_res(
                                    w, h, v.needs_undistort, v.dist_model_id,
                                    v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
                                    has_mask ? out_mask.data_as<uint8_t>() : nullptr,
-                                   *out_depth, has_depth);
+                                   *out_depth, has_depth, v.raw_depth_w, v.raw_depth_h);
         } else {
             *out_depth = MetalBuffer{};
         }
@@ -2274,8 +2767,15 @@ ColmapScene load_scene(
     if (fs::is_regular_file(p / "transforms.json") || fs::is_regular_file(p / "transforms_train.json")) {
         return load_transforms_impl(ctx, p, opts);
     }
+    fs::path pk_img, pk_cam, pk_dep;
+    if (has_polycam_keyframes(p, pk_img, pk_cam, pk_dep)) {
+        return load_polycam_keyframes_impl(ctx, p, opts);
+    }
+    if (fs::is_regular_file(p / "metadata") && fs::is_directory(p / "rgbd")) {
+        return load_record3d_impl(ctx, p, opts);
+    }
     throw std::runtime_error(
-        "Could not find COLMAP cameras/images.{bin,txt} or transforms{,_train}.json under " + source_path);
+        "Could not find COLMAP, transforms.json, Polycam keyframes/, or Record3D metadata+rgbd/ under " + source_path);
 }
 
 ColmapScene load_colmap_scene(

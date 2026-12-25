@@ -32,8 +32,8 @@ enum PipelineStage: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .ingest: return "Video, COLMAP, Polycam or scene"
-        case .configure: return "Presets, depth, 2DGS & MCMC"
+        case .ingest: return "Photos, video, COLMAP, Polycam or scene"
+        case .configure: return "Presets, SfM, depth, 2DGS & MCMC"
         case .train: return "Real-time Metal 4.1 training"
         case .edit: return "Crop, level, decimate & inspect"
         case .export: return "SOG, SPZ, USDZ, GLB & PLY"
@@ -111,9 +111,63 @@ enum MonoDepthMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum PoseBackend: String, CaseIterable, Identifiable {
+    case auto = "auto"
+    case glomap = "glomap"
+    case colmap = "colmap"
+    case da3 = "da3"
+    case vggt = "vggt"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto: return "Auto (GLOMAP → COLMAP → Neural)"
+        case .glomap: return "GLOMAP Global SfM"
+        case .colmap: return "COLMAP Incremental SfM"
+        case .da3: return "DA3-Pose (Apple Silicon MPS)"
+        case .vggt: return "VGGT-1B (Apple Silicon MPS)"
+        }
+    }
+}
+
+enum SfMCameraModel: String, CaseIterable, Identifiable {
+    case opencv = "OPENCV"
+    case opencvFisheye = "OPENCV_FISHEYE"
+    case simpleRadial = "SIMPLE_RADIAL"
+    case radial = "RADIAL"
+    case pinhole = "PINHOLE"
+
+    var id: String { rawValue }
+    var title: String { rawValue }
+}
+
+enum SfMMatcher: String, CaseIterable, Identifiable {
+    case auto = "auto"
+    case exhaustive = "exhaustive"
+    case sequential = "sequential"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto: return "Auto"
+        case .exhaustive: return "Exhaustive (unordered photos)"
+        case .sequential: return "Sequential (video / walk-around)"
+        }
+    }
+}
+
 struct PreprocessOptions {
     var videoFPS: Double = 2.0
     var maxFrames: Int = 150
+    var photoMaxFrames: Int = 0
+    var poseBackend: PoseBackend = .auto
+    var sfmCameraModel: SfMCameraModel = .opencv
+    var sfmSharedIntrinsics: Bool = true
+    var sfmMatcher: SfMMatcher = .auto
+    var sfmBlurFilter: Bool = false
+    var neuralModel: String = ""
+    var neuralMaxPoints: Int = 120_000
+    var neuralConfPercentile: Double = 25.0
     var monoDepthMode: MonoDepthMode = .auto
     var depthModel: String = "depth-anything/DA3MONO-LARGE"
     var coremlPath: String = ""
@@ -145,6 +199,9 @@ struct TrainingParams {
     var undistort: Bool = true
     var alphaMasks: Bool = false
     var invertMasks: Bool = false
+    var optPoses: Bool = false
+    var poseLR: Double = 1.0e-4
+    var poseFromIter: Int = 100
     var outputDir: String = ""
 
     mutating func apply(_ preset: TrainingPreset) {

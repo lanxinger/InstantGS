@@ -212,13 +212,36 @@ int main() {
                   err ? [err.localizedDescription UTF8String] : "reload SOG failed");
             check([eng sceneBounds].aliveCount == 15000, "reloaded SOG must have 15000 splats");
 
-            // 10. Raw Polycam keyframes folder must not be reported as directly trainable
+            // 10. Raw Polycam keyframes, Record3D, and UnposedImages folder probes
             const std::string polyDir = outDir + "/raw_polycam";
             fs::create_directories(polyDir + "/keyframes/images");
             fs::create_directories(polyDir + "/keyframes/cameras");
+            fs::create_directories(polyDir + "/keyframes/depth");
             IGSProbeResult* polyPr = [IGSStudioEngine probeInputAtPath:[NSString stringWithUTF8String:polyDir.c_str()]];
-            check([polyPr.kind isEqualToString:@"Unknown"],
-                  "Raw Polycam keyframes folder must require transforms.json export before training");
+            check([polyPr.kind isEqualToString:@"Polycam"] && polyPr.hasSensorDepth,
+                  "Raw Polycam keyframes folder must probe as directly trainable Polycam with sensor depth");
+
+            const std::string r3dDir = outDir + "/raw_record3d";
+            fs::create_directories(r3dDir + "/rgbd");
+            {
+                std::ofstream mf(r3dDir + "/metadata");
+                mf << "{}";
+                std::ofstream df(r3dDir + "/rgbd/0.depth");
+                df << "x";
+            }
+            IGSProbeResult* r3dPr = [IGSStudioEngine probeInputAtPath:[NSString stringWithUTF8String:r3dDir.c_str()]];
+            check([r3dPr.kind isEqualToString:@"Record3D"] && r3dPr.hasSensorDepth,
+                  "Raw Record3D folder must probe as directly trainable Record3D with LZFSE depth");
+
+            const std::string unposedDir = outDir + "/unposed_photos";
+            fs::create_directories(unposedDir);
+            {
+                std::ofstream f1(unposedDir + "/a.jpg"); f1 << "x";
+                std::ofstream f2(unposedDir + "/b.heic"); f2 << "y";
+            }
+            IGSProbeResult* unpPr = [IGSStudioEngine probeInputAtPath:[NSString stringWithUTF8String:unposedDir.c_str()]];
+            check([unpPr.kind isEqualToString:@"UnposedImages"] && unpPr.isUnposedImages && unpPr.viewCount == 2,
+                  "Unposed photo folder (>=2 images incl. HEIC) must probe as UnposedImages");
 
             // 10b. Direct transforms.json file probe
             const std::string tfDir = outDir + "/tf_single";

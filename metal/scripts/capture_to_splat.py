@@ -15,6 +15,15 @@ from pathlib import Path
 from typing import Optional
 
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".mkv", ".avi"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff"}
+SFM_CAMERA_MODELS = ("OPENCV", "OPENCV_FISHEYE", "SIMPLE_RADIAL", "RADIAL", "PINHOLE")
+
+
+def _find_tool(name: str) -> Optional[str]:
+    for cand in (f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}", f"/usr/bin/{name}"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return shutil.which(name)
 
 
 def find_train_binary(explicit: Optional[str]) -> Path:
@@ -213,45 +222,300 @@ def extract_sharp_video_frames(video_path: Path, out_dir: Path, fps: float = 2.0
     return work_dir
 
 
-def run_colmap_sfm(work_dir: Path, n_frames: int) -> Path:
-    """Runs COLMAP feature extraction, matching, and sparse mapping on work_dir/images."""
-    colmap = shutil.which("colmap")
+def discover_unposed_images(src: Path) -> list[Path]:
+    """Lists unposed photo files in src/images (if present) or directly in src."""
+    search_dir = (src / "images") if (src / "images").is_dir() else src
+    if not search_dir.is_dir():
+        return []
+    out = [
+        p for p in sorted(search_dir.iterdir(), key=lambda x: x.name)
+        if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in IMAGE_EXTENSIONS
+    ]
+    return out
+
+
+def _convert_image_to_jpeg(src: Path, dst: Path) -> None:
+    """Converts HEIC/HEIF/WebP/TIFF to JPEG, preferring macOS sips (preserves EXIF)."""
+    sips = _find_tool("sips")
+    if sips and src.suffix.lower() in {".heic", ".heif", ".tif", ".tiff", ".webp"}:
+        res = subprocess.run(
+            [sips, "-s", "format", "jpeg", "-s", "formatOptions", "95", str(src), "--out", str(dst)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
+            return
+    from PIL import Image
+
+    with Image.open(src) as im:
+        exif = im.info.get("exif")
+        rgb = im.convert("RGB")
+        if exif:
+            rgb.save(dst, format="JPEG", quality=95, exif=exif)
+        else:
+            rgb.save(dst, format="JPEG", quality=95)
+
+
+def prepare_unposed_images(
+    src: Path,
+    out_dir: Path,
+    max_frames: int = 0,
+    blur_filter: bool = False,
+) -> tuple[Path, int]:
+    """Stages unposed photos into out_dir/sfm_work/images (converting HEIC/TIFF/WebP, optional blur filter)."""
+    imgs = discover_unposed_images(src)
+    if len(imgs) < 2:
+        raise RuntimeError(f"Need at least 2 images for pose estimation; found {len(imgs)} in {src}")
+
+    work_dir = out_dir / "sfm_work"
     img_dir = work_dir / "images"
+    if work_dir.exists():
+        shutil.rmtree(work_dir)
+    img_dir.mkdir(parents=True, exist_ok=True)
+
+    # First stage/convert so sharpness scoring works even for HEIC/HEIF.
+    # Enforce unique lowercased stems across all extensions so COLMAP loader and
+    # neural depth maps (<stem>.npy) never collide for mixed-format inputs (e.g. frame.jpg + frame.png).
+    staged: list[Path] = []
+    used_stems: set[str] = set()
+    for idx, p in enumerate(imgs):
+        ext = p.suffix.lower()
+        stem = p.stem
+        target_ext = ext if ext in {".jpg", ".jpeg", ".png"} else ".jpg"
+        cand_stem = stem
+        if cand_stem.lower() in used_stems:
+            cand_stem = f"{stem}_{idx:04d}"
+            suffix_n = 1
+            while cand_stem.lower() in used_stems:
+                cand_stem = f"{stem}_{idx:04d}_{suffix_n}"
+                suffix_n += 1
+        used_stems.add(cand_stem.lower())
+        dst = img_dir / f"{cand_stem}{target_ext}"
+        if ext in {".jpg", ".jpeg", ".png"}:
+            try:
+                os.symlink(p.resolve(), dst)
+            except OSError:
+                shutil.copy2(p, dst)
+        else:
+            _convert_image_to_jpeg(p, dst)
+        staged.append(dst)
+
+    if blur_filter and len(staged) > 4:
+        scores = [frame_sharpness_laplacian(p) for p in staged]
+        sorted_scores = sorted(scores)
+        median = sorted_scores[len(sorted_scores) // 2]
+        thresh = 0.35 * median
+        kept = [p for p, sc in zip(staged, scores) if sc >= thresh]
+        min_keep = max(2, len(staged) // 2)
+        if len(kept) < min_keep:
+            order = sorted(range(len(staged)), key=lambda i: scores[i], reverse=True)[:min_keep]
+            keep_set = {staged[i] for i in order}
+        else:
+            keep_set = set(kept)
+        dropped = 0
+        for p in staged:
+            if p not in keep_set:
+                p.unlink(missing_ok=True)
+                dropped += 1
+        staged = [p for p in staged if p in keep_set]
+        if dropped > 0:
+            print(f"[capture_to_splat] Blur filter dropped {dropped} blurry images ({len(staged)} kept)")
+
+    max_f = int(max_frames)
+    if max_f > 0 and len(staged) > max_f:
+        selected: list[Path] = []
+        n = len(staged)
+        for b in range(max_f):
+            lo = (b * n) // max_f
+            hi = max(lo + 1, ((b + 1) * n) // max_f)
+            best = max(staged[lo:hi], key=frame_sharpness_laplacian)
+            selected.append(best)
+        keep_set = set(selected)
+        for p in staged:
+            if p not in keep_set:
+                p.unlink(missing_ok=True)
+        staged = selected
+
+    print(f"[capture_to_splat] Staged {len(staged)} unposed images -> {img_dir}")
+    return work_dir, len(staged)
+
+
+def _count_colmap_registered_images(model_dir: Path) -> int:
+    images_bin = model_dir / "images.bin"
+    if images_bin.is_file() and images_bin.stat().st_size >= 8:
+        import struct
+        with images_bin.open("rb") as f:
+            return int(struct.unpack("<Q", f.read(8))[0])
+    images_txt = model_dir / "images.txt"
+    if images_txt.is_file():
+        count = 0
+        expect_pts = False
+        for raw in images_txt.read_text().splitlines():
+            s = raw.strip()
+            if s.startswith("#"):
+                continue
+            if expect_pts:
+                expect_pts = False
+                continue
+            if not s:
+                continue
+            count += 1
+            expect_pts = True
+        return count
+    return 0
+
+
+def _select_largest_sparse_component(sparse_dir: Path) -> int:
+    """Ensures sparse/0 holds the component with the most registered views."""
+    components: list[tuple[int, Path]] = []
+    for child in sorted(sparse_dir.iterdir()):
+        if not child.is_dir():
+            continue
+        has_cam = (child / "cameras.bin").is_file() or (child / "cameras.txt").is_file()
+        has_img = (child / "images.bin").is_file() or (child / "images.txt").is_file()
+        if has_cam and has_img:
+            components.append((_count_colmap_registered_images(child), child))
+    if not components:
+        raise RuntimeError(f"SfM produced no valid sparse reconstruction in {sparse_dir}")
+    components.sort(key=lambda t: t[0], reverse=True)
+    best_n, best_dir = components[0]
+    target = sparse_dir / "0"
+    if best_dir != target:
+        backup = sparse_dir / "_orig_0"
+        if backup.exists():
+            shutil.rmtree(backup)
+        if target.exists():
+            target.rename(backup)
+        best_dir.rename(target)
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+        print(f"[capture_to_splat] Selected largest SfM component ({best_n} registered views) -> {target}")
+    return best_n
+
+
+def run_sfm(
+    work_dir: Path,
+    n_frames: int,
+    sfm_backend: str = "auto",
+    camera_model: str = "OPENCV",
+    shared_intrinsics: bool = True,
+    matcher: str = "auto",
+    ordered_sequence: bool = False,
+) -> tuple[Path, int, str]:
+    """Runs GLOMAP or COLMAP SfM on work_dir/images. Returns (work_dir, registered_views, backend_used)."""
+    colmap = _find_tool("colmap")
+    glomap = _find_tool("glomap")
+    img_dir = work_dir / "images"
+
+    if sfm_backend == "glomap" and not glomap:
+        raise RuntimeError(
+            "GLOMAP not found (install via 'brew install glomap' or switch pose backend to COLMAP / Neural)."
+        )
     if not colmap:
         raise RuntimeError(
-            f"Extracted sharp frames are saved in {img_dir}; "
-            "install COLMAP via 'brew install colmap' to run SfM automatically."
+            f"Prepared images are saved in {img_dir}; "
+            "install COLMAP ('brew install colmap', and optionally 'brew install glomap') or use a neural pose backend (VGGT / DA3)."
         )
+
+    use_glomap = (sfm_backend == "glomap") or (sfm_backend == "auto" and glomap is not None)
     db_path = work_dir / "database.db"
     sparse_dir = work_dir / "sparse"
+    if sparse_dir.exists():
+        shutil.rmtree(sparse_dir)
     sparse_dir.mkdir(parents=True, exist_ok=True)
     if db_path.exists():
         db_path.unlink()
 
+    cam_model = camera_model if camera_model in SFM_CAMERA_MODELS else "OPENCV"
     subprocess.check_call([
         colmap, "feature_extractor",
         "--database_path", str(db_path),
         "--image_path", str(img_dir),
-        "--ImageReader.single_camera", "1",
+        "--ImageReader.camera_model", cam_model,
+        "--ImageReader.single_camera", "1" if shared_intrinsics else "0",
     ])
-    matcher = "exhaustive_matcher" if n_frames <= 120 else "sequential_matcher"
-    subprocess.check_call([colmap, matcher, "--database_path", str(db_path)])
-    subprocess.check_call([
-        colmap, "mapper",
-        "--database_path", str(db_path),
-        "--image_path", str(img_dir),
-        "--output_path", str(sparse_dir),
-    ])
-    return work_dir
+
+    if matcher == "sequential" or (matcher == "auto" and ordered_sequence and n_frames > 120):
+        matcher_cmd = "sequential_matcher"
+    else:
+        matcher_cmd = "exhaustive_matcher"
+    subprocess.check_call([colmap, matcher_cmd, "--database_path", str(db_path)])
+
+    if use_glomap and glomap:
+        print(f"[capture_to_splat] Running GLOMAP global mapper ({n_frames} images, {cam_model}, {matcher_cmd})...")
+        subprocess.check_call([
+            glomap, "mapper",
+            "--database_path", str(db_path),
+            "--image_path", str(img_dir),
+            "--output_path", str(sparse_dir),
+        ])
+        backend_used = "GLOMAP"
+    else:
+        print(f"[capture_to_splat] Running COLMAP incremental mapper ({n_frames} images, {cam_model}, {matcher_cmd})...")
+        subprocess.check_call([
+            colmap, "mapper",
+            "--database_path", str(db_path),
+            "--image_path", str(img_dir),
+            "--output_path", str(sparse_dir),
+        ])
+        backend_used = "COLMAP"
+
+    registered = _select_largest_sparse_component(sparse_dir)
+    if registered < 2:
+        raise RuntimeError(f"{backend_used} registered fewer than 2 views ({registered}).")
+    return work_dir, registered, backend_used
 
 
-def detect_capture(src: Path, out_dir: Path, video_fps: float = 2.0, max_frames: int = 150) -> tuple[Path, str, Optional[Path], int]:
+def run_colmap_sfm(work_dir: Path, n_frames: int) -> Path:
+    """Backward-compatible wrapper around run_sfm()."""
+    wdir, _, _ = run_sfm(work_dir, n_frames, sfm_backend="colmap", ordered_sequence=True)
+    return wdir
+
+
+def detect_capture(
+    src: Path,
+    out_dir: Path,
+    video_fps: float = 2.0,
+    max_frames: int = 150,
+    pose_backend: str = "auto",
+    camera_model: str = "OPENCV",
+    shared_intrinsics: bool = True,
+    matcher: str = "auto",
+    blur_filter: bool = False,
+    photo_max_frames: int = 0,
+    neural_model: Optional[str] = None,
+    neural_max_points: int = 120000,
+    neural_conf_percentile: float = 25.0,
+) -> tuple[Path, str, Optional[Path], int]:
     """Returns (dataset_dir, capture_kind, depths_dir, image_count)."""
     if src.is_file() and src.suffix.lower() in VIDEO_EXTENSIONS:
         work_dir = extract_sharp_video_frames(src, out_dir, fps=video_fps, max_frames=max_frames)
         n_imgs = sum(1 for p in (work_dir / "images").glob("*.jpg"))
-        run_colmap_sfm(work_dir, n_imgs)
-        return work_dir, "Video+COLMAP", None, n_imgs
+        if pose_backend in ("vggt", "da3"):
+            from neural_pose import run_neural_pose_pipeline
+            dep_dir, reg = run_neural_pose_pipeline(
+                work_dir, out_dir, backend=pose_backend, model_id=neural_model,
+                max_points=neural_max_points, conf_percentile=neural_conf_percentile,
+            )
+            return work_dir, f"Video+{pose_backend.upper()}", dep_dir, reg
+        if pose_backend == "auto" and not _find_tool("colmap"):
+            from neural_pose import try_auto_neural_pose_pipeline
+            auto_res = try_auto_neural_pose_pipeline(
+                work_dir, out_dir, model_id=neural_model,
+                max_points=neural_max_points, conf_percentile=neural_conf_percentile,
+            )
+            if auto_res is not None:
+                dep_dir, reg, used = auto_res
+                return work_dir, f"Video+{used}", dep_dir, reg
+        _, reg, used = run_sfm(
+            work_dir, n_imgs,
+            sfm_backend=pose_backend if pose_backend in ("auto", "glomap", "colmap") else "auto",
+            camera_model=camera_model,
+            shared_intrinsics=shared_intrinsics,
+            matcher=matcher,
+            ordered_sequence=True,
+        )
+        return work_dir, f"Video+{used}", None, reg
 
     if (src / "metadata").is_file() and (src / "rgbd").is_dir():
         conv = convert_record3d(src, out_dir)
@@ -289,8 +553,40 @@ def detect_capture(src: Path, out_dir: Path, video_fps: float = 2.0, max_frames:
                 break
         return src, "COLMAP", dep_dir, n_imgs
 
+    # Unposed photo folder (images/ or direct image files)
+    unposed = discover_unposed_images(src)
+    if len(unposed) >= 2:
+        work_dir, n_imgs = prepare_unposed_images(
+            src, out_dir, max_frames=photo_max_frames, blur_filter=blur_filter
+        )
+        if pose_backend in ("vggt", "da3"):
+            from neural_pose import run_neural_pose_pipeline
+            dep_dir, reg = run_neural_pose_pipeline(
+                work_dir, out_dir, backend=pose_backend, model_id=neural_model,
+                max_points=neural_max_points, conf_percentile=neural_conf_percentile,
+            )
+            return work_dir, f"UnposedImages+{pose_backend.upper()}", dep_dir, reg
+        if pose_backend == "auto" and not _find_tool("colmap"):
+            from neural_pose import try_auto_neural_pose_pipeline
+            auto_res = try_auto_neural_pose_pipeline(
+                work_dir, out_dir, model_id=neural_model,
+                max_points=neural_max_points, conf_percentile=neural_conf_percentile,
+            )
+            if auto_res is not None:
+                dep_dir, reg, used = auto_res
+                return work_dir, f"UnposedImages+{used}", dep_dir, reg
+        _, reg, used = run_sfm(
+            work_dir, n_imgs,
+            sfm_backend=pose_backend if pose_backend in ("auto", "glomap", "colmap") else "auto",
+            camera_model=camera_model,
+            shared_intrinsics=shared_intrinsics,
+            matcher=matcher,
+            ordered_sequence=False,
+        )
+        return work_dir, f"UnposedImages+{used}", None, reg
+
     raise RuntimeError(
-        f"Unrecognized capture layout at {src} (expected transforms.json, sparse/, or Record3D metadata+rgbd/)"
+        f"Unrecognized capture layout at {src} (expected transforms.json, sparse/, Record3D metadata+rgbd/, video, or >=2 unposed images)"
     )
 
 
@@ -644,6 +940,28 @@ def main() -> int:
     ap.add_argument("--mesh-atlas-res", type=int, default=2048, help="Mesh UV atlas resolution")
     ap.add_argument("--video-fps", type=float, default=2.0, help="Candidate frame rate when input is a video file")
     ap.add_argument("--max-frames", type=int, default=150, help="Max sharp frames kept when input is a video file")
+    ap.add_argument("--photo-max-frames", type=int, default=0, help="Optional max images kept for unposed photo folders (0=all)")
+    ap.add_argument("--pose-backend", choices=("auto", "glomap", "colmap", "vggt", "da3"), default="auto",
+                    help="Pose estimation backend for unposed photo folders and videos")
+    ap.add_argument("--camera-model", choices=SFM_CAMERA_MODELS, default="OPENCV",
+                    help="COLMAP/GLOMAP camera distortion model")
+    ap.add_argument("--per-image-intrinsics", action="store_true",
+                    help="Estimate independent intrinsics per image instead of a shared camera")
+    ap.add_argument("--matcher", choices=("auto", "exhaustive", "sequential"), default="auto",
+                    help="Feature matching strategy for COLMAP/GLOMAP")
+    ap.add_argument("--blur-filter", action="store_true",
+                    help="Drop motion-blurred outlier photos before pose estimation")
+    ap.add_argument("--neural-model", default=None,
+                    help="Optional Hugging Face model ID override for VGGT or DA3-Pose")
+    ap.add_argument("--neural-max-points", type=int, default=120000,
+                    help="Max dense unprojected points exported by neural pose initialization")
+    ap.add_argument("--neural-conf-percentile", type=float, default=25.0,
+                    help="Lower confidence percentile dropped during neural point unprojection")
+    ap.add_argument("--opt-poses", action="store_true",
+                    help="Enable joint camera SE(3) pose refinement during Metal training")
+    ap.add_argument("--pose-lr", type=float, default=1e-4, help="Initial SE(3) camera pose learning rate")
+    ap.add_argument("--prepare-only", action="store_true",
+                    help="Run capture prep / SfM / neural pose / mono depth, write _prepared_dataset.json, and skip CLI training")
     ap.add_argument("--no-sog", action="store_true", help="Skip PlayCanvas SOG v3 export")
     ap.add_argument("--no-usdz", action="store_true", help="Skip TSDF USDZ mesh export")
     ap.add_argument("--train-bin", default=None, help="Explicit path to instantgs-train binary")
@@ -653,11 +971,53 @@ def main() -> int:
     out_dir = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    train_bin = find_train_binary(args.train_bin)
     dataset_dir, kind, dep_dir, n_imgs = detect_capture(
-        src, out_dir, video_fps=args.video_fps, max_frames=args.max_frames
+        src, out_dir,
+        video_fps=args.video_fps,
+        max_frames=args.max_frames,
+        pose_backend=args.pose_backend,
+        camera_model=args.camera_model,
+        shared_intrinsics=not args.per_image_intrinsics,
+        matcher=args.matcher,
+        blur_filter=args.blur_filter,
+        photo_max_frames=args.photo_max_frames,
+        neural_model=args.neural_model,
+        neural_max_points=args.neural_max_points,
+        neural_conf_percentile=args.neural_conf_percentile,
     )
     print(f"[capture_to_splat] Detected {kind} ({n_imgs} views) at {dataset_dir}")
+
+    is_neural_pose = ("VGGT" in kind) or ("DA3" in kind)
+    resolved_depth_dir: Optional[Path] = dep_dir
+    resolved_depth_mode: Optional[str] = "pearson_disp" if (is_neural_pose and dep_dir is not None) else ("metric" if dep_dir is not None else None)
+    if not args.no_depths and resolved_depth_dir is None and "Depth" not in kind and args.mono_depth != "off":
+        mono_dir = generate_monocular_depths(
+            dataset_dir, out_dir,
+            mode=args.mono_depth,
+            model_id=args.depth_model,
+            coreml_path=args.depth_coreml,
+            batch_size=args.depth_batch,
+        )
+        if mono_dir is not None:
+            resolved_depth_dir = mono_dir
+            resolved_depth_mode = "pearson_disp"
+
+    if args.prepare_only:
+        prep_meta = {
+            "dataset_dir": str(dataset_dir),
+            "depths_dir": str(resolved_depth_dir) if resolved_depth_dir is not None else None,
+            "depth_mode": resolved_depth_mode,
+            "capture_kind": kind,
+            "image_count": int(n_imgs),
+            "registered_views": int(n_imgs),
+            "recommend_opt_poses": bool(is_neural_pose),
+        }
+        prep_path = out_dir / "_prepared_dataset.json"
+        _write_cache_manifest(prep_path, prep_meta)
+        print(f"PREPARED_JSON={prep_path}")
+        return 0
+
+    train_bin = find_train_binary(args.train_bin)
 
     model_dir = out_dir / "model"
     splat_out = out_dir / "scene.splat"
@@ -687,25 +1047,15 @@ def main() -> int:
         cmd.extend(["--lambda_normal", str(args.lambda_normal)])
     if args.lambda_distort is not None:
         cmd.extend(["--lambda_distort", str(args.lambda_distort)])
-    if not args.no_depths and (dep_dir is not None or "Depth" in kind):
-        if dep_dir is not None:
-            cmd.extend(["--depths", str(dep_dir), "--lambda_depth", str(args.lambda_depth)])
+    if not args.no_depths and (resolved_depth_dir is not None or "Depth" in kind):
+        if resolved_depth_dir is not None:
+            cmd.extend(["--depths", str(resolved_depth_dir), "--lambda_depth", str(args.lambda_depth)])
+            if resolved_depth_mode == "pearson_disp":
+                cmd.extend(["--depth_mode", "pearson_disp"])
         else:
             cmd.extend(["--lambda_depth", str(args.lambda_depth)])
-    elif not args.no_depths and args.mono_depth != "off":
-        mono_dir = generate_monocular_depths(
-            dataset_dir, out_dir,
-            mode=args.mono_depth,
-            model_id=args.depth_model,
-            coreml_path=args.depth_coreml,
-            batch_size=args.depth_batch,
-        )
-        if mono_dir is not None:
-            cmd.extend([
-                "--depths", str(mono_dir),
-                "--depth_mode", "pearson_disp",
-                "--lambda_depth", str(args.lambda_depth),
-            ])
+    if args.opt_poses or is_neural_pose:
+        cmd.extend(["--opt_poses", "--pose_lr", str(args.pose_lr)])
     if args.mcmc:
         cmd.append("--mcmc")
     if args.decimate > 0:
