@@ -341,8 +341,8 @@ bool LiveTrainSession::step(uint32_t num_steps) {
                 topology_changed = true;
             }
         }
-        if (cfg_.use_mip_splatting && iter <= mip_freeze_iter &&
-            (topology_changed || (iter <= cfg_.densify_until_iter && iter % 100 == 0))) {
+        if (cfg_.use_mip_splatting &&
+            (topology_changed || (iter <= mip_freeze_iter && iter <= cfg_.densify_until_iter && iter % 100 == 0))) {
             trainer_->flush_async();
             recompute_3d_filter();
         }

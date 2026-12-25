@@ -674,8 +674,8 @@ int main(int argc, char** argv) {
                     topology_changed = true;
                 }
             }
-            if (cfg.use_mip_splatting && iter <= mip_freeze_iter &&
-                (topology_changed || (iter <= cfg.densify_until_iter && iter % 100 == 0))) {
+            if (cfg.use_mip_splatting &&
+                (topology_changed || (iter <= mip_freeze_iter && iter <= cfg.densify_until_iter && iter % 100 == 0))) {
                 trainer.flush_async();
                 recompute_3d_filter();
             }

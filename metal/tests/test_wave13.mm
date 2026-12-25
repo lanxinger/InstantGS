@@ -647,6 +647,42 @@ void test_adam_fp16_sh_and_growth_cap(MetalContext& ctx) {
                   "high-grad tail splat was NOT split at index " + std::to_string(i));
         }
     }
+
+    // 6c. Topology-triggered 3D Mip filter recomputation survives past mip_freeze_iter.
+    {
+        const fs::path tmp = fs::temp_directory_path() / "igs_wave13_mip_freeze_test";
+        fs::remove_all(tmp);
+        write_colmap_fixture(tmp, 64u, 64u, 64u, 64u, 4);
+
+        SceneLoadOptions lo{};
+        lo.resolution = 1;
+        lo.depths_dir = "none";
+        lo.masks_dir = "none";
+        auto scene = load_scene(ctx, tmp.string(), lo);
+
+        TrainConfig tc{};
+        tc.iterations = 20u;
+        tc.quality_preset = QualityPreset::Fast;
+        tc.use_mip_splatting = true;
+        tc.mip_freeze_fraction = 0.5f;  // freeze at iter 10
+        tc.densify_until_iter = 5u;
+        tc.prune_iterations = {15u};    // prune AFTER freeze
+        tc.prune_min_opacity = 0.0f;
+
+        MetalRasterizer rast(ctx);
+        LiveTrainSession sess(ctx, rast, std::move(scene), tc, false, true, false, false, 128);
+        sess.step(20u);
+
+        check(rast.has_filter_3d(), "3D Mip filter lost after post-freeze prune");
+        const float* f3d = rast.filter_3d_var_buf().data_as<float>();
+        uint32_t nonzero = 0u;
+        for (uint32_t i = 0; i < rast.gaussian_count(); ++i) {
+            if (f3d[i] > 0.0f) ++nonzero;
+        }
+        check(nonzero == rast.gaussian_count() && nonzero > 0u,
+              "3D Mip filter buffer remained zeroed after post-freeze prune");
+        fs::remove_all(tmp);
+    }
     std::printf("  OK\n");
 }
 
