@@ -858,6 +858,82 @@ void test_9_codex_wave5_regressions(MetalContext& ctx) {
         check(max_err < 1.0e-6, "masked RGB leaked into structure tensor map");
         std::printf("  [PASS] Test 9 (Codex regressions: paired/fish/ST) max_st_leak=%.2e\n", max_err);
     }
+
+    // 9d: Off-center pinhole principal point in transforms.json must recenter & auto-mask border.
+    {
+        const std::string dir = "/tmp/igs_wave5_pp";
+        fs::remove_all(dir);
+        fs::create_directories(dir + "/images");
+        const uint32_t W = 64, H = 48;
+        std::vector<uint8_t> rgb(size_t(W) * H * 3u, 0u);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const size_t p = (size_t(y) * W + x) * 3u;
+                // Bright vertical stripe at x = 42 (where cx = 42 -> must land at center x = 31/32!).
+                if (x >= 40 && x <= 44) { rgb[p] = 255u; rgb[p + 1] = 200u; rgb[p + 2] = 50u; }
+            }
+        }
+        write_png_rgb(dir + "/images/0000.png", W, H, rgb);
+        {
+            std::ofstream jf(dir + "/transforms.json");
+            jf << "{\n\"w\":64,\"h\":48,\"fl_x\":40,\"fl_y\":40,\"cx\":42,\"cy\":23.5,\"frames\":[\n"
+               << "{\"file_path\":\"images/0000.png\",\"transform_matrix\":[[1,0,0,0],[0,1,0,0],[0,0,1,2],[0,0,0,1]]}\n]}\n";
+        }
+        auto sc = load_scene(ctx, dir);
+        check(sc.undistorted_view_count == 1 && sc.train_views[0].has_mask,
+              "off-center pinhole must recenter and auto-mask border");
+        const uint8_t* und = sc.train_views[0].image_chw.data_as<uint8_t>();
+        const uint8_t* msk = sc.train_views[0].mask_chw.data_as<uint8_t>();
+        check(und[24 * W + 32] > 220u, "stripe at cx=42 should be recentered near x=32");
+        check(msk[24 * W + 63] == 0u, "shifted out-of-bounds right border must be masked 0");
+        fs::remove_all(dir);
+    }
+
+    // 9e: Fallback dilation mask mip must exclude ignored RGB pixels.
+    {
+        const std::string dir = "/tmp/igs_wave5_mipmask";
+        fs::remove_all(dir);
+        fs::create_directories(dir + "/images");
+        fs::create_directories(dir + "/masks");
+        const uint32_t W = 32, H = 32;
+        std::vector<uint8_t> rgb(size_t(W) * H * 3u, 0u);
+        std::vector<uint8_t> msk(size_t(W) * H, 0u);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const size_t p = size_t(y) * W + x;
+                // Sparse single valid pixels (no full 2x2 valid block -> triggers dilation fallback!).
+                if ((x % 2u == 0u) && (y % 2u == 0u)) {
+                    msk[p] = 255u;
+                    rgb[3 * p + 0] = 60u; rgb[3 * p + 1] = 180u; rgb[3 * p + 2] = 90u;
+                } else {
+                    // Ignored pixels filled with bright magenta contamination.
+                    rgb[3 * p + 0] = 255u; rgb[3 * p + 1] = 0u; rgb[3 * p + 2] = 255u;
+                }
+            }
+        }
+        write_png_rgb(dir + "/images/0000.png", W, H, rgb);
+        write_png_gray(dir + "/masks/0000.png", W, H, msk);
+        {
+            std::ofstream jf(dir + "/transforms.json");
+            jf << "{\n\"w\":32,\"h\":32,\"camera_angle_x\":0.9,\"frames\":[\n"
+               << "{\"file_path\":\"images/0000.png\",\"mask_path\":\"masks/0000.png\","
+               << "\"transform_matrix\":[[1,0,0,0],[0,1,0,0],[0,0,1,2],[0,0,0,1]]}\n]}\n";
+        }
+        auto sc = load_scene(ctx, dir);
+        const auto& v = sc.train_views[0];
+        check(v.valid_pixels_half > 0u, "expected fallback valid pixels in half mip");
+        const uint8_t* half_rgb = v.image_chw_half.data_as<uint8_t>();
+        const uint8_t* half_msk = v.mask_chw_half.data_as<uint8_t>();
+        const size_t hplane = size_t(v.width_half) * v.height_half;
+        for (size_t i = 0; i < hplane; ++i) {
+            if (half_msk[i] != 0u) {
+                check(half_rgb[i] == 60u && half_rgb[hplane + i] == 180u && half_rgb[2 * hplane + i] == 90u,
+                      "fallback mask mip RGB contaminated by ignored magenta pixels");
+            }
+        }
+        fs::remove_all(dir);
+        std::printf("  [PASS] Test 9d/9e (PP recenter + mask-avg mip)  half_valid=%u\n", v.valid_pixels_half);
+    }
 }
 
 }  // namespace

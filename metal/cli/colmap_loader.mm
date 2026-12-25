@@ -464,6 +464,46 @@ void downsample_2x_box_chw(
     }
 }
 
+void downsample_2x_box_chw_masked(
+    const uint8_t* src, const uint8_t* src_mask, uint32_t sw, uint32_t sh,
+    MetalContext& ctx, MetalBuffer& dst_buf, uint32_t& dw, uint32_t& dh) {
+    dw = std::max(1u, sw / 2u);
+    dh = std::max(1u, sh / 2u);
+    const size_t s_plane = static_cast<size_t>(sw) * sh;
+    const size_t d_plane = static_cast<size_t>(dw) * dh;
+    dst_buf.resize(ctx.mtl_device(), d_plane * 3u);
+    uint8_t* dst = dst_buf.data_as<uint8_t>();
+    for (uint32_t y = 0; y < dh; ++y) {
+        const uint32_t sy0 = std::min(sh - 1u, y * 2u);
+        const uint32_t sy1 = std::min(sh - 1u, sy0 + 1u);
+        for (uint32_t x = 0; x < dw; ++x) {
+            const uint32_t sx0 = std::min(sw - 1u, x * 2u);
+            const uint32_t sx1 = std::min(sw - 1u, sx0 + 1u);
+            const size_t idx[4] = {
+                size_t(sy0) * sw + sx0, size_t(sy0) * sw + sx1,
+                size_t(sy1) * sw + sx0, size_t(sy1) * sw + sx1,
+            };
+            uint32_t valid_cnt = 0u;
+            for (int k = 0; k < 4; ++k) {
+                if (src_mask[idx[k]] != 0u) ++valid_cnt;
+            }
+            const size_t dp = size_t(y) * dw + x;
+            for (uint32_t c = 0; c < 3u; ++c) {
+                if (valid_cnt == 0u) {
+                    dst[c * d_plane + dp] = 0u;
+                    continue;
+                }
+                const uint8_t* sc = src + c * s_plane;
+                uint32_t sum = 0u;
+                for (int k = 0; k < 4; ++k) {
+                    if (src_mask[idx[k]] != 0u) sum += uint32_t(sc[idx[k]]);
+                }
+                dst[c * d_plane + dp] = static_cast<uint8_t>((sum + (valid_cnt >> 1u)) / valid_cnt);
+            }
+        }
+    }
+}
+
 void downsample_2x_mask(
     const uint8_t* src, uint32_t sw, uint32_t sh, uint32_t src_valid,
     MetalContext& ctx, MetalBuffer& dst_buf, uint32_t dw, uint32_t dh, uint32_t& out_valid) {
@@ -673,6 +713,11 @@ bool has_nonzero_distortion(const std::array<double, 4>& d) {
            std::fabs(d[2]) > 1.0e-5 || std::fabs(d[3]) > 1.0e-5;
 }
 
+bool has_offcenter_principal_point(uint32_t raw_w, uint32_t raw_h, double raw_cx, double raw_cy) {
+    return std::fabs(raw_cx - 0.5 * double(std::max(1u, raw_w) - 1u)) > 1.0 ||
+           std::fabs(raw_cy - 0.5 * double(std::max(1u, raw_h) - 1u)) > 1.0;
+}
+
 void finalize_scene_extent_and_mips(
     MetalContext& ctx,
     ColmapScene& scene,
@@ -681,16 +726,22 @@ void finalize_scene_extent_and_mips(
     size_t image_cache_mb) {
     scene.train_views.reserve(train_in.size());
     for (auto& tv : train_in) {
-        downsample_2x_box_chw(tv.image_chw.data_as<uint8_t>(), tv.width, tv.height,
-                              ctx, tv.image_chw_half, tv.width_half, tv.height_half);
-        downsample_2x_box_chw(tv.image_chw_half.data_as<uint8_t>(), tv.width_half, tv.height_half,
-                              ctx, tv.image_chw_quarter, tv.width_quarter, tv.height_quarter);
         if (tv.has_mask) {
+            downsample_2x_box_chw_masked(tv.image_chw.data_as<uint8_t>(), tv.mask_chw.data_as<uint8_t>(),
+                                         tv.width, tv.height,
+                                         ctx, tv.image_chw_half, tv.width_half, tv.height_half);
             downsample_2x_mask(tv.mask_chw.data_as<uint8_t>(), tv.width, tv.height, tv.valid_pixels,
                                ctx, tv.mask_chw_half, tv.width_half, tv.height_half, tv.valid_pixels_half);
+            downsample_2x_box_chw_masked(tv.image_chw_half.data_as<uint8_t>(), tv.mask_chw_half.data_as<uint8_t>(),
+                                         tv.width_half, tv.height_half,
+                                         ctx, tv.image_chw_quarter, tv.width_quarter, tv.height_quarter);
             downsample_2x_mask(tv.mask_chw_half.data_as<uint8_t>(), tv.width_half, tv.height_half, tv.valid_pixels_half,
                                ctx, tv.mask_chw_quarter, tv.width_quarter, tv.height_quarter, tv.valid_pixels_quarter);
         } else {
+            downsample_2x_box_chw(tv.image_chw.data_as<uint8_t>(), tv.width, tv.height,
+                                  ctx, tv.image_chw_half, tv.width_half, tv.height_half);
+            downsample_2x_box_chw(tv.image_chw_half.data_as<uint8_t>(), tv.width_half, tv.height_half,
+                                  ctx, tv.image_chw_quarter, tv.width_quarter, tv.height_quarter);
             tv.valid_pixels_half = tv.width_half * tv.height_half;
             tv.valid_pixels_quarter = tv.width_quarter * tv.height_quarter;
         }
@@ -954,11 +1005,12 @@ ColmapScene load_colmap_impl(
             dp[0] = rc.params[4]; dp[1] = rc.params[5]; dp[2] = rc.params[6]; dp[3] = rc.params[7];
         }
 
-        const bool needs_remap = (rc.model_id == 5) || has_nonzero_distortion(dp);
+        const bool needs_remap = (rc.model_id == 5) || has_nonzero_distortion(dp) ||
+                                 has_offcenter_principal_point(rc.width, rc.height, raw_cx, raw_cy);
         const bool do_undistort = opts.undistort && needs_remap;
         if (!opts.undistort && needs_remap && !warned_distortion) {
             std::fprintf(stderr,
-                         "colmap_loader: note: ignoring lens distortion/fisheye params (--no_undistort) for model id %d\n",
+                         "colmap_loader: note: ignoring lens distortion/fisheye/principal-point offset (--no_undistort) for model id %d\n",
                          rc.model_id);
             warned_distortion = true;
         }
@@ -1176,11 +1228,12 @@ void append_views_from_transforms_json(
                 is_fisheye ? json_num(fd, @"k4", g_dp[3]) : json_num(fd, @"p2", g_dp[3]),
             };
             const int model_id = parse_transforms_camera_model(f_model, dp);
-            const bool needs_remap = (model_id == 5) || has_nonzero_distortion(dp);
+            const bool needs_remap = (model_id == 5) || has_nonzero_distortion(dp) ||
+                                     has_offcenter_principal_point(raw_w, raw_h, cx, cy);
             const bool do_undistort = opts.undistort && needs_remap;
             if (!opts.undistort && needs_remap && !warned_distortion) {
                 std::fprintf(stderr,
-                             "colmap_loader: note: ignoring lens distortion/fisheye params (--no_undistort) for transforms.json\n");
+                             "colmap_loader: note: ignoring lens distortion/fisheye/principal-point offset (--no_undistort) for transforms.json\n");
                 warned_distortion = true;
             }
 
