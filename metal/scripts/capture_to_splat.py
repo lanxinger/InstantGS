@@ -1079,7 +1079,7 @@ def main() -> int:
 
     def _dataset_has_existing_masks(ds_dir: Path) -> bool:
         existing_masks_dir = ds_dir / "masks"
-        if existing_masks_dir.is_dir() and any(p.is_file() for p in existing_masks_dir.iterdir()):
+        if existing_masks_dir.is_dir() and any(p.is_file() for p in existing_masks_dir.rglob("*")):
             return True
         for tf_name in ("transforms.json", "transforms_train.json", "transforms_test.json"):
             tf_path = ds_dir / tf_name

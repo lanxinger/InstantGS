@@ -320,7 +320,20 @@ def _discover_mask_dataset_images(dataset_dir: Path, fallback_discover) -> list[
                 results.append((rel_stem, p))
         if results:
             return results
-    return fallback_discover(dataset_dir)
+    found = fallback_discover(dataset_dir)
+    if found:
+        return found
+    for cand_name in ("images_4", "images_8"):
+        img_dir = dataset_dir / cand_name
+        if img_dir.is_dir():
+            results = []
+            for p in sorted(img_dir.rglob("*")):
+                if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}:
+                    rel = p.relative_to(img_dir).with_suffix("").as_posix()
+                    results.append((rel, p))
+            if results:
+                return results
+    return []
 
 
 def generate_birefnet_masks(
@@ -350,6 +363,10 @@ def generate_birefnet_masks(
     discover_images, file_sig, coreml_sig, write_manifest = _import_c2s_helpers()
     image_paths: list[tuple[str, Path]] = _discover_mask_dataset_images(dataset_dir, discover_images)
     if not image_paths:
+        msg = f"No images discovered for BiRefNet masking in {dataset_dir}"
+        if mode == "on":
+            raise RuntimeError(msg)
+        print(f"[auto_mask] {msg}; continuing without auto-masks.")
         return None
 
     mask_dir = out_dir / "_birefnet_masks"

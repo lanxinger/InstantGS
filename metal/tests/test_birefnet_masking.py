@@ -362,6 +362,43 @@ class TestBiRefNetMasking(unittest.TestCase):
             am.generate_birefnet_masks(ds, out, mode="on", threshold=0.5, predict_fn=recover_predict)
             self.assertEqual(seen_after, ["train", "test"])
 
+    def test_nested_masks_preservation_and_downscaled_image_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Nested masks/cam0/a.png must prevent --auto-mask auto from overwriting masks
+            ds_nested = Path(td) / "colmap_nested"
+            out_nested = Path(td) / "out_nested"
+            (ds_nested / "sparse" / "0").mkdir(parents=True)
+            _write_solid_rgb(ds_nested / "images" / "cam0" / "a.png", 24, 24, (100, 120, 140))
+            _write_solid_rgb(ds_nested / "masks" / "cam0" / "a.png", 24, 24, (255, 255, 255))
+            with mock.patch.object(am, "generate_birefnet_masks") as gm, \
+                 mock.patch.object(sys, "argv", [
+                     "capture_to_splat.py", str(ds_nested), "-o", str(out_nested),
+                     "--prepare-only", "--mono-depth", "off", "--auto-mask", "auto",
+                 ]):
+                rc = c2s.main()
+            self.assertEqual(rc, 0)
+            self.assertEqual(gm.call_count, 0)
+
+            # 2) COLMAP dataset with only images_4/ or images_8/ must be discovered cleanly
+            for sub in ("images_4", "images_8"):
+                ds_sub = Path(td) / f"colmap_{sub}"
+                out_sub = Path(td) / f"out_{sub}"
+                (ds_sub / "sparse" / "0").mkdir(parents=True)
+                _write_solid_rgb(ds_sub / sub / "cam0" / "v0.png", 24, 24, (180, 120, 90))
+                mask_dir = am.generate_birefnet_masks(
+                    ds_sub, out_sub, mode="on",
+                    predict_fn=lambda ps: [np.full((24, 24), 0.9, dtype=np.float32) for _ in ps],
+                )
+                assert mask_dir is not None
+                self.assertTrue((mask_dir / "cam0" / "v0.png").is_file())
+
+            # 3) Explicit mode='on' raises when no images are discovered
+            empty_ds = Path(td) / "empty"
+            empty_ds.mkdir()
+            with self.assertRaises(RuntimeError):
+                am.generate_birefnet_masks(empty_ds, Path(td) / "out_empty", mode="on")
+            self.assertIsNone(am.generate_birefnet_masks(empty_ds, Path(td) / "out_empty", mode="auto"))
+
 
 if __name__ == "__main__":
     unittest.main()
