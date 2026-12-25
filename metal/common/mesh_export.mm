@@ -195,13 +195,6 @@ TriangleMesh marching_cubes_tsdf(
                     cp[k] = vpos(x + kCubeVerts[k][0], y + kCubeVerts[k][1], z + kCubeVerts[k][2]);
                 }
 
-                // Estimate outward TSDF gradient across the cell.
-                const std::array<float, 3> grad_dir = {
-                    (cf[1] - cf[0]) + (cf[2] - cf[3]) + (cf[5] - cf[4]) + (cf[6] - cf[7]),
-                    (cf[3] - cf[0]) + (cf[2] - cf[1]) + (cf[7] - cf[4]) + (cf[6] - cf[5]),
-                    (cf[4] - cf[0]) + (cf[5] - cf[1]) + (cf[6] - cf[2]) + (cf[7] - cf[3]),
-                };
-
                 for (int ti = 0; ti < 6; ++ti) {
                     int inside[4], outside[4];
                     int ni = 0, no = 0;
@@ -211,18 +204,29 @@ TriangleMesh marching_cubes_tsdf(
                         else outside[no++] = v;
                     }
                     if (ni == 0 || ni == 4) continue;
+                    // Orient using this tetrahedron's own inside -> outside direction.
+                    std::array<float, 3> in_c = {0.0f, 0.0f, 0.0f}, out_c = {0.0f, 0.0f, 0.0f};
+                    for (int m = 0; m < ni; ++m)
+                        for (int k = 0; k < 3; ++k) in_c[k] += cp[inside[m]][k];
+                    for (int m = 0; m < no; ++m)
+                        for (int k = 0; k < 3; ++k) out_c[k] += cp[outside[m]][k];
+                    const std::array<float, 3> tet_out = {
+                        out_c[0] / float(no) - in_c[0] / float(ni),
+                        out_c[1] / float(no) - in_c[1] / float(ni),
+                        out_c[2] / float(no) - in_c[2] / float(ni),
+                    };
                     if (ni == 1) {
                         const int a = inside[0];
                         const uint32_t v0 = interp_vert(ci[a], ci[outside[0]], cp[a], cp[outside[0]], cf[a], cf[outside[0]]);
                         const uint32_t v1 = interp_vert(ci[a], ci[outside[1]], cp[a], cp[outside[1]], cf[a], cf[outside[1]]);
                         const uint32_t v2 = interp_vert(ci[a], ci[outside[2]], cp[a], cp[outside[2]], cf[a], cf[outside[2]]);
-                        emit_tri_oriented(v0, v1, v2, grad_dir);
+                        emit_tri_oriented(v0, v1, v2, tet_out);
                     } else if (ni == 3) {
                         const int a = outside[0];
                         const uint32_t v0 = interp_vert(ci[a], ci[inside[0]], cp[a], cp[inside[0]], cf[a], cf[inside[0]]);
                         const uint32_t v1 = interp_vert(ci[a], ci[inside[1]], cp[a], cp[inside[1]], cf[a], cf[inside[1]]);
                         const uint32_t v2 = interp_vert(ci[a], ci[inside[2]], cp[a], cp[inside[2]], cf[a], cf[inside[2]]);
-                        emit_tri_oriented(v0, v1, v2, grad_dir);
+                        emit_tri_oriented(v0, v1, v2, tet_out);
                     } else {
                         // ni == 2, no == 2 -> quad split into 2 triangles.
                         const int i0 = inside[0], i1 = inside[1];
@@ -231,8 +235,8 @@ TriangleMesh marching_cubes_tsdf(
                         const uint32_t b = interp_vert(ci[i0], ci[o1], cp[i0], cp[o1], cf[i0], cf[o1]);
                         const uint32_t c = interp_vert(ci[i1], ci[o1], cp[i1], cp[o1], cf[i1], cf[o1]);
                         const uint32_t d = interp_vert(ci[i1], ci[o0], cp[i1], cp[o0], cf[i1], cf[o0]);
-                        emit_tri_oriented(a, b, c, grad_dir);
-                        emit_tri_oriented(a, c, d, grad_dir);
+                        emit_tri_oriented(a, b, c, tet_out);
+                        emit_tri_oriented(a, c, d, tet_out);
                     }
                 }
             }
@@ -428,7 +432,19 @@ void export_mesh_glb(const std::string& path, const TriangleMesh& mesh) {
     const size_t col_off = bin.size();
     const size_t col_bytes = nv * 12;
     if (mesh.colors.size() == nv) {
-        append_bytes(bin, mesh.colors.data(), col_bytes);
+        auto srgb_to_linear = [](float c) -> float {
+            c = std::clamp(c, 0.0f, 1.0f);
+            return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        };
+        std::vector<std::array<float, 3>> lin_colors(nv);
+        for (size_t i = 0; i < nv; ++i) {
+            lin_colors[i] = {
+                srgb_to_linear(mesh.colors[i][0]),
+                srgb_to_linear(mesh.colors[i][1]),
+                srgb_to_linear(mesh.colors[i][2]),
+            };
+        }
+        append_bytes(bin, lin_colors.data(), col_bytes);
     } else {
         std::vector<std::array<float, 3>> def_c(nv, {0.8f, 0.8f, 0.8f});
         append_bytes(bin, def_c.data(), col_bytes);

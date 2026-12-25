@@ -13,7 +13,7 @@ namespace igs_metal {
 struct TriangleMesh {
     std::vector<std::array<float, 3>> positions;
     std::vector<std::array<float, 3>> normals;
-    std::vector<std::array<float, 3>> colors;    // [0, 1] RGB per vertex
+    std::vector<std::array<float, 3>> colors;    // per-vertex sRGB in [0, 1]
     std::vector<std::array<uint32_t, 3>> faces;
 };
 

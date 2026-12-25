@@ -1346,7 +1346,11 @@ void load_sog(const std::string& path, OwnedGaussianData& out) {
         if (![count_obj isKindOfClass:[NSNumber class]]) {
             throw std::runtime_error("SOG meta.json missing count");
         }
-        const uint32_t P = [(NSNumber*)count_obj unsignedIntValue];
+        const long long count_ll = [(NSNumber*)count_obj longLongValue];
+        if (count_ll < 0 || count_ll > static_cast<long long>(std::numeric_limits<uint32_t>::max())) {
+            throw std::runtime_error("SOG meta.json count out of range");
+        }
+        const uint32_t P = static_cast<uint32_t>(count_ll);
         out.count = P;
 
         id model_obj = meta[@"model"];
@@ -1444,11 +1448,19 @@ void load_sog(const std::string& path, OwnedGaussianData& out) {
         id shn_obj = meta[@"shN"];
         if ([shn_obj isKindOfClass:[NSDictionary class]]) {
             NSDictionary* shn_d = (NSDictionary*)shn_obj;
-            const uint32_t sh_count = [shn_d[@"count"] unsignedIntValue];
-            const uint32_t bands = [shn_d[@"bands"] unsignedIntValue];
-            if (bands < 1u || bands > 4u || sh_count < 1u) {
+            id sh_count_obj = shn_d[@"count"];
+            id bands_obj = shn_d[@"bands"];
+            if (![sh_count_obj isKindOfClass:[NSNumber class]] || ![bands_obj isKindOfClass:[NSNumber class]]) {
+                throw std::runtime_error("SOG shN missing numeric count/bands");
+            }
+            const long long sh_count_ll = [(NSNumber*)sh_count_obj longLongValue];
+            const long long bands_ll = [(NSNumber*)bands_obj longLongValue];
+            const long long max_sh_count = v3 ? (1LL << 24) : 65536LL;
+            if (bands_ll < 1 || bands_ll > 4 || sh_count_ll < 1 || sh_count_ll > max_sh_count) {
                 throw std::runtime_error("SOG shN invalid count/bands");
             }
+            const uint32_t sh_count = static_cast<uint32_t>(sh_count_ll);
+            const uint32_t bands = static_cast<uint32_t>(bands_ll);
             const auto shn_cb = nsarray_to_floats(shn_d[@"codebook"], "shN.codebook");
             if (shn_cb.size() != kCodebookSize) {
                 throw std::runtime_error("SOG shN.codebook must have 256 entries");
@@ -1464,10 +1476,10 @@ void load_sog(const std::string& path, OwnedGaussianData& out) {
 
             const uint32_t file_coeffs = static_cast<uint32_t>(sh_coeffs_for_bands(bands));
             const uint32_t load_coeffs = std::min<uint32_t>(file_coeffs, IGS_SH_REST_COEFFS);
-            const uint32_t req_rows = (sh_count + 63u) / 64u;
-            const uint32_t req_w = 64u * file_coeffs;
-            if (size_t(img_l.width) * img_l.height < P ||
-                img_c.width < req_w || img_c.height < req_rows) {
+            const uint64_t req_rows = (uint64_t(sh_count) + 63ull) / 64ull;
+            const uint64_t req_w = 64ull * uint64_t(file_coeffs);
+            if (uint64_t(img_l.width) * uint64_t(img_l.height) < uint64_t(P) ||
+                uint64_t(img_c.width) < req_w || uint64_t(img_c.height) < req_rows) {
                 throw std::runtime_error("SOG shN centroids/labels texture smaller than declared count/bands");
             }
 

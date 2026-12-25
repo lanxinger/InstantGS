@@ -429,6 +429,64 @@ void test_3_tsdf_mesh_and_usdz(MetalContext& ctx) {
               "distant-camera small-object TSDF extracted empty mesh");
     }
 
+    // 3c. Saddle-cell per-tetrahedron outward winding check: f(x,y,z) = (2x-1)*(2y-1).
+    {
+        float sad_t[8], sad_w[8], sad_c[24] = {};
+        for (int z = 0; z < 2; ++z) {
+            for (int y = 0; y < 2; ++y) {
+                for (int x = 0; x < 2; ++x) {
+                    const int i = (z * 2 + y) * 2 + x;
+                    sad_t[i] = float((2 * x - 1) * (2 * y - 1));
+                    sad_w[i] = 1.0f;
+                }
+            }
+        }
+        const TriangleMesh sm = marching_cubes_tsdf(sad_t, sad_w, sad_c, 2, 2, 2, {0, 0, 0}, 1.0f, 0.5f);
+        check(!sm.faces.empty(), "saddle-cell produced no triangles");
+        for (const auto& fc : sm.faces) {
+            const auto& p0 = sm.positions[fc[0]];
+            const auto& p1 = sm.positions[fc[1]];
+            const auto& p2 = sm.positions[fc[2]];
+            const float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+            const float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+            const float nx = e1y * e2z - e1z * e2y;
+            const float ny = e1z * e2x - e1x * e2z;
+            const float nz = e1x * e2y - e1y * e2x;
+            const float cx = (p0[0] + p1[0] + p2[0]) / 3.0f - 0.5f;
+            const float cy = (p0[1] + p1[1] + p2[1]) / 3.0f - 0.5f;
+            const float gx = 2.0f * (2.0f * cy - 1.0f);
+            const float gy = 2.0f * (2.0f * cx - 1.0f);
+            check(nx * gx + ny * gy + nz * 0.0f > 0.0f,
+                  "saddle-cell triangle wound inward");
+        }
+    }
+
+    // 3d. GLB vertex colors must be converted from sRGB to linear RGB.
+    {
+        TriangleMesh m{};
+        m.positions = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+        m.normals = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
+        m.colors = {{0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}};
+        m.faces = {{0, 1, 2}};
+        const std::string col_glb = "/tmp/igs_w8_col.glb";
+        export_mesh_glb(col_glb, m);
+        std::ifstream f(col_glb, std::ios::binary);
+        uint32_t hdr[3] = {}, c0[2] = {}, c1[2] = {};
+        f.read(reinterpret_cast<char*>(hdr), 12);
+        f.read(reinterpret_cast<char*>(c0), 8);
+        f.seekg(c0[0], std::ios::cur);
+        f.read(reinterpret_cast<char*>(c1), 8);
+        f.seekg(3 * 12 * 2, std::ios::cur);  // skip POSITION + NORMAL (3 verts * 12 bytes each)
+        float lin[3] = {};
+        f.read(reinterpret_cast<char*>(lin), 12);
+        std::filesystem::remove(col_glb);
+        const float exp_lin = std::pow((0.5f + 0.055f) / 1.055f, 2.4f);
+        check(std::fabs(lin[0] - exp_lin) < 1e-4f &&
+              std::fabs(lin[1] - exp_lin) < 1e-4f &&
+              std::fabs(lin[2] - exp_lin) < 1e-4f,
+              "GLB COLOR_0 was not converted from sRGB to linear");
+    }
+
     std::printf("  [PASS] Test 3 (TSDF + OBJ/GLB/USDZ + usdchecker) sph_err=%.4f  gpu_mesh=%zuV/%zuF  usdchecker=OK  distant=OK\n",
                 max_r_err, gmesh.positions.size(), gmesh.faces.size());
 }
@@ -1006,6 +1064,43 @@ void test_7_sog_v3_roundtrip_and_v2_read(MetalContext& ctx) {
         check(o0.count == 0u, "SOG P=0 round-trip failed");
         std::filesystem::remove(p1);
         std::filesystem::remove(p0);
+    }
+
+    // 7e. Malformed SOG shN.count = 4294967295 must be rejected without 32-bit wraparound.
+    {
+        const std::string dm = "/tmp/igs_w8_sog_bad";
+        std::filesystem::remove_all(dm);
+        std::filesystem::create_directories(dm);
+        std::vector<uint8_t> img4(4 * 4 * 4, 0u);
+        img4[3] = 255u;
+        std::vector<uint8_t> lbl(4 * 4 * 4, 0u);
+        lbl[0] = 64u; lbl[3] = 255u;  // label 64 on a 1-row palette
+        std::vector<uint8_t> cent(192 * 1 * 4, 0u);
+        write_test_png_rgba(dm + "/ml.png", 4, 4, img4.data());
+        write_test_png_rgba(dm + "/mu.png", 4, 4, img4.data());
+        write_test_png_rgba(dm + "/sc.png", 4, 4, img4.data());
+        write_test_png_rgba(dm + "/qt.png", 4, 4, img4.data());
+        write_test_png_rgba(dm + "/s0.png", 4, 4, img4.data());
+        write_test_png_rgba(dm + "/lb.png", 4, 4, lbl.data());
+        write_test_png_rgba(dm + "/cn.png", 192, 1, cent.data());
+        std::string cb = "[";
+        for (int i = 0; i < 256; ++i) { if (i) cb += ","; cb += "0"; }
+        cb += "]";
+        {
+            std::ofstream mf(dm + "/meta.json");
+            mf << "{\"version\":3,\"count\":1,"
+               << "\"means\":{\"mins\":[0,0,0],\"maxs\":[1,1,1],\"files\":[\"ml.png\",\"mu.png\"]},"
+               << "\"scales\":{\"codebook\":" << cb << ",\"files\":[\"sc.png\"]},"
+               << "\"quats\":{\"files\":[\"qt.png\"]},"
+               << "\"sh0\":{\"codebook\":" << cb << ",\"files\":[\"s0.png\"]},"
+               << "\"shN\":{\"count\":4294967295,\"bands\":1,\"codebook\":" << cb
+               << ",\"files\":[\"cn.png\",\"lb.png\"]}}";
+        }
+        OwnedGaussianData bad;
+        bool threw = false;
+        try { load_sog(dm, bad); } catch (const std::runtime_error&) { threw = true; }
+        std::filesystem::remove_all(dm);
+        check(threw, "malformed SOG shN.count=4294967295 was not rejected");
     }
 
     std::printf("  [PASS] Test 7 (SOG v3 bundled/dir + v2 + P=0/1) psnr_3d=%.2f dB  psnr_2d=%.2f dB  v2/4band=OK\n",
