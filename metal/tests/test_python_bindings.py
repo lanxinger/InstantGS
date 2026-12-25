@@ -337,6 +337,43 @@ def test_masked_loss_and_ssim():
     print(f"  [PASS] Test 8 (Python masked loss & SSIM)   loss={l0:.4f}  psnr={p0:.2f} dB  ssim={s0:.4f}")
 
 
+def test_mip_and_depth_loss():
+    ctx = igs.MetalContext(os.path.join(ROOT, "build/instantgs_metal.metallib"))
+    rast = igs.MetalRasterizer(ctx)
+    P, W, H = 16, 40, 30
+    rng = np.random.default_rng(23)
+    rast.upload_gaussians(
+        rng.uniform(-0.8, 0.8, (P, 3)).astype(np.float32),
+        np.full((P, 3), -1.5, dtype=np.float32),
+        np.tile(np.array([1, 0, 0, 0], dtype=np.float32), (P, 1)),
+        np.zeros((P,), dtype=np.float32),
+        np.zeros((P, 3), dtype=np.float32),
+    )
+    cam = make_orbit_camera(15.0)
+    rast.compute_3d_filter([cam], [W], [H], filter_size=0.2)
+    assert rast.has_filter_3d()
+    rast.set_filter_2d_var(0.3)
+    assert abs(rast.filter_2d_var() - 0.3) < 1e-6
+
+    trainer = igs.MetalTrainer(ctx, rast)
+    pd = rng.uniform(1.0, 5.0, (H, W)).astype(np.float32)
+    gd = (pd * 1.8 + 0.3).astype(np.float32)
+    mask = np.ones((H, W), dtype=np.uint8)
+    mask[5:15, 5:15] = 0
+    gd_c = gd.copy()
+    gd_c[mask == 0] = 999.0
+
+    lp0, gp0 = trainer.compute_depth_loss(pd, gd, mode="pearson", mask=mask)
+    lp1, gp1 = trainer.compute_depth_loss(pd, gd_c, mode="pearson", mask=mask)
+    assert lp0 < 1e-4 and abs(lp0 - lp1) < 1e-6
+    assert np.max(np.abs(gp0[mask == 0])) == 0.0
+    assert np.max(np.abs(gp0 - gp1)) < 1e-6
+
+    li0, gi0 = trainer.compute_depth_loss(pd, gd, mode="inv", mask=mask)
+    assert li0 > 0.0 and np.max(np.abs(gi0[mask == 0])) == 0.0
+    print(f"  [PASS] Test 9 (Python Mip-3D + depth loss)  pearson={lp0:.2e}  inv={li0:.4f}")
+
+
 if __name__ == "__main__":
     print(f"InstantGS Metal Python/PyTorch MPS Test Suite (torch={torch.__version__}, mps={torch.backends.mps.is_available()})\n")
     test_numpy_and_sh_pack()
@@ -346,4 +383,5 @@ if __name__ == "__main__":
     test_zero_copy_mps_parity()
     test_external_buffer_detach_on_staged_upload()
     test_masked_loss_and_ssim()
+    test_mip_and_depth_loss()
     print("\nALL PYTHON/MPS TESTS PASSED.")

@@ -118,6 +118,8 @@ struct PanelState {
     float gamma = 1.0f;
     bool resetting_exp = false;
     bool resetting_gamma = false;
+    // 2D Mip/EWA anti-aliasing filter variance.
+    float filter_2d_var = 0.1f;
     // Camera keyframe editor.
     size_t keyframe_count = 0;
     bool playing_keyframes = false;
@@ -812,7 +814,7 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
 
     const bool follow = p.camera == CameraMode::Follow;
     const float train_extra = (p.live_training && p.expanded && !p.help) ? 186.0f : 0.0f;
-    const float inspect_extra = (p.expanded && !p.help) ? 204.0f : 0.0f;
+    const float inspect_extra = (p.expanded && !p.help) ? 232.0f : 0.0f;
     const float h = (!p.expanded ? 107.0f : p.help ? 548.0f : follow ? 365.0f : 306.0f) + train_extra + inspect_extra;
     const auto screen = GetIO().DisplaySize;
     const float k = std::min({1.0f, screen.x / 246.0f, screen.y / (h + 32.0f)});
@@ -1111,8 +1113,23 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
             text(200, iy + 128, gb, 11, white, 2, true);
             track(iy + 142, (p.gamma - 0.5f) / 2.0f);
 
+            // 2D Mip / EWA anti-aliasing filter selector.
+            const float my = iy + 158.0f;
+            text(14, my + 10, "2D Filter", 10, grey);
+            const struct { const char* lbl; float val; float bx; } fopts[3] = {
+                {"Mip 0.1", 0.1f, 68.0f}, {"EWA 0.3", 0.3f, 114.0f}, {"Off", 0.0f, 160.0f}};
+            for (int fi = 0; fi < 3; ++fi) {
+                const bool sel = std::fabs(p.filter_2d_var - fopts[fi].val) < 0.02f;
+                const float bw = (fi == 2) ? 41.0f : 43.0f;
+                box(fopts[fi].bx, my, bw, 20, 5, sel ? IM_COL32(123, 233, 205, 55) : soft);
+                text(fopts[fi].bx + bw * 0.5f, my + 10, fopts[fi].lbl, 9, sel ? mint : white, 1, true);
+                char bid[16];
+                std::snprintf(bid, sizeof(bid), "f2d_%d", fi);
+                if (button(bid, fopts[fi].bx, my, bw, 20)) p.filter_2d_var = fopts[fi].val;
+            }
+
             // Keyframe path editor.
-            const float ky = iy + 158.0f;
+            const float ky = iy + 186.0f;
             char kb[48];
             std::snprintf(kb, sizeof(kb), "Path Keys: %zu", p.keyframe_count);
             text(14, ky + 10, kb, 11, grey);
@@ -1235,6 +1252,26 @@ int main(int argc, char** argv) {
                 tcfg.use_appearance = true;
             } else if (arg == "--lambda_opacity_reg") {
                 tcfg.lambda_opacity_reg = std::max(0.0f, std::stof(next()));
+            } else if (arg == "--mip_splatting") {
+                tcfg.use_mip_splatting = true;
+            } else if (arg == "--mip_3d_filter_size") {
+                tcfg.mip_3d_filter_size = std::max(0.0f, std::stof(next()));
+            } else if (arg == "--filter_2d_var") {
+                tcfg.filter_2d_var = std::max(0.0f, std::stof(next()));
+            } else if (arg == "--depths") {
+                load_opts.depths_dir = next();
+                if (load_opts.depths_dir != "none" && tcfg.lambda_depth <= 0.0f) tcfg.lambda_depth = 0.1f;
+            } else if (arg == "--depth_mode") {
+                const std::string dm = next();
+                if (dm == "inv") tcfg.depth_mode = 0u;
+                else if (dm == "metric") tcfg.depth_mode = 1u;
+                else if (dm == "pearson") tcfg.depth_mode = 2u;
+                else if (dm == "pearson_disp") tcfg.depth_mode = 3u;
+                else throw std::runtime_error("Unknown --depth_mode: " + dm);
+            } else if (arg == "--lambda_depth") {
+                tcfg.lambda_depth = std::max(0.0f, std::stof(next()));
+            } else if (arg == "--depth_scale") {
+                load_opts.depth_scale = std::max(0.0f, std::stof(next()));
             } else if (arg == "--iterations") {
                 tcfg.iterations = static_cast<uint32_t>(std::max(1, std::stoi(next())));
             } else if (arg == "--steps-per-frame") {
@@ -1321,6 +1358,9 @@ int main(int argc, char** argv) {
         if (req_h > 0) win_h = req_h;
 
         if (live_train) {
+            if (tcfg.lambda_depth <= 0.0f && load_opts.depths_dir.empty()) {
+                load_opts.depths_dir = "none";
+            }
             const bool progressive = (progressive_override == 1) ||
                                      (progressive_override == -1 && tcfg.iterations >= 800u);
             auto colmap = igs_metal::load_scene(ctx, source_path, load_opts);
@@ -1380,6 +1420,7 @@ int main(int argc, char** argv) {
         if (req_h > 0) win_h = req_h;
         rasterizer.set_min_opacity_cutoff(min_opacity);
         rasterizer.set_max_scale_cutoff(max_scale);
+        rasterizer.set_filter_2d_var(tcfg.filter_2d_var);
 
         auto render_path_video = [&](const std::vector<igs::CameraEntry>& path_keys,
                                      const std::string& out_frames_dir,
@@ -2051,6 +2092,7 @@ int main(int argc, char** argv) {
 
                 rasterizer.set_min_opacity_cutoff(panel.min_opacity);
                 rasterizer.set_max_scale_cutoff(panel.max_scale);
+                rasterizer.set_filter_2d_var(panel.filter_2d_var);
                 panel.vram_mb = double(rasterizer.gaussian_vram_bytes()) / (1024.0 * 1024.0);
                 panel.sh_is_float = rasterizer.sh_rest_is_float();
                 panel.sh_toggle_available = (rasterizer.sh_degree() > 0u && rasterizer.sh_rest_has_float());

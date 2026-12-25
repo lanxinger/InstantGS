@@ -56,6 +56,7 @@ public:
 private:
     void ensure_st_view(int lvl, size_t vi, const MetalBuffer& img_buf, uint32_t vw, uint32_t vh,
                         const MetalBuffer* mask_buf);
+    void recompute_3d_filter();
 
     MetalContext& ctx_;
     MetalRasterizer& rast_;
@@ -65,6 +66,9 @@ private:
     bool eval_split_ = false;
     bool batch_size_explicit_ = false;
     ViewImageCache img_cache_;
+    std::vector<CameraParams> all_train_cams_;
+    std::vector<uint32_t> all_train_w_;
+    std::vector<uint32_t> all_train_h_;
 
     std::array<float, 3> bg_{0.0f, 0.0f, 0.0f};
     LossConfig loss_cfg_{};

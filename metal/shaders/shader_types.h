@@ -91,9 +91,13 @@ struct PreprocessUniforms {
     uint32_t sh_rest_is_float;  // 0 = InstantGS quantized int8 blocks, 1 = raw float [P, 3, 15]
     float min_opacity_cutoff;   // > 0: cull Gaussians with sigmoid(opacity) < cutoff (inference only)
     float max_scale_cutoff;     // > 0: cull Gaussians with max axis scale > cutoff (inference only)
+    uint32_t has_filter_3d;     // 1 = apply Mip-Splatting 3D smoothing variance buffer
+    float filter_2d_var;        // 2D EWA/Mip screen-space low-pass variance (default 0.1)
     uint32_t pad2;
+    uint32_t pad3;
+    uint32_t pad4;
 };
-IGS_STATIC_ASSERT(sizeof(PreprocessUniforms) == 160, "PreprocessUniforms size");
+IGS_STATIC_ASSERT(sizeof(PreprocessUniforms) == 176, "PreprocessUniforms size");
 
 // Per-projected Gaussian geometry & conic (FP32 for exact parity).
 struct Mean2DConicOpacity {
@@ -161,8 +165,12 @@ struct BackwardPreprocessUniforms {
     uint32_t num_gaussians;
     uint32_t sh_degree;
     uint32_t sh_rest_is_float;
+    float filter_2d_var;
+    uint32_t has_filter_3d;
+    uint32_t has_depth_grad;
+    uint32_t pad0;
 };
-IGS_STATIC_ASSERT(sizeof(BackwardPreprocessUniforms) == 112, "BackwardPreprocessUniforms size");
+IGS_STATIC_ASSERT(sizeof(BackwardPreprocessUniforms) == 128, "BackwardPreprocessUniforms size");
 
 struct AdamUniforms {
     uint32_t count;
@@ -429,3 +437,51 @@ struct SplitBlitUniforms {
     uint32_t pad2;
 };
 IGS_STATIC_ASSERT(sizeof(SplitBlitUniforms) == 32, "SplitBlitUniforms size");
+
+// --- Wave 6: Mip-Splatting & Depth Supervision ---
+
+struct MipCameraInfo {
+    float viewmatrix[16];
+    float cam_pos[4];
+    float focal_x;
+    float focal_y;
+    float tan_fovx;
+    float tan_fovy;
+};
+IGS_STATIC_ASSERT(sizeof(MipCameraInfo) == 96, "MipCameraInfo size");
+
+struct MipFilter3DUniforms {
+    uint32_t num_gaussians;
+    uint32_t num_cameras;
+    float filter_size;
+    float pad0;
+};
+IGS_STATIC_ASSERT(sizeof(MipFilter3DUniforms) == 16, "MipFilter3DUniforms size");
+
+struct DepthLossUniforms {
+    uint32_t width;
+    uint32_t height;
+    uint32_t has_mask;
+    uint32_t mode;          // 0=inv, 1=metric, 2=pearson, 3=pearson_disp
+    float lambda_depth;
+    float min_depth;
+    float inv_count;
+    float pad0;
+    float pad1;
+    float pad2;
+    float pad3;
+    float pad4;
+};
+IGS_STATIC_ASSERT(sizeof(DepthLossUniforms) == 48, "DepthLossUniforms size");
+
+struct DepthPearsonStats {
+    float count;
+    float sum_x;
+    float sum_y;
+    float sum_dx2;
+    float sum_dy2;
+    float sum_dxdy;
+    float loss_val;
+    float pad0;
+};
+IGS_STATIC_ASSERT(sizeof(DepthPearsonStats) == 32, "DepthPearsonStats size");
