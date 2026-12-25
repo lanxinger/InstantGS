@@ -541,6 +541,27 @@ class TestBiRefNetMasking(unittest.TestCase):
             self.assertEqual(int(np.asarray(Image.open(md_dup / manifest_dup["mask_map"][k_jpg])).mean()), 255)
             self.assertEqual(int(np.asarray(Image.open(md_dup / manifest_dup["mask_map"][k_png])).mean()), 0)
 
+            # 6) transforms.json + transforms_test.json (without transforms_train.json) uses transforms.json
+            ds_notrain = Path(td) / "tf_no_train"
+            out_notrain = Path(td) / "out_no_train"
+            _write_solid_rgb(ds_notrain / "images" / "main_view.png", 24, 24, (100, 120, 140))
+            _write_solid_rgb(ds_notrain / "images" / "orphan_test.png", 24, 24, (140, 120, 100))
+            (ds_notrain / "transforms.json").write_text(json.dumps({
+                "w": 24, "h": 24, "fl_x": 20.0, "fl_y": 20.0,
+                "frames": [{"file_path": "images/main_view.png", "transform_matrix": np.eye(4).tolist()}],
+            }))
+            (ds_notrain / "transforms_test.json").write_text(json.dumps({
+                "w": 24, "h": 24, "fl_x": 20.0, "fl_y": 20.0,
+                "frames": [{"file_path": "images/orphan_test.png", "transform_matrix": np.eye(4).tolist()}],
+            }))
+            md_notrain = am.generate_birefnet_masks(
+                ds_notrain, out_notrain, mode="on",
+                predict_fn=lambda ps: [np.full((24, 24), 0.9, dtype=np.float32) for _ in ps],
+            )
+            assert md_notrain is not None
+            self.assertTrue((md_notrain / "images" / "main_view.png").is_file())
+            self.assertFalse((md_notrain / "images" / "orphan_test.png").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

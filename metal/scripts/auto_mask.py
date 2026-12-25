@@ -351,9 +351,14 @@ def _discover_mask_dataset_images(dataset_path: Path, fallback_discover) -> list
             colmap_imgs = _discover_colmap_images(base_dir)
             if colmap_imgs:
                 return colmap_imgs
-        tf_files = [base_dir / n for n in ("transforms_train.json", "transforms_test.json") if (base_dir / n).is_file()]
-        if not tf_files and (base_dir / "transforms.json").is_file():
+        if (base_dir / "transforms_train.json").is_file():
+            tf_files = [base_dir / "transforms_train.json"]
+            if (base_dir / "transforms_test.json").is_file():
+                tf_files.append(base_dir / "transforms_test.json")
+        elif (base_dir / "transforms.json").is_file():
             tf_files = [base_dir / "transforms.json"]
+        else:
+            tf_files = []
 
     if tf_files:
         ds_abs = os.path.normpath(os.path.abspath(str(base_dir)))

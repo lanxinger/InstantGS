@@ -308,12 +308,14 @@ struct IngestInspectorView: View {
                         }
 
                         inspectorCard("Auto-Masking (BiRefNet)", icon: "theatermasks") {
-                            Picker("Mode", selection: $vm.preprocess.autoMaskMode) {
-                                ForEach(AutoMaskMode.allCases) { m in
-                                    Text(m.title).tag(m)
+                            if vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true {
+                                Picker("Mode", selection: $vm.preprocess.autoMaskMode) {
+                                    ForEach(AutoMaskMode.allCases) { m in
+                                        Text(m.title).tag(m)
+                                    }
                                 }
+                                .font(.caption)
                             }
-                            .font(.caption)
                             Picker("Preset", selection: $vm.preprocess.maskPreset) {
                                 ForEach(BiRefNetPreset.allCases) { p in
                                     Text(p.title).tag(p)
