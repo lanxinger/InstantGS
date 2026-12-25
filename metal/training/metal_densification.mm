@@ -15,36 +15,56 @@ void zero_buf(void* dev, MetalBuffer& buf, size_t bytes) {
     if (bytes > 0) std::memset(buf.data(), 0, bytes);
 }
 
-void compact_one_pair(
-    MetalContext& ctx, void* cb,
+void compact_one_pair_enc(
+    MetalContext& ctx, void* enc,
     MetalBuffer& param, MetalBuffer& tmp,
     const MetalBuffer& keep_flags, const MetalBuffer& keep_offs, const MetalBuffer& zero_mask,
     uint32_t src_count, uint32_t dst_count, uint32_t stride, bool apply_zero, bool is_u16 = false) {
     const size_t elem_sz = is_u16 ? sizeof(uint16_t) : sizeof(float);
     tmp.resize(ctx.mtl_device(), static_cast<size_t>(dst_count) * stride * elem_sz);
     const uint32_t az_u32 = apply_zero ? 1u : 0u;
-    ctx.dispatch_compute(cb, is_u16 ? "compact_group_u16" : "compact_group_floats",
-                         {{param.mtl_buffer(), 0},
-                          {tmp.mtl_buffer(), 0},
-                          {keep_flags.mtl_buffer(), 0},
-                          {keep_offs.mtl_buffer(), 0},
-                          {zero_mask.mtl_buffer(), 0}},
-                         {{&src_count, sizeof(src_count)},
-                          {&stride, sizeof(stride)},
-                          {&az_u32, sizeof(az_u32)}},
-                         src_count, 1, 1, 128, 1, 1);
+    ctx.encode_compute(enc, is_u16 ? "compact_group_u16" : "compact_group_floats",
+                       {{param.mtl_buffer(), 0},
+                        {tmp.mtl_buffer(), 0},
+                        {keep_flags.mtl_buffer(), 0},
+                        {keep_offs.mtl_buffer(), 0},
+                        {zero_mask.mtl_buffer(), 0}},
+                       {{&src_count, sizeof(src_count)},
+                        {&stride, sizeof(stride)},
+                        {&az_u32, sizeof(az_u32)}},
+                       src_count, 1, 1, 128, 1, 1, false);
+}
+
+void compact_one_pair(
+    MetalContext& ctx, void* cb,
+    MetalBuffer& param, MetalBuffer& tmp,
+    const MetalBuffer& keep_flags, const MetalBuffer& keep_offs, const MetalBuffer& zero_mask,
+    uint32_t src_count, uint32_t dst_count, uint32_t stride, bool apply_zero, bool is_u16 = false) {
+    void* enc = ctx.begin_compute_encoder(cb);
+    compact_one_pair_enc(ctx, enc, param, tmp, keep_flags, keep_offs, zero_mask,
+                         src_count, dst_count, stride, apply_zero, is_u16);
+    MetalContext::end_compute_encoder(enc);
+}
+
+void gather_one_enc(
+    MetalContext& ctx, void* enc,
+    MetalBuffer& src, MetalBuffer& dst,
+    const MetalBuffer& order, uint32_t count, uint32_t stride, bool is_u16 = false) {
+    const size_t elem_sz = is_u16 ? sizeof(uint16_t) : sizeof(float);
+    dst.resize(ctx.mtl_device(), static_cast<size_t>(count) * stride * elem_sz);
+    ctx.encode_compute(enc, is_u16 ? "gather_group_u16" : "gather_group_floats",
+                       {{src.mtl_buffer(), 0}, {dst.mtl_buffer(), 0}, {order.mtl_buffer(), 0}},
+                       {{&count, sizeof(count)}, {&stride, sizeof(stride)}},
+                       count, 1, 1, 128, 1, 1, false);
 }
 
 void gather_one(
     MetalContext& ctx, void* cb,
     MetalBuffer& src, MetalBuffer& dst,
     const MetalBuffer& order, uint32_t count, uint32_t stride, bool is_u16 = false) {
-    const size_t elem_sz = is_u16 ? sizeof(uint16_t) : sizeof(float);
-    dst.resize(ctx.mtl_device(), static_cast<size_t>(count) * stride * elem_sz);
-    ctx.dispatch_compute(cb, is_u16 ? "gather_group_u16" : "gather_group_floats",
-                         {{src.mtl_buffer(), 0}, {dst.mtl_buffer(), 0}, {order.mtl_buffer(), 0}},
-                         {{&count, sizeof(count)}, {&stride, sizeof(stride)}},
-                         count, 1, 1, 128, 1, 1);
+    void* enc = ctx.begin_compute_encoder(cb);
+    gather_one_enc(ctx, enc, src, dst, order, count, stride, is_u16);
+    MetalContext::end_compute_encoder(enc);
 }
 
 }  // namespace
@@ -87,18 +107,30 @@ void DensityManager::reset_freq_stats() {
     zero_buf(ctx_.mtl_device(), freq_stats_, static_cast<size_t>(P) * sizeof(FreqStats));
 }
 
-void DensityManager::encode_accumulate_step_stats(void* encoder, uint32_t width, uint32_t height) {
+void DensityManager::encode_accumulate_step_stats(
+    void* encoder, uint32_t width, uint32_t height, const MetalBuffer* indirect_state) {
     const uint32_t P = rast_.gaussian_count();
     if (P == 0u) return;
     ensure_capacity(P);
     densification_stats_.resize(ctx_.mtl_device(), static_cast<size_t>(P) * sizeof(DensificationStats));
     DensityStatsUniforms u{P, width, height, 0u};
-    ctx_.encode_compute(encoder, "accumulate_densification_stats",
-                        {{rast_.visible_mask_buf().mtl_buffer(), 0},
-                         {trainer_.projected_grads_buf().mtl_buffer(), 0},
-                         {densification_stats_.mtl_buffer(), 0}},
-                        {{&u, sizeof(u)}},
-                        P, 1, 1, 128, 1, 1);
+    if (indirect_state != nullptr && indirect_state->valid()) {
+        ctx_.encode_compute_indirect(
+            encoder, "accumulate_densification_stats",
+            {{rast_.visible_mask_buf().mtl_buffer(), 0},
+             {trainer_.projected_grads_buf().mtl_buffer(), 0},
+             {densification_stats_.mtl_buffer(), 0}},
+            {{&u, sizeof(u)}},
+            indirect_state->binding(offsetof(IndirectPipelineState, args_bwd_prep)),
+            128, 1, 1, true);
+    } else {
+        ctx_.encode_compute(encoder, "accumulate_densification_stats",
+                            {{rast_.visible_mask_buf().mtl_buffer(), 0},
+                             {trainer_.projected_grads_buf().mtl_buffer(), 0},
+                             {densification_stats_.mtl_buffer(), 0}},
+                            {{&u, sizeof(u)}},
+                            P, 1, 1, 128, 1, 1);
+    }
 }
 
 void DensityManager::accumulate_step_stats(uint32_t width, uint32_t height, void* external_cmd_buf) {
@@ -200,9 +232,10 @@ uint32_t DensityManager::compact_all(
         MetalBuffer n_stats, n_freq;
 
         void* cb = ctx_.begin_command_buffer();
+        void* enc = ctx_.begin_compute_encoder(cb);
         auto cp = [&](MetalBuffer& src, MetalBuffer& dst, uint32_t stride, bool az) {
-            compact_one_pair(ctx_, cb, src, dst, keep_flags, offsets_a_, reset_moment_mask,
-                             total_count, survivors, stride, az);
+            compact_one_pair_enc(ctx_, enc, src, dst, keep_flags, offsets_a_, reset_moment_mask,
+                                 total_count, survivors, stride, az);
         };
         cp(rast_.means3D_buf(),    n_xyz, 3u, false);
         cp(rast_.scales_raw_buf(), n_sc,  3u, false);
@@ -223,20 +256,21 @@ uint32_t DensityManager::compact_all(
 
         n_stats.resize(ctx_.mtl_device(), static_cast<size_t>(survivors) * sizeof(DensificationStats));
         n_freq.resize(ctx_.mtl_device(), static_cast<size_t>(survivors) * sizeof(FreqStats));
-        ctx_.dispatch_compute(cb, "compact_densification_stats",
-                              {{densification_stats_.mtl_buffer(), 0},
-                               {n_stats.mtl_buffer(), 0},
-                               {keep_flags.mtl_buffer(), 0},
-                               {offsets_a_.mtl_buffer(), 0}},
-                              {{&total_count, sizeof(total_count)}},
-                              total_count, 1, 1, 128, 1, 1);
-        ctx_.dispatch_compute(cb, "compact_densification_stats",
-                              {{freq_stats_.mtl_buffer(), 0},
-                               {n_freq.mtl_buffer(), 0},
-                               {keep_flags.mtl_buffer(), 0},
-                               {offsets_a_.mtl_buffer(), 0}},
-                              {{&total_count, sizeof(total_count)}},
-                              total_count, 1, 1, 128, 1, 1);
+        ctx_.encode_compute(enc, "compact_densification_stats",
+                            {{densification_stats_.mtl_buffer(), 0},
+                             {n_stats.mtl_buffer(), 0},
+                             {keep_flags.mtl_buffer(), 0},
+                             {offsets_a_.mtl_buffer(), 0}},
+                            {{&total_count, sizeof(total_count)}},
+                            total_count, 1, 1, 128, 1, 1, false);
+        ctx_.encode_compute(enc, "compact_densification_stats",
+                            {{freq_stats_.mtl_buffer(), 0},
+                             {n_freq.mtl_buffer(), 0},
+                             {keep_flags.mtl_buffer(), 0},
+                             {offsets_a_.mtl_buffer(), 0}},
+                            {{&total_count, sizeof(total_count)}},
+                            total_count, 1, 1, 128, 1, 1, false);
+        MetalContext::end_compute_encoder(enc);
         MetalContext::commit_and_wait(cb);
 
         rast_.means3D_buf() = std::move(n_xyz);
@@ -277,6 +311,7 @@ uint32_t DensityManager::compact_all(
     trainer_.resize_grad_buffers(survivors);
     stats_capacity_ = std::min(stats_capacity_, survivors);
     ensure_capacity(survivors);
+    ctx_.drain_residency();
     return survivors;
 }
 
@@ -637,8 +672,9 @@ void DensityManager::reorder_morton() {
         MetalBuffer nm_xyz, nv_xyz, nm_sc, nv_sc, nm_rot, nv_rot, nm_op, nv_op, nm_dc, nv_dc;
         MetalBuffer n_stats, n_freq;
         void* cb2 = ctx_.begin_command_buffer();
+        void* enc2 = ctx_.begin_compute_encoder(cb2);
         auto g = [&](MetalBuffer& src, MetalBuffer& dst, uint32_t stride) {
-            gather_one(ctx_, cb2, src, dst, *sorted_vals, P, stride);
+            gather_one_enc(ctx_, enc2, src, dst, *sorted_vals, P, stride);
         };
         g(rast_.means3D_buf(),    n_xyz, 3u);
         g(rast_.scales_raw_buf(), n_sc,  3u);
@@ -658,11 +694,12 @@ void DensityManager::reorder_morton() {
         g(trainer_.v_sh_dc_buf(),     nv_dc,  3u);
 
         if (densification_stats_.size_bytes() >= size_t(P) * sizeof(DensificationStats)) {
-            gather_one(ctx_, cb2, densification_stats_, n_stats, *sorted_vals, P, sizeof(DensificationStats) / sizeof(float));
+            gather_one_enc(ctx_, enc2, densification_stats_, n_stats, *sorted_vals, P, sizeof(DensificationStats) / sizeof(float));
         }
         if (freq_stats_.size_bytes() >= size_t(P) * sizeof(FreqStats)) {
-            gather_one(ctx_, cb2, freq_stats_, n_freq, *sorted_vals, P, sizeof(FreqStats) / sizeof(float));
+            gather_one_enc(ctx_, enc2, freq_stats_, n_freq, *sorted_vals, P, sizeof(FreqStats) / sizeof(float));
         }
+        MetalContext::end_compute_encoder(enc2);
         MetalContext::commit_and_wait(cb2);
 
         rast_.means3D_buf() = std::move(n_xyz);
@@ -697,6 +734,7 @@ void DensityManager::reorder_morton() {
     gather_swap_one(rast_.sh_rest_f_buf(), false);
     gather_swap_one(trainer_.m_sh_rest_buf(), sh_u16);
     gather_swap_one(trainer_.v_sh_rest_buf(), sh_u16);
+    ctx_.drain_residency();
 }
 
 }  // namespace igs_metal

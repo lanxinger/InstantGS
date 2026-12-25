@@ -243,7 +243,7 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         if (opts.async_pipeline) opts.pinned_handles = std::move(batch_handles);
         if (iter <= cfg_.densify_until_iter) {
             opts.encode_step_stats = [&](void* enc, uint32_t /*bv*/, uint32_t vw, uint32_t vh) {
-                density_->encode_accumulate_step_stats(enc, vw, vh);
+                density_->encode_accumulate_step_stats(enc, vw, vh, trainer_->active_indirect_state());
             };
         }
         if (record_freq) {

@@ -54,7 +54,7 @@ struct ExternalBufferRef {
 class MetalRasterizer {
 public:
     explicit MetalRasterizer(MetalContext& ctx);
-    ~MetalRasterizer() = default;
+    ~MetalRasterizer();
 
     void upload_gaussians(const GaussianScene& scene);
     // Zero-copy binding of external id<MTLBuffer> slices (e.g. PyTorch MPS tensors).
@@ -80,16 +80,16 @@ public:
         std::vector<float>& out_chw,
         bool profile_stages = false);
 
-    // Renders RGBA/BGRA float-writable MTLTexture.
-    // If cmd_buf is non-null, encodes the final render pass onto cmd_buf (after scan readback);
-    // otherwise commits and waits synchronously.
+    // Renders RGBA/BGRA float-writable MTLTexture using a single Metal 4 indirect command buffer.
+    // If out_signal_value is non-null, commits asynchronously on MTL4CommandQueue and writes the
+    // MTLSharedEvent signal value for GPU-to-GPU sync; otherwise waits synchronously.
     RenderTimings render_to_texture(
         const CameraParams& cam,
         uint32_t width, uint32_t height,
         const std::array<float, 3>& bg,
         float scale_modifier,
         void* mtl_texture,
-        void* external_cmd_buf = nullptr);
+        uint64_t* out_signal_value = nullptr);
 
     // Renders Turbo inverse-depth map into RGBA/BGRA float-writable MTLTexture.
     RenderTimings render_depth_to_texture(
@@ -98,7 +98,7 @@ public:
         float near_depth, float far_depth,
         float scale_modifier,
         void* mtl_texture,
-        void* external_cmd_buf = nullptr);
+        uint64_t* out_signal_value = nullptr);
 
     // Training-mode forward/backward API (reuses all binning/sort buffers on GPU).
     RenderTimings forward_training(
@@ -130,6 +130,43 @@ public:
         MetalBuffer& out_chw_buf,
         RenderTimings* timings = nullptr);
 
+    // Wave 7: Single-CB GPU-driven indirect training API (eliminates cb1 -> CPU -> cb2 sync).
+    void ensure_indirect_pair_capacity(uint32_t min_pairs);
+    void force_indirect_pair_capacity(uint32_t cap);  // For overflow-recovery tests only.
+    uint32_t indirect_pair_capacity() const { return indirect_pair_capacity_; }
+    const MetalBuffer& indirect_state_buf() const { return indirect_state_; }
+    bool read_indirect_overflow(uint32_t& out_total_pairs) const;
+    void record_indirect_pairs(uint32_t total_pairs);
+    void flush_pending_texture() const;
+
+    void encode_training_prepare_and_bin_indirect(
+        void* encoder,
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        float scale_modifier,
+        MetalBuffer& out_chw_buf);
+
+    void encode_forward_training_render_indirect(
+        void* encoder,
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        MetalBuffer& out_chw_buf,
+        MetalBuffer* out_depth_buf = nullptr);
+
+    void encode_backward_preprocess_indirect(
+        void* encoder,
+        const CameraParams& cam,
+        uint32_t width, uint32_t height,
+        float scale_modifier,
+        const MetalBuffer& projected_grads_buf,
+        MetalBuffer& grad_means3D,
+        MetalBuffer& grad_scales_raw,
+        MetalBuffer& grad_rotations,
+        MetalBuffer& grad_opacities,
+        MetalBuffer& grad_sh_dc,
+        MetalBuffer& grad_sh_rest,
+        const MetalBuffer* grad_depth_proj = nullptr);
+
     void encode_forward_training_render(
         void* encoder,
         uint32_t width, uint32_t height,
@@ -150,7 +187,8 @@ public:
         uint32_t width, uint32_t height,
         const std::array<float, 3>& bg,
         const MetalBuffer& dL_dpixels_buf,
-        MetalBuffer& projected_grads_buf);
+        MetalBuffer& projected_grads_buf,
+        bool force_encode = false);
 
     void encode_backward_render_depth(
         void* encoder,
@@ -160,7 +198,8 @@ public:
         const MetalBuffer& dL_ddepth_buf,
         const MetalBuffer& rendered_depth_buf,
         MetalBuffer& projected_grads_buf,
-        MetalBuffer& grad_depth_proj_buf);
+        MetalBuffer& grad_depth_proj_buf,
+        bool force_encode = false);
 
     void encode_backward_preprocess(
         void* encoder,
@@ -310,6 +349,10 @@ private:
         uint32_t& grid_x, uint32_t& grid_y, uint32_t& num_tiles);
 
     void ensure_pair_capacity(uint32_t pairs);
+    void encode_binning_and_sort_indirect_on_encoder(
+        void* encoder,
+        uint32_t width, uint32_t height,
+        bool is_training);
 
     MetalContext& ctx_;
 
@@ -363,7 +406,13 @@ private:
     MetalBuffer tile_max_contrib_;
     MetalBuffer* last_sorted_vals_ = nullptr;
 
+    // Wave 7: GPU-driven indirect pipeline state.
+    MetalBuffer indirect_state_;
+    uint32_t indirect_pair_capacity_ = 0;
     uint32_t last_pairs_ = 0;
+    uint32_t last_indirect_total_ = 0;
+    bool indirect_cap_forced_ = false;
+    mutable void* pending_tex_cb_ = nullptr;
 };
 
 }  // namespace igs_metal
