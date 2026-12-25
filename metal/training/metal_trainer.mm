@@ -815,6 +815,8 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
     res.loss = static_cast<float>(loss_sum * double(inv_B));
     const double mean_mse = mse_sum * double(inv_B);
     res.psnr = mean_mse > 0.0 ? static_cast<float>(-10.0 * std::log10(mean_mse)) : 99.0f;
+    last_completed_loss_ = res.loss;
+    last_completed_psnr_ = res.psnr;
     res.total_ms = res.backward_render_ms + res.adam_ms;
     return res;
 }

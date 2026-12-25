@@ -1244,9 +1244,11 @@ void MetalRasterizer::encode_forward_training_render_depth(
 
     if (count_ == 0u || last_pairs_ == 0u) {
         last_sorted_vals_ = nullptr;
+        final_T_.resize(ctx_.mtl_device(), pixels * sizeof(float));
         std::memset(n_contrib_.data(), 0, pixels * sizeof(uint32_t));
         std::memset(tile_max_contrib_.data(), 0, static_cast<size_t>(num_tiles) * sizeof(uint32_t));
         std::memset(out_depth_buf.data(), 0, pixels * sizeof(float));
+        std::fill_n(final_T_.data_as<float>(), pixels, 1.0f);
         ctx_.encode_compute(encoder, "fill_background_buffer",
                             {out_chw_buf.binding()},
                             {{&ru, sizeof(ru)}},

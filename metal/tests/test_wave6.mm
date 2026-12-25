@@ -756,6 +756,74 @@ void test_5_async_pipeline_parity_and_bench(MetalContext& ctx) {
                 l_diff, max_p_diff, sync_ips, async_ips);
 }
 
+void test_6_codex_regressions(MetalContext& ctx) {
+    // 6a: Empty depth view resets final_T to 1.0f after an occupied view so depth loss stays zero.
+    const uint32_t W = 32, H = 24;
+    const size_t pixels = size_t(W) * H;
+    const float xyz[3] = {0.0f, 0.0f, 0.0f};
+    const float sc[3] = {std::log(0.4f), std::log(0.4f), std::log(0.4f)};
+    const float rot[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    const float op[1] = {3.0f};
+    const float dc[3] = {0.5f, 0.5f, 0.5f};
+    std::vector<float> rest(45, 0.0f);
+    MetalRasterizer rast(ctx);
+    GaussianScene gs{1, 0, 1.0f, xyz, sc, rot, op, dc, nullptr, 0, rest.data()};
+    rast.upload_gaussians(gs);
+
+    MetalBuffer pred_rgb, pred_d, gt_d, dL_d;
+    gt_d = ctx.make_buffer(pixels * sizeof(float));
+    std::fill_n(gt_d.data_as<float>(), pixels, 2.5f);
+
+    CameraParams cam_occ = make_lookat_cam({0.0f, 0.0f, -3.0f}, 0.55f);
+    CameraParams cam_empty = make_lookat_cam({0.0f, 0.0f, 3.0f}, 0.55f);
+    cam_empty.viewmatrix[2] = -cam_empty.viewmatrix[2];
+    cam_empty.viewmatrix[6] = -cam_empty.viewmatrix[6];
+    cam_empty.viewmatrix[10] = -cam_empty.viewmatrix[10];
+    // Move camera behind origin looking away so zero pairs are generated.
+    CameraParams cam_away = make_lookat_cam({0.0f, 0.0f, -3.0f}, 0.55f);
+    cam_away.viewmatrix[14] = -5.0f;  // push single Gaussian to z = -5 behind camera
+
+    auto render_d = [&](const CameraParams& c) {
+        rast.forward_training_prepare(c, W, H, 1.0f, pred_rgb);
+        void* cb = ctx.begin_command_buffer();
+        void* enc = ctx.begin_compute_encoder(cb);
+        rast.encode_forward_training_render_depth(enc, W, H, {0, 0, 0}, pred_rgb, pred_d);
+        MetalContext::end_compute_encoder(enc);
+        MetalContext::commit_and_wait(cb);
+    };
+    render_d(cam_occ);
+    bool had_occ = false;
+    for (size_t i = 0; i < pixels; ++i) if (1.0f - rast.final_T_buf().data_as<float>()[i] > 0.1f) had_occ = true;
+    check(had_occ, "expected occupied view to have transmittance < 0.9");
+
+    render_d(cam_away);
+    float min_t = 1.0f;
+    for (size_t i = 0; i < pixels; ++i) min_t = std::min(min_t, rast.final_T_buf().data_as<float>()[i]);
+    check(min_t == 1.0f, "empty depth view did not reset final_T to 1.0f");
+
+    MetalTrainer tr(ctx, rast);
+    const float empty_dl = tr.compute_depth_loss(
+        pred_d, gt_d, rast.final_T_buf(), W, H, DepthLossConfig{1.0f, DepthMode::Metric, 0.05f}, dL_d);
+    check(empty_dl == 0.0f, "empty depth view produced non-zero depth loss");
+    (void)cam_empty;
+
+    // 6b: Multi-view batch (B=2) updates last_completed_loss/psnr.
+    MetalBuffer targ = ctx.make_buffer(pixels * 3u * sizeof(float));
+    std::fill_n(targ.data_as<float>(), pixels * 3u, 0.25f);
+    LossConfig lc{0.8f, 0.2f, 0.0f, 1e-4f, 9e-4f};
+    AdamConfig ac{};
+    std::vector<CameraParams> cams{cam_occ, cam_occ};
+    std::vector<const MetalBuffer*> targs{&targ, &targ};
+    std::vector<uint32_t> ws{W, W}, hs{H, H};
+    BatchOptions bo{};
+    const auto res = tr.train_batch_step_ex(cams, targs, ws, hs, {0, 0, 0}, lc, ac, bo);
+    check(res.loss > 0.0f, "expected positive multi-view loss");
+    check(std::fabs(tr.last_completed_loss() - res.loss) < 1e-6f, "multi-view batch did not update last_completed_loss");
+    check(std::fabs(tr.last_completed_psnr() - res.psnr) < 1e-4f, "multi-view batch did not update last_completed_psnr");
+    std::printf("  [PASS] Test 6 (Codex regressions: emptyT, B>1)    empty_T=%.1f  dl=%.2f  b2_loss=%.4f\n",
+                min_t, empty_dl, tr.last_completed_loss());
+}
+
 }  // namespace
 
 int main() {
@@ -767,6 +835,7 @@ int main() {
         test_3_depth_supervised_convergence(ctx);
         test_4_depth_loader_formats_and_lru(ctx);
         test_5_async_pipeline_parity_and_bench(ctx);
+        test_6_codex_regressions(ctx);
         std::printf("\nALL WAVE 6 TESTS PASSED.\n");
         return 0;
     } catch (const std::exception& e) {

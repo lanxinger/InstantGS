@@ -1270,8 +1270,14 @@ int main(int argc, char** argv) {
                 else throw std::runtime_error("Unknown --depth_mode: " + dm);
             } else if (arg == "--lambda_depth") {
                 tcfg.lambda_depth = std::max(0.0f, std::stof(next()));
+            } else if (arg == "--depth_decay") {
+                tcfg.depth_decay = std::clamp(std::stof(next()), 0.0f, 1.0f);
             } else if (arg == "--depth_scale") {
                 load_opts.depth_scale = std::max(0.0f, std::stof(next()));
+            } else if (arg == "--async_pipeline") {
+                tcfg.async_pipeline = true;
+            } else if (arg == "--no_async_pipeline") {
+                tcfg.async_pipeline = false;
             } else if (arg == "--iterations") {
                 tcfg.iterations = static_cast<uint32_t>(std::max(1, std::stoi(next())));
             } else if (arg == "--steps-per-frame") {
@@ -1738,6 +1744,7 @@ int main(int argc, char** argv) {
         panel.split_x = initial_split_x;
         panel.min_opacity = min_opacity;
         panel.max_scale = max_scale;
+        panel.filter_2d_var = tcfg.filter_2d_var;
         panel.exposure_ev = exposure_ev;
         panel.gamma = gamma;
         panel.keyframe_count = user_keyframes.size();
