@@ -9,9 +9,12 @@ mapping canonical source image paths to collision-safe relative mask filenames.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+import os
 import sys
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -134,13 +137,13 @@ def _sigmoid_np(x: np.ndarray) -> np.ndarray:
     return (1.0 / (1.0 + np.exp(-xc))).astype(np.float32)
 
 
-def run_birefnet_mps(
+def iter_birefnet_mps(
     image_paths: list[Path],
     model_id: str = DEFAULT_BIREFNET_MODEL,
     resolution: int = 1024,
     batch_size: int = 2,
-) -> list[np.ndarray]:
-    """Runs BiRefNet Hugging Face PyTorch inference on Apple Silicon MPS (with CPU fallback)."""
+) -> Iterator[np.ndarray]:
+    """Yields BiRefNet probability mattes one image at a time (bounded memory)."""
     try:
         import torch
         from transformers import AutoModelForImageSegmentation  # type: ignore
@@ -157,7 +160,6 @@ def run_birefnet_mps(
     model.eval()
 
     bs = max(1, int(batch_size))
-    mattes: list[np.ndarray] = []
     with torch.no_grad():
         for start in range(0, len(image_paths), bs):
             chunk = image_paths[start : start + bs]
@@ -172,6 +174,7 @@ def run_birefnet_mps(
             except RuntimeError:
                 logits = _extract_birefnet_logits(model(inp.float()))
             probs = logits.float().sigmoid().detach().cpu().numpy()
+            del inp, logits
             if probs.ndim == 4 and probs.shape[1] == 1:
                 probs = probs[:, 0]
             elif probs.ndim == 2:
@@ -179,16 +182,26 @@ def run_birefnet_mps(
             if probs.shape[0] != len(chunk):
                 raise RuntimeError(f"Unexpected BiRefNet batch output shape {probs.shape} for {len(chunk)} images")
             for j in range(len(chunk)):
-                mattes.append(np.ascontiguousarray(probs[j], dtype=np.float32))
-    return mattes
+                yield np.ascontiguousarray(probs[j], dtype=np.float32)
+            del probs
 
 
-def run_birefnet_coreml(
+def run_birefnet_mps(
+    image_paths: list[Path],
+    model_id: str = DEFAULT_BIREFNET_MODEL,
+    resolution: int = 1024,
+    batch_size: int = 2,
+) -> list[np.ndarray]:
+    """Runs BiRefNet Hugging Face PyTorch inference on Apple Silicon MPS (with CPU fallback)."""
+    return list(iter_birefnet_mps(image_paths, model_id=model_id, resolution=resolution, batch_size=batch_size))
+
+
+def iter_birefnet_coreml(
     image_paths: list[Path],
     coreml_path: Path,
     resolution: int = 1024,
-) -> list[np.ndarray]:
-    """Runs BiRefNet inference through a CoreML .mlpackage / .mlmodelc."""
+) -> Iterator[np.ndarray]:
+    """Yields BiRefNet CoreML probability mattes one image at a time (bounded memory)."""
     try:
         import coremltools as ct  # type: ignore
     except ImportError as exc:
@@ -214,7 +227,6 @@ def run_birefnet_coreml(
         if len(shape) == 4 and shape[2] > 0 and shape[3] > 0:
             in_h, in_w = int(shape[2]), int(shape[3])
 
-    mattes: list[np.ndarray] = []
     for p in image_paths:
         if is_image_input:
             with Image.open(p) as im:
@@ -233,8 +245,16 @@ def run_birefnet_coreml(
         if float(np.nanmin(raw)) < -0.01 or float(np.nanmax(raw)) > 1.01:
             raw = _sigmoid_np(raw)
         raw = np.clip(np.where(np.isfinite(raw), raw, 0.0), 0.0, 1.0).astype(np.float32)
-        mattes.append(np.ascontiguousarray(raw))
-    return mattes
+        yield np.ascontiguousarray(raw)
+
+
+def run_birefnet_coreml(
+    image_paths: list[Path],
+    coreml_path: Path,
+    resolution: int = 1024,
+) -> list[np.ndarray]:
+    """Runs BiRefNet inference through a CoreML .mlpackage / .mlmodelc."""
+    return list(iter_birefnet_coreml(image_paths, coreml_path=coreml_path, resolution=resolution))
 
 
 def _import_c2s_helpers():
@@ -251,6 +271,58 @@ def _import_c2s_helpers():
     )
 
 
+def _discover_mask_dataset_images(dataset_dir: Path, fallback_discover) -> list[tuple[str, Path]]:
+    """Discovers the union of all images loaded by colmap_loader.mm (including paired train/test splits)."""
+    tf_names = [n for n in ("transforms_train.json", "transforms_test.json") if (dataset_dir / n).is_file()]
+    if not tf_names and (dataset_dir / "transforms.json").is_file():
+        tf_names = ["transforms.json"]
+    if tf_names:
+        ds_abs = os.path.normpath(os.path.abspath(str(dataset_dir)))
+        results: list[tuple[str, Path]] = []
+        seen_paths: set[Path] = set()
+        seen_keys: set[str] = set()
+        for name in tf_names:
+            tf = json.loads((dataset_dir / name).read_text())
+            for f in tf.get("frames", []):
+                fp = f.get("file_path", "")
+                if not fp:
+                    continue
+                raw_p = Path(fp)
+                if raw_p.is_absolute():
+                    p = raw_p
+                    logical_p = Path(os.path.normpath(os.path.abspath(str(raw_p))))
+                else:
+                    p = dataset_dir / fp
+                    logical_p = Path(os.path.normpath(os.path.join(ds_abs, fp)))
+                if not p.is_file():
+                    for ext in (".jpg", ".jpeg", ".png"):
+                        cand = p.with_suffix(ext)
+                        if cand.is_file():
+                            p = cand
+                            break
+                if not p.is_file():
+                    continue
+                canon = p.resolve()
+                if canon in seen_paths:
+                    continue
+                seen_paths.add(canon)
+                rel_posix = Path(os.path.relpath(str(logical_p), ds_abs)).as_posix()
+                if rel_posix != ".." and not rel_posix.startswith("../"):
+                    rel_stem = Path(rel_posix).with_suffix("").as_posix()
+                else:
+                    parent_name = logical_p.parent.name
+                    stem = logical_p.stem
+                    rel_stem = f"{parent_name}/{stem}" if parent_name and parent_name not in (".", "..") else stem
+                if rel_stem in seen_keys:
+                    digest = hashlib.sha256(str(canon).encode("utf-8")).hexdigest()[:8]
+                    rel_stem = f"{rel_stem}_{digest}"
+                seen_keys.add(rel_stem)
+                results.append((rel_stem, p))
+        if results:
+            return results
+    return fallback_discover(dataset_dir)
+
+
 def generate_birefnet_masks(
     dataset_dir: Path,
     out_dir: Path,
@@ -264,7 +336,7 @@ def generate_birefnet_masks(
     erode_px: int = 0,
     invert: bool = False,
     soft: bool = False,
-    predict_fn: Optional[Callable[[list[Path]], list[np.ndarray]]] = None,
+    predict_fn: Optional[Callable[[list[Path]], Iterable[np.ndarray]]] = None,
 ) -> Optional[Path]:
     """Generates BiRefNet foreground PNG masks with content-hashed caching.
 
@@ -276,7 +348,7 @@ def generate_birefnet_masks(
         dataset_dir = dataset_dir.parent
 
     discover_images, file_sig, coreml_sig, write_manifest = _import_c2s_helpers()
-    image_paths: list[tuple[str, Path]] = discover_images(dataset_dir)
+    image_paths: list[tuple[str, Path]] = _discover_mask_dataset_images(dataset_dir, discover_images)
     if not image_paths:
         return None
 
@@ -303,8 +375,6 @@ def generate_birefnet_masks(
     config_matches = False
     if manifest_path.is_file():
         try:
-            import json
-
             loaded = json.loads(manifest_path.read_text())
             if loaded.get("version") == 1 and loaded.get("config") == cfg_key and isinstance(loaded.get("frames"), dict):
                 prev_frames = loaded["frames"]
@@ -317,6 +387,9 @@ def generate_birefnet_masks(
             config_matches = False
 
     if not config_matches:
+        # Invalidate manifest before removing or replacing any cached PNG so an interrupted run
+        # can never leave old config metadata pointing at newly written masks.
+        manifest_path.unlink(missing_ok=True)
         for stale in list(mask_dir.rglob("*.png")):
             stale.unlink(missing_ok=True)
 
@@ -366,54 +439,73 @@ def generate_birefnet_masks(
         print(f"[auto_mask] Reusing {len(image_paths)} cached BiRefNet masks in {mask_dir}")
         return mask_dir
 
+    # Invalidate any existing manifest prior to writing replacement masks so partial/cancelled
+    # runs cannot poison subsequent cache hits.
+    manifest_path.unlink(missing_ok=True)
+
     missing_paths = [p for _, p in missing]
+    zero_count = 0
+    written_count = 0
     try:
         if predict_fn is not None:
-            mattes = predict_fn(missing_paths)
+            matte_iter: Iterable[np.ndarray] = predict_fn(missing_paths)
         elif coreml_path is not None:
             if not coreml_path.exists():
                 raise FileNotFoundError(f"BiRefNet CoreML package not found: {coreml_path}")
-            mattes = run_birefnet_coreml(missing_paths, coreml_path, resolution=res_snapped)
+            matte_iter = iter_birefnet_coreml(missing_paths, coreml_path, resolution=res_snapped)
         else:
-            mattes = run_birefnet_mps(
+            matte_iter = iter_birefnet_mps(
                 missing_paths,
                 model_id=model_id,
                 resolution=res_snapped,
                 batch_size=batch_size,
             )
+
+        # Stream mattes directly to disk so memory stays bounded to a single batch.
+        it = iter(matte_iter)
+        for rel_stem, img_p in missing:
+            try:
+                raw_matte = next(it)
+            except StopIteration:
+                raise RuntimeError(
+                    f"BiRefNet backend returned {written_count} mattes for {len(missing)} images"
+                )
+            with Image.open(img_p) as im:
+                orig_w, orig_h = im.size
+            mask_u8 = postprocess_matte(
+                raw_matte,
+                orig_w=orig_w,
+                orig_h=orig_h,
+                threshold=threshold,
+                dilate_px=dilate_px,
+                erode_px=erode_px,
+                invert=invert,
+                soft=soft,
+            )
+            valid_px = int(np.count_nonzero(mask_u8 > 127))
+            if valid_px == 0:
+                zero_count += 1
+                print(f"[auto_mask] WARNING: {rel_stem} produced 0 foreground pixels (threshold={threshold})")
+            dst = mask_dir / f"{rel_stem}.png"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(mask_u8, mode="L").save(dst)
+            written_count += 1
+            del raw_matte, mask_u8
+
+        # Detect excess mattes from custom backends
+        try:
+            next(it)
+            raise RuntimeError(f"BiRefNet backend returned more than {len(missing)} mattes for {len(missing)} images")
+        except StopIteration:
+            pass
     except Exception as exc:
         if mode == "auto":
             print(f"[auto_mask] BiRefNet unavailable ({exc}); continuing without auto-masks.")
             return None
         raise
 
-    if len(mattes) != len(missing):
-        raise RuntimeError(f"BiRefNet backend returned {len(mattes)} mattes for {len(missing)} images")
-
-    zero_count = 0
-    for (rel_stem, img_p), raw_matte in zip(missing, mattes):
-        with Image.open(img_p) as im:
-            orig_w, orig_h = im.size
-        mask_u8 = postprocess_matte(
-            raw_matte,
-            orig_w=orig_w,
-            orig_h=orig_h,
-            threshold=threshold,
-            dilate_px=dilate_px,
-            erode_px=erode_px,
-            invert=invert,
-            soft=soft,
-        )
-        valid_px = int(np.count_nonzero(mask_u8 > 127))
-        if valid_px == 0:
-            zero_count += 1
-            print(f"[auto_mask] WARNING: {rel_stem} produced 0 foreground pixels (threshold={threshold})")
-        dst = mask_dir / f"{rel_stem}.png"
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(mask_u8, mode="L").save(dst)
-
     _commit_manifest()
-    msg = f"[auto_mask] Generated {len(missing)} BiRefNet masks -> {mask_dir}"
+    msg = f"[auto_mask] Generated {written_count} BiRefNet masks -> {mask_dir}"
     if zero_count > 0:
         msg += f" ({zero_count} empty warning{'s' if zero_count != 1 else ''})"
     print(msg)

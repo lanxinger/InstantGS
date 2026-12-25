@@ -1077,38 +1077,58 @@ def main() -> int:
             resolved_depth_dir = mono_dir
             resolved_depth_mode = "pearson_disp"
 
+    def _dataset_has_existing_masks(ds_dir: Path) -> bool:
+        existing_masks_dir = ds_dir / "masks"
+        if existing_masks_dir.is_dir() and any(p.is_file() for p in existing_masks_dir.iterdir()):
+            return True
+        for tf_name in ("transforms.json", "transforms_train.json", "transforms_test.json"):
+            tf_path = ds_dir / tf_name
+            if not tf_path.is_file():
+                continue
+            try:
+                tf = json.loads(tf_path.read_text())
+                if any(bool(f.get("mask_path")) for f in tf.get("frames", [])):
+                    return True
+            except Exception:
+                pass
+        return False
+
     resolved_masks_dir: Optional[str] = args.masks
     if args.masks is None and args.auto_mask != "off":
-        existing_masks_dir = dataset_dir / "masks"
-        has_existing_masks = existing_masks_dir.is_dir() and any(
-            p.is_file() for p in existing_masks_dir.iterdir()
-        )
-        if args.auto_mask == "auto" and has_existing_masks:
-            print(f"[capture_to_splat] Existing masks detected at {existing_masks_dir}; skipping BiRefNet auto-mask.")
+        if args.auto_mask == "auto" and _dataset_has_existing_masks(dataset_dir):
+            print(f"[capture_to_splat] Existing masks detected for {dataset_dir}; skipping BiRefNet auto-mask.")
         else:
             scripts_dir = str(Path(__file__).resolve().parent)
             if scripts_dir not in sys.path:
                 sys.path.insert(0, scripts_dir)
-            from auto_mask import generate_birefnet_masks
+            try:
+                from auto_mask import generate_birefnet_masks
+            except ImportError as exc:
+                if args.auto_mask == "auto":
+                    print(f"[capture_to_splat] BiRefNet auto-mask unavailable ({exc}); continuing without auto-masks.")
+                    generate_birefnet_masks = None  # type: ignore[assignment]
+                else:
+                    raise
 
             # Always pass invert=False here so --invert-masks is applied solely by instantgs-train
             # (prevents double-inversion and lets users toggle inversion without regenerating masks).
-            mask_dir = generate_birefnet_masks(
-                dataset_dir=dataset_dir,
-                out_dir=out_dir,
-                mode=args.auto_mask,
-                model_id=args.mask_model,
-                coreml_path=args.mask_coreml,
-                resolution=args.mask_res,
-                batch_size=args.mask_batch,
-                threshold=args.mask_threshold,
-                dilate_px=args.mask_dilate,
-                erode_px=args.mask_erode,
-                invert=False,
-                soft=args.mask_soft,
-            )
-            if mask_dir is not None:
-                resolved_masks_dir = str(mask_dir)
+            if generate_birefnet_masks is not None:
+                mask_dir = generate_birefnet_masks(
+                    dataset_dir=dataset_dir,
+                    out_dir=out_dir,
+                    mode=args.auto_mask,
+                    model_id=args.mask_model,
+                    coreml_path=args.mask_coreml,
+                    resolution=args.mask_res,
+                    batch_size=args.mask_batch,
+                    threshold=args.mask_threshold,
+                    dilate_px=args.mask_dilate,
+                    erode_px=args.mask_erode,
+                    invert=False,
+                    soft=args.mask_soft,
+                )
+                if mask_dir is not None:
+                    resolved_masks_dir = str(mask_dir)
 
     if args.prepare_only:
         prep_meta = {

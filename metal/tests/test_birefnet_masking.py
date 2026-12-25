@@ -244,6 +244,124 @@ class TestBiRefNetMasking(unittest.TestCase):
             cmd = captured_cmds[0]
             self.assertEqual(cmd[cmd.index("--masks") + 1], "none")
 
+    def test_auto_mode_preserves_json_mask_path_and_handles_missing_deps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "scene"
+            out = Path(td) / "out"
+            _write_solid_rgb(ds / "images" / "v0.png", 24, 24, (100, 120, 140))
+            _write_solid_rgb(ds / "custom_masks" / "v0.png", 24, 24, (255, 255, 255))
+            tf = {
+                "w": 24, "h": 24, "fl_x": 20.0, "fl_y": 20.0,
+                "frames": [
+                    {
+                        "file_path": "images/v0.png",
+                        "mask_path": "custom_masks/v0.png",
+                        "transform_matrix": np.eye(4).tolist(),
+                    }
+                ],
+            }
+            (ds / "transforms.json").write_text(json.dumps(tf))
+
+            # 1) --auto-mask auto preserves per-frame mask_path without invoking BiRefNet
+            with mock.patch.object(am, "generate_birefnet_masks") as gm, \
+                 mock.patch.object(sys, "argv", [
+                     "capture_to_splat.py", str(ds), "-o", str(out),
+                     "--prepare-only", "--mono-depth", "off", "--auto-mask", "auto",
+                 ]):
+                rc = c2s.main()
+            self.assertEqual(rc, 0)
+            self.assertEqual(gm.call_count, 0)
+            prep = json.loads((out / "_prepared_dataset.json").read_text())
+            self.assertIsNone(prep["masks_dir"])
+
+            # 2) --auto-mask auto survives ImportError when auto_mask/numpy/PIL are unavailable
+            ds2 = Path(td) / "scene_nomask"
+            out2 = Path(td) / "out2"
+            _write_solid_rgb(ds2 / "images" / "v0.png", 24, 24, (100, 120, 140))
+            tf2 = {
+                "w": 24, "h": 24, "fl_x": 20.0, "fl_y": 20.0,
+                "frames": [{"file_path": "images/v0.png", "transform_matrix": np.eye(4).tolist()}],
+            }
+            (ds2 / "transforms.json").write_text(json.dumps(tf2))
+
+            import builtins
+            real_import = builtins.__import__
+
+            def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+                if name == "auto_mask":
+                    raise ImportError("No module named 'numpy'")
+                return real_import(name, globals, locals, fromlist, level)
+
+            with mock.patch.object(builtins, "__import__", side_effect=fake_import), \
+                 mock.patch.object(sys, "argv", [
+                     "capture_to_splat.py", str(ds2), "-o", str(out2),
+                     "--prepare-only", "--mono-depth", "off", "--auto-mask", "auto",
+                 ]):
+                rc = c2s.main()
+            self.assertEqual(rc, 0)
+            prep2 = json.loads((out2 / "_prepared_dataset.json").read_text())
+            self.assertIsNone(prep2["masks_dir"])
+
+            with mock.patch.object(builtins, "__import__", side_effect=fake_import), \
+                 mock.patch.object(sys, "argv", [
+                     "capture_to_splat.py", str(ds2), "-o", str(out2),
+                     "--prepare-only", "--mono-depth", "off", "--auto-mask", "on",
+                 ]):
+                with self.assertRaises(ImportError):
+                    c2s.main()
+
+    def test_paired_eval_split_streaming_and_interrupted_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "paired"
+            out = Path(td) / "out"
+            _write_solid_rgb(ds / "train" / "000.png", 24, 24, (255, 0, 0))
+            _write_solid_rgb(ds / "test" / "000.png", 24, 24, (0, 255, 0))
+            (ds / "transforms_train.json").write_text(json.dumps({
+                "w": 24, "h": 24, "fl_x": 20.0, "fl_y": 20.0,
+                "frames": [{"file_path": "train/000.png", "transform_matrix": np.eye(4).tolist()}],
+            }))
+            (ds / "transforms_test.json").write_text(json.dumps({
+                "w": 24, "h": 24, "fl_x": 20.0, "fl_y": 20.0,
+                "frames": [{"file_path": "test/000.png", "transform_matrix": np.eye(4).tolist()}],
+            }))
+
+            mask_dir = out / "_birefnet_masks"
+            stream_checked = False
+
+            def streaming_predict(paths: list[Path]):
+                nonlocal stream_checked
+                yield np.full((24, 24), 0.9, dtype=np.float32)
+                # First PNG must already be persisted before the generator produces the second matte.
+                stream_checked = (mask_dir / "train" / "000.png").is_file()
+                yield np.full((24, 24), 0.8, dtype=np.float32)
+
+            res_dir = am.generate_birefnet_masks(ds, out, mode="on", threshold=0.5, predict_fn=streaming_predict)
+            self.assertEqual(res_dir, mask_dir)
+            self.assertTrue(stream_checked)
+            self.assertTrue((mask_dir / "train" / "000.png").is_file())
+            self.assertTrue((mask_dir / "test" / "000.png").is_file())
+            manifest = json.loads((mask_dir / ".birefnet_cache_manifest.json").read_text())
+            self.assertEqual(len(manifest["mask_map"]), 2)
+
+            # Simulate interrupted regeneration under threshold=0.2 (fails after saving first mask)
+            def crashing_predict(paths: list[Path]):
+                yield np.full((24, 24), 0.3, dtype=np.float32)
+                raise RuntimeError("interrupted mid-run")
+
+            with self.assertRaises(RuntimeError):
+                am.generate_birefnet_masks(ds, out, mode="on", threshold=0.2, predict_fn=crashing_predict)
+            self.assertFalse((mask_dir / ".birefnet_cache_manifest.json").exists())
+
+            # Returning to threshold=0.5 must regenerate ALL frames (no mixed cache hit!)
+            seen_after: list[str] = []
+
+            def recover_predict(paths: list[Path]):
+                seen_after.extend(p.parent.name for p in paths)
+                return [np.full((24, 24), 0.9, dtype=np.float32) for _ in paths]
+
+            am.generate_birefnet_masks(ds, out, mode="on", threshold=0.5, predict_fn=recover_predict)
+            self.assertEqual(seen_after, ["train", "test"])
+
 
 if __name__ == "__main__":
     unittest.main()
