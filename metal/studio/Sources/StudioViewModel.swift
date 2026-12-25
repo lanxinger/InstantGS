@@ -214,15 +214,21 @@ final class StudioViewModel: ObservableObject {
         let stageDir = fm.temporaryDirectory.appendingPathComponent("InstantGS_Photos_\(stamp)", isDirectory: true)
         do {
             try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
-            var usedNames = Set<String>()
+            var usedStems = Set<String>()
             for (idx, u) in imgURLs.enumerated() {
-                var name = u.lastPathComponent
-                if usedNames.contains(name.lowercased()) {
-                    let ext = u.pathExtension
-                    let stem = u.deletingPathExtension().lastPathComponent
-                    name = ext.isEmpty ? "\(stem)_\(idx)" : "\(stem)_\(idx).\(ext)"
+                let ext = u.pathExtension
+                let stem = u.deletingPathExtension().lastPathComponent
+                var candStem = stem
+                if usedStems.contains(candStem.lowercased()) {
+                    candStem = "\(stem)_\(idx)"
+                    var dup = 1
+                    while usedStems.contains(candStem.lowercased()) {
+                        candStem = "\(stem)_\(idx)_\(dup)"
+                        dup += 1
+                    }
                 }
-                usedNames.insert(name.lowercased())
+                usedStems.insert(candStem.lowercased())
+                let name = ext.isEmpty ? candStem : "\(candStem).\(ext)"
                 let dst = stageDir.appendingPathComponent(name)
                 try fm.createSymbolicLink(at: dst, withDestinationURL: u.standardizedFileURL)
             }

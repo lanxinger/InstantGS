@@ -9,6 +9,7 @@ plus pearson_disp disparity .npy maps with canonical .da3_cache_manifest.json so
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -22,6 +23,63 @@ import numpy as np
 
 DEFAULT_DA3_POSE_MODEL = "depth-anything/DA3-LARGE"
 DEFAULT_VGGT_MODEL = "facebook/VGGT-1B"
+
+
+@dataclass(frozen=True)
+class PreprocessTransform:
+    """Tracks exact resize + padding mapping between an original image and network prediction grid."""
+    orig_w: int
+    orig_h: int
+    scaled_w: int
+    scaled_h: int
+    pad_left: int
+    pad_top: int
+
+
+def preprocess_images_for_vggt(
+    image_paths: list[Path],
+    target_size: int = 518,
+    patch_size: int = 14,
+) -> tuple[np.ndarray, list[PreprocessTransform]]:
+    """Letterbox-resizes images without cropping and symmetrically pads to a common ViT grid.
+
+    Returns (batch_nchw_f32 [1, N, 3, H_pad, W_pad] in [0, 1], per-view PreprocessTransform list).
+    """
+    from PIL import Image
+
+    if not image_paths:
+        raise ValueError("image_paths must be non-empty")
+
+    resized_imgs: list[np.ndarray] = []
+    meta: list[tuple[int, int, int, int]] = []
+    max_w = 0
+    max_h = 0
+
+    for p in image_paths:
+        with Image.open(p) as im:
+            rgb = im.convert("RGB")
+            orig_w, orig_h = rgb.size
+            scale = float(target_size) / float(max(orig_w, orig_h))
+            new_w = max(patch_size, int(round(orig_w * scale / patch_size)) * patch_size)
+            new_h = max(patch_size, int(round(orig_h * scale / patch_size)) * patch_size)
+            arr = np.asarray(rgb.resize((new_w, new_h), resample=Image.BICUBIC), dtype=np.float32) / 255.0
+            resized_imgs.append(arr)
+            meta.append((orig_w, orig_h, new_w, new_h))
+            max_w = max(max_w, new_w)
+            max_h = max(max_h, new_h)
+
+    batch = np.ones((1, len(image_paths), 3, max_h, max_w), dtype=np.float32)
+    transforms: list[PreprocessTransform] = []
+    for i, (arr, (orig_w, orig_h, new_w, new_h)) in enumerate(zip(resized_imgs, meta)):
+        pad_left = (max_w - new_w) // 2
+        pad_top = (max_h - new_h) // 2
+        batch[0, i, :, pad_top : pad_top + new_h, pad_left : pad_left + new_w] = arr.transpose(2, 0, 1)
+        transforms.append(PreprocessTransform(
+            orig_w=orig_w, orig_h=orig_h,
+            scaled_w=new_w, scaled_h=new_h,
+            pad_left=pad_left, pad_top=pad_top,
+        ))
+    return batch, transforms
 
 
 def _project_so3(R: np.ndarray) -> np.ndarray:
@@ -166,6 +224,7 @@ def export_neural_colmap_dataset(
     conf_percentile: float = 25.0,
     backend_tag: str = "neural",
     model_id: str = "",
+    transforms: Optional[list[PreprocessTransform]] = None,
 ) -> tuple[Path, int]:
     """Writes COLMAP sparse/0/{cameras.txt,images.txt,points3D.ply} and disparity maps.
 
@@ -256,10 +315,9 @@ def export_neural_colmap_dataset(
     frames_manifest: dict[str, object] = {}
     depth_map_manifest: dict[str, str] = {}
 
-    u_grid, v_grid = np.meshgrid(
-        np.arange(w_p, dtype=np.float64) + 0.5,
-        np.arange(h_p, dtype=np.float64) + 0.5,
-    )
+    if transforms is not None and len(transforms) != n:
+        raise ValueError(f"Expected {n} preprocess transforms, got {len(transforms)}")
+
     pct = float(np.clip(conf_percentile, 0.0, 95.0))
     per_view_budget = max(512, int(max_points * 2 // max(1, n)))
 
@@ -267,21 +325,36 @@ def export_neural_colmap_dataset(
     img_root = work_dir / "images"
 
     for i, img_path in enumerate(image_paths):
+        tf = transforms[i] if transforms is not None else None
+        pad_left = tf.pad_left if tf is not None else 0
+        pad_top = tf.pad_top if tf is not None else 0
+        active_w = tf.scaled_w if tf is not None else w_p
+        active_h = tf.scaled_h if tf is not None else h_p
+        if pad_left < 0 or pad_top < 0 or pad_left + active_w > w_p or pad_top + active_h > h_p:
+            raise ValueError(
+                f"Transform bounds ({pad_left}, {pad_top}, {active_w}, {active_h}) exceed prediction grid ({w_p}, {h_p})"
+            )
+
         with Image.open(img_path) as im:
             rgb_orig = im.convert("RGB")
             orig_w, orig_h = rgb_orig.size
-            rgb_small = np.asarray(
-                rgb_orig.resize((w_p, h_p), resample=Image.BILINEAR),
+            rgb_active = np.asarray(
+                rgb_orig.resize((active_w, active_h), resample=Image.BILINEAR),
                 dtype=np.uint8,
             )
 
         K = intr[i]
-        sx = float(orig_w) / float(w_p)
-        sy = float(orig_h) / float(h_p)
-        fx_orig = max(1.0, float(K[0, 0]) * sx)
-        fy_orig = max(1.0, float(K[1, 1]) * sy)
-        cx_orig = float(K[0, 2]) * sx
-        cy_orig = float(K[1, 2]) * sy
+        fx_p = max(1.0e-6, float(K[0, 0]))
+        fy_p = max(1.0e-6, float(K[1, 1]))
+        cx_active = float(K[0, 2]) - float(pad_left)
+        cy_active = float(K[1, 2]) - float(pad_top)
+
+        sx = float(orig_w) / float(active_w)
+        sy = float(orig_h) / float(active_h)
+        fx_orig = max(1.0, fx_p * sx)
+        fy_orig = max(1.0, fy_p * sy)
+        cx_orig = cx_active * sx
+        cy_orig = cy_active * sy
 
         R_w2c = _project_so3(ext[i, :3, :3])
         t_w2c = ext[i, :3, 3].astype(np.float64)
@@ -303,9 +376,9 @@ def export_neural_colmap_dataset(
         )
         img_lines.append("")
 
-        # Save disparity map for --depth_mode pearson_disp
-        d_pred = dep[i]
-        d_full = _resize_depth_f32(d_pred, orig_w, orig_h)
+        # Slice unpadded active region so padded borders never stretch into original-res depth/points.
+        d_active = dep[i, pad_top : pad_top + active_h, pad_left : pad_left + active_w]
+        d_full = _resize_depth_f32(d_active, orig_w, orig_h)
         rel_stem = Path(rel_name).with_suffix("").as_posix()
         dep_dst = dep_dir / f"{rel_stem}.npy"
         dep_dst.parent.mkdir(parents=True, exist_ok=True)
@@ -313,32 +386,32 @@ def export_neural_colmap_dataset(
         frames_manifest[rel_stem] = _file_sig(img_path)
         depth_map_manifest[str(img_path.resolve())] = f"{rel_stem}.npy"
 
-        # Unproject / collect valid 3D points
-        valid = np.isfinite(d_pred) & (d_pred > 1.0e-4)
+        # Unproject / collect valid 3D points from active (unpadded) pixels
+        valid = np.isfinite(d_active) & (d_active > 1.0e-4)
         if conf_arr is not None:
-            cv = conf_arr[i]
+            cv = conf_arr[i, pad_top : pad_top + active_h, pad_left : pad_left + active_w]
             valid = valid & np.isfinite(cv)
             if pct > 0.0 and np.any(valid):
                 thr = float(np.percentile(cv[valid], pct))
                 valid = valid & (cv >= thr)
 
         if wp_arr is not None:
-            pts_grid = wp_arr[i].astype(np.float64)
+            pts_grid = wp_arr[i, pad_top : pad_top + active_h, pad_left : pad_left + active_w].astype(np.float64)
             valid = valid & np.all(np.isfinite(pts_grid), axis=-1)
             pts_view = pts_grid[valid]
-            cols_view = rgb_small[valid]
+            cols_view = rgb_active[valid]
         else:
-            fx_p = max(1.0e-6, float(K[0, 0]))
-            fy_p = max(1.0e-6, float(K[1, 1]))
-            cx_p = float(K[0, 2])
-            cy_p = float(K[1, 2])
-            z = d_pred[valid].astype(np.float64)
-            x_c = (u_grid[valid] - cx_p) / fx_p * z
-            y_c = (v_grid[valid] - cy_p) / fy_p * z
+            u_grid, v_grid = np.meshgrid(
+                np.arange(active_w, dtype=np.float64) + 0.5,
+                np.arange(active_h, dtype=np.float64) + 0.5,
+            )
+            z = d_active[valid].astype(np.float64)
+            x_c = (u_grid[valid] - cx_active) / fx_p * z
+            y_c = (v_grid[valid] - cy_active) / fy_p * z
             p_cam = np.stack([x_c, y_c, z], axis=-1)
             # p_cam = R_w2c @ p_world + t_w2c  =>  p_world = (p_cam - t_w2c) @ R_w2c
             pts_view = (p_cam - t_w2c[None, :]) @ R_w2c
-            cols_view = rgb_small[valid]
+            cols_view = rgb_active[valid]
 
         if pts_view.shape[0] > per_view_budget:
             idx = rng.choice(pts_view.shape[0], size=per_view_budget, replace=False)
@@ -426,12 +499,15 @@ def run_da3_pose_mps(
 def run_vggt_mps(
     image_paths: list[Path],
     model_id: Optional[str] = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
-    """Runs Meta VGGT-1B feed-forward camera + depth + world-point prediction on Apple Silicon MPS."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], list[PreprocessTransform]]:
+    """Runs Meta VGGT-1B feed-forward camera + depth + world-point prediction on Apple Silicon MPS.
+
+    Uses letterbox-only preprocessing (zero cropping) and returns exact per-view transforms so
+    original-resolution intrinsics, depths, and point colors are recovered without distortion.
+    """
     import torch
     try:
         from vggt.models.vggt import VGGT  # type: ignore
-        from vggt.utils.load_fn import load_and_preprocess_images  # type: ignore
         from vggt.utils.pose_enc import pose_encoding_to_extri_intri  # type: ignore
     except ImportError as exc:
         raise RuntimeError(
@@ -445,8 +521,8 @@ def run_vggt_mps(
     model = VGGT.from_pretrained(resolved_model).to(device=device)
     model.eval()
 
-    images = load_and_preprocess_images([str(p) for p in image_paths]).to(device)
-    images_batch = images.unsqueeze(0) if images.ndim == 4 else images
+    batch_np, transforms = preprocess_images_for_vggt(image_paths, target_size=518, patch_size=14)
+    images_batch = torch.from_numpy(batch_np).to(device)
 
     with torch.no_grad():
         try:
@@ -466,7 +542,7 @@ def run_vggt_mps(
     depth = preds["depth"].detach().float().cpu().numpy()
     conf = preds["depth_conf"].detach().float().cpu().numpy() if "depth_conf" in preds else None
     world_pts = preds["world_points"].detach().float().cpu().numpy() if "world_points" in preds else None
-    return extr, intr, depth, conf, world_pts
+    return extr, intr, depth, conf, world_pts, transforms
 
 
 def _list_work_images(work_dir: Path) -> list[Path]:
@@ -491,14 +567,19 @@ def run_neural_pose_pipeline(
 ) -> tuple[Path, int]:
     """Runs neural pose + dense point initialization on work_dir/images and writes COLMAP sparse/0."""
     imgs = _list_work_images(work_dir)
+    transforms: Optional[list[PreprocessTransform]] = None
     if predictor_fn is not None:
-        extr, intr, depth, conf, world_pts = predictor_fn(imgs)
+        pred_out = predictor_fn(imgs)
+        if len(pred_out) == 6:
+            extr, intr, depth, conf, world_pts, transforms = pred_out
+        else:
+            extr, intr, depth, conf, world_pts = pred_out
         used_model = model_id or "custom"
     elif backend == "da3":
         extr, intr, depth, conf, world_pts = run_da3_pose_mps(imgs, model_id=model_id)
         used_model = model_id or DEFAULT_DA3_POSE_MODEL
     elif backend == "vggt":
-        extr, intr, depth, conf, world_pts = run_vggt_mps(imgs, model_id=model_id)
+        extr, intr, depth, conf, world_pts, transforms = run_vggt_mps(imgs, model_id=model_id)
         used_model = model_id or DEFAULT_VGGT_MODEL
     else:
         raise ValueError(f"Unknown neural pose backend: {backend}")
@@ -516,6 +597,7 @@ def run_neural_pose_pipeline(
         conf_percentile=conf_percentile,
         backend_tag=f"neural_{backend}",
         model_id=used_model,
+        transforms=transforms,
     )
 
 

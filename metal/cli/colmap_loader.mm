@@ -2357,8 +2357,7 @@ ColmapScene load_polycam_keyframes_impl(
         throw std::runtime_error("Invalid Polycam keyframes layout at: " + root.string());
     }
     const fs::path masks_folder = resolve_masks_dir(root, opts);
-    const fs::path explicit_depths = (opts.depths_dir == "none") ? fs::path{}
-                                   : (!opts.depths_dir.empty() ? fs::path(opts.depths_dir) : dep_dir);
+    const fs::path explicit_depths = (!opts.depths_dir.empty()) ? resolve_depths_dir(root, opts) : dep_dir;
 
     std::vector<fs::path> cam_files;
     for (const auto& e : fs::directory_iterator(cam_dir)) {
@@ -2498,8 +2497,7 @@ ColmapScene load_record3d_impl(
         throw std::runtime_error("Invalid Record3D layout (expected metadata + rgbd/): " + root.string());
     }
     const fs::path masks_folder = resolve_masks_dir(root, opts);
-    const fs::path explicit_depths = (opts.depths_dir == "none") ? fs::path{}
-                                   : (!opts.depths_dir.empty() ? fs::path(opts.depths_dir) : fs::path{});
+    const fs::path explicit_depths = (!opts.depths_dir.empty()) ? resolve_depths_dir(root, opts) : fs::path{};
 
     ColmapScene scene;
     scene.dataset_type = "Record3D";

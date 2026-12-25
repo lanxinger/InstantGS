@@ -247,6 +247,97 @@ class TestUnposedPipeline(unittest.TestCase):
             self.assertTrue(Path(prep["dataset_dir"], "sparse", "0", "points3D.ply").is_file())
             self.assertTrue(Path(prep["depths_dir"], ".da3_cache_manifest.json").is_file())
 
+    def test_vggt_mixed_portrait_landscape_unpad_and_intrinsics(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "work"
+            out = Path(td) / "out"
+            img_dir = work / "images"
+            img_dir.mkdir(parents=True)
+            p_port = img_dir / "portrait.png"
+            p_land = img_dir / "landscape.png"
+            _make_textured_image(p_port, 120, 200, seed=301)
+            _make_textured_image(p_land, 200, 120, seed=302)
+
+            batch, transforms = npose.preprocess_images_for_vggt([p_port, p_land], target_size=140, patch_size=14)
+            _, n, c, h_p, w_p = batch.shape
+            self.assertEqual((n, c, h_p, w_p), (2, 3, 140, 140))
+            self.assertGreater(transforms[0].pad_left, 0)
+            self.assertEqual(transforms[0].pad_top, 0)
+            self.assertEqual(transforms[1].pad_left, 0)
+            self.assertGreater(transforms[1].pad_top, 0)
+
+            extr = np.repeat(np.eye(3, 4)[None, :, :], 2, axis=0)
+            extr[:, 2, 3] = 2.0
+            intr = np.array([
+                [[100.0, 0.0, transforms[0].pad_left + transforms[0].scaled_w * 0.5],
+                 [0.0, 100.0, transforms[0].pad_top + transforms[0].scaled_h * 0.5],
+                 [0.0, 0.0, 1.0]],
+                [[100.0, 0.0, transforms[1].pad_left + transforms[1].scaled_w * 0.5],
+                 [0.0, 100.0, transforms[1].pad_top + transforms[1].scaled_h * 0.5],
+                 [0.0, 0.0, 1.0]],
+            ], dtype=np.float64)
+            # Fill padded border with invalid sentinel depth (99.0) and active region with distinct true depth (2.0 / 4.0)
+            depths = np.full((2, h_p, w_p), 99.0, dtype=np.float32)
+            t0, t1 = transforms[0], transforms[1]
+            depths[0, t0.pad_top : t0.pad_top + t0.scaled_h, t0.pad_left : t0.pad_left + t0.scaled_w] = 2.0
+            depths[1, t1.pad_top : t1.pad_top + t1.scaled_h, t1.pad_left : t1.pad_left + t1.scaled_w] = 4.0
+
+            dep_dir, reg = npose.export_neural_colmap_dataset(
+                work_dir=work, out_dir=out, image_paths=[p_port, p_land],
+                extrinsics_w2c=extr, intrinsics=intr, depths=depths,
+                transforms=transforms, max_points=2000, conf_percentile=0.0,
+            )
+            self.assertEqual(reg, 2)
+            cam_lines = [
+                ln.split() for ln in (work / "sparse" / "0" / "cameras.txt").read_text().splitlines()
+                if ln.strip() and not ln.startswith("#")
+            ]
+            # Portrait principal point must stay centered at (60, 100), not shifted by padding!
+            self.assertAlmostEqual(float(cam_lines[0][4]), 100.0 * (120.0 / t0.scaled_w), places=3)
+            self.assertAlmostEqual(float(cam_lines[0][5]), 100.0 * (200.0 / t0.scaled_h), places=3)
+            self.assertAlmostEqual(float(cam_lines[0][6]), 60.0, places=3)
+            self.assertAlmostEqual(float(cam_lines[0][7]), 100.0, places=3)
+            # Landscape principal point must stay centered at (100, 60)!
+            self.assertAlmostEqual(float(cam_lines[1][6]), 100.0, places=3)
+            self.assertAlmostEqual(float(cam_lines[1][7]), 60.0, places=3)
+            # Disparity maps must have zero contamination from the 99.0 padded borders!
+            d0 = np.load(dep_dir / "portrait.npy")
+            d1 = np.load(dep_dir / "landscape.npy")
+            self.assertEqual(d0.shape, (200, 120))
+            self.assertEqual(d1.shape, (120, 200))
+            self.assertTrue(np.allclose(d0, 0.5, atol=1e-5))
+            self.assertTrue(np.allclose(d1, 0.25, atol=1e-5))
+
+    def test_mixed_format_same_stem_unique_depth_maps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "mixed"
+            out = Path(td) / "out"
+            src.mkdir()
+            _make_textured_image(src / "frame.jpg", 80, 60, seed=401)
+            _make_textured_image(src / "frame.png", 80, 60, seed=402)
+            work_dir, kept = c2s.prepare_unposed_images(src, out)
+            self.assertEqual(kept, 2)
+            staged = sorted((work_dir / "images").iterdir())
+            stems = {p.stem.lower() for p in staged}
+            self.assertEqual(len(stems), 2)
+
+            extr = np.repeat(np.eye(3, 4)[None, :, :], 2, axis=0)
+            extr[:, 2, 3] = 2.0
+            intr = np.repeat(np.array([[[50.0, 0.0, 20.0], [0.0, 50.0, 15.0], [0.0, 0.0, 1.0]]]), 2, axis=0)
+            depths = np.stack([
+                np.full((30, 40), 2.0, dtype=np.float32),
+                np.full((30, 40), 5.0, dtype=np.float32),
+            ], axis=0)
+            dep_dir, _ = npose.export_neural_colmap_dataset(
+                work_dir=work_dir, out_dir=out, image_paths=staged,
+                extrinsics_w2c=extr, intrinsics=intr, depths=depths, max_points=500,
+            )
+            npys = sorted(dep_dir.glob("*.npy"))
+            self.assertEqual(len(npys), 2)
+            vals = sorted(float(np.load(p).mean()) for p in npys)
+            self.assertAlmostEqual(vals[0], 0.2, places=4)
+            self.assertAlmostEqual(vals[1], 0.5, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

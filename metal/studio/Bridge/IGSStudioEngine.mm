@@ -1764,7 +1764,13 @@ void populate_transforms_probe(
 }
 
 - (igs::CameraEntry)_activeCameraEntryAtIndex:(size_t)idx {
-    const auto& e = _model.train_cameras[idx];
+    igs::CameraEntry e = _model.train_cameras[idx];
+    if (_live && idx < _live->scene().train_views.size()) {
+        const auto& v = _live->scene().train_views[idx];
+        e.position = v.position;
+        e.rotation = v.rotation;
+        return e;
+    }
     if (!_live && _edit.has_base) {
         return transform_camera_entry(e, _edit.cur.rot, _edit.cur.trans, double(_edit.cur.scale));
     }

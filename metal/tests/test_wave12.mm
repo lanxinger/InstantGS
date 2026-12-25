@@ -642,6 +642,25 @@ bool test_raw_polycam_and_record3d_loaders(MetalContext& ctx) {
         std::printf("[Wave12] Raw Polycam keyframes: 3 views, LiDAR depth=%.3f m, %u pts, 6 live steps OK (loss=%.4f)\n",
                     d0, live.gaussian_count(), live.last_loss());
     }
+    // Verify dataset-relative depths_dir override resolves against capture root (not CWD) for Polycam
+    {
+        fs::create_directories(poly / "custom_depths");
+        std::vector<uint16_t> dep_custom(size_t(W) * H, 3500u);  // 3.5 m
+        for (int i = 0; i < 3; ++i) {
+            write_u16_png((poly / "custom_depths" / ("000" + std::to_string(i) + ".png")).string(), dep_custom.data(), W, H);
+        }
+        SceneLoadOptions lo{};
+        lo.resolution = 1;
+        lo.depths_dir = "custom_depths";
+        auto sc = load_scene(ctx, poly.string(), lo);
+        const float d_ov = sc.train_views[0].depth_f32.data_as<float>()[size_t(H / 2) * W + W / 2];
+        if (sc.depth_view_count != 3u || std::fabs(d_ov - 3.5f) > 1e-3f) {
+            std::fprintf(stderr, "FAIL: Polycam relative depths_dir override failed (count=%zu, d=%.4f)\n",
+                         sc.depth_view_count, d_ov);
+            fs::remove_all(base);
+            return false;
+        }
+    }
 
     // 2) Synthetic raw Record3D (metadata + rgbd/ with native LZFSE .depth)
     const fs::path r3d = base / "record3d_raw";
@@ -706,6 +725,25 @@ bool test_raw_polycam_and_record3d_loaders(MetalContext& ctx) {
         live.step(6);
         std::printf("[Wave12] Raw Record3D LZFSE: 3 views, depth=%.3f m (low-VRAM stream OK), %u pts, 6 live steps OK (loss=%.4f)\n",
                     d0, live.gaussian_count(), live.last_loss());
+    }
+    // Verify dataset-relative depths_dir override resolves against capture root for Record3D
+    {
+        fs::create_directories(r3d / "custom_depths");
+        std::vector<uint16_t> dep_custom(size_t(W) * H, 4200u);  // 4.2 m
+        for (int i = 0; i < 3; ++i) {
+            write_u16_png((r3d / "custom_depths" / (std::to_string(i) + ".png")).string(), dep_custom.data(), W, H);
+        }
+        SceneLoadOptions lo{};
+        lo.resolution = 1;
+        lo.depths_dir = "custom_depths";
+        auto sc = load_scene(ctx, r3d.string(), lo);
+        const float d_ov = sc.train_views[0].depth_f32.data_as<float>()[size_t(H / 2) * W + W / 2];
+        if (sc.depth_view_count != 3u || std::fabs(d_ov - 4.2f) > 1e-3f) {
+            std::fprintf(stderr, "FAIL: Record3D relative depths_dir override failed (count=%zu, d=%.4f)\n",
+                         sc.depth_view_count, d_ov);
+            fs::remove_all(base);
+            return false;
+        }
     }
 
     fs::remove_all(base);

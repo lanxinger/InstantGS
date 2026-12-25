@@ -274,17 +274,23 @@ def prepare_unposed_images(
     img_dir.mkdir(parents=True, exist_ok=True)
 
     # First stage/convert so sharpness scoring works even for HEIC/HEIF.
+    # Enforce unique lowercased stems across all extensions so COLMAP loader and
+    # neural depth maps (<stem>.npy) never collide for mixed-format inputs (e.g. frame.jpg + frame.png).
     staged: list[Path] = []
-    used_names: set[str] = set()
+    used_stems: set[str] = set()
     for idx, p in enumerate(imgs):
         ext = p.suffix.lower()
         stem = p.stem
         target_ext = ext if ext in {".jpg", ".jpeg", ".png"} else ".jpg"
-        cand_name = f"{stem}{target_ext}"
-        if cand_name.lower() in used_names:
-            cand_name = f"{stem}_{idx:04d}{target_ext}"
-        used_names.add(cand_name.lower())
-        dst = img_dir / cand_name
+        cand_stem = stem
+        if cand_stem.lower() in used_stems:
+            cand_stem = f"{stem}_{idx:04d}"
+            suffix_n = 1
+            while cand_stem.lower() in used_stems:
+                cand_stem = f"{stem}_{idx:04d}_{suffix_n}"
+                suffix_n += 1
+        used_stems.add(cand_stem.lower())
+        dst = img_dir / f"{cand_stem}{target_ext}"
         if ext in {".jpg", ".jpeg", ".png"}:
             try:
                 os.symlink(p.resolve(), dst)
