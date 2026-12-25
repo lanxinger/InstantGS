@@ -44,9 +44,10 @@ Key optimizations for Apple Silicon:
 - **Dependencies** (or install directly from the included Homebrew formula):
   ```bash
   brew install cmake ninja glfw
-  # Or install via the formula in metal/homebrew/:
-  brew install --formula metal/homebrew/instantgs-metal.rb
-  brew install --HEAD --formula metal/homebrew/instantgs-metal.rb
+  # Or install via a local Homebrew tap using metal/homebrew/instantgs-metal.rb:
+  brew tap-new --no-git local/instantgs
+  cp metal/homebrew/instantgs-metal.rb "$(brew --repository local/instantgs)/Formula/"
+  brew install local/instantgs/instantgs-metal
   ```
 
 Configure and build with CMake + Ninja:
