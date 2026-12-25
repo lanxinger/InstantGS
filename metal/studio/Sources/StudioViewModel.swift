@@ -33,6 +33,7 @@ final class StudioViewModel: ObservableObject {
     @Published var preprocess = PreprocessOptions()
     @Published var isPreprocessing: Bool = false
     @Published var preprocessedDepthsDir: String = ""
+    @Published var preprocessedMasksDir: String = ""
     @Published var localTools: [String: Bool] = [:]
     private var preprocessTask: Process?
 
@@ -266,6 +267,7 @@ final class StudioViewModel: ObservableObject {
         exportSelection.outputDir = pr.recommendedOutputDir
         exportSelection.baseName = url.deletingPathExtension().lastPathComponent
         preprocessedDepthsDir = ""
+        preprocessedMasksDir = ""
         params.depthsDir = ""
         params.masksDir = ""
 
@@ -350,6 +352,19 @@ final class StudioViewModel: ObservableObject {
         }
         let repo = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent("metal/scripts/capture_to_splat.py").path
+        if FileManager.default.isReadableFile(atPath: repo) {
+            return repo
+        }
+        return nil
+    }
+
+    private func findAutoMaskScript() -> String? {
+        if let bundled = Bundle.main.url(forResource: "auto_mask", withExtension: "py")?.path,
+           FileManager.default.isReadableFile(atPath: bundled) {
+            return bundled
+        }
+        let repo = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("metal/scripts/auto_mask.py").path
         if FileManager.default.isReadableFile(atPath: repo) {
             return repo
         }
@@ -489,6 +504,85 @@ final class StudioViewModel: ObservableObject {
         }
     }
 
+    func runBiRefNetAutoMaskOnly() {
+        guard let src = selectedURL else { return }
+        guard let py = findPythonBinary(), let script = findAutoMaskScript() else {
+            lastError = "Could not locate Python or auto_mask.py."
+            log(.error, lastError!)
+            return
+        }
+        let outDir = params.outputDir.isEmpty ? (probe?.recommendedOutputDir ?? src.path + "_instantgs") : params.outputDir
+        let datasetURL = (src.pathExtension.lowercased() == "json") ? src.deletingLastPathComponent() : src
+        lastError = nil
+        isPreprocessing = true
+        showLogDrawer = true
+        statusMessage = "Generating BiRefNet foreground masks..."
+        log(.info, "Starting BiRefNet auto-masking (\(preprocess.maskModel), \(preprocess.maskRes)px) on \(src.lastPathComponent)...")
+
+        var args = [
+            script, datasetURL.path, "-o", outDir,
+            "--mode", "on",
+            "--model", preprocess.maskModel,
+            "--res", "\(preprocess.maskRes)",
+            "--threshold", String(format: "%.3f", preprocess.maskThreshold),
+            "--dilate", "\(preprocess.maskDilatePx)",
+            "--erode", "\(preprocess.maskErodePx)",
+        ]
+        if !preprocess.maskCoremlPath.isEmpty {
+            args += ["--coreml", preprocess.maskCoremlPath]
+        }
+
+        workerQueue.async { [weak self] in
+            guard let proc = self?.launchInProcessGroup(executable: py, arguments: args) else { return }
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            Task { @MainActor [weak self] in self?.preprocessTask = proc }
+
+            var discoveredDir = ""
+            pipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
+                let data = fh.availableData
+                guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+                for line in text.split(separator: "\n") {
+                    let s = String(line)
+                    if s.hasPrefix("BIREFNET_OUT_DIR=") {
+                        discoveredDir = String(s.dropFirst("BIREFNET_OUT_DIR=".count))
+                    }
+                    Task { @MainActor [weak self] in self?.log(.info, s) }
+                }
+            }
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                pipe.fileHandleForReading.readabilityHandler = nil
+                let rc = proc.terminationStatus
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isPreprocessing = false
+                    self.preprocessTask = nil
+                    if rc == 0 && !discoveredDir.isEmpty {
+                        self.preprocessedMasksDir = discoveredDir
+                        self.params.masksDir = discoveredDir
+                        self.statusMessage = "BiRefNet masks ready"
+                        self.log(.success, "BiRefNet masks saved to \(discoveredDir)")
+                    } else {
+                        self.lastError = "BiRefNet exited with status \(rc). See Log Drawer for install hints."
+                        self.statusMessage = "BiRefNet failed"
+                        self.log(.warning, self.lastError!)
+                    }
+                }
+            } catch {
+                pipe.fileHandleForReading.readabilityHandler = nil
+                Task { @MainActor [weak self] in
+                    self?.isPreprocessing = false
+                    self?.preprocessTask = nil
+                    self?.lastError = error.localizedDescription
+                    self?.log(.error, error.localizedDescription)
+                }
+            }
+        }
+    }
+
     func runPosePreparationAndTrain() {
         guard let src = selectedURL else { return }
         guard let py = findPythonBinary(), let script = findCaptureScript() else {
@@ -524,6 +618,15 @@ final class StudioViewModel: ObservableObject {
         if preprocess.sfmBlurFilter { args.append("--blur-filter") }
         if !preprocess.neuralModel.isEmpty { args += ["--neural-model", preprocess.neuralModel] }
         if !preprocess.coremlPath.isEmpty { args += ["--depth-coreml", preprocess.coremlPath] }
+        args += [
+            "--auto-mask", preprocess.autoMaskMode.rawValue,
+            "--mask-model", preprocess.maskModel,
+            "--mask-res", "\(preprocess.maskRes)",
+            "--mask-threshold", String(format: "%.3f", preprocess.maskThreshold),
+            "--mask-dilate", "\(preprocess.maskDilatePx)",
+            "--mask-erode", "\(preprocess.maskErodePx)",
+        ]
+        if !preprocess.maskCoremlPath.isEmpty { args += ["--mask-coreml", preprocess.maskCoremlPath] }
 
         log(.info, "Launching pose estimation (\(preprocess.poseBackend.rawValue)) via capture_to_splat.py --prepare-only...")
         workerQueue.async { [weak self] in
@@ -575,6 +678,10 @@ final class StudioViewModel: ObservableObject {
                             self.params.useDepthSupervision = true
                             let dm = (obj["depth_mode"] as? String) ?? "pearson_disp"
                             self.params.depthMode = (dm == "metric") ? 1 : 3
+                        }
+                        if let maskPath = obj["masks_dir"] as? String, !maskPath.isEmpty {
+                            self.preprocessedMasksDir = maskPath
+                            self.params.masksDir = maskPath
                         }
                         if let recOpt = obj["recommend_opt_poses"] as? Bool, recOpt {
                             self.params.optPoses = true

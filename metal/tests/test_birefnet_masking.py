@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Unit tests for BiRefNet foreground auto-masking (auto_mask.py & capture_to_splat.py)."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+from PIL import Image
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+import auto_mask as am  # noqa: E402
+import capture_to_splat as c2s  # noqa: E402
+
+
+def _write_solid_rgb(path: Path, w: int, h: int, color: tuple[int, int, int]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.zeros((h, w, 3), dtype=np.uint8)
+    arr[..., 0] = color[0]
+    arr[..., 1] = color[1]
+    arr[..., 2] = color[2]
+    Image.fromarray(arr, mode="RGB").save(path)
+
+
+class TestBiRefNetMasking(unittest.TestCase):
+    def test_preprocess_shape_and_imagenet_normalization(self) -> None:
+        self.assertEqual(am.snap_resolution(1000), 992)
+        self.assertEqual(am.snap_resolution(1024), 1024)
+        self.assertEqual(am.snap_resolution(10), 64)
+
+        with tempfile.TemporaryDirectory() as td:
+            img_p = Path(td) / "sample.png"
+            _write_solid_rgb(img_p, 160, 120, (128, 64, 255))
+            chw, orig_sz = am.preprocess_image_for_birefnet(img_p, resolution=100)
+            self.assertEqual(orig_sz, (160, 120))
+            self.assertEqual(chw.dtype, np.float32)
+            self.assertEqual(chw.shape, (3, 96, 96))
+
+            exp_r = (128.0 / 255.0 - 0.485) / 0.229
+            exp_g = (64.0 / 255.0 - 0.456) / 0.224
+            exp_b = (255.0 / 255.0 - 0.406) / 0.225
+            self.assertTrue(np.allclose(chw[0], exp_r, atol=1e-5))
+            self.assertTrue(np.allclose(chw[1], exp_g, atol=1e-5))
+            self.assertTrue(np.allclose(chw[2], exp_b, atol=1e-5))
+
+    def test_postprocess_threshold_morphology_invert_and_soft(self) -> None:
+        matte = np.zeros((16, 16), dtype=np.float32)
+        matte[6:10, 6:10] = 0.8
+
+        # Binary threshold resize back to original 32x32
+        bin_mask = am.postprocess_matte(matte, 32, 32, threshold=0.5)
+        self.assertEqual(bin_mask.shape, (32, 32))
+        self.assertEqual(bin_mask.dtype, np.uint8)
+        self.assertEqual(set(np.unique(bin_mask).tolist()), {0, 255})
+        base_fg = int(np.count_nonzero(bin_mask == 255))
+
+        # High threshold yields empty mask
+        empty = am.postprocess_matte(matte, 32, 32, threshold=0.9)
+        self.assertEqual(int(np.count_nonzero(empty)), 0)
+
+        # Dilation grows foreground; erosion shrinks foreground
+        dilated = am.postprocess_matte(matte, 32, 32, threshold=0.5, dilate_px=2)
+        eroded = am.postprocess_matte(matte, 32, 32, threshold=0.5, erode_px=2)
+        self.assertGreater(int(np.count_nonzero(dilated == 255)), base_fg)
+        self.assertLess(int(np.count_nonzero(eroded == 255)), base_fg)
+
+        # Morphological closing (dilate + erode) fills a 1-px interior hole
+        holed = np.full((24, 24), 1.0, dtype=np.float32)
+        holed[12, 12] = 0.0
+        closed = am.postprocess_matte(holed, 24, 24, threshold=0.5, dilate_px=1, erode_px=1)
+        self.assertEqual(int(closed[12, 12]), 255)
+
+        # Invert flips 0 <-> 255 exactly
+        inv = am.postprocess_matte(matte, 32, 32, threshold=0.5, invert=True)
+        self.assertTrue(np.array_equal(inv, 255 - bin_mask))
+
+        # Soft matte preserves intermediate grayscale values
+        grad = np.linspace(0.0, 1.0, 32, dtype=np.float32)[None, :].repeat(16, axis=0)
+        soft = am.postprocess_matte(grad, 32, 16, soft=True)
+        self.assertGreater(len(np.unique(soft)), 10)
+        self.assertEqual(int(soft[0, 0]), 0)
+        self.assertEqual(int(soft[0, -1]), 255)
+
+    def test_cache_reuse_invalidation_and_orphan_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "dataset"
+            out = Path(td) / "out"
+            _write_solid_rgb(ds / "images" / "a.png", 32, 24, (100, 100, 100))
+            _write_solid_rgb(ds / "images" / "b.png", 32, 24, (120, 120, 120))
+
+            calls: list[list[str]] = []
+
+            def fake_predict(paths: list[Path]) -> list[np.ndarray]:
+                calls.append([p.name for p in paths])
+                return [np.full((16, 16), 0.9 if p.name == "a.png" else 0.1, dtype=np.float32) for p in paths]
+
+            # 1) First run generates both masks and warns on empty b.png
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                mask_dir = am.generate_birefnet_masks(ds, out, mode="on", predict_fn=fake_predict)
+            assert mask_dir is not None
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0], ["a.png", "b.png"])
+            self.assertIn("WARNING: b produced 0 foreground pixels", buf.getvalue())
+            manifest = json.loads((mask_dir / ".birefnet_cache_manifest.json").read_text())
+            self.assertEqual(manifest["version"], 1)
+            self.assertEqual(len(manifest["mask_map"]), 2)
+
+            # 2) Second identical run is a full cache hit
+            am.generate_birefnet_masks(ds, out, mode="on", predict_fn=fake_predict)
+            self.assertEqual(len(calls), 1)
+
+            # 3) Modifying one source image regenerates only that image
+            _write_solid_rgb(ds / "images" / "b.png", 32, 24, (200, 150, 90))
+            am.generate_birefnet_masks(ds, out, mode="on", predict_fn=fake_predict)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1], ["b.png"])
+
+            # 4) Orphan PNG is removed cleanly
+            orphan = mask_dir / "orphan.png"
+            _write_solid_rgb(orphan, 8, 8, (255, 255, 255))
+            am.generate_birefnet_masks(ds, out, mode="on", predict_fn=fake_predict)
+            self.assertFalse(orphan.exists())
+            self.assertEqual(len(calls), 2)
+
+            # 5) Config change (threshold) invalidates all cached masks
+            am.generate_birefnet_masks(ds, out, mode="on", threshold=0.3, predict_fn=fake_predict)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(calls[2], ["a.png", "b.png"])
+
+    def test_multicamera_colliding_stems_transforms_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "nerf"
+            out = Path(td) / "out"
+            _write_solid_rgb(ds / "cam0" / "000.png", 40, 30, (255, 0, 0))
+            _write_solid_rgb(ds / "cam1" / "000.png", 40, 30, (0, 255, 0))
+            tf = {
+                "w": 40, "h": 30, "fl_x": 35.0, "fl_y": 35.0,
+                "frames": [
+                    {"file_path": "cam0/000.png", "transform_matrix": np.eye(4).tolist()},
+                    {"file_path": "cam1/000.png", "transform_matrix": np.eye(4).tolist()},
+                ],
+            }
+            (ds / "transforms.json").write_text(json.dumps(tf))
+
+            def fake_predict(paths: list[Path]) -> list[np.ndarray]:
+                out_m = []
+                for p in paths:
+                    m = np.zeros((30, 40), dtype=np.float32)
+                    if p.parent.name == "cam0":
+                        m[:, :20] = 1.0
+                    else:
+                        m[:15, :] = 1.0
+                    out_m.append(m)
+                return out_m
+
+            mask_dir = am.generate_birefnet_masks(ds, out, mode="on", predict_fn=fake_predict)
+            assert mask_dir is not None
+            self.assertTrue((mask_dir / "cam0" / "000.png").is_file())
+            self.assertTrue((mask_dir / "cam1" / "000.png").is_file())
+            manifest = json.loads((mask_dir / ".birefnet_cache_manifest.json").read_text())
+            k0 = str((ds / "cam0" / "000.png").resolve())
+            k1 = str((ds / "cam1" / "000.png").resolve())
+            self.assertEqual(manifest["mask_map"][k0], "cam0/000.png")
+            self.assertEqual(manifest["mask_map"][k1], "cam1/000.png")
+
+    def test_capture_to_splat_prepare_only_and_cli_forwarding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "scene"
+            out = Path(td) / "out"
+            _write_solid_rgb(ds / "images" / "v0.png", 32, 24, (100, 120, 140))
+            _write_solid_rgb(ds / "images" / "v1.png", 32, 24, (140, 120, 100))
+            tf = {
+                "w": 32, "h": 24, "fl_x": 30.0, "fl_y": 30.0,
+                "frames": [
+                    {"file_path": "images/v0.png", "transform_matrix": np.eye(4).tolist()},
+                    {"file_path": "images/v1.png", "transform_matrix": np.eye(4).tolist()},
+                ],
+            }
+            (ds / "transforms.json").write_text(json.dumps(tf))
+            fake_mask_dir = out / "_birefnet_masks"
+            fake_mask_dir.mkdir(parents=True)
+
+            # 1) --prepare-only writes masks_dir into _prepared_dataset.json
+            with mock.patch.object(am, "generate_birefnet_masks", return_value=fake_mask_dir) as gm, \
+                 mock.patch.object(sys, "argv", [
+                     "capture_to_splat.py", str(ds), "-o", str(out),
+                     "--prepare-only", "--mono-depth", "off",
+                     "--auto-mask", "on", "--mask-res", "512",
+                     "--mask-threshold", "0.6", "--mask-dilate", "2", "--mask-erode", "1",
+                 ]):
+                rc = c2s.main()
+            self.assertEqual(rc, 0)
+            self.assertEqual(gm.call_count, 1)
+            self.assertFalse(gm.call_args.kwargs["invert"])
+            self.assertEqual(gm.call_args.kwargs["resolution"], 512)
+            self.assertAlmostEqual(gm.call_args.kwargs["threshold"], 0.6)
+            self.assertEqual(gm.call_args.kwargs["dilate_px"], 2)
+            self.assertEqual(gm.call_args.kwargs["erode_px"], 1)
+            prep = json.loads((out / "_prepared_dataset.json").read_text())
+            self.assertEqual(prep["masks_dir"], str(fake_mask_dir))
+
+            # 2) --auto-mask on --invert-masks passes invert=False to BiRefNet and --invert_masks to CLI
+            captured_cmds: list[list[str]] = []
+            with mock.patch.object(am, "generate_birefnet_masks", return_value=fake_mask_dir) as gm, \
+                 mock.patch.object(c2s, "find_train_binary", return_value=Path("/mock/instantgs-train")), \
+                 mock.patch.object(c2s.subprocess, "check_call", side_effect=lambda cmd: captured_cmds.append(cmd) or 0), \
+                 mock.patch.object(sys, "argv", [
+                     "capture_to_splat.py", str(ds), "-o", str(out),
+                     "--mono-depth", "off", "--no-sog", "--no-usdz",
+                     "--auto-mask", "on", "--invert-masks",
+                 ]):
+                rc = c2s.main()
+            self.assertEqual(rc, 0)
+            self.assertFalse(gm.call_args.kwargs["invert"])
+            self.assertEqual(len(captured_cmds), 1)
+            cmd = captured_cmds[0]
+            self.assertIn("--masks", cmd)
+            self.assertEqual(cmd[cmd.index("--masks") + 1], str(fake_mask_dir))
+            self.assertIn("--invert_masks", cmd)
+
+            # 3) Explicit --masks none overrides --auto-mask on
+            captured_cmds.clear()
+            with mock.patch.object(am, "generate_birefnet_masks") as gm, \
+                 mock.patch.object(c2s, "find_train_binary", return_value=Path("/mock/instantgs-train")), \
+                 mock.patch.object(c2s.subprocess, "check_call", side_effect=lambda cmd: captured_cmds.append(cmd) or 0), \
+                 mock.patch.object(sys, "argv", [
+                     "capture_to_splat.py", str(ds), "-o", str(out),
+                     "--mono-depth", "off", "--no-sog", "--no-usdz",
+                     "--auto-mask", "on", "--masks", "none",
+                 ]):
+                rc = c2s.main()
+            self.assertEqual(rc, 0)
+            self.assertEqual(gm.call_count, 0)
+            cmd = captured_cmds[0]
+            self.assertEqual(cmd[cmd.index("--masks") + 1], "none")
+
+
+if __name__ == "__main__":
+    unittest.main()

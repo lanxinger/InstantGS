@@ -111,6 +111,43 @@ enum MonoDepthMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum AutoMaskMode: String, CaseIterable, Identifiable {
+    case off = "off"
+    case on = "on"
+    case auto = "auto"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .off: return "Off"
+        case .on: return "Always On (BiRefNet)"
+        case .auto: return "Auto (if installed & no masks)"
+        }
+    }
+}
+
+enum BiRefNetPreset: String, CaseIterable, Identifiable {
+    case general = "ZhengPeng7/BiRefNet"
+    case lite = "ZhengPeng7/BiRefNet_lite"
+    case highRes = "ZhengPeng7/BiRefNet_HR"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .general: return "BiRefNet (General, 1024)"
+        case .lite: return "BiRefNet Lite (Fast, 1024)"
+        case .highRes: return "BiRefNet HR (Fine Edges, 2048)"
+        }
+    }
+
+    var recommendedRes: Int {
+        switch self {
+        case .general, .lite: return 1024
+        case .highRes: return 2048
+        }
+    }
+}
+
 enum PoseBackend: String, CaseIterable, Identifiable {
     case auto = "auto"
     case glomap = "glomap"
@@ -171,6 +208,14 @@ struct PreprocessOptions {
     var monoDepthMode: MonoDepthMode = .auto
     var depthModel: String = "depth-anything/DA3MONO-LARGE"
     var coremlPath: String = ""
+    var autoMaskMode: AutoMaskMode = .off
+    var maskPreset: BiRefNetPreset = .general
+    var maskModel: String = "ZhengPeng7/BiRefNet"
+    var maskRes: Int = 1024
+    var maskThreshold: Double = 0.5
+    var maskDilatePx: Int = 0
+    var maskErodePx: Int = 0
+    var maskCoremlPath: String = ""
 }
 
 struct TrainingParams {

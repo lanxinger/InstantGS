@@ -243,7 +243,7 @@ struct IngestInspectorView: View {
                             infoRow("Type", pr.kind)
                             infoRow("Views", pr.isVideo ? "Extract frames" : "\(pr.viewCount)")
                             infoRow("Depth", pr.hasSensorDepth ? "Detected" : "None (DA3 available)")
-                            infoRow("Masks", pr.hasMasks ? "Detected" : "None")
+                            infoRow("Masks", !vm.preprocessedMasksDir.isEmpty ? "BiRefNet ready" : (pr.hasMasks ? "Detected" : "None (BiRefNet available)"))
                             infoRow("Points", pr.hasSparsePoints ? "Sparse cloud" : "Random init")
                         } else {
                             Text("Choose or drop a capture dataset, video, or trained splat file.")
@@ -294,6 +294,70 @@ struct IngestInspectorView: View {
                                     vm.runDA3MonoDepthOnly()
                                 } label: {
                                     Label(vm.isPreprocessing ? "Running DA3…" : "Generate DA3 Depths", systemImage: "sparkles")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .disabled(vm.isPreprocessing)
+                                .controlSize(.small)
+                            }
+                            if vm.isPreprocessing {
+                                Button("Cancel", role: .destructive) {
+                                    vm.cancelPreprocess()
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+
+                        inspectorCard("Auto-Masking (BiRefNet)", icon: "theatermasks") {
+                            Picker("Mode", selection: $vm.preprocess.autoMaskMode) {
+                                ForEach(AutoMaskMode.allCases) { m in
+                                    Text(m.title).tag(m)
+                                }
+                            }
+                            .font(.caption)
+                            Picker("Preset", selection: $vm.preprocess.maskPreset) {
+                                ForEach(BiRefNetPreset.allCases) { p in
+                                    Text(p.title).tag(p)
+                                }
+                            }
+                            .font(.caption)
+                            .onChange(of: vm.preprocess.maskPreset) { _, newPreset in
+                                vm.preprocess.maskModel = newPreset.rawValue
+                                vm.preprocess.maskRes = newPreset.recommendedRes
+                            }
+                            TextField("Model ID", text: $vm.preprocess.maskModel)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption2.monospaced())
+                            Picker("Resolution", selection: $vm.preprocess.maskRes) {
+                                Text("512 (Fast)").tag(512)
+                                Text("1024 (Default)").tag(1024)
+                                Text("2048 (HR)").tag(2048)
+                            }
+                            .font(.caption2)
+                            HStack {
+                                Text("Threshold")
+                                    .font(.caption2)
+                                Spacer()
+                                Text(String(format: "%.2f", vm.preprocess.maskThreshold))
+                                    .font(.caption2.monospacedDigit())
+                            }
+                            Slider(value: $vm.preprocess.maskThreshold, in: 0.05...0.95, step: 0.05)
+                            Stepper("Dilate: \(vm.preprocess.maskDilatePx) px", value: $vm.preprocess.maskDilatePx, in: 0...16)
+                                .font(.caption2)
+                            Stepper("Erode: \(vm.preprocess.maskErodePx) px", value: $vm.preprocess.maskErodePx, in: 0...16)
+                                .font(.caption2)
+                            if !vm.preprocessedMasksDir.isEmpty {
+                                Label("BiRefNet masks ready", systemImage: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.igsAccent)
+                            }
+                            if vm.probe?.isVideo == false && vm.probe?.isUnposedImages == false {
+                                Button {
+                                    vm.runBiRefNetAutoMaskOnly()
+                                } label: {
+                                    let label = vm.isPreprocessing
+                                        ? "Running BiRefNet…"
+                                        : (vm.preprocessedMasksDir.isEmpty ? "Generate BiRefNet Masks" : "Regenerate BiRefNet Masks")
+                                    Label(label, systemImage: "sparkles")
                                         .frame(maxWidth: .infinity)
                                 }
                                 .disabled(vm.isPreprocessing)

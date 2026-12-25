@@ -350,6 +350,9 @@ if(INSTANTGS_BUILD_STUDIO)
             "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/Bridge/InstantGSStudio-Bridging-Header.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/Resources/Info.plist"
             "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/build_studio_app.sh"
+            "${CMAKE_CURRENT_SOURCE_DIR}/metal/scripts/capture_to_splat.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/metal/scripts/neural_pose.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/metal/scripts/auto_mask.py"
         COMMENT "Building InstantGSStudio.app (SwiftUI + Metal 4.1)"
         VERBATIM
     )

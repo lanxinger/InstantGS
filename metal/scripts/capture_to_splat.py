@@ -981,6 +981,24 @@ def main() -> int:
     ap.add_argument("--masks", default=None, help="Optional masks directory or 'none'")
     ap.add_argument("--alpha-masks", action="store_true", help="Use image alpha channel as training mask")
     ap.add_argument("--invert-masks", action="store_true", help="Invert training masks")
+    ap.add_argument("--auto-mask", choices=("off", "on", "auto"), default="off",
+                    help="Run BiRefNet foreground auto-masking (off|on|auto)")
+    ap.add_argument("--mask-model", default="ZhengPeng7/BiRefNet",
+                    help="Hugging Face model ID for BiRefNet MPS backend")
+    ap.add_argument("--mask-coreml", type=Path, default=None,
+                    help="Optional path to a BiRefNet CoreML .mlpackage")
+    ap.add_argument("--mask-res", type=int, default=1024,
+                    help="BiRefNet inference resolution (multiple of 32)")
+    ap.add_argument("--mask-batch", type=int, default=2,
+                    help="Batch size for BiRefNet MPS inference")
+    ap.add_argument("--mask-threshold", type=float, default=0.5,
+                    help="Foreground probability threshold in [0, 1]")
+    ap.add_argument("--mask-dilate", type=int, default=0,
+                    help="Mask dilation radius in pixels")
+    ap.add_argument("--mask-erode", type=int, default=0,
+                    help="Mask erosion radius in pixels")
+    ap.add_argument("--mask-soft", action="store_true",
+                    help="Save 8-bit soft alpha matte instead of binary 0/255 PNG")
     ap.add_argument("--no-undistort", action="store_true", help="Disable automatic lens undistortion")
     ap.add_argument("--sh-degree", type=int, default=None, help="Max spherical harmonics degree (0..3)")
     ap.add_argument("--batch-size", type=int, default=0, help="Explicit views per training step (0=auto/progressive)")
@@ -1059,11 +1077,45 @@ def main() -> int:
             resolved_depth_dir = mono_dir
             resolved_depth_mode = "pearson_disp"
 
+    resolved_masks_dir: Optional[str] = args.masks
+    if args.masks is None and args.auto_mask != "off":
+        existing_masks_dir = dataset_dir / "masks"
+        has_existing_masks = existing_masks_dir.is_dir() and any(
+            p.is_file() for p in existing_masks_dir.iterdir()
+        )
+        if args.auto_mask == "auto" and has_existing_masks:
+            print(f"[capture_to_splat] Existing masks detected at {existing_masks_dir}; skipping BiRefNet auto-mask.")
+        else:
+            scripts_dir = str(Path(__file__).resolve().parent)
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            from auto_mask import generate_birefnet_masks
+
+            # Always pass invert=False here so --invert-masks is applied solely by instantgs-train
+            # (prevents double-inversion and lets users toggle inversion without regenerating masks).
+            mask_dir = generate_birefnet_masks(
+                dataset_dir=dataset_dir,
+                out_dir=out_dir,
+                mode=args.auto_mask,
+                model_id=args.mask_model,
+                coreml_path=args.mask_coreml,
+                resolution=args.mask_res,
+                batch_size=args.mask_batch,
+                threshold=args.mask_threshold,
+                dilate_px=args.mask_dilate,
+                erode_px=args.mask_erode,
+                invert=False,
+                soft=args.mask_soft,
+            )
+            if mask_dir is not None:
+                resolved_masks_dir = str(mask_dir)
+
     if args.prepare_only:
         prep_meta = {
             "dataset_dir": str(dataset_dir),
             "depths_dir": str(resolved_depth_dir) if resolved_depth_dir is not None else None,
             "depth_mode": resolved_depth_mode,
+            "masks_dir": resolved_masks_dir,
             "capture_kind": kind,
             "image_count": int(n_imgs),
             "registered_views": int(n_imgs),
@@ -1108,8 +1160,8 @@ def main() -> int:
         cmd.extend(["--lambda_distort", str(args.lambda_distort)])
     if args.lambda_opacity_reg is not None:
         cmd.extend(["--lambda_opacity_reg", str(args.lambda_opacity_reg)])
-    if args.masks is not None:
-        cmd.extend(["--masks", args.masks])
+    if resolved_masks_dir is not None:
+        cmd.extend(["--masks", resolved_masks_dir])
     if args.alpha_masks:
         cmd.append("--alpha_masks")
     if args.invert_masks:

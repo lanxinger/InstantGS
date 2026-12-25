@@ -260,6 +260,59 @@ struct ConfigureInspectorView: View {
                             .font(.caption)
                         Toggle("Invert Masks", isOn: $vm.params.invertMasks)
                             .font(.caption)
+                        if !vm.preprocessedMasksDir.isEmpty {
+                            Label("BiRefNet masks ready", systemImage: "checkmark.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(Color.igsAccent)
+                        }
+                        if vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true {
+                            Picker("Auto-Mask (BiRefNet)", selection: $vm.preprocess.autoMaskMode) {
+                                ForEach(AutoMaskMode.allCases) { m in
+                                    Text(m.title).tag(m)
+                                }
+                            }
+                            .font(.caption2)
+                        } else if vm.probe != nil && vm.probe?.isTrainedScene == false {
+                            DisclosureGroup("Auto-Mask with BiRefNet") {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Picker("Preset", selection: $vm.preprocess.maskPreset) {
+                                        ForEach(BiRefNetPreset.allCases) { p in
+                                            Text(p.title).tag(p)
+                                        }
+                                    }
+                                    .font(.caption2)
+                                    .onChange(of: vm.preprocess.maskPreset) { _, newPreset in
+                                        vm.preprocess.maskModel = newPreset.rawValue
+                                        vm.preprocess.maskRes = newPreset.recommendedRes
+                                    }
+                                    HStack {
+                                        Text("Threshold")
+                                            .font(.caption2)
+                                        Spacer()
+                                        Text(String(format: "%.2f", vm.preprocess.maskThreshold))
+                                            .font(.caption2.monospacedDigit())
+                                    }
+                                    Slider(value: $vm.preprocess.maskThreshold, in: 0.05...0.95, step: 0.05)
+                                    Stepper("Dilate: \(vm.preprocess.maskDilatePx) px", value: $vm.preprocess.maskDilatePx, in: 0...16)
+                                        .font(.caption2)
+                                    Stepper("Erode: \(vm.preprocess.maskErodePx) px", value: $vm.preprocess.maskErodePx, in: 0...16)
+                                        .font(.caption2)
+                                    Button {
+                                        vm.runBiRefNetAutoMaskOnly()
+                                    } label: {
+                                        let label = vm.isPreprocessing
+                                            ? "Running BiRefNet…"
+                                            : (vm.preprocessedMasksDir.isEmpty ? "Generate BiRefNet Masks" : "Regenerate BiRefNet Masks")
+                                        Label(label, systemImage: "sparkles")
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                    .disabled(vm.isPreprocessing)
+                                    .controlSize(.small)
+                                }
+                                .padding(.top, 4)
+                            }
+                            .font(.caption2.weight(.medium))
+                        }
                         Stepper("LRU Cache: \(vm.params.lowVramMB == 0 ? "Off" : "\(vm.params.lowVramMB) MB")",
                                 value: $vm.params.lowVramMB, in: 0...4096, step: 256)
                             .font(.caption2)
