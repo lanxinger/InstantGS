@@ -124,7 +124,8 @@ kernel void accumulate_freq_stats(
     device const float* projected_grads       [[buffer(4)]],
     device const float* st_map                [[buffer(5)]],
     device FreqStats* freq_stats              [[buffer(6)]],
-    constant FreqStatsUniforms& u             [[buffer(7)]],
+    device const uchar* mask                  [[buffer(7)]],
+    constant FreqStatsUniforms& u             [[buffer(8)]],
     uint idx                                  [[thread_position_in_grid]])
 {
     if (idx >= u.count) return;
@@ -161,6 +162,12 @@ kernel void accumulate_freq_stats(
     const float L22 = sqrt(max(cov_yy - L21 * L21, 1.0e-6f));
     const float sx = g.x + L11 * ex;
     const float sy = g.y + (L21 * ex + L22 * ey);
+
+    if (u.has_mask != 0u) {
+        const int mx = clamp(int(rint(sx)), 0, int(u.width) - 1);
+        const int my = clamp(int(rint(sy)), 0, int(u.height) - 1);
+        if (mask[uint64_t(my) * uint64_t(u.width) + uint64_t(mx)] == 0u) return;
+    }
 
     const float inv_wl = sample_st_bilinear(st_map, u.width, u.height, sx, sy);
 

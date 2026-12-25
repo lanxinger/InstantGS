@@ -304,6 +304,39 @@ def test_external_buffer_detach_on_staged_upload():
     print(f"  [PASS] Test 7 (Detach ext -> staged upload) max_mps_mutation={max_mut:.2e}")
 
 
+def test_masked_loss_and_ssim():
+    ctx = igs.MetalContext(os.path.join(ROOT, "build/instantgs_metal.metallib"))
+    rast = igs.MetalRasterizer(ctx)
+    P, W, H = 8, 40, 30
+    rast.upload_gaussians(
+        np.zeros((P, 3), dtype=np.float32),
+        np.full((P, 3), -1.5, dtype=np.float32),
+        np.tile(np.array([1, 0, 0, 0], dtype=np.float32), (P, 1)),
+        np.zeros((P,), dtype=np.float32),
+        np.zeros((P, 3), dtype=np.float32),
+    )
+    trainer = igs.MetalTrainer(ctx, rast)
+    rng = np.random.default_rng(11)
+    pred = rng.uniform(0.1, 0.9, (3, H, W)).astype(np.float32)
+    targ = rng.uniform(0.1, 0.9, (3, H, W)).astype(np.float32)
+    mask = np.ones((H, W), dtype=np.uint8)
+    mask[8:20, 10:25] = 0
+    pred_c, targ_c = pred.copy(), targ.copy()
+    pred_c[:, mask == 0] = 50.0
+    targ_c[:, mask == 0] = -50.0
+
+    l0, mse0, g0 = trainer.compute_loss(pred, targ, mask=mask)
+    l1, mse1, g1 = trainer.compute_loss(pred_c, targ_c, mask=mask)
+    assert abs(l0 - l1) < 1e-6 and abs(mse0 - mse1) < 1e-6
+    assert np.max(np.abs(g0[:, mask == 0])) == 0.0
+    assert np.max(np.abs(g0 - g1)) < 1e-6
+
+    p0, s0 = trainer.eval_psnr_ssim(pred, targ, mask=mask)
+    p1, s1 = trainer.eval_psnr_ssim(pred_c, targ_c, mask=mask)
+    assert abs(p0 - p1) < 1e-5 and abs(s0 - s1) < 1e-6
+    print(f"  [PASS] Test 8 (Python masked loss & SSIM)   loss={l0:.4f}  psnr={p0:.2f} dB  ssim={s0:.4f}")
+
+
 if __name__ == "__main__":
     print(f"InstantGS Metal Python/PyTorch MPS Test Suite (torch={torch.__version__}, mps={torch.backends.mps.is_available()})\n")
     test_numpy_and_sh_pack()
@@ -312,4 +345,5 @@ if __name__ == "__main__":
     test_python_live_session()
     test_zero_copy_mps_parity()
     test_external_buffer_detach_on_staged_upload()
+    test_masked_loss_and_ssim()
     print("\nALL PYTHON/MPS TESTS PASSED.")

@@ -27,8 +27,12 @@ namespace {
 constexpr const char* kUsage =
     "instantgs-train -s SOURCE_PATH -m MODEL_PATH [-i images] [-r RES] "
     "[--iterations N] [--eval] [--white_background] [--compact_box_mult M] "
-    "[--lambda_dssim D] [--max_gaussians K] [--batch_size B] "
-    "[--progressive | --no_progressive] [--fp32_sh_moments] [--sh_degree D] "
+    "[--lambda_dssim D] [--lambda_opacity_reg F] [--lambda_scale_reg F] "
+    "[--max_gaussians K] [--prune_max_scale F] [--densify_until_iter N] "
+    "[--batch_size B] [--progressive | --no_progressive] [--fp32_sh_moments] [--sh_degree D] "
+    "[--masks DIR|none] [--alpha_masks] [--invert_masks] [--no_undistort] "
+    "[--appearance] [--appearance_lr F] [--appearance_reg F] "
+    "[--low_vram] [--image_cache_mb N] "
     "[--export_splat PATH] [--export_spz PATH]";
 
 constexpr float kShC0 = 0.28209479177387814f;
@@ -36,32 +40,45 @@ constexpr float kShC0 = 0.28209479177387814f;
 double peak_rss_mb() {
     struct rusage ru{};
     if (getrusage(RUSAGE_SELF, &ru) != 0) return 0.0;
-    // On macOS ru_maxrss is in bytes.
     return static_cast<double>(ru.ru_maxrss) / (1024.0 * 1024.0);
 }
 
 struct EvalMetrics {
     float psnr = 0.0f;
     float ssim = 0.0f;
+    size_t evaluated_views = 0;
 };
 
 EvalMetrics eval_views_metrics(
+    igs_metal::MetalContext& ctx,
     igs_metal::MetalRasterizer& rast,
     igs_metal::MetalTrainer& trainer,
+    igs_metal::ViewImageCache& cache,
     const std::vector<igs_metal::ColmapView>& views,
     const std::array<float, 3>& bg) {
     if (views.empty()) return {};
     double sum_psnr = 0.0, sum_ssim = 0.0;
+    size_t count = 0;
     for (const auto& v : views) {
-        rast.forward_training(v.camera, v.width, v.height, bg, 1.0f, trainer.pred_buf());
-        float psnr = 0.0f, ssim = 0.0f;
-        trainer.eval_psnr_ssim(trainer.pred_buf(), v.image_chw, v.width, v.height, psnr, ssim);
-        sum_psnr += double(psnr);
-        sum_ssim += double(ssim);
+        @autoreleasepool {
+            const igs_metal::MetalBuffer* img_p = nullptr;
+            const igs_metal::MetalBuffer* mask_p = nullptr;
+            uint32_t vp = 0u;
+            cache.get_full_res(ctx, v, img_p, mask_p, vp);
+            if (mask_p != nullptr && vp == 0u) continue;
+            rast.forward_training(v.camera, v.width, v.height, bg, 1.0f, trainer.pred_buf());
+            float psnr = 0.0f, ssim = 0.0f;
+            trainer.eval_psnr_ssim(trainer.pred_buf(), *img_p, v.width, v.height, psnr, ssim, mask_p, vp);
+            sum_psnr += double(psnr);
+            sum_ssim += double(ssim);
+            ++count;
+        }
     }
+    if (count == 0u) return {};
     return {
-        static_cast<float>(sum_psnr / double(views.size())),
-        static_cast<float>(sum_ssim / double(views.size())),
+        static_cast<float>(sum_psnr / double(count)),
+        static_cast<float>(sum_ssim / double(count)),
+        count,
     };
 }
 
@@ -69,11 +86,10 @@ EvalMetrics eval_views_metrics(
 
 int main(int argc, char** argv) {
     try {
-        std::string source_path, model_path, images_dir = "images";
+        std::string source_path, model_path;
         std::string export_splat_path, export_spz_path;
-        int resolution = -1;
-        bool eval_split = false;
-        int progressive_override = -1;  // -1 auto (>= 800 iters), 0 off, 1 on
+        igs_metal::SceneLoadOptions load_opts{};
+        int progressive_override = -1;
         bool batch_size_explicit = false;
         bool fp16_sh = true;
         igs_metal::TrainConfig cfg;
@@ -92,13 +108,27 @@ int main(int argc, char** argv) {
             } else if (a == "-m" || a == "--model_path") {
                 model_path = next();
             } else if (a == "-i" || a == "--images") {
-                images_dir = next();
+                load_opts.images_dir = next();
             } else if (a == "-r" || a == "--resolution") {
-                resolution = std::stoi(next());
+                load_opts.resolution = std::stoi(next());
+            } else if (a == "--masks") {
+                load_opts.masks_dir = next();
+            } else if (a == "--alpha_masks") {
+                load_opts.alpha_masks = true;
+            } else if (a == "--invert_masks") {
+                load_opts.invert_masks = true;
+            } else if (a == "--no_undistort") {
+                load_opts.undistort = false;
+            } else if (a == "--low_vram") {
+                load_opts.image_cache_mb = 384;
+            } else if (a == "--image_cache_mb") {
+                load_opts.image_cache_mb = static_cast<size_t>(std::max(0, std::stoi(next())));
             } else if (a == "--iterations") {
-                cfg.iterations = static_cast<uint32_t>(std::stoi(next()));
+                cfg.iterations = static_cast<uint32_t>(std::max(1, std::stoi(next())));
+            } else if (a == "--densify_until_iter") {
+                cfg.densify_until_iter = static_cast<uint32_t>(std::max(0, std::stoi(next())));
             } else if (a == "--eval") {
-                eval_split = true;
+                load_opts.eval_split = true;
             } else if (a == "--white_background" || a == "-w") {
                 cfg.white_background = true;
             } else if (a == "--compact_box_mult") {
@@ -106,8 +136,20 @@ int main(int argc, char** argv) {
             } else if (a == "--lambda_dssim") {
                 cfg.lambda_dssim = std::stof(next());
                 cfg.lambda_l1 = 1.0f - cfg.lambda_dssim;
+            } else if (a == "--lambda_opacity_reg") {
+                cfg.lambda_opacity_reg = std::max(0.0f, std::stof(next()));
+            } else if (a == "--lambda_scale_reg") {
+                cfg.lambda_scale_reg = std::max(0.0f, std::stof(next()));
+            } else if (a == "--prune_max_scale") {
+                cfg.prune_max_scale = std::max(0.0f, std::stof(next()));
+            } else if (a == "--appearance") {
+                cfg.use_appearance = true;
+            } else if (a == "--appearance_lr") {
+                cfg.appearance_lr = std::max(0.0f, std::stof(next()));
+            } else if (a == "--appearance_reg") {
+                cfg.appearance_reg = std::max(0.0f, std::stof(next()));
             } else if (a == "--max_gaussians") {
-                cfg.max_gaussians = static_cast<uint32_t>(std::stoi(next()));
+                cfg.max_gaussians = static_cast<uint32_t>(std::max(1, std::stoi(next())));
             } else if (a == "--batch_size") {
                 cfg.batch_size = static_cast<uint32_t>(std::clamp(std::stoi(next()), 1, 8));
                 batch_size_explicit = true;
@@ -140,12 +182,16 @@ int main(int argc, char** argv) {
         igs_metal::MetalRasterizer rast(ctx);
 
         std::printf("InstantGS Metal Trainer on %s\n", ctx.device_name().c_str());
-        auto scene = igs_metal::load_colmap_scene(ctx, source_path, images_dir, resolution, eval_split);
+        auto scene = igs_metal::load_scene(ctx, source_path, load_opts);
         const auto t_loaded = std::chrono::steady_clock::now();
         const uint32_t init_P = static_cast<uint32_t>(scene.points_xyz.size() / 3u);
-        std::printf("Loaded COLMAP scene: %zu train views, %zu test views, %u SfM points, extent=%.3f (progressive=%s, fp16_sh=%s)\n",
+        std::printf("Loaded %s scene: %zu train, %zu test, %u pts, extent=%.3f "
+                    "(masked=%zu, undistorted=%zu, progressive=%s, fp16_sh=%s, app=%s, cache=%zuMB)\n",
+                    scene.dataset_type.c_str(),
                     scene.train_views.size(), scene.test_views.size(), init_P, scene.cameras_extent,
-                    progressive ? "on" : "off", fp16_sh ? "on" : "off");
+                    scene.masked_view_count, scene.undistorted_view_count,
+                    progressive ? "on" : "off", fp16_sh ? "on" : "off",
+                    cfg.use_appearance ? "on" : "off", load_opts.image_cache_mb);
         if (!scene.train_views.empty()) {
             std::printf("  Base resolution (view 0): %ux%u (half %ux%u, quarter %ux%u)\n",
                         scene.train_views[0].width, scene.train_views[0].height,
@@ -154,24 +200,21 @@ int main(int argc, char** argv) {
         }
 
         if (init_P == 0u || scene.train_views.empty()) {
-            throw std::runtime_error("COLMAP scene must have at least 1 SfM point and 1 training view");
+            throw std::runtime_error("Scene must have at least 1 init point and 1 training view");
         }
 
-        // Lazy per-level structure tensor cache (0=full, 1=half, 2=quarter).
+        igs_metal::ViewImageCache img_cache(
+            load_opts.image_cache_mb > 0 ? (load_opts.image_cache_mb * 1024ull * 1024ull)
+                                         : (384ull * 1024ull * 1024ull));
+
+        // Lazy per-view structure tensor cache (0=full, 1=half, 2=quarter).
         std::array<std::vector<igs_metal::MetalBuffer>, 3> st_maps;
-        auto ensure_st_level = [&](int lvl) {
-            if (!st_maps[lvl].empty()) return;
-            st_maps[lvl].resize(scene.train_views.size());
-            for (size_t i = 0; i < scene.train_views.size(); ++i) {
-                const auto& v = scene.train_views[i];
-                const auto& img = (lvl == 0) ? v.image_chw : (lvl == 1) ? v.image_chw_half : v.image_chw_quarter;
-                const uint32_t vw = (lvl == 0) ? v.width : (lvl == 1) ? v.width_half : v.width_quarter;
-                const uint32_t vh = (lvl == 0) ? v.height : (lvl == 1) ? v.height_half : v.height_quarter;
-                igs_metal::compute_structure_tensor_map(ctx, img, vw, vh, st_maps[lvl][i]);
-            }
+        auto ensure_st_view = [&](int lvl, size_t vi, const igs_metal::MetalBuffer& img_buf, uint32_t vw, uint32_t vh) {
+            if (st_maps[lvl].empty()) st_maps[lvl].resize(scene.train_views.size());
+            if (st_maps[lvl][vi].valid()) return;
+            igs_metal::compute_structure_tensor_map(ctx, img_buf, vw, vh, st_maps[lvl][vi]);
         };
 
-        // Initialize Gaussian scales from GPU 3-NN distances.
         std::vector<float> dist2;
         igs_metal::compute_knn3_mean_dist2(ctx, rast, scene.points_xyz.data(), init_P, dist2);
 
@@ -204,6 +247,9 @@ int main(int argc, char** argv) {
 
         igs_metal::MetalTrainer trainer(ctx, rast);
         trainer.set_fp16_sh_moments(fp16_sh);
+        if (cfg.use_appearance) {
+            trainer.init_appearance(static_cast<uint32_t>(scene.train_views.size()));
+        }
         igs_metal::DensityManager density(ctx, rast, trainer);
         const std::array<float, 3> bg = cfg.white_background ? std::array<float, 3>{1, 1, 1}
                                                              : std::array<float, 3>{0, 0, 0};
@@ -218,7 +264,7 @@ int main(int argc, char** argv) {
         int prev_lvl = -1;
         bool released_q = false, released_h = false, released_st = false;
 
-        for (uint32_t iter = 1; iter <= cfg.iterations; ++iter) {
+        for (uint32_t iter = 1; iter <= cfg.iterations; ++iter) @autoreleasepool {
             rast.set_sh_degree(igs_metal::sh_degree_at_iter(iter, cfg));
 
             int lvl = 0;
@@ -241,11 +287,17 @@ int main(int argc, char** argv) {
             }
             prev_lvl = lvl;
             if (progressive && !released_q && iter > quarter_end) {
-                for (auto& v : scene.train_views) v.image_chw_quarter = {};
+                for (auto& v : scene.train_views) {
+                    v.image_chw_quarter = igs_metal::MetalBuffer{};
+                    v.mask_chw_quarter = igs_metal::MetalBuffer{};
+                }
                 released_q = true;
             }
             if (progressive && !released_h && iter > half_end) {
-                for (auto& v : scene.train_views) v.image_chw_half = {};
+                for (auto& v : scene.train_views) {
+                    v.image_chw_half = igs_metal::MetalBuffer{};
+                    v.mask_chw_half = igs_metal::MetalBuffer{};
+                }
                 released_h = true;
             }
             if (!released_st && iter > cfg.densify_until_iter) {
@@ -253,6 +305,7 @@ int main(int argc, char** argv) {
                 released_st = true;
             }
             B = std::min<uint32_t>(B, static_cast<uint32_t>(scene.train_views.size()));
+            if (B == 1u) trainer.release_batch_accumulators();
 
             igs_metal::AdamConfig ac{};
             ac.lr_xyz = igs_metal::exp_lr_decay(iter, cfg.iterations, cfg.position_lr_init, cfg.position_lr_final)
@@ -266,53 +319,75 @@ int main(int argc, char** argv) {
             ac.beta2 = cfg.adam_beta2;
             ac.eps = cfg.adam_eps;
             ac.scale_reg = (iter <= cfg.densify_until_iter) ? cfg.lambda_scale_reg : 0.0f;
+            ac.opacity_reg = cfg.lambda_opacity_reg;
+            ac.appearance_lr = cfg.appearance_lr;
+            ac.appearance_reg = cfg.appearance_reg;
 
             std::vector<size_t> batch_ids;
+            std::vector<uint32_t> view_ids_u32;
             std::vector<igs_metal::CameraParams> batch_cams;
             std::vector<const igs_metal::MetalBuffer*> batch_targets;
+            std::vector<const igs_metal::MetalBuffer*> batch_masks;
+            std::vector<uint32_t> batch_vp;
             std::vector<uint32_t> batch_w, batch_h;
-            batch_ids.reserve(B);
-            batch_cams.reserve(B);
-            batch_targets.reserve(B);
-            batch_w.reserve(B);
-            batch_h.reserve(B);
+            batch_ids.reserve(B); view_ids_u32.reserve(B); batch_cams.reserve(B);
+            batch_targets.reserve(B); batch_masks.reserve(B); batch_vp.reserve(B);
+            batch_w.reserve(B); batch_h.reserve(B);
+
+            const bool record_freq = (iter <= cfg.densify_until_iter && iter % cfg.freq_stats_interval == 0);
             for (uint32_t b = 0; b < B; ++b) {
                 const size_t vi = view_dist(rng);
                 const auto& v = scene.train_views[vi];
                 batch_ids.push_back(vi);
+                view_ids_u32.push_back(static_cast<uint32_t>(vi));
                 batch_cams.push_back(v.camera);
                 if (lvl == 2) {
                     batch_targets.push_back(&v.image_chw_quarter);
+                    batch_masks.push_back(v.has_mask ? &v.mask_chw_quarter : nullptr);
+                    batch_vp.push_back(v.valid_pixels_quarter);
                     batch_w.push_back(v.width_quarter);
                     batch_h.push_back(v.height_quarter);
                 } else if (lvl == 1) {
                     batch_targets.push_back(&v.image_chw_half);
+                    batch_masks.push_back(v.has_mask ? &v.mask_chw_half : nullptr);
+                    batch_vp.push_back(v.valid_pixels_half);
                     batch_w.push_back(v.width_half);
                     batch_h.push_back(v.height_half);
                 } else {
-                    batch_targets.push_back(&v.image_chw);
+                    const igs_metal::MetalBuffer* img_p = nullptr;
+                    const igs_metal::MetalBuffer* mask_p = nullptr;
+                    uint32_t vp = 0u;
+                    img_cache.get_full_res(ctx, v, img_p, mask_p, vp);
+                    batch_targets.push_back(img_p);
+                    batch_masks.push_back(mask_p);
+                    batch_vp.push_back(vp);
                     batch_w.push_back(v.width);
                     batch_h.push_back(v.height);
                 }
+                if (record_freq) ensure_st_view(lvl, vi, *batch_targets.back(), batch_w.back(), batch_h.back());
             }
 
-            const bool record_freq = (iter <= cfg.densify_until_iter && iter % cfg.freq_stats_interval == 0);
-            if (record_freq) ensure_st_level(lvl);
+            igs_metal::BatchOptions opts{};
+            opts.masks = &batch_masks;
+            opts.valid_pixels = &batch_vp;
+            opts.view_ids = cfg.use_appearance ? &view_ids_u32 : nullptr;
+            opts.fuse_single_view = !record_freq;
+            if (iter <= cfg.densify_until_iter) {
+                opts.encode_step_stats = [&](void* enc, uint32_t /*bv*/, uint32_t vw, uint32_t vh) {
+                    density.encode_accumulate_step_stats(enc, vw, vh);
+                };
+            }
+            if (record_freq) {
+                opts.post_view_stats = [&](uint32_t bv, uint32_t vw, uint32_t vh) {
+                    const size_t vi = batch_ids[bv];
+                    density.accumulate_freq_stats(batch_cams[bv], vw, vh, st_maps[lvl][vi], cfg,
+                                                  iter * 31u + bv * 7u, 1.0f, batch_masks[bv]);
+                };
+            }
 
-            const auto res = trainer.train_batch_step(
-                batch_cams, batch_targets, batch_w, batch_h, bg, loss_cfg, ac,
-                [&](uint32_t bv, uint32_t vw, uint32_t vh) {
-                    if (iter <= cfg.densify_until_iter) {
-                        density.accumulate_step_stats(vw, vh);
-                    }
-                    if (record_freq) {
-                        const size_t vi = batch_ids[bv];
-                        density.accumulate_freq_stats(batch_cams[bv], vw, vh, st_maps[lvl][vi], cfg,
-                                                      iter * 31u + bv * 7u);
-                    }
-                });
+            const auto res = trainer.train_batch_step_ex(
+                batch_cams, batch_targets, batch_w, batch_h, bg, loss_cfg, ac, opts);
 
-            // Scheduled densification, opacity decay, pruning & Morton reordering.
             const bool in_density = (iter >= cfg.densify_from_iter && iter <= cfg.densify_until_iter);
             if (in_density && iter % cfg.structure_densification_interval == 0) {
                 const auto ds = density.run_structure_densify(cfg, static_cast<float>(scene.cameras_extent));
@@ -342,8 +417,8 @@ int main(int argc, char** argv) {
         }
 
         const auto t_trained = std::chrono::steady_clock::now();
-        const EvalMetrics train_m = eval_views_metrics(rast, trainer, scene.train_views, bg);
-        const EvalMetrics test_m = eval_views_metrics(rast, trainer, scene.test_views, bg);
+        const EvalMetrics train_m = eval_views_metrics(ctx, rast, trainer, img_cache, scene.train_views, bg);
+        const EvalMetrics test_m = eval_views_metrics(ctx, rast, trainer, img_cache, scene.test_views, bg);
 
         const double load_s = std::chrono::duration<double>(t_loaded - t_start).count();
         const double init_s = std::chrono::duration<double>(t_init - t_loaded).count();
@@ -355,13 +430,13 @@ int main(int argc, char** argv) {
         std::printf("  Timings   : load=%.2fs  init=%.2fs  train=%.2fs (%.1f it/s)  total=%.2fs\n",
                     load_s, init_s, train_s, train_s > 0.0 ? double(cfg.iterations) / train_s : 0.0, total_s);
         std::printf("  Train     : PSNR=%.2f dB  SSIM=%.4f (%zu views)\n",
-                    train_m.psnr, train_m.ssim, scene.train_views.size());
+                    train_m.psnr, train_m.ssim, train_m.evaluated_views);
         if (!scene.test_views.empty()) {
             std::printf("  Test      : PSNR=%.2f dB  SSIM=%.4f (%zu views)\n",
-                        test_m.psnr, test_m.ssim, scene.test_views.size());
+                        test_m.psnr, test_m.ssim, test_m.evaluated_views);
             if (rast.sh_degree() > 0u && rast.sh_rest_is_float()) {
                 rast.switch_to_quantized_sh_rest();
-                const EvalMetrics q_test_m = eval_views_metrics(rast, trainer, scene.test_views, bg);
+                const EvalMetrics q_test_m = eval_views_metrics(ctx, rast, trainer, img_cache, scene.test_views, bg);
                 const double fp32_mb = double(rast.gaussian_count()) * 180.0 / (1024.0 * 1024.0);
                 const double q_mb = double(rast.sh_rest_q_bytes()) / (1024.0 * 1024.0);
                 std::printf("  Quant SH  : PSNR=%.2f dB  SSIM=%.4f  (%.1f MB -> %.1f MB, %.2fx)\n",
@@ -370,7 +445,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        igs_metal::save_instantgs_metadata(model_path, scene, cfg.compact_box_mult, cfg.white_background, eval_split);
+        igs_metal::save_instantgs_metadata(model_path, scene, cfg.compact_box_mult, cfg.white_background, load_opts.eval_split);
         const std::string ply_out = model_path + "/point_cloud/iteration_" + std::to_string(cfg.iterations) + "/point_cloud.ply";
         trainer.export_ply(ply_out);
         const double ply_mb = double(std::filesystem::file_size(ply_out)) / (1024.0 * 1024.0);

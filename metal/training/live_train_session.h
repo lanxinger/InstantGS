@@ -28,12 +28,11 @@ public:
         bool progressive = true,
         bool fp16_sh_moments = true,
         bool eval_split = false,
-        bool batch_size_explicit = false);
+        bool batch_size_explicit = false,
+        size_t image_cache_mb = 0);
 
-    // Advances up to num_steps iterations. Returns true if more iterations remain.
     bool step(uint32_t num_steps = 1);
 
-    // Saves InstantGS-compatible metadata + PLY checkpoint to model_dir.
     void save_checkpoint(const std::string& model_dir) const;
     void export_splat(const std::string& path) const;
     void export_spz(const std::string& path, uint8_t fractional_bits = 12) const;
@@ -52,9 +51,10 @@ public:
     double train_elapsed_s() const { return train_elapsed_s_; }
     bool is_finished() const { return iter_ >= cfg_.iterations; }
     MetalTrainer& trainer() { return *trainer_; }
+    ViewImageCache& image_cache() { return img_cache_; }
 
 private:
-    void ensure_st_level(int lvl);
+    void ensure_st_view(int lvl, size_t vi, const MetalBuffer& img_buf, uint32_t vw, uint32_t vh);
 
     MetalContext& ctx_;
     MetalRasterizer& rast_;
@@ -63,6 +63,7 @@ private:
     bool progressive_ = true;
     bool eval_split_ = false;
     bool batch_size_explicit_ = false;
+    ViewImageCache img_cache_;
 
     std::array<float, 3> bg_{0.0f, 0.0f, 0.0f};
     LossConfig loss_cfg_{};
@@ -78,6 +79,9 @@ private:
     float last_loss_ = 0.0f;
     float last_psnr_ = 0.0f;
     double train_elapsed_s_ = 0.0;
+    bool released_q_ = false;
+    bool released_h_ = false;
+    bool released_st_ = false;
 };
 
 }  // namespace igs_metal

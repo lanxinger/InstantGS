@@ -304,7 +304,7 @@ struct FreqStatsUniforms {
     float eta_high_threshold;
     float eta_low_threshold;
     float scale_modifier;
-    float pad;
+    uint32_t has_mask;
 };
 IGS_STATIC_ASSERT(sizeof(FreqStatsUniforms) == 128, "FreqStatsUniforms size");
 
@@ -384,11 +384,39 @@ struct FusedAdamGeomUniforms {
     float lr_rotations;
     float lr_opacities;
     float lr_sh_dc;
-    uint32_t pad0;
+    float opacity_reg;
     uint32_t pad1;
     uint32_t pad2;
 };
 IGS_STATIC_ASSERT(sizeof(FusedAdamGeomUniforms) == 64, "FusedAdamGeomUniforms size");
+
+struct AppearanceUniforms {
+    uint32_t width;
+    uint32_t height;
+    uint32_t view_idx;
+    uint32_t pad0;
+    float pad1;
+    float pad2;
+    float pad3;
+    float pad4;
+};
+IGS_STATIC_ASSERT(sizeof(AppearanceUniforms) == 32, "AppearanceUniforms size");
+
+struct AppearanceAdamUniforms {
+    uint32_t view_idx;
+    uint32_t step;
+    float lr;
+    float beta1;
+    float beta2;
+    float eps;
+    float inv_bc1;
+    float inv_bc2_sqrt;
+    float lambda_prior;
+    float pad0;
+    float pad1;
+    float pad2;
+};
+IGS_STATIC_ASSERT(sizeof(AppearanceAdamUniforms) == 48, "AppearanceAdamUniforms size");
 
 struct SplitBlitUniforms {
     float split_x;

@@ -114,6 +114,13 @@ if(INSTANTGS_BUILD_TESTS)
     )
     target_compile_options(instantgs-metal-phase4-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(instantgs-metal-phase4-test PRIVATE instantgs_metal)
+
+    # Wave 5 verification executable (masks, undistortion, transforms.json, appearance, low-VRAM LRU).
+    add_executable(instantgs-metal-wave5-test
+        metal/tests/test_wave5.mm
+    )
+    target_compile_options(instantgs-metal-wave5-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(instantgs-metal-wave5-test PRIVATE instantgs_metal)
 endif()
 
 if(INSTANTGS_BUILD_CLI)

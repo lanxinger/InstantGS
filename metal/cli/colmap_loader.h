@@ -1,8 +1,11 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <list>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "metal/rasterizer/metal_rasterizer.h"
@@ -15,6 +18,7 @@ struct ColmapView {
     std::string name;
     std::string stem;                   // filename without extension (cameras.json img_name)
     std::string image_path;
+    std::string mask_path;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t width_half = 0;
@@ -29,6 +33,38 @@ struct ColmapView {
     MetalBuffer image_chw;              // uint8_t [3, height, width] in [0, 255]
     MetalBuffer image_chw_half;         // optional 1/2-res mip for progressive training
     MetalBuffer image_chw_quarter;      // optional 1/4-res mip for progressive training
+    MetalBuffer mask_chw;               // optional uint8_t [height, width] (0=ignore, 255=valid)
+    MetalBuffer mask_chw_half;
+    MetalBuffer mask_chw_quarter;
+    uint32_t valid_pixels = 0;
+    uint32_t valid_pixels_half = 0;
+    uint32_t valid_pixels_quarter = 0;
+    bool has_mask = false;
+
+    // Decode & undistortion metadata (allows on-demand re-decoding in low-VRAM mode).
+    int dist_model_id = 1;              // 0=SIMPLE_PINHOLE, 1=PINHOLE, 2=SIMPLE_RADIAL, 3=RADIAL, 4=OPENCV, 5=OPENCV_FISHEYE
+    bool needs_undistort = false;
+    bool use_alpha_mask = false;
+    bool invert_mask = false;
+    bool keep_native_size = false;
+    uint32_t raw_width = 0;
+    uint32_t raw_height = 0;
+    double raw_fx = 0.0;
+    double raw_fy = 0.0;
+    double raw_cx = 0.0;
+    double raw_cy = 0.0;
+    std::array<double, 4> dist_params{};  // k1, k2, p1/k3, p2/k4
+};
+
+struct SceneLoadOptions {
+    std::string images_dir = "images";
+    std::string masks_dir;              // "" = auto-detect source_path/masks or mask_path; "none" = disable
+    int resolution = -1;
+    bool eval_split = false;
+    bool undistort = true;
+    bool alpha_masks = false;
+    bool invert_masks = false;
+    size_t image_cache_mb = 0;          // 0 = keep full-res in RAM; >0 = release full-res after mips and stream via ViewImageCache
 };
 
 struct ColmapScene {
@@ -37,11 +73,73 @@ struct ColmapScene {
     std::vector<float> points_xyz;      // [N * 3]
     std::vector<float> points_rgb;      // [N * 3] in [0, 1]
     double cameras_extent = 1.0;
+    std::string dataset_type = "COLMAP";
+    size_t masked_view_count = 0;
+    size_t undistorted_view_count = 0;
 };
 
-// Loads a binary or text COLMAP scene (sparse/0/{cameras,images,points3D}.{bin,txt} or sparse/...)
-// supporting SIMPLE_PINHOLE, PINHOLE, SIMPLE_RADIAL, RADIAL, and OPENCV camera models,
-// pre-downscaled images_<r> folders, case-insensitive extension lookup, and mip generation.
+// Re-decodes (and undistorts/masks) a view's full-resolution image and optional mask.
+void decode_view_full_res(
+    MetalContext& ctx,
+    const ColmapView& v,
+    MetalBuffer& out_img,
+    MetalBuffer& out_mask,
+    uint32_t& out_valid_pixels,
+    bool* out_has_mask = nullptr);
+
+// Bounded LRU cache for full-resolution training/test images when image_cache_mb > 0.
+class ViewImageCache {
+public:
+    explicit ViewImageCache(size_t max_bytes = 384ull * 1024ull * 1024ull)
+        : max_bytes_(max_bytes) {}
+
+    void set_max_bytes(size_t max_bytes) {
+        max_bytes_ = max_bytes;
+        evict_if_needed();
+    }
+
+    size_t max_bytes() const { return max_bytes_; }
+    size_t used_bytes() const { return used_bytes_; }
+    size_t entry_count() const { return lru_.size(); }
+
+    void clear() {
+        map_.clear();
+        lru_.clear();
+        used_bytes_ = 0;
+    }
+
+    void get_full_res(
+        MetalContext& ctx,
+        const ColmapView& v,
+        const MetalBuffer*& out_img,
+        const MetalBuffer*& out_mask,
+        uint32_t& out_valid_pixels);
+
+private:
+    struct Entry {
+        MetalBuffer img;
+        MetalBuffer mask;
+        uint32_t valid_pixels = 0;
+        bool has_mask = false;
+        size_t bytes = 0;
+    };
+
+    void evict_if_needed();
+
+    size_t max_bytes_ = 384ull * 1024ull * 1024ull;
+    size_t used_bytes_ = 0;
+    std::list<std::pair<const ColmapView*, Entry>> lru_;
+    std::unordered_map<const ColmapView*, std::list<std::pair<const ColmapView*, Entry>>::iterator> map_;
+};
+
+// Unified loader: auto-detects COLMAP (binary/text) or Nerfstudio/Instant-NGP transforms.json,
+// with optional lens undistortion, binary/alpha mask loading, progressive mips, and low-VRAM mode.
+ColmapScene load_scene(
+    MetalContext& ctx,
+    const std::string& source_path,
+    const SceneLoadOptions& opts = {});
+
+// Backward-compatible COLMAP/scene wrapper.
 ColmapScene load_colmap_scene(
     MetalContext& ctx,
     const std::string& source_path,

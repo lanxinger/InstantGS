@@ -20,7 +20,8 @@ LiveTrainSession::LiveTrainSession(
     bool progressive,
     bool fp16_sh_moments,
     bool eval_split,
-    bool batch_size_explicit)
+    bool batch_size_explicit,
+    size_t image_cache_mb)
     : ctx_(ctx),
       rast_(rast),
       scene_(std::move(scene)),
@@ -28,14 +29,14 @@ LiveTrainSession::LiveTrainSession(
       progressive_(progressive),
       eval_split_(eval_split),
       batch_size_explicit_(batch_size_explicit),
+      img_cache_(image_cache_mb > 0 ? (image_cache_mb * 1024ull * 1024ull) : (384ull * 1024ull * 1024ull)),
       rng_(42),
       view_dist_(0, scene_.train_views.empty() ? 0 : scene_.train_views.size() - 1) {
     const uint32_t init_P = static_cast<uint32_t>(scene_.points_xyz.size() / 3u);
     if (init_P == 0u || scene_.train_views.empty()) {
-        throw std::runtime_error("COLMAP scene must have at least 1 SfM point and 1 training view");
+        throw std::runtime_error("Scene must have at least 1 init point and 1 training view");
     }
 
-    // Initialize Gaussian scales from GPU 3-NN distances.
     std::vector<float> dist2;
     compute_knn3_mean_dist2(ctx_, rast_, scene_.points_xyz.data(), init_P, dist2);
 
@@ -68,22 +69,19 @@ LiveTrainSession::LiveTrainSession(
 
     trainer_ = std::make_unique<MetalTrainer>(ctx_, rast_);
     trainer_->set_fp16_sh_moments(fp16_sh_moments);
+    if (cfg_.use_appearance) {
+        trainer_->init_appearance(static_cast<uint32_t>(scene_.train_views.size()));
+    }
     density_ = std::make_unique<DensityManager>(ctx_, rast_, *trainer_);
 
     bg_ = cfg_.white_background ? std::array<float, 3>{1, 1, 1} : std::array<float, 3>{0, 0, 0};
     loss_cfg_ = LossConfig{cfg_.lambda_l1, cfg_.lambda_dssim, cfg_.lambda_l2, 1e-4f, 9e-4f};
 }
 
-void LiveTrainSession::ensure_st_level(int lvl) {
-    if (!st_maps_[lvl].empty()) return;
-    st_maps_[lvl].resize(scene_.train_views.size());
-    for (size_t i = 0; i < scene_.train_views.size(); ++i) {
-        const auto& v = scene_.train_views[i];
-        const auto& img = (lvl == 0) ? v.image_chw : (lvl == 1) ? v.image_chw_half : v.image_chw_quarter;
-        const uint32_t vw = (lvl == 0) ? v.width : (lvl == 1) ? v.width_half : v.width_quarter;
-        const uint32_t vh = (lvl == 0) ? v.height : (lvl == 1) ? v.height_half : v.height_quarter;
-        compute_structure_tensor_map(ctx_, img, vw, vh, st_maps_[lvl][i]);
-    }
+void LiveTrainSession::ensure_st_view(int lvl, size_t vi, const MetalBuffer& img_buf, uint32_t vw, uint32_t vh) {
+    if (st_maps_[lvl].empty()) st_maps_[lvl].resize(scene_.train_views.size());
+    if (st_maps_[lvl][vi].valid()) return;
+    compute_structure_tensor_map(ctx_, img_buf, vw, vh, st_maps_[lvl][vi]);
 }
 
 bool LiveTrainSession::step(uint32_t num_steps) {
@@ -92,7 +90,7 @@ bool LiveTrainSession::step(uint32_t num_steps) {
     const uint32_t quarter_end = cfg_.iterations * 4u / 10u;
     const uint32_t half_end = cfg_.iterations * 6u / 10u;
 
-    for (uint32_t s = 0; s < num_steps && iter_ < cfg_.iterations; ++s) {
+    for (uint32_t s = 0; s < num_steps && iter_ < cfg_.iterations; ++s) @autoreleasepool {
         const uint32_t iter = ++iter_;
         rast_.set_sh_degree(sh_degree_at_iter(iter, cfg_));
 
@@ -113,16 +111,29 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         B = std::min<uint32_t>(B, static_cast<uint32_t>(scene_.train_views.size()));
         last_lvl_ = lvl;
         last_bs_ = B;
-        if (progressive_ && lvl < 2 && !st_maps_[2].empty()) {
-            st_maps_[2].clear(); st_maps_[2].shrink_to_fit();
+        if (progressive_ && lvl < 2 && !released_q_) {
+            for (auto& v : scene_.train_views) {
+                v.image_chw_quarter = MetalBuffer{};
+                v.mask_chw_quarter = MetalBuffer{};
+            }
+            st_maps_[2].clear();
+            st_maps_[2].shrink_to_fit();
+            released_q_ = true;
         }
-        if (progressive_ && lvl < 1 && !st_maps_[1].empty()) {
-            st_maps_[1].clear(); st_maps_[1].shrink_to_fit();
+        if (progressive_ && lvl < 1 && !released_h_) {
+            for (auto& v : scene_.train_views) {
+                v.image_chw_half = MetalBuffer{};
+                v.mask_chw_half = MetalBuffer{};
+            }
+            st_maps_[1].clear();
+            st_maps_[1].shrink_to_fit();
+            released_h_ = true;
         }
-        if (iter > cfg_.densify_until_iter) {
+        if (!released_st_ && iter > cfg_.densify_until_iter) {
             for (auto& st : st_maps_) {
                 if (!st.empty()) { st.clear(); st.shrink_to_fit(); }
             }
+            released_st_ = true;
         }
 
         AdamConfig ac{};
@@ -137,51 +148,74 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         ac.beta2 = cfg_.adam_beta2;
         ac.eps = cfg_.adam_eps;
         ac.scale_reg = (iter <= cfg_.densify_until_iter) ? cfg_.lambda_scale_reg : 0.0f;
+        ac.opacity_reg = cfg_.lambda_opacity_reg;
+        ac.appearance_lr = cfg_.appearance_lr;
+        ac.appearance_reg = cfg_.appearance_reg;
 
         std::vector<size_t> batch_ids;
+        std::vector<uint32_t> view_ids_u32;
         std::vector<CameraParams> batch_cams;
         std::vector<const MetalBuffer*> batch_targets;
+        std::vector<const MetalBuffer*> batch_masks;
+        std::vector<uint32_t> batch_vp;
         std::vector<uint32_t> batch_w, batch_h;
-        batch_ids.reserve(B);
-        batch_cams.reserve(B);
-        batch_targets.reserve(B);
-        batch_w.reserve(B);
-        batch_h.reserve(B);
+        batch_ids.reserve(B); view_ids_u32.reserve(B); batch_cams.reserve(B);
+        batch_targets.reserve(B); batch_masks.reserve(B); batch_vp.reserve(B);
+        batch_w.reserve(B); batch_h.reserve(B);
+
+        const bool record_freq = (iter <= cfg_.densify_until_iter && iter % cfg_.freq_stats_interval == 0);
         for (uint32_t b = 0; b < B; ++b) {
             const size_t vi = view_dist_(rng_);
             const auto& v = scene_.train_views[vi];
             batch_ids.push_back(vi);
+            view_ids_u32.push_back(static_cast<uint32_t>(vi));
             batch_cams.push_back(v.camera);
             if (lvl == 2) {
                 batch_targets.push_back(&v.image_chw_quarter);
+                batch_masks.push_back(v.has_mask ? &v.mask_chw_quarter : nullptr);
+                batch_vp.push_back(v.valid_pixels_quarter);
                 batch_w.push_back(v.width_quarter);
                 batch_h.push_back(v.height_quarter);
             } else if (lvl == 1) {
                 batch_targets.push_back(&v.image_chw_half);
+                batch_masks.push_back(v.has_mask ? &v.mask_chw_half : nullptr);
+                batch_vp.push_back(v.valid_pixels_half);
                 batch_w.push_back(v.width_half);
                 batch_h.push_back(v.height_half);
             } else {
-                batch_targets.push_back(&v.image_chw);
+                const MetalBuffer* img_p = nullptr;
+                const MetalBuffer* mask_p = nullptr;
+                uint32_t vp = 0u;
+                img_cache_.get_full_res(ctx_, v, img_p, mask_p, vp);
+                batch_targets.push_back(img_p);
+                batch_masks.push_back(mask_p);
+                batch_vp.push_back(vp);
                 batch_w.push_back(v.width);
                 batch_h.push_back(v.height);
             }
+            if (record_freq) ensure_st_view(lvl, vi, *batch_targets.back(), batch_w.back(), batch_h.back());
         }
 
-        const bool record_freq = (iter <= cfg_.densify_until_iter && iter % cfg_.freq_stats_interval == 0);
-        if (record_freq) ensure_st_level(lvl);
+        BatchOptions opts{};
+        opts.masks = &batch_masks;
+        opts.valid_pixels = &batch_vp;
+        opts.view_ids = cfg_.use_appearance ? &view_ids_u32 : nullptr;
+        opts.fuse_single_view = !record_freq;
+        if (iter <= cfg_.densify_until_iter) {
+            opts.encode_step_stats = [&](void* enc, uint32_t /*bv*/, uint32_t vw, uint32_t vh) {
+                density_->encode_accumulate_step_stats(enc, vw, vh);
+            };
+        }
+        if (record_freq) {
+            opts.post_view_stats = [&](uint32_t bv, uint32_t vw, uint32_t vh) {
+                const size_t vi = batch_ids[bv];
+                density_->accumulate_freq_stats(batch_cams[bv], vw, vh, st_maps_[lvl][vi], cfg_,
+                                                iter * 31u + bv * 7u, 1.0f, batch_masks[bv]);
+            };
+        }
 
-        const auto res = trainer_->train_batch_step(
-            batch_cams, batch_targets, batch_w, batch_h, bg_, loss_cfg_, ac,
-            [&](uint32_t bv, uint32_t vw, uint32_t vh) {
-                if (iter <= cfg_.densify_until_iter) {
-                    density_->accumulate_step_stats(vw, vh);
-                }
-                if (record_freq) {
-                    const size_t vi = batch_ids[bv];
-                    density_->accumulate_freq_stats(batch_cams[bv], vw, vh, st_maps_[lvl][vi], cfg_,
-                                                    iter * 31u + bv * 7u);
-                }
-            });
+        const auto res = trainer_->train_batch_step_ex(
+            batch_cams, batch_targets, batch_w, batch_h, bg_, loss_cfg_, ac, opts);
         last_loss_ = res.loss;
         last_psnr_ = res.psnr;
 

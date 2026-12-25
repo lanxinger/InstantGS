@@ -27,6 +27,7 @@ public:
     void reset_stats();
     void reset_freq_stats();
 
+    void encode_accumulate_step_stats(void* encoder, uint32_t width, uint32_t height);
     void accumulate_step_stats(uint32_t width, uint32_t height, void* external_cmd_buf = nullptr);
     void accumulate_freq_stats(
         const CameraParams& cam,
@@ -34,7 +35,8 @@ public:
         const MetalBuffer& st_map,
         const TrainConfig& cfg,
         uint32_t seed,
-        float scale_modifier = 1.0f);
+        float scale_modifier = 1.0f,
+        const MetalBuffer* mask_u8 = nullptr);
 
     DensityEventStats run_long_axis_split(
         const TrainConfig& cfg,
@@ -76,6 +78,7 @@ private:
     MetalBuffer reset_mask_;
     MetalBuffer morton_codes_;
     MetalBuffer morton_indices_;
+    MetalBuffer dummy_mask_;
 };
 
 }  // namespace igs_metal

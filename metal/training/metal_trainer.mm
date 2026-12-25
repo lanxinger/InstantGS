@@ -42,6 +42,126 @@ void MetalTrainer::set_fp16_sh_moments(bool enabled) {
     reset_optimizer();
 }
 
+void MetalTrainer::release_batch_accumulators() {
+    acc_xyz_ = MetalBuffer{};
+    acc_sc_ = MetalBuffer{};
+    acc_rot_ = MetalBuffer{};
+    acc_op_ = MetalBuffer{};
+    acc_dc_ = MetalBuffer{};
+    acc_rest_ = MetalBuffer{};
+}
+
+void MetalTrainer::init_appearance(uint32_t num_views) {
+    appearance_views_ = num_views;
+    if (num_views == 0u) {
+        app_params_ = MetalBuffer{};
+        app_m_ = MetalBuffer{};
+        app_v_ = MetalBuffer{};
+        app_grad_ = MetalBuffer{};
+        app_steps_.clear();
+        return;
+    }
+    void* dev = ctx_.mtl_device();
+    const size_t bytes = size_t(num_views) * 12u * sizeof(float);
+    zero_buffer(dev, app_params_, bytes);
+    zero_buffer(dev, app_m_, bytes);
+    zero_buffer(dev, app_v_, bytes);
+    zero_buffer(dev, app_grad_, 12u * sizeof(float));
+    float* p = app_params_.data_as<float>();
+    for (uint32_t v = 0; v < num_views; ++v) {
+        p[v * 12u + 0u] = 1.0f;
+        p[v * 12u + 5u] = 1.0f;
+        p[v * 12u + 10u] = 1.0f;
+    }
+    app_steps_.assign(num_views, 0u);
+}
+
+void MetalTrainer::set_appearance_params(uint32_t view_idx, const float params[12]) {
+    if (view_idx >= appearance_views_) throw std::out_of_range("appearance view_idx out of range");
+    std::memcpy(app_params_.data_as<float>() + size_t(view_idx) * 12u, params, 12u * sizeof(float));
+}
+
+void MetalTrainer::get_appearance_params(uint32_t view_idx, float out_params[12]) const {
+    if (view_idx >= appearance_views_) throw std::out_of_range("appearance view_idx out of range");
+    std::memcpy(out_params, app_params_.data_as<float>() + size_t(view_idx) * 12u, 12u * sizeof(float));
+}
+
+void MetalTrainer::encode_appearance_forward(
+    void* encoder, uint32_t view_idx, uint32_t width, uint32_t height,
+    const MetalBuffer& pred_raw, MetalBuffer& pred_app) {
+    pred_app.resize(ctx_.mtl_device(), size_t(width) * height * 3u * sizeof(float));
+    AppearanceUniforms u{};
+    u.width = width;
+    u.height = height;
+    u.view_idx = view_idx;
+    ctx_.encode_compute(encoder, "appearance_forward_affine",
+                        {pred_raw.binding(), app_params_.binding(), pred_app.binding()},
+                        {{&u, sizeof(u)}},
+                        width, height, 1, IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+}
+
+void MetalTrainer::encode_appearance_backward(
+    void* encoder, uint32_t view_idx, uint32_t width, uint32_t height,
+    const MetalBuffer& pred_raw, const MetalBuffer& dL_dapp, MetalBuffer& dL_draw) {
+    dL_draw.resize(ctx_.mtl_device(), size_t(width) * height * 3u * sizeof(float));
+    const uint32_t twelve = 12u;
+    ctx_.encode_compute(encoder, "clear_float_buffer",
+                        {app_grad_.binding()}, {{&twelve, sizeof(twelve)}},
+                        12, 1, 1, 12, 1, 1);
+    AppearanceUniforms u{};
+    u.width = width;
+    u.height = height;
+    u.view_idx = view_idx;
+    ctx_.encode_compute(encoder, "appearance_backward_affine",
+                        {pred_raw.binding(), dL_dapp.binding(), app_params_.binding(),
+                         dL_draw.binding(), app_grad_.binding()},
+                        {{&u, sizeof(u)}},
+                        width, height, 1, IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+}
+
+void MetalTrainer::encode_appearance_adam(void* encoder, uint32_t view_idx, const AdamConfig& cfg) {
+    if (view_idx >= appearance_views_ || cfg.appearance_lr == 0.0f) return;
+    const uint32_t st = ++app_steps_[view_idx];
+    const double bc1 = 1.0 - std::pow(static_cast<double>(cfg.beta1), static_cast<double>(st));
+    const double bc2 = 1.0 - std::pow(static_cast<double>(cfg.beta2), static_cast<double>(st));
+    AppearanceAdamUniforms u{};
+    u.view_idx = view_idx;
+    u.step = st;
+    u.lr = cfg.appearance_lr;
+    u.beta1 = cfg.beta1;
+    u.beta2 = cfg.beta2;
+    u.eps = cfg.eps;
+    u.inv_bc1 = static_cast<float>(1.0 / bc1);
+    u.inv_bc2_sqrt = static_cast<float>(1.0 / std::sqrt(bc2));
+    u.lambda_prior = cfg.appearance_reg;
+    ctx_.encode_compute(encoder, "adam_step_appearance",
+                        {app_params_.binding(), app_grad_.binding(), app_m_.binding(), app_v_.binding()},
+                        {{&u, sizeof(u)}},
+                        12, 1, 1, 12, 1, 1);
+}
+
+void MetalTrainer::apply_appearance_forward(
+    const MetalBuffer& pred_raw_chw, uint32_t view_idx, uint32_t width, uint32_t height,
+    MetalBuffer& pred_app_out) {
+    void* cb = ctx_.begin_command_buffer();
+    void* enc = ctx_.begin_compute_encoder(cb);
+    encode_appearance_forward(enc, view_idx, width, height, pred_raw_chw, pred_app_out);
+    MetalContext::end_compute_encoder(enc);
+    MetalContext::commit_and_wait(cb);
+}
+
+void MetalTrainer::apply_appearance_backward(
+    const MetalBuffer& pred_raw_chw, const MetalBuffer& dL_dapp_chw,
+    uint32_t view_idx, uint32_t width, uint32_t height,
+    MetalBuffer& dL_draw_out, float out_grad_params[12]) {
+    void* cb = ctx_.begin_command_buffer();
+    void* enc = ctx_.begin_compute_encoder(cb);
+    encode_appearance_backward(enc, view_idx, width, height, pred_raw_chw, dL_dapp_chw, dL_draw_out);
+    MetalContext::end_compute_encoder(enc);
+    MetalContext::commit_and_wait(cb);
+    std::memcpy(out_grad_params, app_grad_.data_as<float>(), 12u * sizeof(float));
+}
+
 void MetalTrainer::reset_optimizer() {
     step_ = 0;
     const uint32_t P = rast_.gaussian_count();
@@ -75,7 +195,9 @@ void MetalTrainer::encode_loss(
     const MetalBuffer& target_chw,
     uint32_t width, uint32_t height,
     const LossConfig& cfg,
-    MetalBuffer& dL_dpixels_out) {
+    MetalBuffer& dL_dpixels_out,
+    const MetalBuffer* mask_u8,
+    uint32_t valid_pixels) {
     void* dev = ctx_.mtl_device();
     const uint32_t C = 3u;
     const size_t total_elems = static_cast<size_t>(width) * static_cast<size_t>(height) * C;
@@ -88,6 +210,17 @@ void MetalTrainer::encode_loss(
                         {{&two, sizeof(two)}},
                         2, 1, 1, 2, 1, 1);
 
+    const bool use_mask = (mask_u8 != nullptr && mask_u8->valid());
+    if (use_mask && valid_pixels == 0u) {
+        const uint32_t n_elems_u32 = static_cast<uint32_t>(total_elems);
+        ctx_.encode_compute(encoder, "clear_float_buffer",
+                            {dL_dpixels_out.binding()},
+                            {{&n_elems_u32, sizeof(n_elems_u32)}},
+                            n_elems_u32, 1, 1, 256, 1, 1);
+        return;
+    }
+
+    const double denom = use_mask ? (3.0 * double(valid_pixels)) : double(total_elems);
     LossUniforms u{};
     u.width = width;
     u.height = height;
@@ -97,17 +230,29 @@ void MetalTrainer::encode_loss(
     u.lambda_l2 = cfg.lambda_l2;
     u.C1 = cfg.C1;
     u.C2 = cfg.C2;
-    u.inv_count = 1.0f / static_cast<float>(total_elems);
+    u.inv_count = static_cast<float>(1.0 / denom);
 
     const bool is_u8 = (target_chw.size_bytes() == total_elems);
-    ctx_.encode_compute(encoder, is_u8 ? "loss_fused_l1_ssim_u8" : "loss_fused_l1_ssim",
-                        {pred_chw.binding(),
-                         target_chw.binding(),
-                         dL_dpixels_out.binding(),
-                         loss_accum_.binding()},
-                        {{&u, sizeof(u)}},
-                        width, height, C,
-                        IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+    if (use_mask) {
+        ctx_.encode_compute(encoder, is_u8 ? "loss_fused_l1_ssim_u8_masked" : "loss_fused_l1_ssim_masked",
+                            {pred_chw.binding(),
+                             target_chw.binding(),
+                             dL_dpixels_out.binding(),
+                             loss_accum_.binding(),
+                             mask_u8->binding()},
+                            {{&u, sizeof(u)}},
+                            width, height, C,
+                            IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+    } else {
+        ctx_.encode_compute(encoder, is_u8 ? "loss_fused_l1_ssim_u8" : "loss_fused_l1_ssim",
+                            {pred_chw.binding(),
+                             target_chw.binding(),
+                             dL_dpixels_out.binding(),
+                             loss_accum_.binding()},
+                            {{&u, sizeof(u)}},
+                            width, height, C,
+                            IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+    }
 }
 
 float MetalTrainer::compute_loss(
@@ -116,10 +261,12 @@ float MetalTrainer::compute_loss(
     uint32_t width, uint32_t height,
     const LossConfig& cfg,
     MetalBuffer& dL_dpixels_out,
-    double* out_ms) {
+    double* out_ms,
+    const MetalBuffer* mask_u8,
+    uint32_t valid_pixels) {
     void* cb = ctx_.begin_command_buffer();
     void* enc = ctx_.begin_compute_encoder(cb);
-    encode_loss(enc, pred_chw, target_chw, width, height, cfg, dL_dpixels_out);
+    encode_loss(enc, pred_chw, target_chw, width, height, cfg, dL_dpixels_out, mask_u8, valid_pixels);
     MetalContext::end_compute_encoder(enc);
     const double ms = MetalContext::commit_and_wait(cb);
     if (out_ms) *out_ms = ms;
@@ -131,8 +278,16 @@ void MetalTrainer::eval_psnr_ssim(
     const MetalBuffer& target_chw,
     uint32_t width, uint32_t height,
     float& out_psnr,
-    float& out_ssim) {
+    float& out_ssim,
+    const MetalBuffer* mask_u8,
+    uint32_t valid_pixels) {
     if (width == 0u || height == 0u) {
+        out_psnr = 0.0f;
+        out_ssim = 0.0f;
+        return;
+    }
+    const bool use_mask = (mask_u8 != nullptr && mask_u8->valid());
+    if (use_mask && valid_pixels == 0u) {
         out_psnr = 0.0f;
         out_ssim = 0.0f;
         return;
@@ -141,13 +296,14 @@ void MetalTrainer::eval_psnr_ssim(
     const size_t total_elems = static_cast<size_t>(width) * static_cast<size_t>(height) * C;
     const uint32_t two = 2u;
 
+    const double denom = use_mask ? (3.0 * double(valid_pixels)) : double(total_elems);
     LossUniforms u{};
     u.width = width;
     u.height = height;
     u.channels = C;
     u.C1 = 0.01f * 0.01f;
     u.C2 = 0.03f * 0.03f;
-    u.inv_count = 1.0f / static_cast<float>(total_elems);
+    u.inv_count = static_cast<float>(1.0 / denom);
 
     void* cb = ctx_.begin_command_buffer();
     void* enc = ctx_.begin_compute_encoder(cb);
@@ -156,11 +312,19 @@ void MetalTrainer::eval_psnr_ssim(
                         {{&two, sizeof(two)}},
                         2, 1, 1, 2, 1, 1);
     const bool is_u8 = (target_chw.size_bytes() == total_elems);
-    ctx_.encode_compute(enc, is_u8 ? "eval_ssim_11x11_u8" : "eval_ssim_11x11",
-                        {pred_chw.binding(), target_chw.binding(), loss_accum_.binding()},
-                        {{&u, sizeof(u)}},
-                        width, height, C,
-                        IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+    if (use_mask) {
+        ctx_.encode_compute(enc, is_u8 ? "eval_ssim_11x11_u8_masked" : "eval_ssim_11x11_masked",
+                            {pred_chw.binding(), target_chw.binding(), loss_accum_.binding(), mask_u8->binding()},
+                            {{&u, sizeof(u)}},
+                            width, height, C,
+                            IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+    } else {
+        ctx_.encode_compute(enc, is_u8 ? "eval_ssim_11x11_u8" : "eval_ssim_11x11",
+                            {pred_chw.binding(), target_chw.binding(), loss_accum_.binding()},
+                            {{&u, sizeof(u)}},
+                            width, height, C,
+                            IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+    }
     MetalContext::end_compute_encoder(enc);
     MetalContext::commit_and_wait(cb);
 
@@ -193,6 +357,7 @@ void MetalTrainer::apply_adam_on_encoder(void* encoder, const AdamConfig& cfg) {
     gu.lr_rotations = cfg.lr_rotations;
     gu.lr_opacities = cfg.lr_opacities;
     gu.lr_sh_dc = cfg.lr_sh_dc;
+    gu.opacity_reg = cfg.opacity_reg;
 
     ctx_.encode_compute(encoder, "adam_step_geometry_dc",
                         {{rast_.means3D_buf().mtl_buffer(), 0},
@@ -247,9 +412,7 @@ double MetalTrainer::apply_adam_all(const AdamConfig& cfg, void* external_cmd_bu
     void* enc = ctx_.begin_compute_encoder(cb);
     apply_adam_on_encoder(enc, cfg);
     MetalContext::end_compute_encoder(enc);
-    if (!external_cmd_buf) {
-        return MetalContext::commit_and_wait(cb);
-    }
+    if (!external_cmd_buf) return MetalContext::commit_and_wait(cb);
     return 0.0;
 }
 
@@ -261,7 +424,9 @@ TrainStepResult MetalTrainer::train_step(
     const LossConfig& loss_cfg,
     const AdamConfig& adam_cfg,
     float scale_modifier,
-    bool profile_stages) {
+    bool profile_stages,
+    const MetalBuffer* mask_u8,
+    uint32_t valid_pixels) {
     TrainStepResult res{};
     if (profile_stages) {
         const auto fwd_t = rast_.forward_training(cam, width, height, bg, scale_modifier, pred_chw_, true);
@@ -269,7 +434,7 @@ TrainStepResult MetalTrainer::train_step(
         res.pairs = fwd_t.total_pairs;
 
         const size_t n_elems = static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
-        res.loss = compute_loss(pred_chw_, target_chw, width, height, loss_cfg, dL_dpixels_, &res.loss_ms);
+        res.loss = compute_loss(pred_chw_, target_chw, width, height, loss_cfg, dL_dpixels_, &res.loss_ms, mask_u8, valid_pixels);
         res.psnr = compute_psnr(pred_chw_.data_as<float>(), target_chw.data_as<float>(), n_elems);
 
         res.backward_render_ms = rast_.backward_render(width, height, bg, dL_dpixels_, projected_grads_, nullptr);
@@ -282,7 +447,6 @@ TrainStepResult MetalTrainer::train_step(
         return res;
     }
 
-    // Fused 2-CB path: cb1 = preprocess + scan; cb2 = single encoder for render -> loss -> bwd -> adam.
     RenderTimings fwd_t{};
     rast_.forward_training_prepare(cam, width, height, scale_modifier, pred_chw_, &fwd_t, false);
     res.forward_ms = fwd_t.preprocess_ms;
@@ -291,7 +455,7 @@ TrainStepResult MetalTrainer::train_step(
     void* cb2 = ctx_.begin_command_buffer();
     void* enc = ctx_.begin_compute_encoder(cb2);
     rast_.encode_forward_training_render(enc, width, height, bg, pred_chw_, &fwd_t);
-    encode_loss(enc, pred_chw_, target_chw, width, height, loss_cfg, dL_dpixels_);
+    encode_loss(enc, pred_chw_, target_chw, width, height, loss_cfg, dL_dpixels_, mask_u8, valid_pixels);
     rast_.encode_backward_render(enc, width, height, bg, dL_dpixels_, projected_grads_);
     rast_.encode_backward_preprocess(enc, cam, width, height, scale_modifier, projected_grads_,
                                      grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
@@ -321,7 +485,7 @@ void MetalTrainer::resize_grad_buffers(uint32_t count) {
     grad_sh_rest_.resize(dev, P * IGS_SH_REST_VALUES * sizeof(float));
 }
 
-TrainStepResult MetalTrainer::train_batch_multi(
+TrainStepResult MetalTrainer::train_batch_step_ex(
     const std::vector<CameraParams>& cams,
     const std::vector<const MetalBuffer*>& targets,
     const std::vector<uint32_t>& widths,
@@ -329,12 +493,64 @@ TrainStepResult MetalTrainer::train_batch_multi(
     const std::array<float, 3>& bg,
     const LossConfig& loss_cfg,
     const AdamConfig& adam_cfg,
-    const std::function<void(uint32_t, uint32_t, uint32_t)>& per_view_stats,
-    float scale_modifier) {
+    const BatchOptions& opts) {
     TrainStepResult res{};
     const uint32_t B = static_cast<uint32_t>(cams.size());
     const uint32_t P = rast_.gaussian_count();
     if (B == 0u || P == 0u) return res;
+
+    const bool use_app = appearance_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
+
+    if (B == 1u) {
+        if (acc_rest_.valid()) release_batch_accumulators();
+        const uint32_t vw = widths[0], vh = heights[0];
+        const MetalBuffer* mask_ptr = (opts.masks && opts.masks->size() == 1u) ? (*opts.masks)[0] : nullptr;
+        const uint32_t vp = (opts.valid_pixels && opts.valid_pixels->size() == 1u) ? (*opts.valid_pixels)[0] : 0u;
+        const uint32_t view_id = use_app ? (*opts.view_ids)[0] : 0u;
+
+        RenderTimings ft{};
+        rast_.forward_training_prepare(cams[0], vw, vh, opts.scale_modifier, pred_chw_, &ft, false);
+        res.pairs = ft.total_pairs;
+
+        const bool can_fuse_all = opts.fuse_single_view && !opts.post_view_stats;
+        void* cb = ctx_.begin_command_buffer();
+        void* enc = ctx_.begin_compute_encoder(cb);
+        rast_.encode_forward_training_render(enc, vw, vh, bg, pred_chw_, &ft);
+        if (use_app) {
+            encode_appearance_forward(enc, view_id, vw, vh, pred_chw_, pred_app_chw_);
+            encode_loss(enc, pred_app_chw_, *targets[0], vw, vh, loss_cfg, dL_dapp_, mask_ptr, vp);
+            encode_appearance_backward(enc, view_id, vw, vh, pred_chw_, dL_dapp_, dL_dpixels_);
+        } else {
+            encode_loss(enc, pred_chw_, *targets[0], vw, vh, loss_cfg, dL_dpixels_, mask_ptr, vp);
+        }
+        rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_);
+        rast_.encode_backward_preprocess(enc, cams[0], vw, vh, opts.scale_modifier, projected_grads_,
+                                         grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
+                                         grad_sh_dc_, grad_sh_rest_);
+        if (opts.encode_step_stats) opts.encode_step_stats(enc, 0u, vw, vh);
+        if (can_fuse_all) {
+            apply_adam_on_encoder(enc, adam_cfg);
+            if (use_app) encode_appearance_adam(enc, view_id, adam_cfg);
+        }
+        MetalContext::end_compute_encoder(enc);
+        const double fused_ms = MetalContext::commit_and_wait(cb);
+        res.loss = loss_accum_.data_as<float>()[0];
+        const float mse = loss_accum_.data_as<float>()[1];
+        res.psnr = mse > 0.0f ? static_cast<float>(-10.0 * std::log10(static_cast<double>(mse))) : 99.0f;
+        res.forward_ms = ft.preprocess_ms + fused_ms;
+
+        if (!can_fuse_all) {
+            if (opts.post_view_stats) opts.post_view_stats(0u, vw, vh);
+            void* cb_a = ctx_.begin_command_buffer();
+            void* enc_a = ctx_.begin_compute_encoder(cb_a);
+            apply_adam_on_encoder(enc_a, adam_cfg);
+            if (use_app) encode_appearance_adam(enc_a, view_id, adam_cfg);
+            MetalContext::end_compute_encoder(enc_a);
+            res.adam_ms = MetalContext::commit_and_wait(cb_a);
+        }
+        res.total_ms = res.forward_ms + res.adam_ms;
+        return res;
+    }
 
     void* dev = ctx_.mtl_device();
     const uint32_t c3 = P * 3u, c4 = P * 4u, c1 = P, c45 = P * IGS_SH_REST_VALUES;
@@ -352,20 +568,30 @@ TrainStepResult MetalTrainer::train_batch_multi(
     for (uint32_t v = 0; v < B; ++v) {
         const uint32_t vw = widths[v];
         const uint32_t vh = heights[v];
+        const MetalBuffer* mask_ptr = (opts.masks && opts.masks->size() == B) ? (*opts.masks)[v] : nullptr;
+        const uint32_t vp = (opts.valid_pixels && opts.valid_pixels->size() == B) ? (*opts.valid_pixels)[v] : 0u;
+        const uint32_t view_id = use_app ? (*opts.view_ids)[v] : 0u;
+
         RenderTimings ft{};
-        rast_.forward_training_prepare(cams[v], vw, vh, scale_modifier, pred_chw_, &ft, false);
+        rast_.forward_training_prepare(cams[v], vw, vh, opts.scale_modifier, pred_chw_, &ft, false);
         res.pairs += ft.total_pairs;
 
         void* cb = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb);
         rast_.encode_forward_training_render(enc, vw, vh, bg, pred_chw_, &ft);
-        encode_loss(enc, pred_chw_, *targets[v], vw, vh, loss_cfg, dL_dpixels_);
+        if (use_app) {
+            encode_appearance_forward(enc, view_id, vw, vh, pred_chw_, pred_app_chw_);
+            encode_loss(enc, pred_app_chw_, *targets[v], vw, vh, loss_cfg, dL_dapp_, mask_ptr, vp);
+            encode_appearance_backward(enc, view_id, vw, vh, pred_chw_, dL_dapp_, dL_dpixels_);
+        } else {
+            encode_loss(enc, pred_chw_, *targets[v], vw, vh, loss_cfg, dL_dpixels_, mask_ptr, vp);
+        }
         rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_);
         if (v == 0u) {
-            rast_.encode_backward_preprocess(enc, cams[v], vw, vh, scale_modifier, projected_grads_,
+            rast_.encode_backward_preprocess(enc, cams[v], vw, vh, opts.scale_modifier, projected_grads_,
                                              acc_xyz_, acc_sc_, acc_rot_, acc_op_, acc_dc_, acc_rest_);
         } else {
-            rast_.encode_backward_preprocess(enc, cams[v], vw, vh, scale_modifier, projected_grads_,
+            rast_.encode_backward_preprocess(enc, cams[v], vw, vh, opts.scale_modifier, projected_grads_,
                                              grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
                                              grad_sh_dc_, grad_sh_rest_);
             auto accum = [&](MetalBuffer& dst, MetalBuffer& src, uint32_t n) {
@@ -380,14 +606,15 @@ TrainStepResult MetalTrainer::train_batch_multi(
             accum(acc_dc_, grad_sh_dc_, c3);
             accum(acc_rest_, grad_sh_rest_, c45);
         }
+        if (opts.encode_step_stats) opts.encode_step_stats(enc, v, vw, vh);
+        if (use_app) encode_appearance_adam(enc, view_id, adam_cfg);
         MetalContext::end_compute_encoder(enc);
         res.backward_render_ms += ft.preprocess_ms + MetalContext::commit_and_wait(cb);
         loss_sum += static_cast<double>(loss_accum_.data_as<float>()[0]);
         mse_sum += static_cast<double>(loss_accum_.data_as<float>()[1]);
-        if (per_view_stats) per_view_stats(v, vw, vh);
+        if (opts.post_view_stats) opts.post_view_stats(v, vw, vh);
     }
 
-    // Scale accumulated gradients by 1 / B and run fused Adam on one encoder.
     void* cb_step = ctx_.begin_command_buffer();
     void* enc_step = ctx_.begin_compute_encoder(cb_step);
     auto scale_g = [&](MetalBuffer& buf, uint32_t n) {
@@ -415,6 +642,23 @@ TrainStepResult MetalTrainer::train_batch_multi(
     res.psnr = mean_mse > 0.0 ? static_cast<float>(-10.0 * std::log10(mean_mse)) : 99.0f;
     res.total_ms = res.backward_render_ms + res.adam_ms;
     return res;
+}
+
+TrainStepResult MetalTrainer::train_batch_multi(
+    const std::vector<CameraParams>& cams,
+    const std::vector<const MetalBuffer*>& targets,
+    const std::vector<uint32_t>& widths,
+    const std::vector<uint32_t>& heights,
+    const std::array<float, 3>& bg,
+    const LossConfig& loss_cfg,
+    const AdamConfig& adam_cfg,
+    const std::function<void(uint32_t, uint32_t, uint32_t)>& per_view_stats,
+    float scale_modifier) {
+    BatchOptions opts{};
+    opts.scale_modifier = scale_modifier;
+    opts.post_view_stats = per_view_stats;
+    opts.fuse_single_view = false;
+    return train_batch_step_ex(cams, targets, widths, heights, bg, loss_cfg, adam_cfg, opts);
 }
 
 void MetalTrainer::export_ply(const std::string& path) const {
