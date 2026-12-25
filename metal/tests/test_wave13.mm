@@ -367,6 +367,26 @@ void test_schedule_and_annealing() {
         check(!c.use_mip_splatting, "mip override ignored");
         check(c.lambda_opacity_reg == 0.0f, "opacity_reg override ignored");
     }
+    // 15k and 30k scaling keeps ~9 structure waves and tighter 0.25 growth ratio.
+    {
+        TrainConfig c15{};
+        c15.iterations = 15000u;
+        apply_training_schedule(c15);
+        check(c15.densify_until_iter == 9000u, "15k densify_until != 9000");
+        check(c15.structure_densification_interval == 1000u, "15k structure interval != 1000");
+        check(c15.densification_interval == 200u, "15k densification interval != 200");
+        check(c15.freq_stats_interval == 100u, "15k freq interval != 100");
+        check(std::fabs(c15.max_growth_ratio_per_step - 0.25f) < 1e-6f, "15k growth ratio != 0.25");
+
+        TrainConfig c30{};
+        c30.iterations = 30000u;
+        apply_training_schedule(c30);
+        check(c30.densify_until_iter == 15000u, "30k densify_until != 15000");
+        check(c30.structure_densification_interval == 1600u, "30k structure interval != 1600");
+        check(c30.densification_interval == 200u, "30k densification interval != 200");
+        check(c30.freq_stats_interval == 100u, "30k freq interval != 100");
+        check(std::fabs(c30.max_growth_ratio_per_step - 0.25f) < 1e-6f, "30k growth ratio != 0.25");
+    }
     std::printf("  OK\n");
 }
 

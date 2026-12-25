@@ -197,9 +197,11 @@ inline void apply_training_schedule(TrainConfig& cfg, const ScheduleOverrides& o
     if (!ov.densify_until_explicit) {
         cfg.densify_until_iter = std::min((iters * 6u) / 10u, 15000u);
     }
-    cfg.densification_interval = (iters >= 5000u) ? 100u : 60u;
-    cfg.structure_densification_interval = (iters >= 5000u) ? 500u : 300u;
-    cfg.freq_stats_interval = (iters >= 5000u) ? 50u : 25u;
+    cfg.densification_interval = (iters > 8000u) ? 200u : ((iters >= 5000u) ? 100u : 60u);
+    cfg.structure_densification_interval = (iters > 8000u)
+        ? std::max(500u, ((cfg.densify_until_iter / 9u) / 100u) * 100u)
+        : ((iters >= 5000u) ? 500u : 300u);
+    cfg.freq_stats_interval = (iters > 8000u) ? 100u : ((iters >= 5000u) ? 50u : 25u);
 
     const uint32_t sh_step = std::clamp(iters / 8u, 250u, 1000u);
     cfg.sh_degree_iterations = {sh_step, sh_step * 2u, sh_step * 3u};
@@ -221,7 +223,7 @@ inline void apply_training_schedule(TrainConfig& cfg, const ScheduleOverrides& o
 
     cfg.opacity_reset_after_structure_densify = 0u;
     cfg.continuous_opacity_decay = true;
-    cfg.max_growth_ratio_per_step = 0.35f;
+    cfg.max_growth_ratio_per_step = (iters > 8000u) ? 0.25f : 0.35f;
     cfg.prune_min_opacity = 0.01f;
     if (!ov.opacity_reg_explicit && !cfg.use_mcmc) {
         cfg.lambda_opacity_reg = 0.08f;

@@ -416,16 +416,16 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (macOS 27.4 / Metal 4.1) usi
 | `playroom` (`1264×832`) | Baseline InstantGS 7k | 550,325 | 94.27 | 74.3 | 1,546 MB | 29.75 / 0.8922 | 29.33 / 0.8978 |
 | `playroom` (`1264×832`) | Brush v1.0.0 7k (`f2d=0.3`) | 586,697 | 163.0 | 42.9 | 2,017 MB | 30.04 / 0.9104 | 29.95 / 0.9103 |
 | `playroom` (`1264×832`) | **Wave 13 InstantGS 7k** | **873,252** | **73.28** | **95.5** | **1,757 MB** | **30.20 / 0.9027** | **30.42 / 0.9099** (`+1.09 dB` vs base, **`+0.47 dB` & `2.22×` faster** vs Brush 7k) |
-| `playroom` (`1264×832`) | Wave 13 InstantGS 15k | 1,991,730 | 303.67 | 49.4 | 2,926 MB | 29.89 / 0.8948 | 30.11 / 0.9019 |
+| `playroom` (`1264×832`) | **Wave 13 InstantGS 15k** | **740,130** | **137.46** | **109.1** | **1,557 MB** | **30.31 / 0.9051** | **30.54 / 0.9124** (`+1.21 dB` vs base, **`+0.12 dB` vs Brush 15k peak**) |
 | `truck` (`979×546`) | Baseline InstantGS `-r2` 3k | 391,986 | 42.64 | 70.4 | 1,069 MB | 24.83 / 0.8719 | 23.60 / 0.8420 |
 | `truck` (`979×546`) | Wave 13 InstantGS `-r1` 3k | 595,537 | **36.94** | **81.2** | 1,230 MB | 23.34 / 0.8441 | 23.35 / 0.8448 |
 | `truck` (`979×546`) | Baseline InstantGS `-r2` 7k | 394,753 | 103.97 | 67.3 | 1,073 MB | 25.43 / 0.8812 | 24.02 / 0.8521 |
 | `truck` (`979×546`) | Brush v1.0.0 7k (`f2d=0.3`) | 1,193,262 | 242.0 | 28.9 | 2,305 MB | 25.04 / 0.8829 | 24.34 / 0.8639 |
 | `truck` (`979×546`) | **Wave 13 InstantGS `-r1` 7k** | **994,543** | **92.94** | **75.3** | **1,733 MB** | 24.29 / 0.8720 | **24.31 / 0.8727** (`+0.29 dB / +0.0206 SSIM` vs base, **`2.60×` faster** vs Brush 7k) |
 | `truck` (`979×546`) | Baseline InstantGS `-r2` 15k | 395,471 | 226.46 | 66.2 | 1,074 MB | 25.53 / 0.8823 | 23.81 / 0.8516 |
-| `truck` (`979×546`) | **Wave 13 InstantGS `-r1` 15k** | 1,988,979 | 353.17 | 42.5 | 3,102 MB | 24.41 / 0.8800 | **24.43 / 0.8808** (`+0.62 dB / +0.0292 SSIM` vs base) |
+| `truck` (`979×546`) | **Wave 13 InstantGS `-r1` 15k** | **877,534** | **170.29** | **88.1** | **1,608 MB** | **24.69 / 0.8781** | **24.71 / 0.8788** (`+0.90 dB / +0.0272 SSIM` vs base, **`+0.37 dB` & faster than Brush 7k**) |
 
-*Note: On `truck` and `playroom`, `7k` iterations is the speed/quality sweet spot (`~73–93s`, `<1M` splats). Extending `densify_until_iter` to `9k` on `15k` runs grows to the `2M` cap with mild overfitting on `playroom`.*
+*Note: Scaling `iters > 8000` to ~9 structure-densify waves (`structure_densification_interval = 1000` @ 15k / `1600` @ 30k, `densification_interval = 200`, `max_growth_ratio_per_step = 0.25`) keeps `15k` runs under `900k` splats at `88–109 it/s` with zero overfitting on `playroom` (`30.54 dB / 0.9124`).*
 
 ### Releases & Continuous Integration
 - Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.7.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.7.0-metal) (`instantgs-metal-v0.7.0-macos-arm64.tar.gz`, `InstantGS-v0.7.0-macos-arm64.app.zip`, `instantgs_metal-0.7.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal).
