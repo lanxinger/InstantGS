@@ -1,5 +1,6 @@
 #import <Metal/Metal.h>
 
+#include "metal/common/exporters.h"
 #include "metal/common/mesh_export.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
@@ -200,16 +201,43 @@ void test_1_bilagrid_fd_and_vignetting(MetalContext& ctx) {
                 cos_pix, cos_grid, l0, lf);
 }
 
-// --- Test 2: 2DGS (scales.z grad == 0) + Depth-Normal Consistency FD ---
+// --- Test 2: 2DGS (scales.z grad == 0) + rotated normal convention + Depth-Normal Consistency FD ---
 void test_2_2dgs_and_normal_consistency_fd(MetalContext& ctx) {
+    // 2a. Explicit 45-degree Y-rotation check: covariance normal is row 2 of R = (R0.z, R1.z, R2.z).
+    {
+        const float half_ang = 0.25f * 3.14159265f * 0.5f;  // 22.5 deg -> 45 deg Y rotation
+        float xyz1[3] = {0.0f, 0.0f, 0.0f};
+        float sc1[3] = {std::log(0.4f), std::log(0.4f), std::log(0.4f)};
+        float rot1[4] = {std::cos(half_ang), 0.0f, std::sin(half_ang), 0.0f};
+        float op1[1] = {4.0f}, dc1[3] = {0.5f, 0.5f, 0.5f}, rest1[45] = {};
+        CameraParams cam1 = make_lookat_cam({0.0f, 0.0f, -2.5f}, 0.55f);
+        MetalRasterizer rast1(ctx);
+        rast1.set_2dgs(true);
+        GaussianScene gs1{1, 0, 0.25f, xyz1, sc1, rot1, op1, dc1, nullptr, 0, rest1};
+        rast1.upload_gaussians(gs1);
+        MetalBuffer col1;
+        rast1.forward_training_prepare(cam1, 32, 24, 1.0f, col1, nullptr, false);
+        void* cb = ctx.begin_command_buffer();
+        void* enc = ctx.begin_compute_encoder(cb);
+        rast1.encode_compute_projected_normals(enc, cam1, 32, 24, 1.0f);
+        MetalContext::end_compute_encoder(enc);
+        MetalContext::commit_and_wait(cb);
+        const float* np = rast1.projected_normals_buf().data_as<float>();
+        const float s45 = std::sqrt(0.5f);
+        // W2C_rot is identity, p_cam = (0, 0, +2.5), row 2 of R is (+s45, 0, +s45), flipped to (-s45, 0, -s45).
+        const float dot_exp = np[0] * (-s45) + np[1] * 0.0f + np[2] * (-s45);
+        check(dot_exp > 0.9999f, "rotated 2DGS projected normal does not match covariance row-2 axis");
+    }
+
     const uint32_t P = 6, W = 32, H = 24;
     std::mt19937 rng(802);
     std::uniform_real_distribution<float> ud(-0.4f, 0.4f);
+    std::uniform_real_distribution<float> qd(-0.6f, 0.6f);
     std::vector<float> xyz(P * 3), sc(P * 3), rot(P * 4), op(P, 1.5f), dc(P * 3, 0.2f), rest(P * 45, 0.0f);
     for (uint32_t i = 0; i < P; ++i) {
         xyz[3*i+0] = ud(rng); xyz[3*i+1] = ud(rng); xyz[3*i+2] = 0.2f * ud(rng);
         sc[3*i+0] = std::log(0.28f); sc[3*i+1] = std::log(0.24f); sc[3*i+2] = std::log(0.15f);
-        rot[4*i+0] = 0.9f; rot[4*i+1] = 0.15f * ud(rng); rot[4*i+2] = 0.15f * ud(rng); rot[4*i+3] = 0.15f * ud(rng);
+        rot[4*i+0] = 0.8f; rot[4*i+1] = qd(rng); rot[4*i+2] = qd(rng); rot[4*i+3] = qd(rng);
     }
     CameraParams cam = make_lookat_cam({0.0f, 0.0f, -2.5f}, 0.55f);
     MetalRasterizer rast(ctx);
@@ -365,7 +393,38 @@ void test_3_tsdf_mesh_and_usdz(MetalContext& ctx) {
     std::filesystem::remove(obj_p);
     std::filesystem::remove(glb_p);
     std::filesystem::remove(usdz_p);
-    std::printf("  [PASS] Test 3 (TSDF + OBJ/GLB/USDZ + usdchecker) sph_err=%.4f  gpu_mesh=%zuV/%zuF  usdchecker=OK\n",
+
+    // 3b. Distant-camera small-object check (0.10 m diameter object viewed from 1.5 m away, >> 2.5 * diag).
+    {
+        const uint32_t Ps = 32;
+        std::vector<float> sxyz(Ps*3), ssc(Ps*3, std::log(0.02f)), srot(Ps*4, 0.0f),
+                           sop(Ps, 3.0f), sdc(Ps*3, 0.6f), srest(Ps*45, 0.0f);
+        for (uint32_t i = 0; i < Ps; ++i) {
+            const float th = float(i) * 2.39996f;
+            const float yy = 1.0f - 2.0f * (float(i) + 0.5f) / float(Ps);
+            const float rr = std::sqrt(std::max(0.0f, 1.0f - yy * yy));
+            sxyz[3*i+0] = 0.05f * rr * std::cos(th);
+            sxyz[3*i+1] = 0.05f * yy;
+            sxyz[3*i+2] = 0.05f * rr * std::sin(th);
+            srot[4*i+0] = 1.0f;
+        }
+        MetalRasterizer rast_s(ctx);
+        GaussianScene gs_s{Ps, 0, 0.25f, sxyz.data(), ssc.data(), srot.data(), sop.data(), sdc.data(), nullptr, 0, srest.data()};
+        rast_s.upload_gaussians(gs_s);
+        std::vector<CameraParams> scms;
+        std::vector<uint32_t> sws, shs;
+        for (int k = 0; k < 8; ++k) {
+            const float a = float(k) * 0.785398f;
+            scms.push_back(make_lookat_cam({1.5f * std::sin(a), 0.1f, -1.5f * std::cos(a)}, 0.15f));
+            sws.push_back(W); shs.push_back(H);
+        }
+        TSDFExtractConfig scfg{}; scfg.resolution = 24; scfg.max_views = 8;
+        const TriangleMesh smesh = extract_tsdf_mesh(ctx, rast_s, scms, sws, shs, scfg);
+        check(smesh.positions.size() > 20 && smesh.faces.size() > 20,
+              "distant-camera small-object TSDF extracted empty mesh");
+    }
+
+    std::printf("  [PASS] Test 3 (TSDF + OBJ/GLB/USDZ + usdchecker) sph_err=%.4f  gpu_mesh=%zuV/%zuF  usdchecker=OK  distant=OK\n",
                 max_r_err, gmesh.positions.size(), gmesh.faces.size());
 }
 
@@ -428,8 +487,148 @@ void test_4_temporal_gbuffer_motion(MetalContext& ctx) {
     const float err_y = std::fabs(my);
     check(dep[p] > 0.0f && dep[p] < 1.0f, "temporal depth NDC out of range");
     check(err_x < 0.5f && err_y < 0.5f, "temporal motion vector error exceeded 0.5 px");
-    std::printf("  [PASS] Test 4 (Temporal G-buffer motion)        mx=%.2f (exp %.2f)  my=%.2f  z_ndc=%.4f\n",
-                mx, expect_mx, my, dep[p]);
+
+    // 4b. High-resolution fallback (4096x4096 -> num_tiles=65536 > 65535) jitter propagation check.
+    const uint32_t HW = 4096, HH = 4096;
+    float jxyz[3] = {0.0f, 0.0f, 3.0f};
+    float jsc[3] = {std::log(0.002f), std::log(0.002f), std::log(0.002f)};
+    float jrot[4] = {1, 0, 0, 0}, jop[1] = {5.0f}, jdc[3] = {1.5f, 1.5f, 1.5f}, jrest[45] = {};
+    MetalRasterizer rast_hi(ctx);
+    GaussianScene gs_hi{1, 0, 0.25f, jxyz, jsc, jrot, jop, jdc, nullptr, 0, jrest};
+    rast_hi.upload_gaussians(gs_hi);
+    CameraParams cam_hi = make_z_cam(0.0f);
+    float hi_w2c[16], hi_c2w[16];
+    cam_w2c_c2w(cam_hi, hi_w2c, hi_c2w);
+
+    MTLTextureDescriptor* hcd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:HW height:HH mipmapped:NO];
+    hcd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; hcd.storageMode = MTLStorageModeShared;
+    MTLTextureDescriptor* hdd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:HW height:HH mipmapped:NO];
+    hdd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; hdd.storageMode = MTLStorageModeShared;
+    MTLTextureDescriptor* hmd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:HW height:HH mipmapped:NO];
+    hmd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; hmd.storageMode = MTLStorageModeShared;
+    id<MTLTexture> hctex = [dev newTextureWithDescriptor:hcd];
+    id<MTLTexture> hdtex = [dev newTextureWithDescriptor:hdd];
+    id<MTLTexture> hmtex = [dev newTextureWithDescriptor:hmd];
+
+    auto measure_centroid = [&](float jx, float jy) -> std::array<double, 2> {
+        rast_hi.render_temporal_to_textures(cam_hi, hi_c2w, hi_w2c, cam_hi, HW, HH,
+                                            0.2f, 20.0f, jx, jy, {0, 0, 0}, 1.0f,
+                                            (__bridge void*)hctex, (__bridge void*)hdtex, (__bridge void*)hmtex, nullptr);
+        const uint32_t CW = 32, CH = 32;
+        const uint32_t ox = HW / 2 - CW / 2, oy = HH / 2 - CH / 2;
+        std::vector<uint8_t> crop(size_t(CW) * CH * 4u);
+        [hctex getBytes:crop.data() bytesPerRow:CW * 4 fromRegion:MTLRegionMake2D(ox, oy, CW, CH) mipmapLevel:0];
+        double sum_w = 0.0, sx_w = 0.0, sy_w = 0.0;
+        for (uint32_t y = 0; y < CH; ++y) {
+            for (uint32_t x = 0; x < CW; ++x) {
+                const double w = double(crop[(size_t(y) * CW + x) * 4u]);
+                sum_w += w;
+                sx_w += w * double(ox + x);
+                sy_w += w * double(oy + y);
+            }
+        }
+        check(sum_w > 0.0, "high-res jitter test crop was empty");
+        return {sx_w / sum_w, sy_w / sum_w};
+    };
+
+    const auto c0 = measure_centroid(0.0f, 0.0f);
+    const auto c1 = measure_centroid(3.0f, -2.0f);
+    const double djx = c1[0] - c0[0];
+    const double djy = c1[1] - c0[1];
+    check(std::fabs(djx - 3.0) < 0.25 && std::fabs(djy + 2.0) < 0.25,
+          "high-res (>65535 tiles) temporal fallback dropped jitter");
+
+    std::printf("  [PASS] Test 4 (Temporal G-buffer + 4K jitter)   mx=%.2f (exp %.2f)  my=%.2f  z_ndc=%.4f  hires_j=(%.2f,%.2f)\n",
+                mx, expect_mx, my, dep[p], djx, djy);
+}
+
+// --- Test 5: 2DGS export parity (.ply/.splat/.spz planar scale & 2-axis 3D filter baking) ---
+void test_5_2dgs_export_parity(MetalContext& ctx) {
+    const uint32_t P = 8, W = 64, H = 48;
+    std::mt19937 rng(805);
+    std::uniform_real_distribution<float> ud(-0.4f, 0.4f);
+    std::uniform_real_distribution<float> qd(-0.6f, 0.6f);
+    std::vector<float> xyz(P * 3), sc(P * 3), rot(P * 4), op(P, 2.0f), dc(P * 3, 0.4f), rest(P * 45, 0.0f);
+    std::vector<float> f3d(P);
+    for (uint32_t i = 0; i < P; ++i) {
+        xyz[3*i+0] = ud(rng); xyz[3*i+1] = ud(rng); xyz[3*i+2] = 0.2f * ud(rng);
+        sc[3*i+0] = std::log(0.22f); sc[3*i+1] = std::log(0.18f); sc[3*i+2] = std::log(0.16f);
+        rot[4*i+0] = 0.85f; rot[4*i+1] = qd(rng); rot[4*i+2] = qd(rng); rot[4*i+3] = qd(rng);
+        dc[3*i+0] = 0.5f + 0.5f * ud(rng); dc[3*i+1] = 0.4f + 0.5f * ud(rng); dc[3*i+2] = 0.3f + 0.5f * ud(rng);
+        f3d[i] = 0.002f;
+    }
+
+    CameraParams cam = make_lookat_cam({0.0f, 0.0f, -2.5f}, 0.55f);
+    MetalRasterizer rast_2d(ctx);
+    rast_2d.set_2dgs(true);
+    GaussianScene gs{P, 0, 0.25f, xyz.data(), sc.data(), rot.data(), op.data(), dc.data(), nullptr, 0, rest.data()};
+    rast_2d.upload_gaussians(gs);
+    rast_2d.set_filter_3d_values(f3d.data(), P);
+    rast_2d.set_filter_3d_enabled(true);
+
+    std::vector<float> ref_img;
+    rast_2d.render_to_buffer(cam, W, H, {0, 0, 0}, 1.0f, ref_img);
+
+    MetalTrainer tr(ctx, rast_2d);
+    const std::string ply_p = "/tmp/igs_w8_2dgs.ply";
+    const std::string splat_p = "/tmp/igs_w8_2dgs.splat";
+    const std::string spz_p = "/tmp/igs_w8_2dgs.spz";
+    tr.export_ply(ply_p);
+    tr.export_splat(splat_p);
+    tr.export_spz(spz_p);
+
+    // Parse binary little-endian PLY written by MetalTrainer::export_ply (59 floats/vertex).
+    std::vector<float> p_xyz(P * 3), p_sc(P * 3), p_rot(P * 4), p_op(P), p_dc(P * 3), p_rest(P * 45);
+    {
+        std::ifstream f(ply_p, std::ios::binary);
+        check(bool(f), "failed to open exported 2DGS PLY");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line == "end_header") break;
+        }
+        for (uint32_t i = 0; i < P; ++i) {
+            f.read(reinterpret_cast<char*>(p_xyz.data() + 3u * i), 3u * sizeof(float));
+            f.read(reinterpret_cast<char*>(p_dc.data() + 3u * i), 3u * sizeof(float));
+            f.read(reinterpret_cast<char*>(p_rest.data() + 45u * i), 45u * sizeof(float));
+            f.read(reinterpret_cast<char*>(p_op.data() + i), sizeof(float));
+            f.read(reinterpret_cast<char*>(p_sc.data() + 3u * i), 3u * sizeof(float));
+            f.read(reinterpret_cast<char*>(p_rot.data() + 4u * i), 4u * sizeof(float));
+            check(p_sc[3u * i + 2u] <= -12.0f, "exported 2DGS PLY scale_2 not planar (<= -12)");
+        }
+    }
+
+    // Check .splat and .spz planar third scale as well.
+    {
+        OwnedGaussianData sd, zd;
+        load_splat(splat_p, sd);
+        load_spz(spz_p, zd);
+        check(sd.count == P && zd.count == P, "exported 2DGS splat/spz count mismatch");
+        for (uint32_t i = 0; i < P; ++i) {
+            check(sd.scales_raw[3u * i + 2u] <= -11.9f, "exported 2DGS .splat scale_2 not planar");
+            check(zd.scales_raw[3u * i + 2u] <= -9.9f, "exported 2DGS .spz scale_2 not planar");
+        }
+    }
+
+    // Reload PLY into default 3DGS rasterizer (is_2dgs = false, has_filter_3d = false) and compare renders.
+    MetalRasterizer rast_3d(ctx);
+    GaussianScene gs3{P, 0, 0.25f, p_xyz.data(), p_sc.data(), p_rot.data(), p_op.data(), p_dc.data(), nullptr, 0, p_rest.data()};
+    rast_3d.upload_gaussians(gs3);
+    std::vector<float> test_img;
+    rast_3d.render_to_buffer(cam, W, H, {0, 0, 0}, 1.0f, test_img);
+
+    double mse = 0.0;
+    for (size_t i = 0; i < ref_img.size(); ++i) {
+        const double d = double(ref_img[i]) - double(test_img[i]);
+        mse += d * d;
+    }
+    mse /= double(ref_img.size());
+    const double psnr = (mse > 0.0) ? (-10.0 * std::log10(mse)) : 99.0;
+
+    std::filesystem::remove(ply_p);
+    std::filesystem::remove(splat_p);
+    std::filesystem::remove(spz_p);
+    check(psnr > 45.0, "reloaded 2DGS PLY rendered in 3DGS mode diverged from 2DGS render");
+    std::printf("  [PASS] Test 5 (2DGS export parity PLY/SPLAT/SPZ)  psnr=%.2f dB  scale2<= -12.0\n", psnr);
 }
 
 }  // namespace
@@ -442,6 +641,7 @@ int main() {
         test_2_2dgs_and_normal_consistency_fd(ctx);
         test_3_tsdf_mesh_and_usdz(ctx);
         test_4_temporal_gbuffer_motion(ctx);
+        test_5_2dgs_export_parity(ctx);
         std::printf("\nALL WAVE 8 TESTS PASSED.\n");
         return 0;
     } catch (const std::exception& e) {

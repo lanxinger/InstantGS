@@ -358,11 +358,11 @@ kernel void backward_add_normal_grad(
         u.viewmatrix[4] * g_ncam.x + u.viewmatrix[5] * g_ncam.y + u.viewmatrix[6] * g_ncam.z,
         u.viewmatrix[8] * g_ncam.x + u.viewmatrix[9] * g_ncam.y + u.viewmatrix[10] * g_ncam.z);
 
-    // Column `axis` of R gets g_nw (G_r0/1/2 are rows of dL/dR).
+    // Row `axis` of R gets g_nw (G_r0/1/2 are rows of dL/dR, matching covariance convention).
     float3 G_r0 = float3(0.0f), G_r1 = float3(0.0f), G_r2 = float3(0.0f);
-    if (axis == 0u)      { G_r0.x = g_nw.x; G_r1.x = g_nw.y; G_r2.x = g_nw.z; }
-    else if (axis == 1u) { G_r0.y = g_nw.x; G_r1.y = g_nw.y; G_r2.y = g_nw.z; }
-    else                 { G_r0.z = g_nw.x; G_r1.z = g_nw.y; G_r2.z = g_nw.z; }
+    if (axis == 0u)      { G_r0 = g_nw; }
+    else if (axis == 1u) { G_r1 = g_nw; }
+    else                 { G_r2 = g_nw; }
 
     const float4 q_raw = float4(rotations_raw[i4], rotations_raw[i4 + 1u], rotations_raw[i4 + 2u], rotations_raw[i4 + 3u]);
     const float n2 = dot(q_raw, q_raw);

@@ -406,7 +406,8 @@ private:
         const CameraParams& cam,
         uint32_t width, uint32_t height,
         float scale_modifier,
-        uint32_t& grid_x, uint32_t& grid_y, uint32_t& num_tiles);
+        uint32_t& grid_x, uint32_t& grid_y, uint32_t& num_tiles,
+        float jitter_x = 0.0f, float jitter_y = 0.0f);
 
     void ensure_pair_capacity(uint32_t pairs);
     void encode_binning_and_sort_indirect_on_encoder(

@@ -1331,24 +1331,37 @@ void bake_3d_filter_for_export(
     std::vector<float>& out_scales_baked,
     std::vector<float>& out_opacities_baked) {
     const uint32_t P = rast.gaussian_count();
-    if (!rast.has_filter_3d() || P == 0u) return;
+    const bool has_f3d = rast.has_filter_3d();
+    const bool is_2dgs = rast.is_2dgs();
+    if ((!has_f3d && !is_2dgs) || P == 0u) return;
     const float* sc = const_cast<MetalRasterizer&>(rast).scales_raw_buf().data_as<float>();
     const float* op = const_cast<MetalRasterizer&>(rast).opacities_buf().data_as<float>();
-    const float* f3d = rast.filter_3d_var_buf().data_as<float>();
+    const float* f3d = has_f3d ? rast.filter_3d_var_buf().data_as<float>() : nullptr;
     out_scales_baked.resize(size_t(P) * 3u);
-    out_opacities_baked.resize(P);
+    if (has_f3d) out_opacities_baked.resize(P);
     for (uint32_t i = 0; i < P; ++i) {
-        const float s3d_sq = std::max(f3d[i], 0.0f);
+        const float s3d_sq = has_f3d ? std::max(f3d[i], 0.0f) : 0.0f;
         float c3d = 1.0f;
-        for (uint32_t k = 0; k < 3u; ++k) {
+        const uint32_t n_axes = is_2dgs ? 2u : 3u;
+        for (uint32_t k = 0; k < n_axes; ++k) {
             const float sr = std::exp(sc[3u * i + k]);
-            const float se = (s3d_sq > 0.0f) ? std::sqrt(sr * sr + s3d_sq) : sr;
-            out_scales_baked[3u * i + k] = std::log(std::max(se, 1.0e-12f));
-            if (s3d_sq > 0.0f) c3d *= (sr / se);
+            if (has_f3d && s3d_sq > 0.0f) {
+                const float se = std::sqrt(sr * sr + s3d_sq);
+                out_scales_baked[3u * i + k] = std::log(std::max(se, 1.0e-12f));
+                c3d *= (sr / se);
+            } else {
+                out_scales_baked[3u * i + k] = sc[3u * i + k];
+            }
         }
-        const float sig = 1.0f / (1.0f + std::exp(-op[i]));
-        const float sig_b = std::clamp(sig * c3d, 1.0e-6f, 1.0f - 1.0e-6f);
-        out_opacities_baked[i] = std::log(sig_b / (1.0f - sig_b));
+        if (is_2dgs) {
+            out_scales_baked[3u * i + 2u] = std::min(
+                -12.0f, std::min(out_scales_baked[3u * i + 0u], out_scales_baked[3u * i + 1u]) - 6.0f);
+        }
+        if (has_f3d) {
+            const float sig = 1.0f / (1.0f + std::exp(-op[i]));
+            const float sig_b = std::clamp(sig * c3d, 1.0e-6f, 1.0f - 1.0e-6f);
+            out_opacities_baked[i] = std::log(sig_b / (1.0f - sig_b));
+        }
     }
 }
 

@@ -305,7 +305,7 @@ TriangleMesh extract_tsdf_mesh(
     const uint32_t n_cams = static_cast<uint32_t>(cams.size());
     const uint32_t n_sel = std::min(n_cams, std::max(1u, cfg.max_views));
     const float trunc_dist = std::max(cfg.trunc_mult * voxel_size, 1.0e-4f);
-    const float max_depth = std::sqrt(ex * ex + ey * ey + ez * ez) * 2.5f;
+    const float diag = std::sqrt(ex * ex + ey * ey + ez * ez);
 
     MetalBuffer color_chw, depth_buf;
     const bool was_float = rast.sh_rest_is_float();
@@ -314,6 +314,22 @@ TriangleMesh extract_tsdf_mesh(
         const uint32_t W = widths[vi];
         const uint32_t H = heights[vi];
         if (W == 0u || H == 0u) continue;
+
+        float view_max_z = 0.0f;
+        const float* vm = cams[vi].viewmatrix;
+        for (int cx_i = 0; cx_i < 2; ++cx_i) {
+            const float wx = cx_i ? max_x : min_x;
+            for (int cy_i = 0; cy_i < 2; ++cy_i) {
+                const float wy = cy_i ? max_y : min_y;
+                for (int cz_i = 0; cz_i < 2; ++cz_i) {
+                    const float wz = cz_i ? max_z : min_z;
+                    const float pz = vm[2] * wx + vm[6] * wy + vm[10] * wz + vm[14];
+                    view_max_z = std::max(view_max_z, pz);
+                }
+            }
+        }
+        if (view_max_z <= IGS_NEAR_PLANE) continue;
+        const float max_depth = view_max_z + std::max(trunc_dist * 4.0f, diag);
 
         rast.forward_training_prepare(cams[vi], W, H, cfg.scale_modifier, color_chw, nullptr, false);
         void* cb = ctx.begin_command_buffer();

@@ -956,7 +956,8 @@ void MetalRasterizer::prepare_and_count(
     const CameraParams& cam,
     uint32_t width, uint32_t height,
     float scale_modifier,
-    uint32_t& grid_x, uint32_t& grid_y, uint32_t& num_tiles) {
+    uint32_t& grid_x, uint32_t& grid_y, uint32_t& num_tiles,
+    float jitter_x, float jitter_y) {
     grid_x = div_up(width, IGS_BLOCK_X);
     grid_y = div_up(height, IGS_BLOCK_Y);
     num_tiles = grid_x * grid_y;
@@ -965,6 +966,8 @@ void MetalRasterizer::prepare_and_count(
     PreprocessUniforms pu = make_preprocess_uniforms(
         cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
         sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
+    pu.jitter_x = jitter_x;
+    pu.jitter_y = jitter_y;
     pu.min_opacity_cutoff = min_opacity_cutoff_;
     pu.max_scale_cutoff = max_scale_cutoff_;
 
@@ -1988,7 +1991,7 @@ RenderTimings MetalRasterizer::render_temporal_to_textures(
     if (num_tiles > 65535u) {
         uint32_t gx = 0, gy = 0, nt = 0;
         void* cb1 = ctx_.begin_command_buffer();
-        prepare_and_count(cb1, cam, width, height, scale_modifier, gx, gy, nt);
+        prepare_and_count(cb1, cam, width, height, scale_modifier, gx, gy, nt, jitter_x, jitter_y);
         encode_exclusive_scan(cb1, tiles_touched_, point_offsets_, count_, 0u, true);
         timings.preprocess_ms = MetalContext::commit_and_wait(cb1);
         const uint32_t total_pairs = total_pairs_buf_.data_as<uint32_t>()[0];

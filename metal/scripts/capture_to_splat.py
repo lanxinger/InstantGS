@@ -62,6 +62,10 @@ def convert_record3d(src: Path, out_dir: Path) -> Path:
     poses = meta.get("poses", [])
 
     conv_dir = out_dir / "_record3d_converted"
+    if conv_dir.is_symlink() or conv_dir.is_file():
+        conv_dir.unlink()
+    elif conv_dir.exists():
+        shutil.rmtree(conv_dir)
     img_dir = conv_dir / "images"
     dep_dir = conv_dir / "depths"
     img_dir.mkdir(parents=True, exist_ok=True)

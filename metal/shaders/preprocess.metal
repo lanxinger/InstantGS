@@ -440,7 +440,7 @@ kernel void preprocess_gaussians_training(
     visible_mask[idx] = 1u;
 }
 
-// Analytical camera-space unit normals for visible Gaussians (2DGS uses R2, 3DGS uses argmin(s_raw)).
+// Analytical camera-space unit normals for visible Gaussians (row axis of R matching covariance projection).
 kernel void compute_projected_normals(
     device const float* means3D              [[buffer(0)]],
     device const float* scales_raw           [[buffer(1)]],
@@ -471,7 +471,9 @@ kernel void compute_projected_normals(
     const float4 q = float4(rotations_raw[i4], rotations_raw[i4 + 1u], rotations_raw[i4 + 2u], rotations_raw[i4 + 3u]);
     float3 R0, R1, R2;
     quat_to_rot_cols(q, R0, R1, R2);
-    const float3 n_world = (axis == 0u) ? R0 : ((axis == 1u) ? R1 : R2);
+    const float3 n_world = (axis == 0u) ? float3(R0.x, R1.x, R2.x)
+                         : ((axis == 1u) ? float3(R0.y, R1.y, R2.y)
+                                         : float3(R0.z, R1.z, R2.z));
 
     // Camera-space normal: W2C_rot * n_world (viewmatrix is W2C^T row-major).
     float3 n_cam = float3(
