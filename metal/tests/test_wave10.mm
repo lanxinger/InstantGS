@@ -481,6 +481,32 @@ void test_3_gpu_decimation(MetalContext& ctx) {
               "GPU decimation must preserve tilt of tiny-scale rotated 2DGS surfels");
     }
 
+    // Regression (Codex PR #10 Round 2): translated coincident Gaussians at (1000,0,0), r=0.001, opacity=0.5.
+    {
+        const uint32_t P = 4096u, T = 1u;
+        const float ls = std::log(0.001f);
+        std::vector<float> means(size_t(P) * 3u, 0.0f);
+        std::vector<float> scales(size_t(P) * 3u, ls);
+        std::vector<float> rots(size_t(P) * 4u, 0.0f);
+        std::vector<float> ops(P, 0.0f);  // sigmoid(0) = 0.5
+        std::vector<float> dc(size_t(P) * 3u, 0.0f);
+        for (uint32_t i = 0; i < P; ++i) {
+            means[3u * i + 0] = 1000.0f;
+            rots[4u * i + 0] = 1.0f;
+        }
+        ExportGaussianData in{};
+        in.count = P; in.sh_degree = 0u;
+        in.means3D = means.data(); in.scales_raw = scales.data();
+        in.rotations = rots.data(); in.opacities = ops.data(); in.sh_dc = dc.data();
+        OwnedGaussianData o_gpu;
+        decimate_gaussians(in, T, o_gpu, &ctx);
+        const float err_x = std::fabs(o_gpu.means3D[0] - 1000.0f);
+        const float rx = std::exp(o_gpu.scales_raw[0]);
+        std::printf("[Test 3] Translated (1000,0,0) 4096->1 r=0.001: mean_err_x=%.2e  out_rx=%.6f\n", err_x, rx);
+        check(err_x < 1.0e-5f, "GPU decimation translated mean must stay exact");
+        check(std::fabs(rx - 0.001f) < 1.0e-5f, "GPU decimation must not inflate radius on translated scenes");
+    }
+
     // 1M -> 250k GPU decimation benchmark.
     {
         const uint32_t P = 1000000u, T = 250000u;

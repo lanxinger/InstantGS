@@ -152,9 +152,12 @@ kernel void sog_decimate_merge(
     const uint64_t lo = (uint64_t(t) * uint64_t(u.num_in)) / uint64_t(u.num_out);
     const uint64_t hi = (uint64_t(t + 1u) * uint64_t(u.num_in)) / uint64_t(u.num_out);
 
+    const float3 p_ref = (lo < hi)
+        ? float3(in_means[3u * order[lo] + 0u], in_means[3u * order[lo] + 1u], in_means[3u * order[lo] + 2u])
+        : float3(0.0f);
     float w_sum = 0.0f;
     float mass_sum = 0.0f;
-    float3 mu = float3(0.0f);
+    float3 mu_rel = float3(0.0f);
     float3 dc = float3(0.0f);
 
     for (uint64_t idx = lo; idx < hi; ++idx) {
@@ -168,11 +171,13 @@ kernel void sog_decimate_merge(
         const float w = max(1.0e-8f, a * sqrt(area));
         w_sum += w;
         mass_sum += a * area;
-        mu += w * float3(in_means[3u * g + 0u], in_means[3u * g + 1u], in_means[3u * g + 2u]);
+        const float3 p_g = float3(in_means[3u * g + 0u], in_means[3u * g + 1u], in_means[3u * g + 2u]);
+        mu_rel += w * (p_g - p_ref);
         dc += w * float3(in_dc[3u * g + 0u], in_dc[3u * g + 1u], in_dc[3u * g + 2u]);
     }
     const float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
-    mu *= inv_w;
+    mu_rel *= inv_w;
+    const float3 mu = p_ref + mu_rel;
     dc *= inv_w;
     out_means[3u * t + 0u] = mu.x;
     out_means[3u * t + 1u] = mu.y;
@@ -209,7 +214,8 @@ kernel void sog_decimate_merge(
         const float sv0 = exp(clamp(2.0f * s0, -40.0f, 20.0f));
         const float sv1 = exp(clamp(2.0f * s1, -40.0f, 20.0f));
         const float sv2 = (u.is_2dgs != 0u) ? 0.0f : exp(clamp(2.0f * s2, -40.0f, 20.0f));
-        const float3 dm = float3(in_means[3u * g + 0u], in_means[3u * g + 1u], in_means[3u * g + 2u]) - mu;
+        const float3 p_g = float3(in_means[3u * g + 0u], in_means[3u * g + 1u], in_means[3u * g + 2u]);
+        const float3 dm = (p_g - p_ref) - mu_rel;
 
         const float rows[3][3] = {{r0.x, r0.y, r0.z}, {r1.x, r1.y, r1.z}, {r2.x, r2.y, r2.z}};
         const float s2a[3] = {sv0, sv1, sv2};
