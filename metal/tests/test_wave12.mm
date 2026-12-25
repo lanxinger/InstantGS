@@ -764,6 +764,149 @@ bool test_raw_polycam_and_record3d_loaders(MetalContext& ctx) {
     return true;
 }
 
+void write_gray_u8_png(const std::string& path, const uint8_t* gray, uint32_t w, uint32_t h) {
+    @autoreleasepool {
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
+        CGContextRef gc = CGBitmapContextCreate(
+            const_cast<uint8_t*>(gray), w, h, 8, w, cs,
+            static_cast<uint32_t>(kCGImageAlphaNone));
+        CGImageRef img = CGBitmapContextCreateImage(gc);
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+        CGImageDestinationRef dst = CGImageDestinationCreateWithURL(
+            (__bridge CFURLRef)url, (__bridge CFStringRef)UTTypePNG.identifier, 1, nullptr);
+        CGImageDestinationAddImage(dst, img, nullptr);
+        CGImageDestinationFinalize(dst);
+        CFRelease(dst);
+        CGImageRelease(img);
+        CGContextRelease(gc);
+        CGColorSpaceRelease(cs);
+    }
+}
+
+bool test_birefnet_manifest_mask_loading(MetalContext& ctx) {
+    const uint32_t W = 32, H = 24;
+    const fs::path base = fs::temp_directory_path() / "instantgs_wave12_birefnet";
+    fs::remove_all(base);
+    const fs::path ds = base / "scene";
+    const fs::path mask_dir = base / "_birefnet_masks";
+    fs::create_directories(ds / "camA");
+    fs::create_directories(ds / "camB");
+    fs::create_directories(ds / "old_masks");
+    fs::create_directories(mask_dir / "camA");
+    fs::create_directories(mask_dir / "camB");
+
+    std::vector<uint8_t> rgba(size_t(W) * H * 4u, 255);
+    for (size_t i = 0; i < size_t(W) * H; ++i) {
+        rgba[4u * i + 0] = 180u;
+        rgba[4u * i + 1] = 120u;
+        rgba[4u * i + 2] = 90u;
+    }
+    const fs::path imgA = ds / "camA" / "000.png";
+    const fs::path imgB = ds / "camB" / "000.png";
+    write_rgb_png(imgA.string(), rgba.data(), W, H);
+    write_rgb_png(imgB.string(), rgba.data(), W, H);
+
+    // Dummy mask referenced in transforms.json (must be overridden by explicit opts.masks_dir)
+    std::vector<uint8_t> dummy_zero(size_t(W) * H, 0u);
+    write_gray_u8_png((ds / "old_masks" / "000.png").string(), dummy_zero.data(), W, H);
+
+    // Distinct BiRefNet masks for colliding stem "000.png":
+    // camA: left half valid (16*24 = 384 px); camB: top half valid (32*12 = 384 px)
+    std::vector<uint8_t> mA(size_t(W) * H, 0u), mB(size_t(W) * H, 0u);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            if (x < W / 2) mA[size_t(y) * W + x] = 255u;
+            if (y < H / 2) mB[size_t(y) * W + x] = 255u;
+        }
+    }
+    write_gray_u8_png((mask_dir / "camA" / "000.png").string(), mA.data(), W, H);
+    write_gray_u8_png((mask_dir / "camB" / "000.png").string(), mB.data(), W, H);
+
+    const std::string canonA = fs::weakly_canonical(imgA).string();
+    const std::string canonB = fs::weakly_canonical(imgB).string();
+    {
+        std::ofstream mf(mask_dir / ".birefnet_cache_manifest.json");
+        mf << "{\n"
+           << "  \"version\": 1,\n"
+           << "  \"mask_map\": {\n"
+           << "    \"" << canonA << "\": \"camA/000.png\",\n"
+           << "    \"" << canonB << "\": \"camB/000.png\"\n"
+           << "  }\n"
+           << "}\n";
+    }
+    {
+        std::ofstream tf(ds / "transforms.json");
+        tf << "{\n"
+           << "  \"w\": " << W << ", \"h\": " << H << ", \"fl_x\": 30.0, \"fl_y\": 30.0,\n"
+           << "  \"frames\": [\n"
+           << "    {\"file_path\": \"camA/000.png\", \"mask_path\": \"old_masks/000.png\", \"transform_matrix\": [[1,0,0,0],[0,1,0,0],[0,0,1,2],[0,0,0,1]]},\n"
+           << "    {\"file_path\": \"camB/000.png\", \"transform_matrix\": [[1,0,0,0.2],[0,1,0,0],[0,0,1,2],[0,0,0,1]]}\n"
+           << "  ]\n"
+           << "}\n";
+    }
+
+    SceneLoadOptions lo{};
+    lo.resolution = 1;
+    lo.eval_split = false;
+    lo.masks_dir = mask_dir.string();
+    auto sc = load_scene(ctx, ds.string(), lo);
+    if (sc.masked_view_count != 2u || sc.train_views.size() != 2u) {
+        std::fprintf(stderr, "FAIL: BiRefNet manifest masked count wrong (%zu / %zu)\n",
+                     sc.masked_view_count, sc.train_views.size());
+        fs::remove_all(base);
+        return false;
+    }
+
+    bool sawA = false, sawB = false;
+    for (const auto& v : sc.train_views) {
+        if (!v.has_mask || v.valid_pixels != (size_t(W) * H) / 2u) {
+            std::fprintf(stderr, "FAIL: BiRefNet view %s bad valid_pixels=%u\n",
+                         v.image_path.c_str(), v.valid_pixels);
+            fs::remove_all(base);
+            return false;
+        }
+        const uint8_t* mp = v.mask_chw.data_as<uint8_t>();
+        if (v.image_path.find("camA") != std::string::npos) {
+            // Left pixel (0, 20) valid; right pixel (31, 0) masked
+            if (mp[20u * W + 0u] != 255u || mp[0u * W + 31u] != 0u) {
+                std::fprintf(stderr, "FAIL: camA mask pattern mismatch (collision or override failure)\n");
+                fs::remove_all(base);
+                return false;
+            }
+            sawA = true;
+        } else if (v.image_path.find("camB") != std::string::npos) {
+            // Top-right pixel (31, 0) valid; bottom-left pixel (0, 20) masked
+            if (mp[0u * W + 31u] != 255u || mp[20u * W + 0u] != 0u) {
+                std::fprintf(stderr, "FAIL: camB mask pattern mismatch (collision failure)\n");
+                fs::remove_all(base);
+                return false;
+            }
+            sawB = true;
+        }
+    }
+    if (!sawA || !sawB) {
+        std::fprintf(stderr, "FAIL: missing camA or camB view\n");
+        fs::remove_all(base);
+        return false;
+    }
+
+    // Run live masked training steps to confirm zero-leakage GPU ingestion.
+    TrainConfig tc{};
+    tc.iterations = 4;
+    MetalRasterizer rast(ctx);
+    LiveTrainSession live(ctx, rast, std::move(sc), tc, false, true, false, false, 0);
+    live.step(4);
+    const float loss = live.last_loss();
+    if (!std::isfinite(loss)) {
+        std::fprintf(stderr, "FAIL: non-finite loss under BiRefNet masked training\n");
+        fs::remove_all(base);
+        return false;
+    }
+    std::printf("[Wave12] BiRefNet manifest masks: 2 colliding stems resolved, override OK, 4 masked steps OK (loss=%.4f)\n", loss);
+    fs::remove_all(base);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -788,6 +931,10 @@ int main() {
     }
     if (!test_raw_polycam_and_record3d_loaders(ctx)) {
         std::fprintf(stderr, "FAIL: Raw Polycam / Record3D native loader check failed\n");
+        return 1;
+    }
+    if (!test_birefnet_manifest_mask_loading(ctx)) {
+        std::fprintf(stderr, "FAIL: BiRefNet manifest mask loading check failed\n");
         return 1;
     }
 

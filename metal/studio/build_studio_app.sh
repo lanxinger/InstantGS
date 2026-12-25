@@ -85,7 +85,8 @@ cp "${METALLIB}" "${MACOS}/instantgs_metal.metallib"
 cp "${STUDIO_DIR}/Resources/Info.plist" "${APP}/Contents/Info.plist"
 cp "${SRC_DIR}/metal/scripts/capture_to_splat.py" "${RESOURCES}/capture_to_splat.py"
 cp "${SRC_DIR}/metal/scripts/neural_pose.py" "${RESOURCES}/neural_pose.py"
-chmod +x "${RESOURCES}/capture_to_splat.py" "${RESOURCES}/neural_pose.py"
+cp "${SRC_DIR}/metal/scripts/auto_mask.py" "${RESOURCES}/auto_mask.py"
+chmod +x "${RESOURCES}/capture_to_splat.py" "${RESOURCES}/neural_pose.py" "${RESOURCES}/auto_mask.py"
 
 if [[ -f "${BUILD_DIR}/InstantGS.app/Contents/Resources/AppIcon.icns" ]]; then
     cp "${BUILD_DIR}/InstantGS.app/Contents/Resources/AppIcon.icns" "${RESOURCES}/AppIcon.icns"
