@@ -344,7 +344,7 @@ kernel void eval_ssim_11x11(
     const bool valid_ch = (gid.z < u.channels);
 
     for (uint32_t i = local_rank; i < 468u; i += IGS_BLOCK_SIZE) {
-        const int ly = int(i / 26u);
+        const int ly = int((i * 2521u) >> 16u);
         const int lx = int(i - uint32_t(ly) * 26u);
         const int gx = tile_x + lx - 5;
         const int gy = tile_y + ly - 5;
@@ -570,7 +570,7 @@ kernel void eval_ssim_11x11_u8(
     const bool valid_ch = (gid.z < u.channels);
 
     for (uint32_t i = local_rank; i < 468u; i += IGS_BLOCK_SIZE) {
-        const int ly = int(i / 26u);
+        const int ly = int((i * 2521u) >> 16u);
         const int lx = int(i - uint32_t(ly) * 26u);
         const int gx = tile_x + lx - 5;
         const int gy = tile_y + ly - 5;
@@ -957,7 +957,7 @@ kernel void eval_ssim_11x11_masked(
     const bool valid_ch = (gid.z < u.channels);
 
     for (uint32_t i = local_rank; i < 468u; i += IGS_BLOCK_SIZE) {
-        const int ly = int(i / 26u);
+        const int ly = int((i * 2521u) >> 16u);
         const int lx = int(i - uint32_t(ly) * 26u);
         const int gx = tile_x + lx - 5;
         const int gy = tile_y + ly - 5;
@@ -1052,7 +1052,7 @@ kernel void eval_ssim_11x11_u8_masked(
     const bool valid_ch = (gid.z < u.channels);
 
     for (uint32_t i = local_rank; i < 468u; i += IGS_BLOCK_SIZE) {
-        const int ly = int(i / 26u);
+        const int ly = int((i * 2521u) >> 16u);
         const int lx = int(i - uint32_t(ly) * 26u);
         const int gx = tile_x + lx - 5;
         const int gy = tile_y + ly - 5;
@@ -1575,7 +1575,7 @@ kernel void loss_normal_consistency(
 // --- Wave 13: Separable 11x11 Gaussian D-SSIM (sigma = 1.5, matching 3DGS / gsplat / Brush) ---
 // Pass 1 computes 11x11 separable moments + SSIM + local adjoints (dm_mu1, dm_s11, dm_s12) and reduces loss/MSE.
 // Pass 2 applies the symmetric 11x11 separable blur to the adjoints and combines L1 + D-SSIM + L2 into dL_dpixels.
-// Layout of dm_buf: 3 contiguous [C, H, W] planes of size total_elems = W * H * C.
+// Layout of dm_buf: interleaved half4 per element (d_mu1, d_s11, d_s12, 0) for 1x coalesced 64-bit load/store.
 
 inline void ssim11_fwd_core(
     float mu1, float mu2, float s11, float s22, float s12,
@@ -1600,7 +1600,7 @@ inline void ssim11_fwd_core(
 kernel void loss_ssim11_forward_fp32(
     device const float* pred           [[buffer(0)]],
     device const float* target         [[buffer(1)]],
-    device half* dm_buf                [[buffer(2)]],
+    device half4* dm_buf               [[buffer(2)]],
     device atomic<float>* loss_mse_out [[buffer(3)]],
     constant LossUniforms& u           [[buffer(4)]],
     uint3 gid                          [[thread_position_in_grid]],
@@ -1625,12 +1625,11 @@ kernel void loss_ssim11_forward_fp32(
     const int tile_x = int(tg_id.x * IGS_BLOCK_X);
     const int tile_y = int(tg_id.y * IGS_BLOCK_Y);
     const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
-    const uint64_t total_elems = plane * uint64_t(u.channels);
     const uint64_t c_base = uint64_t(gid.z) * plane;
     const bool valid_ch = (gid.z < u.channels);
 
     for (uint32_t i = local_rank; i < 468u; i += IGS_BLOCK_SIZE) {
-        const int ly = int(i / 26u);
+        const int ly = int((i * 2521u) >> 16u);
         const int lx = int(i - uint32_t(ly) * 26u);
         const int gx = tile_x + lx - 5;
         const int gy = tile_y + ly - 5;
@@ -1688,9 +1687,10 @@ kernel void loss_ssim11_forward_fp32(
         float ssim, d_mu1, d_s11, d_s12;
         ssim11_fwd_core(mu1, mu2, s11, s22, s12, 1.0f, u.C1, u.C2, ssim, d_mu1, d_s11, d_s12);
         const uint64_t idx = c_base + uint64_t(cy) * uint64_t(W) + uint64_t(cx);
-        dm_buf[idx] = half(clamp(d_mu1, -65000.0f, 65000.0f));
-        dm_buf[total_elems + idx] = half(clamp(d_s11, -65000.0f, 65000.0f));
-        dm_buf[2u * total_elems + idx] = half(clamp(d_s12, -65000.0f, 65000.0f));
+        dm_buf[idx] = half4(half(clamp(d_mu1, -65000.0f, 65000.0f)),
+                            half(clamp(d_s11, -65000.0f, 65000.0f)),
+                            half(clamp(d_s12, -65000.0f, 65000.0f)),
+                            half(0.0f));
 
         const float diff = s_pred[ly + 5][lx + 5] - s_targ[ly + 5][lx + 5];
         pix_loss = u.lambda_l1 * fabs(diff)
@@ -1714,7 +1714,7 @@ kernel void loss_ssim11_forward_fp32(
 kernel void loss_ssim11_forward_u8(
     device const float* pred           [[buffer(0)]],
     device const uchar* target         [[buffer(1)]],
-    device half* dm_buf                [[buffer(2)]],
+    device half4* dm_buf               [[buffer(2)]],
     device atomic<float>* loss_mse_out [[buffer(3)]],
     constant LossUniforms& u           [[buffer(4)]],
     uint3 gid                          [[thread_position_in_grid]],
@@ -1740,12 +1740,11 @@ kernel void loss_ssim11_forward_u8(
     const int tile_x = int(tg_id.x * IGS_BLOCK_X);
     const int tile_y = int(tg_id.y * IGS_BLOCK_Y);
     const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
-    const uint64_t total_elems = plane * uint64_t(u.channels);
     const uint64_t c_base = uint64_t(gid.z) * plane;
     const bool valid_ch = (gid.z < u.channels);
 
     for (uint32_t i = local_rank; i < 468u; i += IGS_BLOCK_SIZE) {
-        const int ly = int(i / 26u);
+        const int ly = int((i * 2521u) >> 16u);
         const int lx = int(i - uint32_t(ly) * 26u);
         const int gx = tile_x + lx - 5;
         const int gy = tile_y + ly - 5;
@@ -1803,9 +1802,10 @@ kernel void loss_ssim11_forward_u8(
         float ssim, d_mu1, d_s11, d_s12;
         ssim11_fwd_core(mu1, mu2, s11, s22, s12, 1.0f, u.C1, u.C2, ssim, d_mu1, d_s11, d_s12);
         const uint64_t idx = c_base + uint64_t(cy) * uint64_t(W) + uint64_t(cx);
-        dm_buf[idx] = half(clamp(d_mu1, -65000.0f, 65000.0f));
-        dm_buf[total_elems + idx] = half(clamp(d_s11, -65000.0f, 65000.0f));
-        dm_buf[2u * total_elems + idx] = half(clamp(d_s12, -65000.0f, 65000.0f));
+        dm_buf[idx] = half4(half(clamp(d_mu1, -65000.0f, 65000.0f)),
+                            half(clamp(d_s11, -65000.0f, 65000.0f)),
+                            half(clamp(d_s12, -65000.0f, 65000.0f)),
+                            half(0.0f));
 
         const float diff = s_pred[ly + 5][lx + 5] - s_targ[ly + 5][lx + 5];
         pix_loss = u.lambda_l1 * fabs(diff)
@@ -1829,7 +1829,7 @@ kernel void loss_ssim11_forward_u8(
 kernel void loss_ssim11_forward_masked_fp32(
     device const float* pred           [[buffer(0)]],
     device const float* target         [[buffer(1)]],
-    device half* dm_buf                [[buffer(2)]],
+    device half4* dm_buf               [[buffer(2)]],
     device atomic<float>* loss_mse_out [[buffer(3)]],
     device const uchar* mask           [[buffer(4)]],
     constant LossUniforms& u           [[buffer(5)]],
@@ -1857,12 +1857,11 @@ kernel void loss_ssim11_forward_masked_fp32(
     const int tile_x = int(tg_id.x * IGS_BLOCK_X);
     const int tile_y = int(tg_id.y * IGS_BLOCK_Y);
     const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
-    const uint64_t total_elems = plane * uint64_t(u.channels);
     const uint64_t c_base = uint64_t(gid.z) * plane;
     const bool valid_ch = (gid.z < u.channels);
 
     for (uint32_t i = local_rank; i < 468u; i += IGS_BLOCK_SIZE) {
-        const int ly = int(i / 26u);
+        const int ly = int((i * 2521u) >> 16u);
         const int lx = int(i - uint32_t(ly) * 26u);
         const int gx = tile_x + lx - 5;
         const int gy = tile_y + ly - 5;
@@ -1919,9 +1918,7 @@ kernel void loss_ssim11_forward_masked_fp32(
         const int lx = int(local_xy.x);
         const int ly = int(local_xy.y);
         if (s_mask[ly + 5][lx + 5] == 0u) {
-            dm_buf[idx] = half(0.0f);
-            dm_buf[total_elems + idx] = half(0.0f);
-            dm_buf[2u * total_elems + idx] = half(0.0f);
+            dm_buf[idx] = half4(0.0f);
         } else {
             float mu1 = 0.0f, mu2 = 0.0f, s11 = 0.0f, s22 = 0.0f, s12 = 0.0f, sum_w = 0.0f;
             for (int dy = 0; dy < 11; ++dy) {
@@ -1939,9 +1936,10 @@ kernel void loss_ssim11_forward_masked_fp32(
             s11 *= inv_w; s22 *= inv_w; s12 *= inv_w;
             float ssim, d_mu1, d_s11, d_s12;
             ssim11_fwd_core(mu1, mu2, s11, s22, s12, inv_w, u.C1, u.C2, ssim, d_mu1, d_s11, d_s12);
-            dm_buf[idx] = half(clamp(d_mu1, -65000.0f, 65000.0f));
-            dm_buf[total_elems + idx] = half(clamp(d_s11, -65000.0f, 65000.0f));
-            dm_buf[2u * total_elems + idx] = half(clamp(d_s12, -65000.0f, 65000.0f));
+            dm_buf[idx] = half4(half(clamp(d_mu1, -65000.0f, 65000.0f)),
+                                half(clamp(d_s11, -65000.0f, 65000.0f)),
+                                half(clamp(d_s12, -65000.0f, 65000.0f)),
+                                half(0.0f));
 
             const float diff = s_pred[ly + 5][lx + 5] - s_targ[ly + 5][lx + 5];
             pix_loss = u.lambda_l1 * fabs(diff)
@@ -1966,7 +1964,7 @@ kernel void loss_ssim11_forward_masked_fp32(
 kernel void loss_ssim11_forward_masked_u8(
     device const float* pred           [[buffer(0)]],
     device const uchar* target         [[buffer(1)]],
-    device half* dm_buf                [[buffer(2)]],
+    device half4* dm_buf               [[buffer(2)]],
     device atomic<float>* loss_mse_out [[buffer(3)]],
     device const uchar* mask           [[buffer(4)]],
     constant LossUniforms& u           [[buffer(5)]],
@@ -1995,12 +1993,11 @@ kernel void loss_ssim11_forward_masked_u8(
     const int tile_x = int(tg_id.x * IGS_BLOCK_X);
     const int tile_y = int(tg_id.y * IGS_BLOCK_Y);
     const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
-    const uint64_t total_elems = plane * uint64_t(u.channels);
     const uint64_t c_base = uint64_t(gid.z) * plane;
     const bool valid_ch = (gid.z < u.channels);
 
     for (uint32_t i = local_rank; i < 468u; i += IGS_BLOCK_SIZE) {
-        const int ly = int(i / 26u);
+        const int ly = int((i * 2521u) >> 16u);
         const int lx = int(i - uint32_t(ly) * 26u);
         const int gx = tile_x + lx - 5;
         const int gy = tile_y + ly - 5;
@@ -2057,9 +2054,7 @@ kernel void loss_ssim11_forward_masked_u8(
         const int lx = int(local_xy.x);
         const int ly = int(local_xy.y);
         if (s_mask[ly + 5][lx + 5] == 0u) {
-            dm_buf[idx] = half(0.0f);
-            dm_buf[total_elems + idx] = half(0.0f);
-            dm_buf[2u * total_elems + idx] = half(0.0f);
+            dm_buf[idx] = half4(0.0f);
         } else {
             float mu1 = 0.0f, mu2 = 0.0f, s11 = 0.0f, s22 = 0.0f, s12 = 0.0f, sum_w = 0.0f;
             for (int dy = 0; dy < 11; ++dy) {
@@ -2077,9 +2072,10 @@ kernel void loss_ssim11_forward_masked_u8(
             s11 *= inv_w; s22 *= inv_w; s12 *= inv_w;
             float ssim, d_mu1, d_s11, d_s12;
             ssim11_fwd_core(mu1, mu2, s11, s22, s12, inv_w, u.C1, u.C2, ssim, d_mu1, d_s11, d_s12);
-            dm_buf[idx] = half(clamp(d_mu1, -65000.0f, 65000.0f));
-            dm_buf[total_elems + idx] = half(clamp(d_s11, -65000.0f, 65000.0f));
-            dm_buf[2u * total_elems + idx] = half(clamp(d_s12, -65000.0f, 65000.0f));
+            dm_buf[idx] = half4(half(clamp(d_mu1, -65000.0f, 65000.0f)),
+                                half(clamp(d_s11, -65000.0f, 65000.0f)),
+                                half(clamp(d_s12, -65000.0f, 65000.0f)),
+                                half(0.0f));
 
             const float diff = s_pred[ly + 5][lx + 5] - s_targ[ly + 5][lx + 5];
             pix_loss = u.lambda_l1 * fabs(diff)
@@ -2104,7 +2100,7 @@ kernel void loss_ssim11_forward_masked_u8(
 kernel void loss_ssim11_backward_fp32(
     device const float* pred        [[buffer(0)]],
     device const float* target      [[buffer(1)]],
-    device const half* dm_buf       [[buffer(2)]],
+    device const half4* dm_buf      [[buffer(2)]],
     device float* dL_dpixels        [[buffer(3)]],
     device const uchar* mask        [[buffer(4)]],
     constant LossUniforms& u        [[buffer(5)]],
@@ -2125,21 +2121,21 @@ kernel void loss_ssim11_backward_fp32(
     const int tile_x = int(tg_id.x * IGS_BLOCK_X);
     const int tile_y = int(tg_id.y * IGS_BLOCK_Y);
     const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
-    const uint64_t total_elems = plane * uint64_t(u.channels);
     const uint64_t c_base = uint64_t(gid.z) * plane;
     const bool valid_ch = (gid.z < u.channels);
 
     for (uint32_t i = local_rank; i < 468u; i += IGS_BLOCK_SIZE) {
-        const int ly = int(i / 26u);
+        const int ly = int((i * 2521u) >> 16u);
         const int lx = int(i - uint32_t(ly) * 26u);
         const int gx = tile_x + lx - 5;
         const int gy = tile_y + ly - 5;
         float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f;
         if (valid_ch && gx >= 0 && gx < W && gy >= 0 && gy < H) {
             const uint64_t idx = c_base + uint64_t(gy) * uint64_t(W) + uint64_t(gx);
-            v0 = float(dm_buf[idx]);
-            v1 = float(dm_buf[total_elems + idx]);
-            v2 = float(dm_buf[2u * total_elems + idx]);
+            const half4 dv = dm_buf[idx];
+            v0 = float(dv.x);
+            v1 = float(dv.y);
+            v2 = float(dv.z);
         }
         s_mu1[ly][lx] = v0;
         s_s11[ly][lx] = v1;
@@ -2197,7 +2193,7 @@ kernel void loss_ssim11_backward_fp32(
 kernel void loss_ssim11_backward_u8(
     device const float* pred        [[buffer(0)]],
     device const uchar* target      [[buffer(1)]],
-    device const half* dm_buf       [[buffer(2)]],
+    device const half4* dm_buf      [[buffer(2)]],
     device float* dL_dpixels        [[buffer(3)]],
     device const uchar* mask        [[buffer(4)]],
     constant LossUniforms& u        [[buffer(5)]],
@@ -2219,21 +2215,21 @@ kernel void loss_ssim11_backward_u8(
     const int tile_x = int(tg_id.x * IGS_BLOCK_X);
     const int tile_y = int(tg_id.y * IGS_BLOCK_Y);
     const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
-    const uint64_t total_elems = plane * uint64_t(u.channels);
     const uint64_t c_base = uint64_t(gid.z) * plane;
     const bool valid_ch = (gid.z < u.channels);
 
     for (uint32_t i = local_rank; i < 468u; i += IGS_BLOCK_SIZE) {
-        const int ly = int(i / 26u);
+        const int ly = int((i * 2521u) >> 16u);
         const int lx = int(i - uint32_t(ly) * 26u);
         const int gx = tile_x + lx - 5;
         const int gy = tile_y + ly - 5;
         float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f;
         if (valid_ch && gx >= 0 && gx < W && gy >= 0 && gy < H) {
             const uint64_t idx = c_base + uint64_t(gy) * uint64_t(W) + uint64_t(gx);
-            v0 = float(dm_buf[idx]);
-            v1 = float(dm_buf[total_elems + idx]);
-            v2 = float(dm_buf[2u * total_elems + idx]);
+            const half4 dv = dm_buf[idx];
+            v0 = float(dv.x);
+            v1 = float(dv.y);
+            v2 = float(dv.z);
         }
         s_mu1[ly][lx] = v0;
         s_s11[ly][lx] = v1;

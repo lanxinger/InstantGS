@@ -451,6 +451,15 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (`7,000` iters Quality `-r 1
 
 *Real-scene CLI `--resume` smoke test on `playroom` (`873,977` G, `7000 → 7020`): restored `optimizer.bin` cleanly in `0.22s`, completed 20 steps in `0.36s` (`1,558.2 MB` peak RSS, `30.05 dB / 0.9025` test).*
 
+### Wave 15: Metal 4.1 `backward_render` & `loss_ssim11` Speed Optimizations
+- **`backward_render` / `backward_render_depth` / `backward_render_depth_normal`**: Replaced inner-loop `if (splat_rank >= sg_max_c) continue;` tail checks with exact `k_start` skipping + decrementing `splat_rank`, and switched `T / max(1 - alpha, 1e-6)` to `fast::divide` (`kSubBatch=32` retained as M4 Pro occupancy sweet spot; verified `kSubBatch=16/64` and zero-TG-`red` direct simdgroup flush were slower due to atomic contention).
+- **`loss_ssim11_*` coalesced `half4` `dm_buf` & magic divide**: Interleaved `(d_mu1, d_s11, d_s12, 0)` into a single 64-bit `half4` load/store per element (replacing 3 planar arrays) and replaced `i / 26u` with exact `(i * 2521u) >> 16u`.
+- **Verified M4 Pro Speedups (Quality `-r 1`, 7k iters, zero warnings, `MTL_SHADER_VALIDATION=1` green)**:
+  - `playroom 7k` (`873,792` G): **`71.89s` (`97.4 it/s`, `1,733.3 MB` RSS, `30.09 / 0.9027` self-eval)** — down from `73.30s` (`95.5 it/s`).
+  - `truck 7k` (`994,702` G): **`91.13s` (`76.8 it/s`, `1,725.1 MB` RSS, `24.28 / 0.8718` self-eval)** — down from `92.94s` (`75.3 it/s`), **`2.66×` faster** than Brush 7k (`242s`).
+  - Isolated `backward_render` (`P=100k`): `800×600` **`1.854 → 1.811 ms` (`-2.3%`)**, `1280×720` **`2.462 → 2.401 ms` (`-2.5%`)**.
+  - Ablation note: `11×11` D-SSIM costs `6.83s` (`9.5%`) on `playroom 7k` vs `--fast_ssim` (`65.28s`) for **`+0.16 dB / +0.0013 SSIM`**. Enabling `--bilagrid` lowered uncalibrated holdout test PSNR on `train` (`20.61 → 20.26 dB`) and `drjohnson` (`29.32 → 27.16 dB`), so it remains opt-in.
+
 ### Releases & Continuous Integration
 - Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.9.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.9.0-metal) (`instantgs-metal-v0.9.0-macos-arm64.tar.gz`, `InstantGSStudio-v0.9.0-macos-arm64.app.zip`, `InstantGS-v0.9.0-macos-arm64.app.zip`, `instantgs_metal-0.9.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.

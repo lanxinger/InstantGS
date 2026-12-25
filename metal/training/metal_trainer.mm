@@ -602,7 +602,7 @@ void MetalTrainer::encode_loss(
 
     const bool is_u8 = (target_chw.size_bytes() == total_elems);
     if (cfg.ssim_11x11 && cfg.lambda_dssim > 0.0f) {
-        ssim_dm_.resize(dev, total_elems * 3u * sizeof(uint16_t));
+        ssim_dm_.resize(dev, total_elems * 4u * sizeof(uint16_t));  // interleaved half4
         u.pad = use_mask ? 1u : 0u;
         const BufferBinding mask_b = use_mask ? mask_u8->binding() : dummy_mask_buf_.binding();
         if (use_mask) {

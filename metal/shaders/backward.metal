@@ -91,10 +91,11 @@ kernel void backward_render(
             uint32_t my_geom = 0u;
 
             if (sub_lo_rank < sg_max_c) {
-                for (uint32_t k = 0; k < sub_count; ++k) {
+                const uint32_t sub_hi_rank = uint32_t(batch_end - 1) - sub_base;
+                const uint32_t k_start = (sub_hi_rank >= sg_max_c) ? (sub_hi_rank - sg_max_c + 1u) : 0u;
+                uint32_t splat_rank = sub_hi_rank - k_start;
+                for (uint32_t k = k_start; k < sub_count; ++k, --splat_rank) {
                     const uint32_t j = sub_base + k;
-                    const uint32_t splat_rank = uint32_t(batch_end - 1 - int(j));
-                    if (splat_rank >= sg_max_c) continue;
 
                     bool hit = false;
                     bool geom_hit = false;
@@ -116,7 +117,7 @@ kernel void backward_render(
                             hit = true;
                             const float raw_alpha = exp2(power);
                             const float alpha = min(IGS_MAX_ALPHA, raw_alpha);
-                            const float T_before = min(1.0f, T / max(1.0f - alpha, 1.0e-6f));
+                            const float T_before = min(1.0f, fast::divide(T, max(1.0f - alpha, 1.0e-6f)));
                             const float dch_dc = alpha * T_before;
 
                             g_cr = dch_dc * dL_dpix.x;
@@ -331,10 +332,11 @@ kernel void backward_render_depth(
             uint32_t my_geom = 0u;
 
             if (sub_lo_rank < sg_max_c) {
-                for (uint32_t k = 0; k < sub_count; ++k) {
+                const uint32_t sub_hi_rank = uint32_t(batch_end - 1) - sub_base;
+                const uint32_t k_start = (sub_hi_rank >= sg_max_c) ? (sub_hi_rank - sg_max_c + 1u) : 0u;
+                uint32_t splat_rank = sub_hi_rank - k_start;
+                for (uint32_t k = k_start; k < sub_count; ++k, --splat_rank) {
                     const uint32_t j = sub_base + k;
-                    const uint32_t splat_rank = uint32_t(batch_end - 1 - int(j));
-                    if (splat_rank >= sg_max_c) continue;
 
                     bool hit = false;
                     bool geom_hit = false;
@@ -357,7 +359,7 @@ kernel void backward_render_depth(
                             hit = true;
                             const float raw_alpha = exp2(power);
                             const float alpha = min(IGS_MAX_ALPHA, raw_alpha);
-                            const float T_before = min(1.0f, T / max(1.0f - alpha, 1.0e-6f));
+                            const float T_before = min(1.0f, fast::divide(T, max(1.0f - alpha, 1.0e-6f)));
                             const float dch_dc = alpha * T_before;
 
                             g_cr = dch_dc * dL_dpix.x;
@@ -609,10 +611,11 @@ kernel void backward_render_depth_normal(
             uint32_t my_geom = 0u;
 
             if (sub_lo_rank < sg_max_c) {
-                for (uint32_t k = 0; k < sub_count; ++k) {
+                const uint32_t sub_hi_rank = uint32_t(batch_end - 1) - sub_base;
+                const uint32_t k_start = (sub_hi_rank >= sg_max_c) ? (sub_hi_rank - sg_max_c + 1u) : 0u;
+                uint32_t splat_rank = sub_hi_rank - k_start;
+                for (uint32_t k = k_start; k < sub_count; ++k, --splat_rank) {
                     const uint32_t j = sub_base + k;
-                    const uint32_t splat_rank = uint32_t(batch_end - 1 - int(j));
-                    if (splat_rank >= sg_max_c) continue;
 
                     bool hit = false;
                     bool geom_hit = false;
@@ -636,7 +639,7 @@ kernel void backward_render_depth_normal(
                             hit = true;
                             const float raw_alpha = exp2(power);
                             const float alpha = min(IGS_MAX_ALPHA, raw_alpha);
-                            const float T_before = min(1.0f, T / max(1.0f - alpha, 1.0e-6f));
+                            const float T_before = min(1.0f, fast::divide(T, max(1.0f - alpha, 1.0e-6f)));
                             const float dch_dc = alpha * T_before;
 
                             g_cr = dch_dc * dL_dpix.x;
