@@ -3010,18 +3010,38 @@ int main(int argc, char** argv) {
                         mw.reserve(model.train_cameras.size());
                         mh.reserve(model.train_cameras.size());
                         for (const auto& e : model.train_cameras) {
-                            const int ew = std::max(1, e.width);
-                            const int eh = std::max(1, e.height);
+                            igs::CameraEntry e_tx = e;
+                            if (!live_session && edit.has_base) {
+                                const auto& R = edit.cur.rot;
+                                const auto& t = edit.cur.trans;
+                                const double s = double(edit.cur.scale);
+                                const double px = e.position[0] * s;
+                                const double py = e.position[1] * s;
+                                const double pz = e.position[2] * s;
+                                e_tx.position[0] = R[0] * px + R[1] * py + R[2] * pz + t[0];
+                                e_tx.position[1] = R[3] * px + R[4] * py + R[5] * pz + t[1];
+                                e_tx.position[2] = R[6] * px + R[7] * py + R[8] * pz + t[2];
+                                for (int r = 0; r < 3; ++r) {
+                                    for (int c = 0; c < 3; ++c) {
+                                        e_tx.rotation[r * 3 + c] =
+                                            R[r * 3 + 0] * e.rotation[0 * 3 + c] +
+                                            R[r * 3 + 1] * e.rotation[1 * 3 + c] +
+                                            R[r * 3 + 2] * e.rotation[2 * 3 + c];
+                                    }
+                                }
+                            }
+                            const int ew = std::max(1, e_tx.width);
+                            const int eh = std::max(1, e_tx.height);
                             const int max_side = std::max(ew, eh);
                             const float sc = (max_side > 640) ? (640.0f / float(max_side)) : 1.0f;
                             const uint32_t rw_m = std::max(16u, static_cast<uint32_t>(std::lround(float(ew) * sc)));
                             const uint32_t rh_m = std::max(16u, static_cast<uint32_t>(std::lround(float(eh) * sc)));
                             int iw_m = static_cast<int>(rw_m);
                             int ih_m = static_cast<int>(rh_m);
-                            const IgsCamera ic = igs::camera_from_entry(e, iw_m, ih_m);
+                            const IgsCamera ic = igs::camera_from_entry(e_tx, iw_m, ih_m);
                             mcams.push_back(to_metal_camera(ic));
-                            mw.push_back(static_cast<uint32_t>(std::max(1, iw_m)));
-                            mh.push_back(static_cast<uint32_t>(std::max(1, ih_m)));
+                            mw.push_back(rw_m);
+                            mh.push_back(rh_m);
                         }
                         struct CompactRestoreGuard {
                             igs_metal::MetalRasterizer& r;

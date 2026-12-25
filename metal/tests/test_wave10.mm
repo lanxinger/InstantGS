@@ -449,6 +449,38 @@ void test_3_gpu_decimation(MetalContext& ctx) {
     check_decim("2DGS", true, false);
     check_decim("OverUnity", false, true);
 
+    // Regression (Codex PR #10): tiny-scale (1e-5 radius) 45-deg Y-rotated 2DGS surfels must preserve tilt.
+    {
+        const uint32_t P = 4096u, T = 1024u;
+        const float ls = std::log(1.0e-5f);
+        const float c = std::cos(float(M_PI / 8.0)), s = std::sin(float(M_PI / 8.0));  // 45-deg around Y
+        std::vector<float> means(size_t(P) * 3u, 0.0f);
+        std::vector<float> scales(size_t(P) * 3u);
+        std::vector<float> rots(size_t(P) * 4u);
+        std::vector<float> ops(P, 2.0f);
+        std::vector<float> dc(size_t(P) * 3u, 0.0f);
+        for (uint32_t i = 0; i < P; ++i) {
+            scales[3u * i + 0] = ls; scales[3u * i + 1] = ls; scales[3u * i + 2] = -20.0f;
+            rots[4u * i + 0] = c; rots[4u * i + 1] = 0.0f; rots[4u * i + 2] = s; rots[4u * i + 3] = 0.0f;
+        }
+        ExportGaussianData in{};
+        in.count = P; in.sh_degree = 0u; in.model = "2dgs";
+        in.means3D = means.data(); in.scales_raw = scales.data();
+        in.rotations = rots.data(); in.opacities = ops.data(); in.sh_dc = dc.data();
+        OwnedGaussianData o_gpu;
+        decimate_gaussians(in, T, o_gpu, &ctx);
+        // Local Z axis (row 2 of R convention = col 2 of R_std) must stay ~(+/-1/sqrt(2), 0, +/-1/sqrt(2)).
+        const float qw = o_gpu.rotations[0], qx = o_gpu.rotations[1], qy = o_gpu.rotations[2], qz = o_gpu.rotations[3];
+        const float nx = 2.0f * (qx * qz + qw * qy);
+        const float ny = 2.0f * (qy * qz - qw * qx);
+        const float nz = 1.0f - 2.0f * (qx * qx + qy * qy);
+        const float dot_abs = std::fabs(nx * std::sqrt(0.5f) + nz * std::sqrt(0.5f));
+        std::printf("[Test 3] Tiny-scale 2DGS (1e-5 r, 45deg Y): normal=(%.3f,%.3f,%.3f) |dot|=%.4f\n",
+                    nx, ny, nz, dot_abs);
+        check(dot_abs > 0.999f && std::fabs(ny) < 1.0e-3f,
+              "GPU decimation must preserve tilt of tiny-scale rotated 2DGS surfels");
+    }
+
     // 1M -> 250k GPU decimation benchmark.
     {
         const uint32_t P = 1000000u, T = 250000u;

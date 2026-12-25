@@ -244,7 +244,8 @@ kernel void sog_decimate_merge(
         float mx = fabs(A[0][1]);
         if (fabs(A[0][2]) > mx) { mx = fabs(A[0][2]); p = 0; q = 2; }
         if (fabs(A[1][2]) > mx) { mx = fabs(A[1][2]); p = 1; q = 2; }
-        if (mx < 1.0e-10f) break;
+        const float diag_scale = fabs(A[0][0]) + fabs(A[1][1]) + fabs(A[2][2]);
+        if (mx <= max(1.0e-30f, 1.0e-7f * diag_scale)) break;
         const float app = A[p][p], aqq = A[q][q], apq = A[p][q];
         const float tau = (aqq - app) / (2.0f * apq);
         const float tt = (tau >= 0.0f) ? (1.0f / (tau + sqrt(1.0f + tau * tau)))
@@ -267,7 +268,7 @@ kernel void sog_decimate_merge(
         }
     }
 
-    float evals[3] = {max(A[0][0], 1.0e-12f), max(A[1][1], 1.0e-12f), max(A[2][2], 1.0e-12f)};
+    float evals[3] = {max(A[0][0], 1.0e-24f), max(A[1][1], 1.0e-24f), max(A[2][2], 1.0e-24f)};
     // Sort descending so axis 2 is always the smallest (flattened axis for 2DGS).
     for (int i = 0; i < 2; ++i) {
         int best = i;
