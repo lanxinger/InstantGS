@@ -619,3 +619,15 @@ struct TSDFUniforms {
     float pad0;
 };
 IGS_STATIC_ASSERT(sizeof(TSDFUniforms) == 128, "TSDFUniforms size");
+
+struct McmcNoiseUniforms {
+    uint32_t count;
+    uint32_t seed;
+    uint32_t is_2dgs;
+    uint32_t pad;
+    float noise_lr;
+    float lr_xyz;
+    float opacity_thresh;
+    float sharpness;
+};
+IGS_STATIC_ASSERT(sizeof(McmcNoiseUniforms) == 32, "McmcNoiseUniforms size");

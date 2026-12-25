@@ -55,6 +55,10 @@ public:
 
     void apply_opacity_decay(float decay);
     void reorder_morton();
+    // Wave 9: 3DGS-MCMC dead-splat relocation, budget-controlled growth & opacity-gated noise.
+    DensityEventStats run_mcmc_step(const TrainConfig& cfg, uint32_t seed);
+    void inject_mcmc_noise(float lr_xyz, float noise_lr, uint32_t seed,
+                           float opacity_thresh = 0.005f, float sharpness = 100.0f);
     const MetalBuffer& densification_stats_buf() const { return densification_stats_; }
 
 private:

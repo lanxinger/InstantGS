@@ -151,7 +151,8 @@ kernel void preprocess_gaussians(
     device RGBOpacity* rgb_opacity           [[buffer(8)]],
     device uint32_t* tiles_touched           [[buffer(9)]],
     device const float* filter_3d_var        [[buffer(10)]],
-    constant PreprocessUniforms& u           [[buffer(11)]],
+    device const float* opacity_linear       [[buffer(11)]],
+    constant PreprocessUniforms& u           [[buffer(12)]],
     uint idx                                 [[thread_position_in_grid]])
 {
     if (idx >= u.num_gaussians) return;
@@ -179,7 +180,7 @@ kernel void preprocess_gaussians(
     float filter_3d_factor = (s3d_sq > 0.0f)
         ? ((s_raw.x / s_eff.x) * (s_raw.y / s_eff.y) * (s_raw.z / s_eff.z))
         : 1.0f;
-    if (u.is_2dgs != 0u) {
+    if ((u.is_2dgs & 1u) != 0u) {
         s_eff.z = 0.0f;
         filter_3d_factor = (s3d_sq > 0.0f) ? ((s_raw.x / s_eff.x) * (s_raw.y / s_eff.y)) : 1.0f;
     }
@@ -233,16 +234,17 @@ kernel void preprocess_gaussians(
         conic_scale * (-cov_xy * det_inv),
         conic_scale * (cov_xx * det_inv));
 
-    const float sigmoid_op = 1.0f / (1.0f + exp(-opacities_raw[idx]));
-    if (u.min_opacity_cutoff > 0.0f && sigmoid_op < u.min_opacity_cutoff) return;
+    const bool has_over_unity = ((u.is_2dgs & 2u) != 0u);
+    const float base_op = has_over_unity ? opacity_linear[idx] : (1.0f / (1.0f + exp(-opacities_raw[idx])));
+    if (u.min_opacity_cutoff > 0.0f && base_op < u.min_opacity_cutoff) return;
     if (u.max_scale_cutoff > 0.0f && max(s_eff.x, max(s_eff.y, s_eff.z)) > u.max_scale_cutoff) return;
     const float filter_factor = (f2d > 0.0f) ? sqrt(det_unfiltered * det_inv) : 1.0f;
-    const float opacity = sigmoid_op * filter_3d_factor * filter_factor;
+    const float opacity = base_op * filter_3d_factor * filter_factor;
     if (!(opacity >= (1.0f / IGS_INV_MIN_ALPHA))) return;
 
     const float2 last_pixel = float2(u.last_pixel_x, u.last_pixel_y);
     const TileWalkGeometry geom = igs_prepare_tile_walk(
-        point_image, con, opacity, u.grid_x, u.grid_y, u.compact_box_mult, last_pixel);
+        point_image, con, min(opacity, IGS_MAX_ALPHA), u.grid_x, u.grid_y, u.compact_box_mult, last_pixel);
     if (!geom.valid) return;
 
     const uint32_t touched = igs_count_tiles(geom, con, point_image);
@@ -267,7 +269,14 @@ kernel void preprocess_gaussians(
     out_rgb.r = color.x;
     out_rgb.g = color.y;
     out_rgb.b = color.z;
-    out_rgb.opacity_exp = log2(min(opacity, IGS_MAX_ALPHA));
+    if (has_over_unity && opacity > 1.0f) {
+        // SOG v3 §3.6 opaque-core radius u0 for cutoff c = 3.0 (encoded positive; normal splats have log2 < 0).
+        const float t = clamp(opacity - 1.0f, 0.0f, 0.5625f);
+        const float u0 = max(1.0e-4f, sqrt(0.5094726f * 0.5094726f + 0.5398832f * t) - 0.5094726f);
+        out_rgb.opacity_exp = u0;
+    } else {
+        out_rgb.opacity_exp = log2(min(opacity, IGS_MAX_ALPHA));
+    }
     rgb_opacity[idx] = out_rgb;
 
     tiles_touched[idx] = touched;
@@ -316,7 +325,7 @@ kernel void preprocess_gaussians_training(
     float filter_3d_factor = (s3d_sq > 0.0f)
         ? ((s_raw.x / s_eff.x) * (s_raw.y / s_eff.y) * (s_raw.z / s_eff.z))
         : 1.0f;
-    if (u.is_2dgs != 0u) {
+    if ((u.is_2dgs & 1u) != 0u) {
         s_eff.z = 0.0f;
         filter_3d_factor = (s3d_sq > 0.0f) ? ((s_raw.x / s_eff.x) * (s_raw.y / s_eff.y)) : 1.0f;
     }
@@ -460,7 +469,7 @@ kernel void compute_projected_normals(
     }
 
     uint32_t axis = 2u;
-    if (u.is_2dgs == 0u) {
+    if ((u.is_2dgs & 1u) == 0u) {
         const float sx = scales_raw[n3 + 0u];
         const float sy = scales_raw[n3 + 1u];
         const float sz = scales_raw[n3 + 2u];

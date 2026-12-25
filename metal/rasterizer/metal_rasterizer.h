@@ -31,6 +31,7 @@ struct GaussianScene {
     const int8_t* sh_rest_q = nullptr;
     size_t sh_rest_q_bytes = 0;
     const float* sh_rest_f = nullptr;   // [count * 45]
+    const float* opacity_linear = nullptr;  // optional SOG v3 linear opacity (supports A > 1)
 };
 
 struct RenderTimings {
@@ -426,6 +427,8 @@ private:
     float filter_2d_var_ = 0.1f;
     bool has_filter_3d_ = false;
     bool is_2dgs_ = false;
+    bool has_opacity_linear_ = false;
+    MetalBuffer opacity_linear_;
     bool sh_rest_is_float_ = false;
     MetalBuffer projected_normals_;
     MetalBuffer normal_meta_;

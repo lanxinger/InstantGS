@@ -1,4 +1,5 @@
 #include "metal/cli/colmap_loader.h"
+#include "metal/common/exporters.h"
 #include "metal/common/mesh_export.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
@@ -39,9 +40,11 @@ constexpr const char* kUsage =
     "[--async_pipeline | --no_async_pipeline] "
     "[--bilagrid] [--bilagrid_lr F] [--bilagrid_tv F] "
     "[--2dgs] [--lambda_normal F] [--normal_from_iter N] "
+    "[--mcmc] [--mcmc_cap N] [--mcmc_noise_lr F] "
     "[--low_vram] [--image_cache_mb N] "
-    "[--export_splat PATH] [--export_spz PATH] [--export_sog PATH] [--sog_palette N] "
-    "[--export_mesh PATH] [--export_usdz PATH] [--mesh_res N] [--mesh_views N]";
+    "[--export_splat PATH] [--export_spz PATH] [--export_sog PATH] [--sog_palette N] [--decimate N] "
+    "[--export_mesh PATH] [--export_usdz PATH] [--mesh_res N] [--mesh_views N] "
+    "[--mesh_faces N] [--mesh_texture] [--mesh_atlas_res N]";
 
 constexpr float kShC0 = 0.28209479177387814f;
 
@@ -97,9 +100,14 @@ int main(int argc, char** argv) {
         std::string source_path, model_path;
         std::string export_splat_path, export_spz_path, export_sog_path, export_mesh_path, export_usdz_path;
         uint32_t sog_palette = 0;
+        uint32_t decimate_count = 0;
         uint32_t mesh_res = 256;
         uint32_t mesh_views = 64;
+        uint32_t mesh_faces = 0;
+        bool mesh_texture = false;
+        uint32_t mesh_atlas_res = 2048;
         bool lambda_normal_explicit = false;
+        bool opacity_reg_explicit = false;
         igs_metal::SceneLoadOptions load_opts{};
         int progressive_override = -1;
         bool batch_size_explicit = false;
@@ -152,6 +160,7 @@ int main(int argc, char** argv) {
                 cfg.lambda_l1 = 1.0f - cfg.lambda_dssim;
             } else if (a == "--lambda_opacity_reg") {
                 cfg.lambda_opacity_reg = std::max(0.0f, std::stof(next()));
+                opacity_reg_explicit = true;
             } else if (a == "--lambda_scale_reg") {
                 cfg.lambda_scale_reg = std::max(0.0f, std::stof(next()));
             } else if (a == "--prune_max_scale") {
@@ -210,6 +219,8 @@ int main(int argc, char** argv) {
                 export_sog_path = next();
             } else if (a == "--sog_palette") {
                 sog_palette = static_cast<uint32_t>(std::max(0, std::stoi(next())));
+            } else if (a == "--decimate") {
+                decimate_count = static_cast<uint32_t>(std::max(0, std::stoi(next())));
             } else if (a == "--bilagrid") {
                 cfg.use_bilagrid = true;
             } else if (a == "--bilagrid_lr") {
@@ -223,6 +234,12 @@ int main(int argc, char** argv) {
                 lambda_normal_explicit = true;
             } else if (a == "--normal_from_iter") {
                 cfg.normal_from_iter = static_cast<uint32_t>(std::max(0, std::stoi(next())));
+            } else if (a == "--mcmc") {
+                cfg.use_mcmc = true;
+            } else if (a == "--mcmc_cap") {
+                cfg.mcmc_cap = static_cast<uint32_t>(std::max(1, std::stoi(next())));
+            } else if (a == "--mcmc_noise_lr") {
+                cfg.mcmc_noise_lr = std::max(0.0f, std::stof(next()));
             } else if (a == "--export_mesh") {
                 export_mesh_path = next();
             } else if (a == "--export_usdz") {
@@ -231,6 +248,12 @@ int main(int argc, char** argv) {
                 mesh_res = static_cast<uint32_t>(std::clamp(std::stoi(next()), 16, 512));
             } else if (a == "--mesh_views") {
                 mesh_views = static_cast<uint32_t>(std::clamp(std::stoi(next()), 1, 256));
+            } else if (a == "--mesh_faces") {
+                mesh_faces = static_cast<uint32_t>(std::max(0, std::stoi(next())));
+            } else if (a == "--mesh_texture") {
+                mesh_texture = true;
+            } else if (a == "--mesh_atlas_res") {
+                mesh_atlas_res = static_cast<uint32_t>(std::clamp(std::stoi(next()), 256, 4096));
             } else {
                 throw std::runtime_error("Unrecognized argument: " + a);
             }
@@ -245,6 +268,9 @@ int main(int argc, char** argv) {
         }
         if (cfg.use_2dgs && !lambda_normal_explicit) {
             cfg.lambda_normal = 0.05f;
+        }
+        if (cfg.use_mcmc) {
+            if (!opacity_reg_explicit) cfg.lambda_opacity_reg = 5.0e-4f;
         }
         if (cfg.use_bilagrid && cfg.use_appearance) {
             std::cerr << "Note: both --bilagrid and --appearance set; using --bilagrid.\n";
@@ -523,27 +549,39 @@ int main(int argc, char** argv) {
 
             const bool in_density = (iter >= cfg.densify_from_iter && iter <= cfg.densify_until_iter);
             bool topology_changed = false;
-            if (in_density && iter % cfg.structure_densification_interval == 0) {
-                trainer.flush_async();
-                const auto ds = density.run_structure_densify(cfg, static_cast<float>(scene.cameras_extent));
-                if (ds.cloned || ds.split_children || ds.pruned) { density.reorder_morton(); topology_changed = true; }
-            } else if (in_density && iter % cfg.densification_interval == 0) {
-                trainer.flush_async();
-                const auto ds = density.run_long_axis_split(cfg, static_cast<float>(scene.cameras_extent), true, true);
-                if (ds.split_children || ds.pruned) { density.reorder_morton(); topology_changed = true; }
-            }
-            if (in_density && cfg.opacity_reset_after_structure_densify > 0 &&
-                iter > cfg.opacity_reset_after_structure_densify &&
-                (iter - cfg.opacity_reset_after_structure_densify) % cfg.structure_densification_interval == 0) {
-                trainer.flush_async();
-                density.apply_opacity_decay(cfg.opacity_reset_decay);
-            }
-            if (std::find(cfg.prune_iterations.begin(), cfg.prune_iterations.end(), iter) != cfg.prune_iterations.end()) {
-                trainer.flush_async();
-                density.run_prune(cfg.prune_min_opacity,
-                                  cfg.prune_max_scale > 0.0f ? cfg.prune_max_scale * float(scene.cameras_extent) : 0.0f);
-                density.reorder_morton();
-                topology_changed = true;
+            if (cfg.use_mcmc) {
+                if (in_density && iter % cfg.mcmc_interval == 0) {
+                    trainer.flush_async();
+                    const auto ds = density.run_mcmc_step(cfg, iter * 7919u + 13u);
+                    if (ds.cloned) { density.reorder_morton(); topology_changed = true; }
+                }
+                if (iter <= cfg.densify_until_iter && cfg.mcmc_noise_lr > 0.0f) {
+                    trainer.flush_async();
+                    density.inject_mcmc_noise(ac.lr_xyz, cfg.mcmc_noise_lr, iter * 104729u + 17u, cfg.mcmc_min_opacity);
+                }
+            } else {
+                if (in_density && iter % cfg.structure_densification_interval == 0) {
+                    trainer.flush_async();
+                    const auto ds = density.run_structure_densify(cfg, static_cast<float>(scene.cameras_extent));
+                    if (ds.cloned || ds.split_children || ds.pruned) { density.reorder_morton(); topology_changed = true; }
+                } else if (in_density && iter % cfg.densification_interval == 0) {
+                    trainer.flush_async();
+                    const auto ds = density.run_long_axis_split(cfg, static_cast<float>(scene.cameras_extent), true, true);
+                    if (ds.split_children || ds.pruned) { density.reorder_morton(); topology_changed = true; }
+                }
+                if (in_density && cfg.opacity_reset_after_structure_densify > 0 &&
+                    iter > cfg.opacity_reset_after_structure_densify &&
+                    (iter - cfg.opacity_reset_after_structure_densify) % cfg.structure_densification_interval == 0) {
+                    trainer.flush_async();
+                    density.apply_opacity_decay(cfg.opacity_reset_decay);
+                }
+                if (std::find(cfg.prune_iterations.begin(), cfg.prune_iterations.end(), iter) != cfg.prune_iterations.end()) {
+                    trainer.flush_async();
+                    density.run_prune(cfg.prune_min_opacity,
+                                      cfg.prune_max_scale > 0.0f ? cfg.prune_max_scale * float(scene.cameras_extent) : 0.0f);
+                    density.reorder_morton();
+                    topology_changed = true;
+                }
             }
             if (cfg.use_mip_splatting && (topology_changed || (iter <= cfg.densify_until_iter && iter % 100 == 0))) {
                 trainer.flush_async();
@@ -597,21 +635,99 @@ int main(int argc, char** argv) {
         trainer.export_ply(ply_out);
         const double ply_mb = double(std::filesystem::file_size(ply_out)) / (1024.0 * 1024.0);
         std::printf("Saved checkpoint to %s (%.2f MB)\n", ply_out.c_str(), ply_mb);
+        igs_metal::OwnedGaussianData decimated_data;
+        igs_metal::ExportGaussianData decimated_view{};
+        const bool use_decimated = (decimate_count > 0u && decimate_count < rast.gaussian_count());
+        if (use_decimated && (!export_splat_path.empty() || !export_spz_path.empty() || !export_sog_path.empty())) {
+            const auto t_d0 = std::chrono::steady_clock::now();
+            const uint32_t P = rast.gaussian_count();
+            const bool has_f3d = rast.has_filter_3d();
+            const bool is_2dgs = rast.is_2dgs();
+            std::vector<float> sc_baked, op_baked;
+            if (has_f3d || is_2dgs) {
+                const float* sc_raw = rast.scales_raw_buf().data_as<float>();
+                const float* op_raw = rast.opacities_buf().data_as<float>();
+                const float* f3d = has_f3d ? rast.filter_3d_var_buf().data_as<float>() : nullptr;
+                sc_baked.resize(size_t(P) * 3u);
+                if (has_f3d) op_baked.resize(P);
+                for (uint32_t i = 0; i < P; ++i) {
+                    const float s3d_sq = has_f3d ? std::max(f3d[i], 0.0f) : 0.0f;
+                    float c3d = 1.0f;
+                    const uint32_t n_axes = is_2dgs ? 2u : 3u;
+                    for (uint32_t k = 0; k < n_axes; ++k) {
+                        const float sr = std::exp(sc_raw[3u * i + k]);
+                        if (has_f3d && s3d_sq > 0.0f) {
+                            const float se = std::sqrt(sr * sr + s3d_sq);
+                            sc_baked[3u * i + k] = std::log(std::max(se, 1.0e-12f));
+                            c3d *= (sr / se);
+                        } else {
+                            sc_baked[3u * i + k] = sc_raw[3u * i + k];
+                        }
+                    }
+                    if (is_2dgs) {
+                        sc_baked[3u * i + 2u] = std::min(
+                            -12.0f, std::min(sc_baked[3u * i + 0u], sc_baked[3u * i + 1u]) - 6.0f);
+                    }
+                    if (has_f3d) {
+                        const float sig = 1.0f / (1.0f + std::exp(-op_raw[i]));
+                        const float sig_b = std::clamp(sig * c3d, 1.0e-6f, 1.0f - 1.0e-6f);
+                        op_baked[i] = std::log(sig_b / (1.0f - sig_b));
+                    }
+                }
+            }
+            igs_metal::ExportGaussianData src{};
+            src.count = P;
+            src.sh_degree = rast.sh_degree();
+            src.means3D = rast.means3D_buf().data_as<float>();
+            src.scales_raw = sc_baked.empty() ? rast.scales_raw_buf().data_as<float>() : sc_baked.data();
+            src.rotations = rast.rotations_buf().data_as<float>();
+            src.opacities = op_baked.empty() ? rast.opacities_buf().data_as<float>() : op_baked.data();
+            src.sh_dc = rast.sh_dc_buf().data_as<float>();
+            src.sh_rest_f = (rast.sh_rest_is_float() && rast.sh_degree() > 0u) ? rast.sh_rest_f_buf().data_as<float>() : nullptr;
+            src.model = cfg.use_2dgs ? "2dgs" : (cfg.use_mip_splatting ? "antialiased" : "");
+            igs_metal::decimate_gaussians(src, decimate_count, decimated_data);
+            size_t over_unity = 0;
+            for (float a : decimated_data.opacity_linear) {
+                if (a > 1.0f) ++over_unity;
+            }
+            decimated_view.count = decimated_data.count;
+            decimated_view.sh_degree = decimated_data.sh_degree;
+            decimated_view.means3D = decimated_data.means3D.data();
+            decimated_view.scales_raw = decimated_data.scales_raw.data();
+            decimated_view.rotations = decimated_data.rotations.data();
+            decimated_view.opacities = decimated_data.opacities.data();
+            decimated_view.opacity_linear = decimated_data.opacity_linear.empty() ? nullptr : decimated_data.opacity_linear.data();
+            decimated_view.sh_dc = decimated_data.sh_dc.data();
+            decimated_view.sh_rest_f = decimated_data.sh_rest_f.empty() ? nullptr : decimated_data.sh_rest_f.data();
+            decimated_view.model = decimated_data.model;
+            const double d_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_d0).count();
+            std::printf("Decimated Gaussians: %u -> %u (over-unity A>1: %zu) in %.2fs\n",
+                        src.count, decimated_data.count, over_unity, d_s);
+        }
+
         if (!export_splat_path.empty()) {
-            trainer.export_splat(export_splat_path);
+            if (use_decimated) igs_metal::export_splat(export_splat_path, decimated_view);
+            else trainer.export_splat(export_splat_path);
             const double mb = double(std::filesystem::file_size(export_splat_path)) / (1024.0 * 1024.0);
             std::printf("Exported .splat to %s (%.2f MB, %.2fx vs PLY)\n",
                         export_splat_path.c_str(), mb, mb > 0.0 ? ply_mb / mb : 0.0);
         }
         if (!export_spz_path.empty()) {
-            trainer.export_spz(export_spz_path);
+            if (use_decimated) igs_metal::export_spz(export_spz_path, decimated_view);
+            else trainer.export_spz(export_spz_path);
             const double mb = double(std::filesystem::file_size(export_spz_path)) / (1024.0 * 1024.0);
             std::printf("Exported .spz to %s (%.2f MB, %.2fx vs PLY)\n",
                         export_spz_path.c_str(), mb, mb > 0.0 ? ply_mb / mb : 0.0);
         }
         if (!export_sog_path.empty()) {
             const auto t_s0 = std::chrono::steady_clock::now();
-            trainer.export_sog(export_sog_path, sog_palette);
+            if (use_decimated) {
+                igs_metal::SogExportOptions sopts{};
+                sopts.sh_palette_size = sog_palette;
+                igs_metal::export_sog(export_sog_path, decimated_view, sopts);
+            } else {
+                trainer.export_sog(export_sog_path, sog_palette);
+            }
             const double s_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_s0).count();
             double bytes = 0.0;
             if (std::filesystem::is_directory(export_sog_path)) {
@@ -629,13 +745,18 @@ int main(int argc, char** argv) {
             igs_metal::TSDFExtractConfig mcfg{};
             mcfg.resolution = mesh_res;
             mcfg.max_views = mesh_views;
+            mcfg.target_faces = (mesh_faces > 0u) ? mesh_faces : (mesh_texture ? 50000u : 0u);
+            mcfg.bake_texture = mesh_texture;
+            mcfg.atlas_res = mesh_atlas_res;
             mcfg.bg = bg;
             const auto t_m0 = std::chrono::steady_clock::now();
             const auto mesh = igs_metal::extract_tsdf_mesh(
                 ctx, rast, all_train_cams, all_train_w, all_train_h, mcfg);
             const double m_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_m0).count();
-            std::printf("Extracted TSDF mesh (res=%u, views=%u): %zu verts, %zu tris in %.2fs\n",
+            std::printf("Extracted TSDF mesh (res=%u, views=%u%s%s): %zu verts, %zu tris in %.2fs\n",
                         mesh_res, std::min<uint32_t>(mesh_views, uint32_t(all_train_cams.size())),
+                        mcfg.target_faces > 0u ? (", qem=" + std::to_string(mcfg.target_faces)).c_str() : "",
+                        mcfg.bake_texture ? (", atlas=" + std::to_string(mcfg.atlas_res)).c_str() : "",
                         mesh.positions.size(), mesh.faces.size(), m_s);
             if (!export_mesh_path.empty()) {
                 igs_metal::export_mesh_auto(export_mesh_path, mesh);

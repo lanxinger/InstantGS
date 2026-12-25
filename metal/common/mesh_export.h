@@ -14,7 +14,10 @@ struct TriangleMesh {
     std::vector<std::array<float, 3>> positions;
     std::vector<std::array<float, 3>> normals;
     std::vector<std::array<float, 3>> colors;    // per-vertex sRGB in [0, 1]
+    std::vector<std::array<float, 2>> uvs;       // optional per-vertex UV (v=0 bottom, v=1 top)
     std::vector<std::array<uint32_t, 3>> faces;
+    std::vector<uint8_t> texture_encoded;        // optional JPEG/PNG atlas bytes
+    std::string texture_mime;                    // e.g. "image/jpeg"
 };
 
 struct TSDFExtractConfig {
@@ -23,6 +26,9 @@ struct TSDFExtractConfig {
     float trunc_mult = 4.0f;      // truncation = trunc_mult * voxel_size
     float min_weight = 1.0f;      // minimum voxel observation weight
     float scale_modifier = 1.0f;
+    uint32_t target_faces = 0;    // 0 = keep full extracted mesh (otherwise QEM decimate)
+    bool bake_texture = false;    // bake UV atlas texture from TSDF volume / vertex colors
+    uint32_t atlas_res = 2048;    // square UV atlas resolution in pixels
     std::array<float, 3> bg = {0.0f, 0.0f, 0.0f};
 };
 
@@ -44,6 +50,20 @@ TriangleMesh marching_cubes_tsdf(
     const std::array<float, 3>& origin,
     float voxel_size,
     float min_weight = 1.0f);
+
+// Garland-Heckbert QEM mesh decimation preserving shape and open boundaries.
+void decimate_mesh_qem(TriangleMesh& mesh, uint32_t target_faces);
+
+// Unwelded right-triangle grid UV atlas packing, optional TSDF trilinear color bake,
+// 2-pass gutter dilation, and ImageIO JPEG encoding.
+void bake_mesh_uv_atlas(
+    TriangleMesh& mesh,
+    uint32_t atlas_res = 2048,
+    const float* tsdf_rgb = nullptr,
+    const float* tsdf_weight = nullptr,
+    uint32_t res_x = 0, uint32_t res_y = 0, uint32_t res_z = 0,
+    const std::array<float, 3>& origin = {0.0f, 0.0f, 0.0f},
+    float voxel_size = 1.0f);
 
 // Format exporters sharing TriangleMesh.
 void export_mesh_obj(const std::string& path, const TriangleMesh& mesh);

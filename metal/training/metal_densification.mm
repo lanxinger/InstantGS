@@ -1,4 +1,6 @@
 #include "metal/training/metal_densification.h"
+
+#include <random>
 #include "metal/shaders/shader_types.h"
 
 #include <algorithm>
@@ -738,6 +740,239 @@ void DensityManager::reorder_morton() {
     gather_swap_one(trainer_.m_sh_rest_buf(), sh_u16);
     gather_swap_one(trainer_.v_sh_rest_buf(), sh_u16);
     ctx_.drain_residency();
+}
+
+namespace {
+
+inline float mcmc_sigmoid(float x) {
+    if (x >= 0.0f) {
+        const float z = std::exp(-x);
+        return 1.0f / (1.0f + z);
+    }
+    const float z = std::exp(x);
+    return z / (1.0f + z);
+}
+
+inline float mcmc_logit(float p) {
+    const float c = std::clamp(p, 1.0e-5f, 1.0f - 1.0e-5f);
+    return std::log(c / (1.0f - c));
+}
+
+// 3DGS-MCMC Eq. 9 opacity-preserving scale factor for splitting 1 Gaussian into N copies.
+float mcmc_scale_multiplier(float alpha_old, float alpha_new, uint32_t N) {
+    if (N <= 1u) return 1.0f;
+    static constexpr uint32_t kMaxN = 51u;
+    const uint32_t n = std::min(N, kMaxN);
+    double binom = 1.0;
+    double denom = 0.0;
+    double a_pow = double(alpha_new);
+    double sign = 1.0;
+    for (uint32_t k = 0; k < n; ++k) {
+        binom = binom * double(n - k) / double(k + 1u);
+        denom += sign * binom * a_pow / std::sqrt(double(k + 1u));
+        sign = -sign;
+        a_pow *= double(alpha_new);
+    }
+    if (denom <= 1.0e-6 || !std::isfinite(denom)) return 1.0f / std::sqrt(float(n));
+    return std::clamp(static_cast<float>(double(alpha_old) / denom), 0.1f, 2.0f);
+}
+
+void zero_adam_slot(MetalTrainer& tr, uint32_t idx) {
+    const size_t i3 = size_t(idx) * 3u;
+    const size_t i4 = size_t(idx) * 4u;
+    const size_t i45 = size_t(idx) * IGS_SH_REST_VALUES;
+    auto zf = [](MetalBuffer& b, size_t off, size_t n) {
+        if (b.valid() && (off + n) * sizeof(float) <= b.size_bytes()) {
+            std::memset(b.data_as<float>() + off, 0, n * sizeof(float));
+        }
+    };
+    zf(tr.m_means3D_buf(), i3, 3);   zf(tr.v_means3D_buf(), i3, 3);
+    zf(tr.m_scales_buf(), i3, 3);    zf(tr.v_scales_buf(), i3, 3);
+    zf(tr.m_rotations_buf(), i4, 4); zf(tr.v_rotations_buf(), i4, 4);
+    zf(tr.m_opacities_buf(), idx, 1); zf(tr.v_opacities_buf(), idx, 1);
+    zf(tr.m_sh_dc_buf(), i3, 3);     zf(tr.v_sh_dc_buf(), i3, 3);
+    if (tr.fp16_sh_moments()) {
+        if (tr.m_sh_rest_buf().valid() && (i45 + IGS_SH_REST_VALUES) * sizeof(uint16_t) <= tr.m_sh_rest_buf().size_bytes()) {
+            std::memset(tr.m_sh_rest_buf().data_as<uint16_t>() + i45, 0, IGS_SH_REST_VALUES * sizeof(uint16_t));
+            std::memset(tr.v_sh_rest_buf().data_as<uint16_t>() + i45, 0, IGS_SH_REST_VALUES * sizeof(uint16_t));
+        }
+    } else {
+        zf(tr.m_sh_rest_buf(), i45, IGS_SH_REST_VALUES);
+        zf(tr.v_sh_rest_buf(), i45, IGS_SH_REST_VALUES);
+    }
+}
+
+}  // namespace
+
+DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t seed) {
+    DensityEventStats stats{};
+    const uint32_t P = rast_.gaussian_count();
+    stats.count_before = P;
+    stats.count_after = P;
+    if (P == 0u) return stats;
+
+    trainer_.flush_async();
+    const bool is_2dgs = rast_.is_2dgs();
+    const float* op_in = rast_.opacities_buf().data_as<float>();
+
+    std::vector<uint32_t> dead_idx, live_idx;
+    std::vector<double> cdf;
+    dead_idx.reserve(P / 8u + 1u);
+    live_idx.reserve(P);
+    cdf.reserve(P);
+    double sum_w = 0.0;
+    for (uint32_t i = 0; i < P; ++i) {
+        const float a = mcmc_sigmoid(op_in[i]);
+        if (a <= cfg.mcmc_min_opacity) {
+            dead_idx.push_back(i);
+        } else {
+            live_idx.push_back(i);
+            sum_w += double(a);
+            cdf.push_back(sum_w);
+        }
+    }
+    if (live_idx.empty() || sum_w <= 0.0) return stats;
+
+    // Budget-controlled grow: up to ~16.7% per step, hard-capped at cfg.mcmc_cap.
+    const uint32_t max_add_n = (P < cfg.mcmc_cap)
+        ? std::min<uint32_t>(std::max<uint32_t>(1u, P / 6u), cfg.mcmc_cap - P)
+        : 0u;
+
+    std::mt19937 rng(seed ^ 0x4D434D43u);
+    std::uniform_real_distribution<double> u01(0.0, sum_w);
+    auto sample_live = [&]() -> uint32_t {
+        const double r = u01(rng);
+        auto it = std::lower_bound(cdf.begin(), cdf.end(), r);
+        const size_t pos = std::min<size_t>(static_cast<size_t>(it - cdf.begin()), live_idx.size() - 1u);
+        return live_idx[pos];
+    };
+
+    // Map each dead slot + each accepted growth slot to a sampled live parent.
+    // Only allocate and expose growth slots that actually found an eligible parent (< 51 copies).
+    std::vector<uint32_t> mult(P, 1u);
+    std::vector<std::pair<uint32_t, uint32_t>> spawns;  // (dst_slot, src_parent)
+    spawns.reserve(dead_idx.size() + max_add_n);
+    for (uint32_t d : dead_idx) {
+        const uint32_t src = sample_live();
+        if (mult[src] < 51u) {
+            ++mult[src];
+            spawns.push_back({d, src});
+        }
+    }
+    uint32_t actual_add = 0u;
+    for (uint32_t k = 0; k < max_add_n; ++k) {
+        const uint32_t src = sample_live();
+        if (mult[src] < 51u) {
+            ++mult[src];
+            spawns.push_back({P + actual_add, src});
+            ++actual_add;
+        }
+    }
+    const uint32_t new_P = P + actual_add;
+
+    if (spawns.empty()) return stats;
+
+    // Grow buffers if adding new slots.
+    if (new_P > P) {
+        auto grow_buf = [&](MetalBuffer& b, size_t old_bytes, size_t new_bytes) {
+            MetalBuffer fresh = ctx_.make_buffer(new_bytes);
+            if (old_bytes > 0) std::memcpy(fresh.data(), b.data(), old_bytes);
+            if (new_bytes > old_bytes) std::memset(static_cast<uint8_t*>(fresh.data()) + old_bytes, 0, new_bytes - old_bytes);
+            b = std::move(fresh);
+        };
+        grow_buf(rast_.means3D_buf(),    size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
+        grow_buf(rast_.scales_raw_buf(), size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
+        grow_buf(rast_.rotations_buf(),  size_t(P) * 4u * sizeof(float), size_t(new_P) * 4u * sizeof(float));
+        grow_buf(rast_.opacities_buf(),  size_t(P) * sizeof(float),      size_t(new_P) * sizeof(float));
+        grow_buf(rast_.sh_dc_buf(),      size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
+        grow_buf(rast_.sh_rest_f_buf(),  size_t(P) * IGS_SH_REST_VALUES * sizeof(float),
+                                         size_t(new_P) * IGS_SH_REST_VALUES * sizeof(float));
+        grow_buf(trainer_.m_means3D_buf(),   size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
+        grow_buf(trainer_.v_means3D_buf(),   size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
+        grow_buf(trainer_.m_scales_buf(),    size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
+        grow_buf(trainer_.v_scales_buf(),    size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
+        grow_buf(trainer_.m_rotations_buf(), size_t(P) * 4u * sizeof(float), size_t(new_P) * 4u * sizeof(float));
+        grow_buf(trainer_.v_rotations_buf(), size_t(P) * 4u * sizeof(float), size_t(new_P) * 4u * sizeof(float));
+        grow_buf(trainer_.m_opacities_buf(), size_t(P) * sizeof(float),      size_t(new_P) * sizeof(float));
+        grow_buf(trainer_.v_opacities_buf(), size_t(P) * sizeof(float),      size_t(new_P) * sizeof(float));
+        grow_buf(trainer_.m_sh_dc_buf(),     size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
+        grow_buf(trainer_.v_sh_dc_buf(),     size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
+        const size_t sh_m_elem = trainer_.fp16_sh_moments() ? sizeof(uint16_t) : sizeof(float);
+        grow_buf(trainer_.m_sh_rest_buf(),   size_t(P) * IGS_SH_REST_VALUES * sh_m_elem,
+                                             size_t(new_P) * IGS_SH_REST_VALUES * sh_m_elem);
+        grow_buf(trainer_.v_sh_rest_buf(),   size_t(P) * IGS_SH_REST_VALUES * sh_m_elem,
+                                             size_t(new_P) * IGS_SH_REST_VALUES * sh_m_elem);
+        grow_buf(densification_stats_, size_t(P) * sizeof(DensificationStats), size_t(new_P) * sizeof(DensificationStats));
+        grow_buf(freq_stats_,          size_t(P) * sizeof(FreqStats),          size_t(new_P) * sizeof(FreqStats));
+        rast_.set_gaussian_count(new_P);
+        trainer_.resize_grad_buffers(new_P);
+    }
+
+    float* xyz = rast_.means3D_buf().data_as<float>();
+    float* sc  = rast_.scales_raw_buf().data_as<float>();
+    float* rot = rast_.rotations_buf().data_as<float>();
+    float* op  = rast_.opacities_buf().data_as<float>();
+    float* dc  = rast_.sh_dc_buf().data_as<float>();
+    float* rst = rast_.sh_rest_f_buf().data_as<float>();
+
+    // First update every parent that spawned >= 1 child (Eq. 9 opacity & scale conservation).
+    for (uint32_t i = 0; i < P; ++i) {
+        const uint32_t N = mult[i];
+        if (N <= 1u) continue;
+        const float a_old = std::clamp(mcmc_sigmoid(op[i]), 1.0e-4f, 1.0f - 1.0e-4f);
+        const float a_new = 1.0f - std::pow(1.0f - a_old, 1.0f / float(N));
+        const float log_sm = std::log(mcmc_scale_multiplier(a_old, a_new, N));
+        op[i] = mcmc_logit(a_new);
+        sc[3u * i + 0u] += log_sm;
+        sc[3u * i + 1u] += log_sm;
+        if (!is_2dgs) sc[3u * i + 2u] += log_sm;
+        zero_adam_slot(trainer_, i);
+    }
+
+    // Copy conserved state from parent into relocated/grown slots.
+    for (const auto& [dst, src] : spawns) {
+        std::memcpy(xyz + 3u * dst, xyz + 3u * src, 3u * sizeof(float));
+        std::memcpy(sc  + 3u * dst, sc  + 3u * src, 3u * sizeof(float));
+        std::memcpy(rot + 4u * dst, rot + 4u * src, 4u * sizeof(float));
+        op[dst] = op[src];
+        std::memcpy(dc  + 3u * dst, dc  + 3u * src, 3u * sizeof(float));
+        if (rst) {
+            std::memcpy(rst + size_t(dst) * IGS_SH_REST_VALUES,
+                        rst + size_t(src) * IGS_SH_REST_VALUES,
+                        IGS_SH_REST_VALUES * sizeof(float));
+        }
+        zero_adam_slot(trainer_, dst);
+    }
+
+    stats.cloned = static_cast<uint32_t>(spawns.size());
+    stats.pruned = static_cast<uint32_t>(dead_idx.size());
+    stats.count_after = new_P;
+    reset_stats();
+    return stats;
+}
+
+void DensityManager::inject_mcmc_noise(float lr_xyz, float noise_lr, uint32_t seed,
+                                       float opacity_thresh, float sharpness) {
+    const uint32_t P = rast_.gaussian_count();
+    if (P == 0u || lr_xyz <= 0.0f || noise_lr <= 0.0f) return;
+    McmcNoiseUniforms u{};
+    u.count = P;
+    u.seed = seed;
+    u.is_2dgs = rast_.is_2dgs() ? 1u : 0u;
+    u.noise_lr = noise_lr;
+    u.lr_xyz = lr_xyz;
+    u.opacity_thresh = opacity_thresh;
+    u.sharpness = sharpness;
+
+    void* cb = ctx_.begin_command_buffer();
+    ctx_.dispatch_compute(cb, "mcmc_inject_noise",
+                          {{rast_.means3D_buf().mtl_buffer(), 0},
+                           {rast_.scales_raw_buf().mtl_buffer(), 0},
+                           {rast_.rotations_buf().mtl_buffer(), 0},
+                           {rast_.opacities_buf().mtl_buffer(), 0}},
+                          {{&u, sizeof(u)}},
+                          P, 1, 1, 256, 1, 1);
+    MetalContext::commit_and_wait(cb);
 }
 
 }  // namespace igs_metal

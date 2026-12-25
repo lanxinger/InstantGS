@@ -16,6 +16,7 @@ struct ExportGaussianData {
     const float* sh_dc = nullptr;       // [P * 3]
     const float* sh_rest_f = nullptr;   // [P * 3 * 15] channel-major (nullable)
     std::string model;                  // optional SOG v3 model tag: "", "antialiased", or "2dgs"
+    const float* opacity_linear = nullptr;  // optional linear opacity (allows SOG v3 A > 1 up to 1.5625)
 };
 
 struct OwnedGaussianData {
@@ -25,6 +26,7 @@ struct OwnedGaussianData {
     std::vector<float> scales_raw;  // [P * 3]
     std::vector<float> rotations;   // [P * 4] (w, x, y, z)
     std::vector<float> opacities;   // [P]
+    std::vector<float> opacity_linear;  // non-empty when any Gaussian has A > 1.0 (SOG v3 §3.6)
     std::vector<float> sh_dc;       // [P * 3]
     std::vector<float> sh_rest_f;   // [P * 3 * 15]
     std::string model;              // "", "antialiased", or "2dgs"
@@ -53,5 +55,8 @@ void export_sog(const std::string& path, const ExportGaussianData& data,
 
 // Loads PlayCanvas SOG v3 or v2 (.sog ZIP bundle, unbundled directory, or meta.json path).
 void load_sog(const std::string& path, OwnedGaussianData& out);
+
+// Mass-preserving Morton-window Gaussian decimation (outputs SOG v3 over-unity opacity_linear when A > 1).
+void decimate_gaussians(const ExportGaussianData& in, uint32_t target_count, OwnedGaussianData& out);
 
 }  // namespace igs_metal

@@ -182,6 +182,12 @@ void MetalRasterizer::upload_gaussians(const GaussianScene& scene) {
     scales_raw_.upload(dev, scene.scales_raw, P * 3 * sizeof(float));
     rotations_.upload(dev, scene.rotations, P * 4 * sizeof(float));
     opacities_.upload(dev, scene.opacities, P * sizeof(float));
+    if (scene.opacity_linear != nullptr && P > 0u) {
+        opacity_linear_.upload(dev, scene.opacity_linear, P * sizeof(float));
+        has_opacity_linear_ = true;
+    } else {
+        has_opacity_linear_ = false;
+    }
     sh_dc_.upload(dev, scene.sh_dc, P * 3 * sizeof(float));
 
     if (scene.sh_rest_f != nullptr) {
@@ -966,6 +972,7 @@ void MetalRasterizer::prepare_and_count(
     PreprocessUniforms pu = make_preprocess_uniforms(
         cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
         sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
+    if (has_opacity_linear_) pu.is_2dgs |= 2u;
     pu.jitter_x = jitter_x;
     pu.jitter_y = jitter_y;
     pu.min_opacity_cutoff = min_opacity_cutoff_;
@@ -974,6 +981,7 @@ void MetalRasterizer::prepare_and_count(
     BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
     BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
     BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
+    BufferBinding op_lin = (has_opacity_linear_ && opacity_linear_.valid()) ? opacity_linear_.binding() : opacities_.binding();
 
     ctx_.dispatch_compute(
         cmd_buf,
@@ -988,7 +996,8 @@ void MetalRasterizer::prepare_and_count(
          projected_.binding(),
          rgb_opacity_.binding(),
          tiles_touched_.binding(),
-         f3d},
+         f3d,
+         op_lin},
         {{&pu, sizeof(pu)}},
         count_, 1, 1,
         128, 1, 1);
@@ -1053,12 +1062,14 @@ RenderTimings MetalRasterizer::render_to_buffer(
             BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
             BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
 
+            if (has_opacity_linear_) pu.is_2dgs |= 2u;
             void* cb = ctx_.begin_command_buffer();
             void* enc = ctx_.begin_compute_encoder(cb);
+            BufferBinding op_lin = (has_opacity_linear_ && opacity_linear_.valid()) ? opacity_linear_.binding() : opacities_.binding();
             ctx_.encode_compute(enc, "preprocess_gaussians",
                                 {means3D_.binding(), scales_raw_.binding(), rotations_.binding(),
                                  opacities_.binding(), sh_dc_.binding(), sh_q, sh_f,
-                                 projected_.binding(), rgb_opacity_.binding(), tiles_touched_.binding(), f3d},
+                                 projected_.binding(), rgb_opacity_.binding(), tiles_touched_.binding(), f3d, op_lin},
                                 {{&pu, sizeof(pu)}},
                                 count_, 1, 1, 128, 1, 1, true);
             encode_exclusive_scan_on_encoder(enc, tiles_touched_, point_offsets_, count_, 0u, true);
@@ -1303,13 +1314,15 @@ RenderTimings MetalRasterizer::render_to_texture(
         BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
         BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
         BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
+        BufferBinding op_lin = (has_opacity_linear_ && opacity_linear_.valid()) ? opacity_linear_.binding() : opacities_.binding();
+        if (has_opacity_linear_) pu.is_2dgs |= 2u;
 
         void* cb = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb);
         ctx_.encode_compute(enc, "preprocess_gaussians",
                             {means3D_.binding(), scales_raw_.binding(), rotations_.binding(),
                              opacities_.binding(), sh_dc_.binding(), sh_q, sh_f,
-                             projected_.binding(), rgb_opacity_.binding(), tiles_touched_.binding(), f3d},
+                             projected_.binding(), rgb_opacity_.binding(), tiles_touched_.binding(), f3d, op_lin},
                             {{&pu, sizeof(pu)}},
                             count_, 1, 1, 128, 1, 1, true);
         encode_exclusive_scan_on_encoder(enc, tiles_touched_, point_offsets_, count_, 0u, true);
@@ -1446,13 +1459,15 @@ RenderTimings MetalRasterizer::render_depth_to_texture(
         BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
         BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
         BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
+        BufferBinding op_lin = (has_opacity_linear_ && opacity_linear_.valid()) ? opacity_linear_.binding() : opacities_.binding();
+        if (has_opacity_linear_) pu.is_2dgs |= 2u;
 
         void* cb = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb);
         ctx_.encode_compute(enc, "preprocess_gaussians",
                             {means3D_.binding(), scales_raw_.binding(), rotations_.binding(),
                              opacities_.binding(), sh_dc_.binding(), sh_q, sh_f,
-                             projected_.binding(), rgb_opacity_.binding(), tiles_touched_.binding(), f3d},
+                             projected_.binding(), rgb_opacity_.binding(), tiles_touched_.binding(), f3d, op_lin},
                             {{&pu, sizeof(pu)}},
                             count_, 1, 1, 128, 1, 1, true);
         encode_exclusive_scan_on_encoder(enc, tiles_touched_, point_offsets_, count_, 0u, true);
@@ -2050,13 +2065,15 @@ RenderTimings MetalRasterizer::render_temporal_to_textures(
         BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
         BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
         BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
+        BufferBinding op_lin = (has_opacity_linear_ && opacity_linear_.valid()) ? opacity_linear_.binding() : opacities_.binding();
+        if (has_opacity_linear_) pu.is_2dgs |= 2u;
 
         void* cb = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb);
         ctx_.encode_compute(enc, "preprocess_gaussians",
                             {means3D_.binding(), scales_raw_.binding(), rotations_.binding(),
                              opacities_.binding(), sh_dc_.binding(), sh_q, sh_f,
-                             projected_.binding(), rgb_opacity_.binding(), tiles_touched_.binding(), f3d},
+                             projected_.binding(), rgb_opacity_.binding(), tiles_touched_.binding(), f3d, op_lin},
                             {{&pu, sizeof(pu)}},
                             count_, 1, 1, 128, 1, 1, true);
         encode_exclusive_scan_on_encoder(enc, tiles_touched_, point_offsets_, count_, 0u, true);

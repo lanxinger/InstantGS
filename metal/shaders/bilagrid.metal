@@ -80,13 +80,13 @@ kernel void bilagrid_forward(
     pred_out[2u * plane + p] = b;
 }
 
-kernel void bilagrid_backward(
+// Zero-atomic backward pass 1: computes dL_draw (affine transpose + exact luma-guidance chain rule).
+kernel void bilagrid_backward_pixels(
     device const float* grids        [[buffer(0)]],
     device const float* pred_raw     [[buffer(1)]],
     device const float* dL_dout      [[buffer(2)]],
     device float* dL_draw            [[buffer(3)]],
-    device atomic<float>* grid_grad  [[buffer(4)]],
-    constant BilaGridUniforms& u     [[buffer(5)]],
+    constant BilaGridUniforms& u     [[buffer(4)]],
     uint2 gid                        [[thread_position_in_grid]])
 {
     if (gid.x >= u.width || gid.y >= u.height) return;
@@ -114,12 +114,6 @@ kernel void bilagrid_backward(
     float dA_dfl[12];
     for (int k = 0; k < 12; ++k) { A[k] = 0.0f; dA_dfl[k] = 0.0f; }
 
-    const float gmat[12] = {
-        gout.x * rgb.x, gout.x * rgb.y, gout.x * rgb.z, gout.x,
-        gout.y * rgb.x, gout.y * rgb.y, gout.y * rgb.z, gout.y,
-        gout.z * rgb.x, gout.z * rgb.y, gout.z * rgb.z, gout.z
-    };
-
     for (int il = 0; il < 2; ++il) {
         const float dl_sign = (il == 0) ? -1.0f : 1.0f;
         for (int iy = 0; iy < 2; ++iy) {
@@ -131,33 +125,118 @@ kernel void bilagrid_backward(
                     const float gv = grids[off + uint64_t(k)];
                     A[k] += w * gv;
                     dA_dfl[k] += (wxy * dl_sign) * gv;
-                    const float dg = w * gmat[k];
-                    if (dg != 0.0f) {
-                        atomic_fetch_add_explicit(&grid_grad[off - bg_offset(u.view_idx, 0u, 0u, 0u, u.grid_w, u.grid_h, u.grid_l) + uint64_t(k)],
-                                                  dg, memory_order_relaxed);
-                    }
                 }
             }
         }
     }
 
-    // Direct affine transpose term A^T * gout.
     float3 gin = float3(
         A[0] * gout.x + A[4] * gout.y + A[8] * gout.z,
         A[1] * gout.x + A[5] * gout.y + A[9] * gout.z,
         A[2] * gout.x + A[6] * gout.y + A[10] * gout.z);
 
-    // Exact trilinear luminance-guidance chain-rule term: dL/dluma * d(luma)/d(rgb).
     if (luma_active && (l1 != l0)) {
+        const float gmat[12] = {
+            gout.x * rgb.x, gout.x * rgb.y, gout.x * rgb.z, gout.x,
+            gout.y * rgb.x, gout.y * rgb.y, gout.y * rgb.z, gout.y,
+            gout.z * rgb.x, gout.z * rgb.y, gout.z * rgb.z, gout.z
+        };
         float dL_dfl = 0.0f;
         for (int k = 0; k < 12; ++k) dL_dfl += dA_dfl[k] * gmat[k];
-        const float dL_dluma = dL_dfl * float(u.grid_l - 1u);
-        gin += dL_dluma * float3(0.299f, 0.587f, 0.114f);
+        gin += (dL_dfl * float(u.grid_l - 1u)) * float3(0.299f, 0.587f, 0.114f);
     }
 
     dL_draw[p] = gin.x;
     dL_draw[plane + p] = gin.y;
     dL_draw[2u * plane + p] = gin.z;
+}
+
+// Zero-atomic backward pass 2: 1 threadgroup (16x16 = 256 threads) per grid vertex (gx, gy, gl).
+// Eliminates all global atomic_fetch_add contention at high resolution.
+kernel void bilagrid_backward_grid(
+    device const float* pred_raw     [[buffer(0)]],
+    device const float* dL_dout      [[buffer(1)]],
+    device float* grid_grad          [[buffer(2)]],
+    constant BilaGridUniforms& u     [[buffer(3)]],
+    uint3 tg_id                      [[threadgroup_position_in_grid]],
+    uint3 local_xy                   [[thread_position_in_threadgroup]],
+    uint local_rank                  [[thread_index_in_threadgroup]])
+{
+    const uint32_t gx = tg_id.x;
+    const uint32_t gy = tg_id.y;
+    const uint32_t gl = tg_id.z;
+    if (gx >= u.grid_w || gy >= u.grid_h || gl >= u.grid_l) return;
+
+    const uint32_t px_lo = (gx == 0u || u.width <= 1u)
+        ? 0u
+        : uint32_t(max(0.0f, floor((float(gx) - 1.0f) * float(u.width - 1u) / float(u.grid_w - 1u))));
+    const uint32_t px_hi = (gx + 1u >= u.grid_w || u.width <= 1u)
+        ? (u.width - 1u)
+        : min(u.width - 1u, uint32_t(ceil((float(gx) + 1.0f) * float(u.width - 1u) / float(u.grid_w - 1u))));
+    const uint32_t py_lo = (gy == 0u || u.height <= 1u)
+        ? 0u
+        : uint32_t(max(0.0f, floor((float(gy) - 1.0f) * float(u.height - 1u) / float(u.grid_h - 1u))));
+    const uint32_t py_hi = (gy + 1u >= u.grid_h || u.height <= 1u)
+        ? (u.height - 1u)
+        : min(u.height - 1u, uint32_t(ceil((float(gy) + 1.0f) * float(u.height - 1u) / float(u.grid_h - 1u))));
+
+    const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
+    const float sx = (u.width > 1u) ? (float(u.grid_w - 1u) / float(u.width - 1u)) : 0.0f;
+    const float sy = (u.height > 1u) ? (float(u.grid_h - 1u) / float(u.height - 1u)) : 0.0f;
+
+    float acc[12];
+    for (int k = 0; k < 12; ++k) acc[k] = 0.0f;
+
+    for (uint32_t py = py_lo + local_xy.y; py <= py_hi; py += 16u) {
+        const float uy = float(py) * sy;
+        const uint32_t y0 = min(uint32_t(floor(uy)), u.grid_h - 1u);
+        const uint32_t y1 = min(y0 + 1u, u.grid_h - 1u);
+        const float fy = uy - float(y0);
+        const float wy_c = (y0 == gy ? (1.0f - fy) : 0.0f) + (y1 == gy ? fy : 0.0f);
+        if (wy_c == 0.0f) continue;
+
+        const uint64_t row_off = uint64_t(py) * uint64_t(u.width);
+        for (uint32_t px = px_lo + local_xy.x; px <= px_hi; px += 16u) {
+            const float ux = float(px) * sx;
+            const uint32_t x0 = min(uint32_t(floor(ux)), u.grid_w - 1u);
+            const uint32_t x1 = min(x0 + 1u, u.grid_w - 1u);
+            const float fx = ux - float(x0);
+            const float wx_c = (x0 == gx ? (1.0f - fx) : 0.0f) + (x1 == gx ? fx : 0.0f);
+            if (wx_c == 0.0f) continue;
+
+            const uint64_t p = row_off + uint64_t(px);
+            const float3 rgb = float3(pred_raw[p], pred_raw[plane + p], pred_raw[2u * plane + p]);
+            const float luma = rgb_luma(rgb);
+            const float ul = clamp(luma * float(u.grid_l - 1u), 0.0f, float(u.grid_l - 1u));
+            const uint32_t l0 = min(uint32_t(floor(ul)), u.grid_l - 1u);
+            const uint32_t l1 = min(l0 + 1u, u.grid_l - 1u);
+            const float fl = ul - float(l0);
+            const float wl_c = (l0 == gl ? (1.0f - fl) : 0.0f) + (l1 == gl ? fl : 0.0f);
+            if (wl_c == 0.0f) continue;
+
+            const float w = (wx_c * wy_c) * wl_c;
+            const float3 gout = w * float3(dL_dout[p], dL_dout[plane + p], dL_dout[2u * plane + p]);
+            acc[0]  += gout.x * rgb.x; acc[1]  += gout.x * rgb.y; acc[2]  += gout.x * rgb.z; acc[3]  += gout.x;
+            acc[4]  += gout.y * rgb.x; acc[5]  += gout.y * rgb.y; acc[6]  += gout.y * rgb.z; acc[7]  += gout.y;
+            acc[8]  += gout.z * rgb.x; acc[9]  += gout.z * rgb.y; acc[10] += gout.z * rgb.z; acc[11] += gout.z;
+        }
+    }
+
+    threadgroup float tg_sum[8 * 12];
+    const uint sg_id = local_rank >> 5u;
+    const uint lane = local_rank & 31u;
+    for (int k = 0; k < 12; ++k) {
+        const float s = simd_sum(acc[k]);
+        if (lane == 0u) tg_sum[sg_id * 12u + uint(k)] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (local_rank < 12u) {
+        float total = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) total += tg_sum[s * 12u + local_rank];
+        const uint64_t v_off = (((uint64_t(gl) * uint64_t(u.grid_h) + uint64_t(gy)) * uint64_t(u.grid_w) + uint64_t(gx)) * 12u);
+        grid_grad[v_off + uint64_t(local_rank)] = total;
+    }
 }
 
 inline uint64_t bg_local_off(uint32_t ll, uint32_t yy, uint32_t xx, uint32_t k,

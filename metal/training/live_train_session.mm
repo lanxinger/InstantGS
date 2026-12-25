@@ -267,27 +267,39 @@ bool LiveTrainSession::step(uint32_t num_steps) {
 
         const bool in_density = (iter >= cfg_.densify_from_iter && iter <= cfg_.densify_until_iter);
         bool topology_changed = false;
-        if (in_density && iter % cfg_.structure_densification_interval == 0) {
-            trainer_->flush_async();
-            const auto ds = density_->run_structure_densify(cfg_, static_cast<float>(scene_.cameras_extent));
-            if (ds.cloned || ds.split_children || ds.pruned) { density_->reorder_morton(); topology_changed = true; }
-        } else if (in_density && iter % cfg_.densification_interval == 0) {
-            trainer_->flush_async();
-            const auto ds = density_->run_long_axis_split(cfg_, static_cast<float>(scene_.cameras_extent), true, true);
-            if (ds.split_children || ds.pruned) { density_->reorder_morton(); topology_changed = true; }
-        }
-        if (in_density && cfg_.opacity_reset_after_structure_densify > 0 &&
-            iter > cfg_.opacity_reset_after_structure_densify &&
-            (iter - cfg_.opacity_reset_after_structure_densify) % cfg_.structure_densification_interval == 0) {
-            trainer_->flush_async();
-            density_->apply_opacity_decay(cfg_.opacity_reset_decay);
-        }
-        if (std::find(cfg_.prune_iterations.begin(), cfg_.prune_iterations.end(), iter) != cfg_.prune_iterations.end()) {
-            trainer_->flush_async();
-            density_->run_prune(cfg_.prune_min_opacity,
-                                cfg_.prune_max_scale > 0.0f ? cfg_.prune_max_scale * float(scene_.cameras_extent) : 0.0f);
-            density_->reorder_morton();
-            topology_changed = true;
+        if (cfg_.use_mcmc) {
+            if (in_density && iter % cfg_.mcmc_interval == 0) {
+                trainer_->flush_async();
+                const auto ds = density_->run_mcmc_step(cfg_, iter * 7919u + 13u);
+                if (ds.cloned) { density_->reorder_morton(); topology_changed = true; }
+            }
+            if (iter <= cfg_.densify_until_iter && cfg_.mcmc_noise_lr > 0.0f) {
+                trainer_->flush_async();
+                density_->inject_mcmc_noise(ac.lr_xyz, cfg_.mcmc_noise_lr, iter * 104729u + 17u, cfg_.mcmc_min_opacity);
+            }
+        } else {
+            if (in_density && iter % cfg_.structure_densification_interval == 0) {
+                trainer_->flush_async();
+                const auto ds = density_->run_structure_densify(cfg_, static_cast<float>(scene_.cameras_extent));
+                if (ds.cloned || ds.split_children || ds.pruned) { density_->reorder_morton(); topology_changed = true; }
+            } else if (in_density && iter % cfg_.densification_interval == 0) {
+                trainer_->flush_async();
+                const auto ds = density_->run_long_axis_split(cfg_, static_cast<float>(scene_.cameras_extent), true, true);
+                if (ds.split_children || ds.pruned) { density_->reorder_morton(); topology_changed = true; }
+            }
+            if (in_density && cfg_.opacity_reset_after_structure_densify > 0 &&
+                iter > cfg_.opacity_reset_after_structure_densify &&
+                (iter - cfg_.opacity_reset_after_structure_densify) % cfg_.structure_densification_interval == 0) {
+                trainer_->flush_async();
+                density_->apply_opacity_decay(cfg_.opacity_reset_decay);
+            }
+            if (std::find(cfg_.prune_iterations.begin(), cfg_.prune_iterations.end(), iter) != cfg_.prune_iterations.end()) {
+                trainer_->flush_async();
+                density_->run_prune(cfg_.prune_min_opacity,
+                                    cfg_.prune_max_scale > 0.0f ? cfg_.prune_max_scale * float(scene_.cameras_extent) : 0.0f);
+                density_->reorder_morton();
+                topology_changed = true;
+            }
         }
         if (cfg_.use_mip_splatting && (topology_changed || (iter <= cfg_.densify_until_iter && iter % 100 == 0))) {
             trainer_->flush_async();

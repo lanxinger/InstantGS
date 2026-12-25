@@ -136,6 +136,61 @@ kernel void adam_step_sh_rest_fp16(
     param[i] = p - u.lr * (m_hat / denom);
 }
 
+inline uint32_t mcmc_pcg(uint32_t v) {
+    v = v * 747796405u + 2891336453u;
+    const uint32_t word = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+inline float mcmc_u01(uint32_t h) {
+    return clamp(float(h >> 8u) * 5.9604644775390625e-8f, 1.0e-6f, 1.0f - 1.0e-6f);
+}
+
+// 3DGS-MCMC opacity-gated anisotropic position noise injection (matches R row convention of preprocess.metal).
+kernel void mcmc_inject_noise(
+    device float* means3D              [[buffer(0)]],
+    device const float* scales_raw     [[buffer(1)]],
+    device const float* rotations      [[buffer(2)]],
+    device const float* opacities      [[buffer(3)]],
+    constant McmcNoiseUniforms& u      [[buffer(4)]],
+    uint idx                           [[thread_position_in_grid]])
+{
+    if (idx >= u.count) return;
+    const float alpha = 1.0f / (1.0f + exp(-opacities[idx]));
+    const float gate = 1.0f / (1.0f + exp(u.sharpness * (alpha - u.opacity_thresh)));
+    if (gate < 1.0e-5f) return;
+
+    const uint32_t h0 = mcmc_pcg(idx ^ u.seed);
+    const uint32_t h1 = mcmc_pcg(h0 ^ 0x9E3779B9u);
+    const uint32_t h2 = mcmc_pcg(h1 ^ 0x85EBCA6Bu);
+    const uint32_t h3 = mcmc_pcg(h2 ^ 0xC2B2AE35u);
+    const float r01 = sqrt(-2.0f * log(mcmc_u01(h0)));
+    const float a01 = 6.2831853071795864f * mcmc_u01(h1);
+    const float r23 = sqrt(-2.0f * log(mcmc_u01(h2)));
+    const float a23 = 6.2831853071795864f * mcmc_u01(h3);
+    const float3 e = float3(r01 * cos(a01), r01 * sin(a01), r23 * cos(a23));
+
+    const uint64_t i3 = uint64_t(idx) * 3u;
+    const uint64_t i4 = uint64_t(idx) * 4u;
+    const float sx = exp(scales_raw[i3 + 0u]);
+    const float sy = exp(scales_raw[i3 + 1u]);
+    const float sz = (u.is_2dgs != 0u) ? 0.0f : exp(scales_raw[i3 + 2u]);
+
+    const float4 q_raw = float4(rotations[i4], rotations[i4 + 1u], rotations[i4 + 2u], rotations[i4 + 3u]);
+    const float4 q = q_raw * rsqrt(max(dot(q_raw, q_raw), 1.0e-24f));
+    const float qr = q.x, qx = q.y, qy = q.z, qz = q.w;
+    // Rows of R matching preprocess.metal covariance convention.
+    const float3 row0 = float3(1.0f - 2.0f * (qy * qy + qz * qz), 2.0f * (qx * qy + qr * qz), 2.0f * (qx * qz - qr * qy));
+    const float3 row1 = float3(2.0f * (qx * qy - qr * qz), 1.0f - 2.0f * (qx * qx + qz * qz), 2.0f * (qy * qz + qr * qx));
+    const float3 row2 = float3(2.0f * (qx * qz + qr * qy), 2.0f * (qy * qz - qr * qx), 1.0f - 2.0f * (qx * qx + qy * qy));
+
+    const float step_scale = min(u.noise_lr * u.lr_xyz * gate, 0.5f);
+    const float3 delta = (row0 * (sx * e.x) + row1 * (sy * e.y) + row2 * (sz * e.z)) * step_scale;
+    means3D[i3 + 0u] += delta.x;
+    means3D[i3 + 1u] += delta.y;
+    means3D[i3 + 2u] += delta.z;
+}
+
 // Phase 4: GPU packer matching igs_metal::quantize_sh_rest() byte-for-byte.
 // 1 threadgroup = 32 threads (1 SIMD group) per 32-Gaussian exponent block.
 kernel void pack_sh_rest_quantized(
