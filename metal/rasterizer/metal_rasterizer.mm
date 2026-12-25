@@ -942,11 +942,13 @@ void MetalRasterizer::encode_forward_training_render_indirect(
         const size_t pixels = static_cast<size_t>(width) * height;
         out_depth_buf->resize(ctx_.mtl_device(), pixels * sizeof(float));
         out_normal_buf->resize(ctx_.mtl_device(), pixels * 3u * sizeof(float));
+        dist_meta_.resize(ctx_.mtl_device(), pixels * 2u * sizeof(float));
         ctx_.encode_compute(encoder, "render_forward_training_depth_normal",
                             {tile_ranges_.binding(), vals_a_.binding(), projected_.binding(),
                              rgb_opacity_.binding(), projected_normals_.binding(),
                              out_chw_buf.binding(), n_contrib_.binding(), final_T_.binding(),
-                             tile_max_contrib_.binding(), out_depth_buf->binding(), out_normal_buf->binding()},
+                             tile_max_contrib_.binding(), out_depth_buf->binding(), out_normal_buf->binding(),
+                             dist_meta_.binding()},
                             {{&ru, sizeof(ru)}},
                             grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
                             IGS_BLOCK_X, IGS_BLOCK_Y, 1, true);
@@ -1929,6 +1931,7 @@ void MetalRasterizer::encode_forward_training_render_depth_normal(
     const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
     out_depth_buf.resize(ctx_.mtl_device(), pixels * sizeof(float));
     out_normal_buf.resize(ctx_.mtl_device(), pixels * 3u * sizeof(float));
+    dist_meta_.resize(ctx_.mtl_device(), pixels * 2u * sizeof(float));
 
     RenderUniforms ru{};
     ru.width = width;
@@ -1946,6 +1949,7 @@ void MetalRasterizer::encode_forward_training_render_depth_normal(
         std::memset(tile_max_contrib_.data(), 0, static_cast<size_t>(num_tiles) * sizeof(uint32_t));
         std::memset(out_depth_buf.data(), 0, pixels * sizeof(float));
         std::memset(out_normal_buf.data(), 0, pixels * 3u * sizeof(float));
+        std::memset(dist_meta_.data(), 0, pixels * 2u * sizeof(float));
         std::fill_n(final_T_.data_as<float>(), pixels, 1.0f);
         ctx_.encode_compute(encoder, "fill_background_buffer",
                             {out_chw_buf.binding()},
@@ -1980,7 +1984,8 @@ void MetalRasterizer::encode_forward_training_render_depth_normal(
                          final_T_.binding(),
                          tile_max_contrib_.binding(),
                          out_depth_buf.binding(),
-                         out_normal_buf.binding()},
+                         out_normal_buf.binding(),
+                         dist_meta_.binding()},
                         {{&ru, sizeof(ru)}},
                         grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
                         IGS_BLOCK_X, IGS_BLOCK_Y, 1);
@@ -1998,7 +2003,9 @@ void MetalRasterizer::encode_backward_render_depth_normal(
     MetalBuffer& projected_grads_buf,
     MetalBuffer& grad_depth_proj_buf,
     MetalBuffer& grad_normal_proj_buf,
-    bool force_encode) {
+    bool force_encode,
+    float distort_weight,
+    const MetalBuffer* mask_u8) {
     if (count_ == 0u) return;
     void* dev = ctx_.mtl_device();
     const size_t grad_bytes = static_cast<size_t>(count_) * IGS_PROJ_GRAD_FIELDS * sizeof(float);
@@ -2015,11 +2022,15 @@ void MetalRasterizer::encode_backward_render_depth_normal(
         const MetalBuffer* sv = last_sorted_vals_ ? last_sorted_vals_ : &vals_a_;
         const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
         const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
+        const bool has_mask = (mask_u8 != nullptr && mask_u8->valid());
         BackwardRenderUniforms bru{};
         bru.width = width; bru.height = height;
         bru.grid_x = grid_x; bru.grid_y = grid_y;
         bru.bg_r = bg[0]; bru.bg_g = bg[1]; bru.bg_b = bg[2];
         bru.num_gaussians = count_;
+        bru.distort_weight = distort_weight;
+        bru.has_mask = has_mask ? 1u : 0u;
+        const BufferBinding mask_b = has_mask ? mask_u8->binding() : visible_mask_.binding();
         ctx_.encode_compute(encoder, "backward_render_depth_normal",
                             {tile_ranges_.binding(), sv->binding(), projected_.binding(),
                              rgb_opacity_.binding(), projected_normals_.binding(),
@@ -2027,7 +2038,7 @@ void MetalRasterizer::encode_backward_render_depth_normal(
                              dL_dpixels_buf.binding(), projected_grads_buf.binding(),
                              dL_ddepth_buf.binding(), rendered_depth_buf.binding(),
                              grad_depth_proj_buf.binding(), dL_dnormal_buf.binding(),
-                             grad_normal_proj_buf.binding()},
+                             grad_normal_proj_buf.binding(), dist_meta_.binding(), mask_b},
                             {{&bru, sizeof(bru)}},
                             grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
                             IGS_BLOCK_X, IGS_BLOCK_Y, 1, true);

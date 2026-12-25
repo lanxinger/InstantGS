@@ -202,6 +202,13 @@ if(INSTANTGS_BUILD_TESTS)
     )
     target_compile_options(instantgs-metal-wave10-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(instantgs-metal-wave10-test PRIVATE instantgs_metal)
+
+    # Wave 11 verification executable (photo-projected UV baking, 2DGS depth-distortion loss, grad-weighted MCMC, DA3 disparity).
+    add_executable(instantgs-metal-wave11-test
+        metal/tests/test_wave11.mm
+    )
+    target_compile_options(instantgs-metal-wave11-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(instantgs-metal-wave11-test PRIVATE instantgs_metal)
 endif()
 
 if(INSTANTGS_BUILD_CLI)

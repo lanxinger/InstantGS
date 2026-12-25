@@ -1770,6 +1770,35 @@ void append_views_from_transforms_json(
         NSDictionary* root_dict = (NSDictionary*)obj;
         const fs::path root_dir = json_path.parent_path();
 
+        std::unordered_map<std::string, std::string> manifest_depth_map;
+        if (opts.depths_dir != "none" && !depths_folder.empty()) {
+            const fs::path manifest_path = depths_folder / ".da3_cache_manifest.json";
+            if (fs::is_regular_file(manifest_path)) {
+                NSData* mdata = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:manifest_path.c_str()]];
+                if (mdata) {
+                    id mobj = [NSJSONSerialization JSONObjectWithData:mdata options:0 error:nil];
+                    if ([mobj isKindOfClass:[NSDictionary class]]) {
+                        id dm_obj = ((NSDictionary*)mobj)[@"depth_map"];
+                        if ([dm_obj isKindOfClass:[NSDictionary class]]) {
+                            NSDictionary* dm = (NSDictionary*)dm_obj;
+                            for (id k in dm) {
+                                id val = dm[k];
+                                if (![k isKindOfClass:[NSString class]] || ![val isKindOfClass:[NSString class]]) continue;
+                                const fs::path rel_dep = fs::path([(NSString*)val UTF8String]).lexically_normal();
+                                const std::string rel_g = rel_dep.generic_string();
+                                if (rel_dep.is_absolute() || rel_g.empty() || rel_g == ".." || rel_g.rfind("../", 0) == 0) continue;
+                                const fs::path full_dep = depths_folder / rel_dep;
+                                if (fs::is_regular_file(full_dep)) {
+                                    const std::string canon_k = fs::weakly_canonical(fs::path([(NSString*)k UTF8String])).string();
+                                    manifest_depth_map[canon_k] = full_dep.string();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (out_ply_file.empty()) {
             const std::string pf = json_str(root_dict, @"ply_file_path");
             if (!pf.empty()) out_ply_file = (root_dir / pf).string();
@@ -1948,6 +1977,7 @@ void append_views_from_transforms_json(
                     }
                 }
 
+                const std::string canon_img = fs::weakly_canonical(resolved_img).string();
                 std::string depth_full;
                 if (opts.depths_dir != "none") {
                     if (!pf.depth_path.empty()) {
@@ -1956,11 +1986,40 @@ void append_views_from_transforms_json(
                         else if (fs::is_regular_file(pf.depth_path)) depth_full = pf.depth_path;
                         else throw std::runtime_error("Depth file listed in transforms.json not found: " + pf.depth_path);
                     } else {
-                        depth_full = resolve_depth_path(depths_folder, fs::path(pf.file_path).filename().string());
+                        auto mit = manifest_depth_map.find(canon_img);
+                        if (mit != manifest_depth_map.end()) {
+                            depth_full = mit->second;
+                        }
+                    }
+                    if (depth_full.empty()) {
+                        const fs::path fp_path = fs::path(pf.file_path).lexically_normal();
+                        auto is_escaping = [](const std::string& s) {
+                            return s.empty() || s == ".." || s.rfind("../", 0) == 0;
+                        };
+                        std::string rel_str;
+                        if (!fp_path.is_absolute()) {
+                            const std::string g = fp_path.generic_string();
+                            if (!is_escaping(g)) rel_str = g;
+                        } else {
+                            const fs::path root_abs = fs::absolute(root_dir).lexically_normal();
+                            const fs::path rel_p = fp_path.lexically_relative(root_abs).lexically_normal();
+                            const std::string g = rel_p.generic_string();
+                            if (!is_escaping(g)) rel_str = g;
+                        }
+                        if (!rel_str.empty() && rel_str != fp_path.filename().generic_string()) {
+                            depth_full = resolve_depth_path(depths_folder, rel_str);
+                        } else if (rel_str.empty()) {
+                            const std::string parent_name = fp_path.parent_path().filename().string();
+                            if (!parent_name.empty() && parent_name != "." && parent_name != "..") {
+                                depth_full = resolve_depth_path(depths_folder, parent_name + "/" + fp_path.filename().string());
+                            }
+                        }
+                        if (depth_full.empty()) {
+                            depth_full = resolve_depth_path(depths_folder, fp_path.filename().string());
+                        }
                     }
                 }
 
-                const std::string canon_img = fs::weakly_canonical(resolved_img).string();
                 if (!seen_paths.insert(canon_img).second) {
                     throw std::runtime_error("Duplicate image path in transforms.json: " + resolved_img);
                 }

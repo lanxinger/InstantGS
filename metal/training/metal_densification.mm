@@ -814,22 +814,51 @@ DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t
     trainer_.flush_async();
     const bool is_2dgs = rast_.is_2dgs();
     const float* op_in = rast_.opacities_buf().data_as<float>();
+    const DensificationStats* dstats = densification_stats_.valid()
+        ? densification_stats_.data_as<DensificationStats>()
+        : nullptr;
 
     std::vector<uint32_t> dead_idx, live_idx;
-    std::vector<double> cdf;
+    std::vector<float> live_a, live_g;
     dead_idx.reserve(P / 8u + 1u);
     live_idx.reserve(P);
-    cdf.reserve(P);
-    double sum_w = 0.0;
+    live_a.reserve(P);
+    live_g.reserve(P);
+    double sum_g = 0.0;
+    size_t count_g = 0u;
     for (uint32_t i = 0; i < P; ++i) {
         const float a = mcmc_sigmoid(op_in[i]);
         if (a <= cfg.mcmc_min_opacity) {
             dead_idx.push_back(i);
         } else {
             live_idx.push_back(i);
-            sum_w += double(a);
-            cdf.push_back(sum_w);
+            live_a.push_back(a);
+            float sg = 0.0f;
+            if (dstats && dstats[i].denom > 0u) {
+                const float g = dstats[i].grad_abs_accum / float(dstats[i].denom);
+                if (std::isfinite(g) && g >= 0.0f) {
+                    sg = g;
+                    sum_g += double(g);
+                    ++count_g;
+                }
+            }
+            live_g.push_back(sg);
         }
+    }
+    const double mean_g = (count_g > 0u) ? (sum_g / double(count_g)) : 0.0;
+    const bool use_gw = (cfg.mcmc_grad_weight > 0.0f && mean_g > 1.0e-12);
+
+    std::vector<double> cdf;
+    cdf.reserve(live_idx.size());
+    double sum_w = 0.0;
+    for (size_t k = 0; k < live_idx.size(); ++k) {
+        double w = double(live_a[k]);
+        if (use_gw) {
+            const double norm_g = std::min(20.0, double(live_g[k]) / mean_g);
+            w *= std::pow(norm_g + 0.05, double(cfg.mcmc_grad_weight));
+        }
+        sum_w += w;
+        cdf.push_back(sum_w);
     }
     if (live_idx.empty() || sum_w <= 0.0) return stats;
 

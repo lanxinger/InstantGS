@@ -151,8 +151,12 @@ struct BackwardRenderUniforms {
     float bg_g;
     float bg_b;
     uint32_t num_gaussians;
+    float distort_weight;
+    uint32_t has_mask;
+    uint32_t pad0;
+    uint32_t pad1;
 };
-IGS_STATIC_ASSERT(sizeof(BackwardRenderUniforms) == 32, "BackwardRenderUniforms size");
+IGS_STATIC_ASSERT(sizeof(BackwardRenderUniforms) == 48, "BackwardRenderUniforms size");
 
 struct BackwardPreprocessUniforms {
     float viewmatrix[16];     // world_view_transform = W2C^T stored row-major
@@ -668,3 +672,23 @@ struct SogDecimateUniforms {
     uint32_t pad0, pad1, pad2;
 };
 IGS_STATIC_ASSERT(sizeof(SogDecimateUniforms) == 32, "SogDecimateUniforms size");
+
+// --- Wave 11: Multi-View Photo-Projected UV Texture Baking ---
+
+struct MeshDepthUniforms {
+    float viewmatrix[16];  // W2C^T row-major
+    float focal_x, focal_y, cx, cy;
+    float near_z, far_z;
+    uint32_t width, height;
+};
+IGS_STATIC_ASSERT(sizeof(MeshDepthUniforms) == 96, "MeshDepthUniforms size");
+
+struct MeshProjectUniforms {
+    float viewmatrix[16];  // W2C^T row-major
+    float cam_pos[4];
+    float focal_x, focal_y, cx, cy;
+    uint32_t width, height, atlas_res, is_u8;
+    uint32_t has_mask, pad0;
+    float depth_eps, min_cos;
+};
+IGS_STATIC_ASSERT(sizeof(MeshProjectUniforms) == 128, "MeshProjectUniforms size");

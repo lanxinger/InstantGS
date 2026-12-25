@@ -17,7 +17,7 @@ All Metal port code lives under `metal/` (plus `CMakeLists.txt` and ImGui's Meta
 | `metal/cli/` | Unified COLMAP (`.bin`/`.txt`/`points3D.ply`) + Nerfstudio/Instant-NGP `transforms.json` loader (lens undistortion, binary/alpha masks, conservative mask mips, `ViewImageCache` LRU) and standalone `instantgs-train` CLI |
 | `metal/viewer/` | Native `instantgs-viewer` (Splats / Depth / Initial Points / Ellipsoids, double-buffered texture ring, **MetalFX Spatial & Temporal** upscaling `--upscale` / `--upscale_mode spatial\|temporal`, `MTLSharedEvent` GPU-to-GPU sync, direct `.spz`/`.splat`/`.ply` opening, drag-and-drop hot-reload, exposure/gamma controls, `[B]` keyframe path editor + `--keyframes`, camera frustums, headless PNG & MP4 export, zero-copy live training with masks/appearance/bilagrid/2DGS/low-VRAM, live loss/PSNR sparkline, split-screen GT comparison, `[M]` Quant8/FP32 toggle, VRAM readout, opacity/scale filters) |
 | `metal/homebrew/` | Homebrew formula (`instantgs-metal.rb`) for macOS arm64 |
-| `metal/tests/` | Ten native verification & benchmark suites (Phases 1–4 + Waves 5–10) and Python/PyTorch MPS tests |
+| `metal/tests/` | Eleven native verification & benchmark suites (Phases 1–4 + Waves 5–11) and Python/PyTorch MPS tests |
 | `metal/macos/` | Native macOS `InstantGS.app` bundle (`Info.plist`, `build_app_bundle.sh` icon generator + ad-hoc signing) |
 | `metal/common/` | Pure-C++ InstantGS block-quantized `sh_rest` encoder/decoder, `.splat` / Niantic `.spz` v2 exporters & loaders, and GPU TSDF + Marching Tetrahedra `.obj` / `.glb` / `.usdz` mesh exporter |
 | `metal/python/` | Installable package (`pyproject.toml` + `setup.py` + `README.md`) with pybind11 bindings (`_instantgs_metal`) and zero-copy PyTorch MPS `MetalGaussianRasterizer` autograd wrapper |
@@ -64,6 +64,11 @@ Key optimizations for Apple Silicon:
   - **FP16 compact inference layout (`CompactGaussianHalf`, 24 B)**: keeps FP32 `means3D` while packing `scales_raw`, `opacity_lin`, `rotations`, and `sh_dc` into half-precision (`preprocess_gaussians_compact`, `--fp16` default in view mode / `--no-fp16` opt-out, live `[F]` toggle button, training guard throwing in compact mode). Cuts 1M SH0 VRAM from **`53.4 → 34.3 MB` (`-35.7%`, `-40.0%` with `opacity_linear`)**, maintains **`62.4–69.3 dB` color / `76.4–80.0 dB` depth parity** across 3DGS/2DGS/over-unity scenes, and speeds up real-scene `playroom` (`329,717` G, SH3) viewer frame time by **`18%`** (`1.009 → 0.855 ms`).
   - **Metal GPU SOG v3 SH k-means & GPU Morton decimation (`sog_gpu.metal`)**: tiled zero-distance-matrix `sog_kmeans_assign_tiled` (2-level coarse+batched fine assignment with 16-slice `dispatch_apply` Level-1 centroid accumulation), `sog_compute_morton_63` (shared `morton_order_gpu` helper used by both `export_sog` and `decimate_gaussians`), and `sog_decimate_merge` (Jacobi 3×3 covariance merge, 2DGS axis-2 flattening, over-unity `A > 1` propagation). Runs **`1M → 250k` SH3 decimation in `0.033s`**, `playroom` `327k → 100k` in **`0.02s`** (`2×` faster than Wave 9 CPU) + **`0.25s`** `.sog` (`1.51 MB`, **`48.74×` vs PLY**), `playroom` `330k` SH3 `.sog` in **`0.92s`**, and `1M` SH3 GPU `.sog` (`K=4096, webp=0`) in **`0.957s`**.
   - **Live Training → Edit handoff & one-click textured TSDF mesh export**: Live Training panel gains a 3rd row (`Edit`, `USDZ`, `GLB`); `Edit` flushes async training, switches to FP32 `sh_rest`, bakes 3D Mip filter + 2DGS flattening into host `EditState`, and opens `Edit Scene` directly. Both Live Training and `Edit Scene` panels trigger textured TSDF `.usdz`/`.glb` export (`res=192, views=48, faces=40k, atlas=2048`) with RAII `compact_fp16` disable/restore.
+- **Wave 11 geometry, quality & mesh realism**:
+  - **Multi-view photo-projected UV texture baking (`mesh_depth_vs/fs` + `mesh_project_view_atlas`)**: renders exact hardware `R32Float`+`Depth32Float` mesh visibility maps per view and projects camera images (`u8` GT photos during CLI/live training, rendered views in view mode) onto the QEM mesh UV atlas with cosine⁴ × inverse-square-distance × border-fade weighting, mask rejection, TSDF/vertex fallback, and 4-pass gutter dilation (`--no_photo_bake` opts back into TSDF voxel color). On `playroom` (`39,999` tris, `2048` atlas), photo-projected bake runs in **`7.57s`** (faster than Wave 9 CPU TSDF bake `8.22s`), producing `6.31 MB` `.glb` / `12.41 MB` `.usdz` (`usdchecker`: Success).
+  - **2DGS depth-distortion regularization (`--lambda_distort`, default `2.0` under `--2dgs`, `--distort_from_iter 300`)**: computes exact, order-invariant West/Welford weighted L2 distortion `dist_meta` (`float2(m_mean, V_dist)`, $L = 2WV = \sum_{i,j} w_i w_j (m_i - m_j)^2$) in `render_forward_training_depth_normal` and analytical depth+opacity+position+scale+rotation gradients in `backward_render_depth_normal` with mask zero-leakage (`cos = 0.9982–1.0000` vs central FD, `1080p` same-bucket tie `cos = 0.99911`, `mask_leak = 0.0`), collapsing separated translucent layers (`z_gap 1.600 → 0.105`) and boosting `playroom --2dgs` test quality **`28.08 / 0.8830 → 28.23 / 0.8893`**.
+  - **Gradient-weighted 3DGS-MCMC (`--mcmc_grad_weight`, default `1.0`)**: weights live parent sampling by `opacity × (norm_screen_grad + 0.05)^w` (cleanly falling back to opacity-only when `denom == 0` or `w == 0`). On `playroom -r 2 1k --mcmc --mcmc_cap 150000`, test PSNR jumps **`26.19 → 27.53 dB` (`+1.34 dB`)** and test SSIM **`0.8555 → 0.8695` (`+0.0140`)** at the same `150k` splat budget (`4.59s`, `473 MB`).
+  - **Zero-LiDAR monocular depth in `capture_to_splat.py`**: runs **Depth Anything V3** (`depth-anything/DA3MONO-LARGE` via CoreML `.mlpackage` or PyTorch MPS, `--mono-depth auto|on|off`, `--depth-model`, `--depth-coreml`, `--depth-batch`) when captures lack sensor depth, converts positive depth → float32 disparity `.npy`, and automatically feeds `--depths <dir> --depth_mode pearson_disp --lambda_depth <F>` into `instantgs-train`.
 - **4× smaller training image footprint**: `ColmapView` targets and progressive mips are stored as `uint8_t` CHW and decoded on the fly in `loss_fused_l1_ssim_u8`, `eval_ssim_11x11_u8`, and `st_u8_to_f32`, unlocking full-resolution (`-r 1`, `1957×1091`) training on 24 GB unified memory.
 - **Compressed export formats**: `.splat` (32 B/Gaussian web-viewer format, importance-sorted) and Niantic Scaniverse `.spz` v2 (gzip-compressed fixed-point + bucket-quantized SH via system `libz`), both directly viewable in `instantgs-viewer`.
 
@@ -99,6 +104,7 @@ Built targets under `build/`:
 - `instantgs-metal-wave8-test` — Wave 8 BilaGrid FD/TV/vignetting, 2DGS/normals, TSDF+OBJ/GLB/USDZ + `usdchecker`, MetalFX Temporal G-buffer, and SOG v3 round-trips
 - `instantgs-metal-wave9-test` — Wave 9 zero-atomic BilaGrid FD + 1080p timing, AMX SOG v3 SH3 round-trip, 3DGS-MCMC relocation/noise/cap, over-unity `A=1.5` opaque-core + `decimate_gaussians`, and QEM + UV atlas + textured GLB/USDZ (`usdchecker`)
 - `instantgs-metal-wave10-test` — Wave 10 FP16 compact inference parity/VRAM/training guard + 1M bench, GPU SOG v3 k-means parity & 1M timing, GPU Morton decimation parity & `1M→250k` bench, and FP16→FP32 textured TSDF `.usdz`/`.glb` (`usdchecker`) + headless `--fp16`/`--no-fp16` viewer checks
+- `instantgs-metal-wave11-test` — Wave 11 multi-view photo-projected UV baking & occlusion test (`usdchecker`), 2DGS depth-distortion FD + mask zero-leakage + 2-layer collapse, gradient-weighted 3DGS-MCMC sampling bias/fallback, and `capture_to_splat.py` DA3 disparity `.npy` loader check
 - `instantgs-app` — builds and ad-hoc signs `build/InstantGS.app` (`cmake --build build --target instantgs-app`)
 
 ## Training CLI (`instantgs-train`)
@@ -158,12 +164,16 @@ Example:
 | `--mcmc` | off | Enable 3DGS-MCMC relocation densification (defaults `--lambda_opacity_reg 5e-4`, keeps `--lambda_scale_reg 1e-7`) |
 | `--mcmc_cap N` | `500000` | Hard Gaussian cap for `--mcmc` |
 | `--mcmc_noise_lr F` | `5000` | Opacity-gated anisotropic noise LR for `--mcmc` |
+| `--mcmc_grad_weight F` | `1.0` | Screen-space gradient weighting exponent for MCMC parent sampling (`0` = opacity-only) |
+| `--lambda_distort F` | `0.0` (`2.0` w/ `--2dgs`) | 2DGS depth-distortion regularization weight |
+| `--distort_from_iter N` | `300` | Iteration to activate depth-distortion regularization |
 | `--export_mesh PATH` | off | Export TSDF mesh (`.obj`, `.glb`, or `.usdz`) |
 | `--export_usdz PATH` | off | Export TSDF `.usdz` mesh (`UsdPreviewSurface`, verified by `/usr/bin/usdchecker`) |
 | `--mesh_res N` | `256` | TSDF max axis voxel resolution (`16..512`) |
 | `--mesh_views N` | `64` | Evenly sampled views integrated into TSDF (`1..256`) |
 | `--mesh_faces N` | `0` (`50000` w/ `--mesh_texture`) | Garland–Heckbert QEM target triangle count |
-| `--mesh_texture` | off | Bake unwelded right-triangle UV atlas JPEG texture for `.glb`/`.usdz` |
+| `--mesh_texture` | off | Bake photo-projected UV atlas JPEG texture for `.glb`/`.usdz` |
+| `--no_photo_bake` | off | Use TSDF voxel color instead of multi-view photo projection for `--mesh_texture` |
 | `--mesh_atlas_res N` | `2048` | Square UV atlas resolution in pixels (`256..4096`) |
 
 ## Native Metal Viewer & Live Training (`instantgs-viewer`)
@@ -352,6 +362,16 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (macOS 27.4 / Metal 4.1):
 | `playroom -r 2 1k --mip_splatting --export_sog` | **`0.92s`** (`4.92 MB`, `15.07×` vs PLY) | `329,717` G (vs Wave 9 AMX `0.95s`) |
 | `playroom -r 2 1k --mip_splatting --decimate 100000 --export_sog` | **`0.02s`** decimate + **`0.25s`** `.sog` | `327,309 → 100,000` (`21,788` `A>1`), **`1.51 MB` (`48.74×`)** |
 
+### Wave 11 Benchmarks (Photo-Projected UV Atlas, Depth Distortion & Gradient-Weighted MCMC)
+Measured on **Apple M4 Pro (24 GB unified memory)** (macOS 27.4 / Metal 4.1):
+
+| Scene / Flags | Final P | Train (s) | it/s | Peak RSS | Train PSNR / SSIM | Test PSNR / SSIM | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `playroom -r 2 1k --mcmc --mcmc_cap 150000 --eval` | **150,000** | **4.59** | **218.0** | **473.0 MB** | **28.79 / 0.8952** | **27.53 / 0.8695** | **`+1.34 dB` test / `+0.0140` SSIM** vs Wave 9 (`26.19 / 0.8555`) |
+| `playroom -r 2 1k --2dgs --lambda_normal 0.05 --lambda_distort 2.0 --eval` | 329,575 | **5.72** | **174.8** | 639.8 MB | 30.69 / 0.9198 | **28.23 / 0.8893** | Order-invariant West/Welford L2 distortion (photo-bake QEM+2048 atlas **`7.57s`**, `39,999` tris, `.glb` `6.31 MB`, `.usdz` `12.41 MB`, `usdchecker`: Success) |
+
+*Synthetic Wave 11 verification: photo-bake occlusion `front(var=0.0942, rg=0.374)` vs `occluded_back(var=0.0000, rg=0.000)`; West/Welford L2 depth-distortion FD cosine `means=0.99993, scales=0.99943, rots=0.99818, ops=1.00000` (`mask_leak=0.0`, 2-layer `z_gap 1.600 → 0.105`, 1080p same-bucket tie `cos=0.99911`); gradient-weighted MCMC high-grad share `97.0%` (`gw=1.0`) vs `52.0%` (`gw=0.0` / `denom=0`).*
+
 *Note: `Test LPIPS` uses real AlexNet LPIPS (`lpips 0.1.4` on PyTorch MPS) evaluated over held-out `i % 8 == 0` views. On `playroom`, held-out test quality peaks around 3k–7k iterations before mildly overfitting at 30k (`35.66 dB` train vs `28.53 dB` test).*
 
 ### Releases & Continuous Integration
@@ -370,6 +390,7 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (macOS 27.4 / Metal 4.1):
 ./build/instantgs-metal-wave8-test
 ./build/instantgs-metal-wave9-test
 ./build/instantgs-metal-wave10-test
+./build/instantgs-metal-wave11-test
 ```
 
 ## Python & PyTorch MPS Bindings

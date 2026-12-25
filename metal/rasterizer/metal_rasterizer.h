@@ -191,7 +191,9 @@ public:
         MetalBuffer& projected_grads_buf,
         MetalBuffer& grad_depth_proj_buf,
         MetalBuffer& grad_normal_proj_buf,
-        bool force_encode = false);
+        bool force_encode = false,
+        float distort_weight = 0.0f,
+        const MetalBuffer* mask_u8 = nullptr);
 
     void encode_backward_add_normal_grad(
         void* encoder,
@@ -281,6 +283,7 @@ public:
     bool is_2dgs() const { return is_2dgs_; }
     const MetalBuffer& projected_normals_buf() const { return projected_normals_; }
     const MetalBuffer& normal_meta_buf() const { return normal_meta_; }
+    const MetalBuffer& dist_meta_buf() const { return dist_meta_; }
     bool has_filter_3d() const { return has_filter_3d_; }
     void set_filter_3d_enabled(bool enabled) { has_filter_3d_ = enabled && filter_3d_var_.valid(); }
     const MetalBuffer& filter_3d_var_buf() const { return filter_3d_var_; }
@@ -446,6 +449,7 @@ private:
     bool sh_rest_is_float_ = false;
     MetalBuffer projected_normals_;
     MetalBuffer normal_meta_;
+    MetalBuffer dist_meta_;
     MetalBuffer filter_3d_var_;
     MetalBuffer mip_cameras_buf_;
     MetalBuffer means3D_;
