@@ -5,6 +5,7 @@
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
 #include "metal/shaders/shader_types.h"
+#include "metal/training/metal_densification.h"
 #include "metal/training/metal_trainer.h"
 
 #include <algorithm>
@@ -631,6 +632,126 @@ void test_5_2dgs_export_parity(MetalContext& ctx) {
     std::printf("  [PASS] Test 5 (2DGS export parity PLY/SPLAT/SPZ)  psnr=%.2f dB  scale2<= -12.0\n", psnr);
 }
 
+// --- Test 6: 2DGS planar-aware densification (long-axis split, structure split, max-scale prune) ---
+void test_6_2dgs_planar_densification(MetalContext& ctx) {
+    // 6a. Long-axis split with s2 > s0, s1 MUST split strictly in-plane (axis 0), keeping z == 0 and s2 unchanged.
+    {
+        float xyz[3] = {0.0f, 0.0f, 0.0f};
+        float sc[3] = {-4.0f, -4.0f, -3.0f};
+        float rot[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        float op[1] = {2.0f}, dc[3] = {0.5f, 0.5f, 0.5f}, rest[45] = {};
+        MetalRasterizer rast(ctx);
+        rast.set_2dgs(true);
+        GaussianScene gs{1, 0, 0.25f, xyz, sc, rot, op, dc, nullptr, 0, rest};
+        rast.upload_gaussians(gs);
+        MetalTrainer tr(ctx, rast);
+        tr.resize_grad_buffers(1);
+        DensityManager dm(ctx, rast, tr);
+        dm.reset_stats();
+        DensificationStats st{};
+        st.grad_accum = 1.0f;
+        st.grad_abs_accum = 1.0f;
+        st.denom = 1u;
+        st.ever_visible = 1u;
+        *const_cast<MetalBuffer&>(dm.densification_stats_buf()).data_as<DensificationStats>() = st;
+
+        TrainConfig cfg{};
+        cfg.max_gaussians = 16u;
+        const auto ev = dm.run_long_axis_split(cfg, 1.0f, false, false);
+        check(ev.count_after == 2u, "2DGS long-axis split did not produce 2 Gaussians");
+        const float* p = rast.means3D_buf().data_as<float>();
+        const float* s = rast.scales_raw_buf().data_as<float>();
+        check(std::fabs(p[2]) < 1.0e-6f && std::fabs(p[5]) < 1.0e-6f,
+              "2DGS long-axis split displaced children out of disk plane (Z != 0)");
+        check(std::fabs(p[0] - p[3]) > 1.0e-4f,
+              "2DGS long-axis split did not displace children along in-plane axis 0");
+        check(s[0] < -4.0f && s[3] < -4.0f && std::fabs(s[2] - (-3.0f)) < 1.0e-6f,
+              "2DGS long-axis split shrunk wrong axis (expected axis 0, not axis 2)");
+    }
+
+    // 6b. Structure split with s2 > s0, s1 MUST keep kz == 1 and displace children strictly in-plane.
+    {
+        const uint32_t W = 32, H = 32;
+        float xyz[3] = {0.0f, 0.0f, 0.0f};
+        float sc[3] = {-1.0f, -1.2f, -0.5f};
+        float rot[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        float op[1] = {3.0f}, dc[3] = {0.5f, 0.5f, 0.5f}, rest[45] = {};
+        MetalRasterizer rast(ctx);
+        rast.set_2dgs(true);
+        GaussianScene gs{1, 0, 0.25f, xyz, sc, rot, op, dc, nullptr, 0, rest};
+        rast.upload_gaussians(gs);
+        MetalTrainer tr(ctx, rast);
+        tr.resize_grad_buffers(1);
+        DensityManager dm(ctx, rast, tr);
+        dm.reset_stats();
+        dm.reset_freq_stats();
+
+        CameraParams cam = make_lookat_cam({0.0f, 0.0f, -2.0f}, 0.55f);
+        MetalBuffer col;
+        rast.forward_training_prepare(cam, W, H, 1.0f, col, nullptr, false);
+        float* pg = tr.projected_grads_buf().data_as<float>();
+        std::memset(pg, 0, tr.projected_grads_buf().size_bytes());
+        pg[IGS_GRAD_MEAN_X] = 0.5f;
+        pg[IGS_GRAD_MEAN_Y] = 0.5f;
+
+        MetalBuffer st_map = ctx.make_buffer(size_t(W) * H * sizeof(float));
+        std::fill_n(st_map.data_as<float>(), size_t(W) * H, 1.0f);
+
+        TrainConfig cfg{};
+        cfg.max_gaussians = 64u;
+        cfg.freq_opacity_threshold = 0.0f;
+        cfg.freq_grad_threshold = 0.0f;
+        cfg.importance_score_threshold = 0.0f;
+        cfg.structure_grad_threshold = 0.0f;
+        cfg.structure_grad_abs_threshold = 0.0f;
+        cfg.percent_dense = 0.01f;
+        cfg.prune_min_opacity = 0.0f;
+        cfg.prune_max_scale = 0.0f;
+        cfg.prune_ratio_threshold = 2.0f;
+        dm.accumulate_freq_stats(cam, W, H, st_map, cfg, 123u, 1.0f, nullptr);
+
+        DensificationStats ds{};
+        ds.grad_accum = 1.0f;
+        ds.grad_abs_accum = 1.0f;
+        ds.denom = 1u;
+        ds.ever_visible = 1u;
+        *const_cast<MetalBuffer&>(dm.densification_stats_buf()).data_as<DensificationStats>() = ds;
+
+        const auto ev = dm.run_structure_densify(cfg, 1.0f);
+        check(ev.count_after >= 2u, "2DGS structure split did not produce >= 2 children");
+        const float* p = rast.means3D_buf().data_as<float>();
+        const float* s = rast.scales_raw_buf().data_as<float>();
+        bool any_xy_shrunk = false;
+        for (uint32_t i = 0; i < ev.count_after; ++i) {
+            check(std::fabs(p[3u * i + 2u]) < 1.0e-6f,
+                  "2DGS structure split displaced child out of disk plane (Z != 0)");
+            check(std::fabs(s[3u * i + 2u] - (-0.5f)) < 1.0e-6f,
+                  "2DGS structure split modified ignored Z scale");
+            if (s[3u * i + 0u] < -1.0f || s[3u * i + 1u] < -1.2f) any_xy_shrunk = true;
+        }
+        check(any_xy_shrunk, "2DGS structure split did not shrink in-plane scales");
+    }
+
+    // 6c. 2DGS max-scale prune must ignore scale_2 (exp(2.0) > 0.5 while exp(-3.0) < 0.5).
+    {
+        float xyz[3] = {0.0f, 0.0f, 0.0f};
+        float sc[3] = {-3.0f, -3.0f, 2.0f};
+        float rot[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        float op[1] = {2.0f}, dc[3] = {0.5f, 0.5f, 0.5f}, rest[45] = {};
+        MetalRasterizer rast(ctx);
+        rast.set_2dgs(true);
+        GaussianScene gs{1, 0, 0.25f, xyz, sc, rot, op, dc, nullptr, 0, rest};
+        rast.upload_gaussians(gs);
+        MetalTrainer tr(ctx, rast);
+        tr.resize_grad_buffers(1);
+        DensityManager dm(ctx, rast, tr);
+        const auto ev = dm.run_prune(0.0f, 0.5f);
+        check(ev.count_after == 1u, "2DGS max-scale prune erroneously pruned based on ignored scale_2");
+    }
+
+    std::printf("  [PASS] Test 6 (2DGS planar densification)       long_axis=in-plane  struct=kz1  prune=ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -642,6 +763,7 @@ int main() {
         test_3_tsdf_mesh_and_usdz(ctx);
         test_4_temporal_gbuffer_motion(ctx);
         test_5_2dgs_export_parity(ctx);
+        test_6_2dgs_planar_densification(ctx);
         std::printf("\nALL WAVE 8 TESTS PASSED.\n");
         return 0;
     } catch (const std::exception& e) {

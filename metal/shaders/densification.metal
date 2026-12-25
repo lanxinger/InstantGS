@@ -163,7 +163,9 @@ kernel void accumulate_freq_stats(
     const float sx = g.x + L11 * ex;
     const float sy = g.y + (L21 * ex + L22 * ey);
 
-    if (u.has_mask != 0u) {
+    const bool has_mask = ((u.flags & 1u) != 0u);
+    const bool is_2dgs = ((u.flags & 2u) != 0u);
+    if (has_mask) {
         const int mx = clamp(int(rint(sx)), 0, int(u.width) - 1);
         const int my = clamp(int(rint(sy)), 0, int(u.height) - 1);
         if (mask[uint64_t(my) * uint64_t(u.width) + uint64_t(mx)] == 0u) return;
@@ -196,6 +198,10 @@ kernel void accumulate_freq_stats(
     FreqStats fs = freq_stats[idx];
     uint32_t ks[3];
     for (int j = 0; j < 3; ++j) {
+        if (is_2dgs && j == 2) {
+            ks[2] = 1u;
+            continue;
+        }
         const float3 lv = Rc[j];
         const float cx_v = u.viewmatrix[0] * lv.x + u.viewmatrix[4] * lv.y + u.viewmatrix[8] * lv.z;
         const float cy_v = u.viewmatrix[1] * lv.x + u.viewmatrix[5] * lv.y + u.viewmatrix[9] * lv.z;
@@ -272,7 +278,9 @@ kernel void select_structure_densify(
     const float low_ratio = valid ? (float(fs.eta_low_count) / views) : 0.0f;
     const bool high_ratio_and_grad = (high_ratio > u.split_ratio_threshold) && ratio_grad_high;
 
-    const float max_s = exp(max(max(scales_raw[idx * 3u], scales_raw[idx * 3u + 1u]), scales_raw[idx * 3u + 2u]));
+    const float max_s = (u.is_2dgs != 0u)
+        ? exp(max(scales_raw[idx * 3u], scales_raw[idx * 3u + 1u]))
+        : exp(max(max(scales_raw[idx * 3u], scales_raw[idx * 3u + 1u]), scales_raw[idx * 3u + 2u]));
     const bool small = (max_s <= u.dense_extent_threshold);
     const bool large = !small;
     const bool important = (views > u.importance_score_threshold);
@@ -284,7 +292,7 @@ kernel void select_structure_densify(
     if (do_split) {
         const uint32_t kx = unpack_split_k(fs.split_k_packed, 0);
         const uint32_t ky = unpack_split_k(fs.split_k_packed, 1);
-        const uint32_t kz = unpack_split_k(fs.split_k_packed, 2);
+        const uint32_t kz = (u.is_2dgs != 0u) ? 1u : unpack_split_k(fs.split_k_packed, 2);
         const uint32_t prod = kx * ky * kz;
         children = (prod > 1u) ? prod : 2u;
     }
@@ -327,7 +335,7 @@ kernel void apply_long_axis_split(
     int axis = 0;
     float max_raw = s0;
     if (s1 > max_raw) { max_raw = s1; axis = 1; }
-    if (s2 > max_raw) { max_raw = s2; axis = 2; }
+    if (u.is_2dgs == 0u && s2 > max_raw) { max_raw = s2; axis = 2; }
     const float max_s = exp(max_raw);
 
     const float ns0 = s0 + (axis == 0 ? u.log_long_axis_scale : u.log_other_axis_scale);
@@ -418,11 +426,11 @@ kernel void apply_structure_clone_and_split(
         const uint32_t base_dst = u.old_count + u.clone_count + split_offsets[pidx];
         uint32_t kx = unpack_split_k(freq_stats[pidx].split_k_packed, 0);
         uint32_t ky = unpack_split_k(freq_stats[pidx].split_k_packed, 1);
-        uint32_t kz = unpack_split_k(freq_stats[pidx].split_k_packed, 2);
+        uint32_t kz = (u.is_2dgs != 0u) ? 1u : unpack_split_k(freq_stats[pidx].split_k_packed, 2);
         if (kx * ky * kz == 1u) {
             // Fallback split along largest axis when structure map didn't give >1.
-            if (s0 >= s1 && s0 >= s2) kx = 2u;
-            else if (s1 >= s2) ky = 2u;
+            if (s0 >= s1 && (u.is_2dgs != 0u || s0 >= s2)) kx = 2u;
+            else if (u.is_2dgs != 0u || s1 >= s2) ky = 2u;
             else kz = 2u;
         }
 
@@ -485,12 +493,16 @@ kernel void build_prune_keep_mask(
     uint idx                          [[thread_position_in_grid]])
 {
     if (idx >= count) return;
+    const bool use_custom_mask = ((use_custom & 1u) != 0u);
+    const bool is_2dgs = ((use_custom & 2u) != 0u);
     bool prune = (d_sigmoid(opacities[idx]) < min_opacity);
     if (max_scale > 0.0f) {
-        const float ms = exp(max(max(scales_raw[idx * 3u], scales_raw[idx * 3u + 1u]), scales_raw[idx * 3u + 2u]));
+        const float ms = is_2dgs
+            ? exp(max(scales_raw[idx * 3u], scales_raw[idx * 3u + 1u]))
+            : exp(max(max(scales_raw[idx * 3u], scales_raw[idx * 3u + 1u]), scales_raw[idx * 3u + 2u]));
         if (ms > max_scale) prune = true;
     }
-    if (use_custom != 0u && custom[idx] != 0u) prune = true;
+    if (use_custom_mask && custom[idx] != 0u) prune = true;
     keep_flags[idx] = prune ? 0u : 1u;
 }
 

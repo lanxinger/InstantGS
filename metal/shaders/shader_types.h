@@ -312,7 +312,7 @@ struct FreqStatsUniforms {
     float eta_high_threshold;
     float eta_low_threshold;
     float scale_modifier;
-    uint32_t has_mask;
+    uint32_t flags;  // bit 0 = has_mask, bit 1 = is_2dgs
 };
 IGS_STATIC_ASSERT(sizeof(FreqStatsUniforms) == 128, "FreqStatsUniforms size");
 
@@ -335,7 +335,7 @@ struct LongAxisSplitUniforms {
     float log_other_axis_scale;
     float child_opacity_scale;
     float child_offset;
-    uint32_t pad0;
+    uint32_t is_2dgs;
     uint32_t pad1;
 };
 IGS_STATIC_ASSERT(sizeof(LongAxisSplitUniforms) == 32, "LongAxisSplitUniforms size");
@@ -352,7 +352,7 @@ struct StructureSelectUniforms {
     float prune_min_opacity;
     float prune_max_scale;
     uint32_t max_scale_gate;
-    uint32_t pad;
+    uint32_t is_2dgs;
 };
 IGS_STATIC_ASSERT(sizeof(StructureSelectUniforms) == 48, "StructureSelectUniforms size");
 
@@ -362,7 +362,7 @@ struct StructureApplyUniforms {
     uint32_t max_capacity;
     float child_opacity_scale;
     float child_scale_power;
-    float pad0;
+    uint32_t is_2dgs;
     float pad1;
     float pad2;
 };

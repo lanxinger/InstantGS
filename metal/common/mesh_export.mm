@@ -344,8 +344,8 @@ TriangleMesh extract_tsdf_mesh(
         tu.width = W; tu.height = H;
         tu.focal_x = float(W) / (2.0f * cams[vi].tan_fovx);
         tu.focal_y = float(H) / (2.0f * cams[vi].tan_fovy);
-        tu.cx = 0.5f * float(W);
-        tu.cy = 0.5f * float(H);
+        tu.cx = 0.5f * float(W - 1u);
+        tu.cy = 0.5f * float(H - 1u);
         tu.trunc_dist = trunc_dist;
         tu.max_depth = max_depth;
 
