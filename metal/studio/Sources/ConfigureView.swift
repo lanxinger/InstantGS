@@ -164,6 +164,17 @@ struct ConfigureInspectorView: View {
                                     .font(.caption2.monospacedDigit())
                             }
                             Slider(value: $vm.params.poseLR, in: 1e-5...1e-3, step: 1e-5)
+                            Stepper("Start Iter: \(vm.params.poseFromIter)",
+                                    value: $vm.params.poseFromIter, in: 0...1000, step: 50)
+                                .font(.caption2)
+                            HStack {
+                                Text("Pose Prior Reg")
+                                    .font(.caption2)
+                                Spacer()
+                                Text(String(format: "%.1e", vm.params.poseReg))
+                                    .font(.caption2.monospacedDigit())
+                            }
+                            Slider(value: $vm.params.poseReg, in: 0.0...1e-2, step: 1e-4)
                         }
 
                         Divider()
@@ -230,14 +241,46 @@ struct ConfigureInspectorView: View {
                             TextField("Depths dir (blank = auto)", text: $vm.params.depthsDir)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.caption2.monospaced())
+                            HStack {
+                                Text("Depth Scale (0 = auto)")
+                                    .font(.caption2)
+                                Spacer()
+                                TextField("0", value: $vm.params.depthScale, format: .number)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 72)
+                                    .font(.caption2.monospacedDigit())
+                            }
                         }
                         Toggle("Lens Undistortion", isOn: $vm.params.undistort)
                             .font(.caption)
+                        TextField("Masks dir (blank = auto, 'none' = off)", text: $vm.params.masksDir)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption2.monospaced())
                         Toggle("Use Alpha Channel Masks", isOn: $vm.params.alphaMasks)
+                            .font(.caption)
+                        Toggle("Invert Masks", isOn: $vm.params.invertMasks)
                             .font(.caption)
                         Stepper("LRU Cache: \(vm.params.lowVramMB == 0 ? "Off" : "\(vm.params.lowVramMB) MB")",
                                 value: $vm.params.lowVramMB, in: 0...4096, step: 256)
                             .font(.caption2)
+
+                        DisclosureGroup("Advanced Regularization & Batching") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("Opacity Reg (λ_op)")
+                                        .font(.caption2)
+                                    Spacer()
+                                    Text(String(format: "%.4f", vm.params.lambdaOpacityReg))
+                                        .font(.caption2.monospacedDigit())
+                                }
+                                Slider(value: $vm.params.lambdaOpacityReg, in: 0.0...0.05, step: 0.0005)
+                                Stepper("Batch Size: \(vm.params.batchSize == 0 ? "Auto" : "\(vm.params.batchSize)")",
+                                        value: $vm.params.batchSize, in: 0...8, step: 1)
+                                    .font(.caption2)
+                            }
+                            .padding(.top, 4)
+                        }
+                        .font(.caption2.weight(.medium))
                     }
                 }
                 .padding(14)

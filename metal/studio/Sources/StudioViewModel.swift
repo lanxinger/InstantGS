@@ -699,6 +699,10 @@ final class StudioViewModel: ObservableObject {
         cfg.optPoses = params.optPoses
         cfg.poseLR = Float(params.poseLR)
         cfg.poseFromIter = UInt32(max(0, params.poseFromIter))
+        cfg.poseReg = Float(max(0.0, params.poseReg))
+        cfg.depthScale = Float(max(0.0, params.depthScale))
+        cfg.lambdaOpacityReg = Float(max(0.0, params.lambdaOpacityReg))
+        cfg.batchSize = UInt32(max(0, params.batchSize))
 
         let eng = engine
         workerQueue.async { [weak self] in
