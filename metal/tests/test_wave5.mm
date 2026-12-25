@@ -1108,6 +1108,32 @@ void test_9_codex_wave5_regressions(MetalContext& ctx) {
         fs::remove_all(ds);
         std::printf("  [PASS] Test 9f/9g (mask-before-resize + stream)   max_diff=%d\n", max_diff);
     }
+
+    // 9h: OPENCV_FISHEYE transforms.json must inherit global k3/k4 even when p1/p2 placeholders exist.
+    {
+        const std::string dir = "/tmp/igs_wave5_fish_global";
+        fs::remove_all(dir);
+        fs::create_directories(dir + "/images");
+        const uint32_t W = 32, H = 32;
+        std::vector<uint8_t> rgb(size_t(W) * H * 3u, 128u);
+        write_png_rgb(dir + "/images/0000.png", W, H, rgb);
+        {
+            std::ofstream jf(dir + "/transforms.json");
+            jf << "{\n\"w\":32,\"h\":32,\"fl_x\":24,\"fl_y\":24,\"cx\":15.5,\"cy\":15.5,"
+               << "\"camera_model\":\"OPENCV_FISHEYE\","
+               << "\"k1\":0.0,\"k2\":0.0,\"k3\":0.15,\"k4\":0.02,\"p1\":0.0,\"p2\":0.0,"
+               << "\"frames\":[\n"
+               << "{\"file_path\":\"images/0000.png\",\"transform_matrix\":[[1,0,0,0],[0,1,0,0],[0,0,1,2],[0,0,0,1]]}\n]}\n";
+        }
+        auto sc = load_scene(ctx, dir);
+        const auto& v = sc.train_views[0];
+        check(v.dist_model_id == 5, "expected OPENCV_FISHEYE model id 5");
+        check(std::fabs(v.dist_params[2] - 0.15) < 1e-9 && std::fabs(v.dist_params[3] - 0.02) < 1e-9,
+              "global k3/k4 were overridden by p1/p2 placeholders");
+        fs::remove_all(dir);
+        std::printf("  [PASS] Test 9h (fisheye global k3/k4 select)    k3=%.2f  k4=%.2f\n",
+                    v.dist_params[2], v.dist_params[3]);
+    }
 }
 
 }  // namespace

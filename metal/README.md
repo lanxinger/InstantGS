@@ -22,7 +22,7 @@ All Metal port code lives under `metal/` (plus `CMakeLists.txt` and ImGui's Meta
 
 Key optimizations for Apple Silicon:
 - **No decoupled lookback + 32-bit packed tile-depth sort**: hierarchical threadgroup-safe exclusive prefix scan and double-buffered 4-pass **32-bit packed `(tile_id, fp32_prefix_depth)`** stable WLMS radix sort (`num_tiles <= 65,535`, ~4K resolution) with automatic fallback to 64-bit (`uchar` counts + `simd_ballot` histogram pre-aggregation).
-- **Cache-localized AoS SIMD backward rasterizer**: `kSubBatch = 16` (`6.9 KB` TG mem), `sg_max_c` sub-batch skip, geometry `simd_any(geom_hit)` skip, division-free `(w * 5958) >> 16` flush indexing, and AoS `[P, 11]` `projected_grads` atomics.
+- **Cache-localized AoS SIMD backward rasterizer**: `kSubBatch = 32`, `sg_max_c` sub-batch skip, geometry `simd_any(geom_hit)` skip, division-free `(w * 5958) >> 16` flush indexing, and AoS `[P, 11]` `projected_grads` atomics.
 - **Single-pass tiled fused loss**: threadgroup-tiled L1 + 3×3 D-SSIM + L2 loss with cached `s_ssim[8][16]`, emitting scalar loss and MSE in one pass without intermediate global buffers.
 - **Single-encoder command-buffer fusion**: encodes `forward_render -> loss -> backward_render -> backward_preprocess -> adam` onto one `MTLComputeCommandEncoder`.
 - **FP16 scaled `sh_rest` Adam moments**: cuts `sh_rest` optimizer state memory by 50% with matching quality (toggleable via `--fp32_sh_moments`).

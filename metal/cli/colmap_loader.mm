@@ -1266,12 +1266,12 @@ void append_views_from_transforms_json(
         const double g_cx = json_num(root_dict, @"cx", 0.0, &has_g_cx);
         const double g_cy = json_num(root_dict, @"cy", 0.0, &has_g_cy);
         const std::string g_model = json_str(root_dict, @"camera_model");
-        const std::array<double, 4> g_dp{
-            json_num(root_dict, @"k1", 0.0),
-            json_num(root_dict, @"k2", 0.0),
-            json_num(root_dict, @"p1", json_num(root_dict, @"k3", 0.0)),
-            json_num(root_dict, @"p2", json_num(root_dict, @"k4", 0.0)),
-        };
+        const double g_k1 = json_num(root_dict, @"k1", 0.0);
+        const double g_k2 = json_num(root_dict, @"k2", 0.0);
+        const double g_p1 = json_num(root_dict, @"p1", 0.0);
+        const double g_p2 = json_num(root_dict, @"p2", 0.0);
+        const double g_k3 = json_num(root_dict, @"k3", 0.0);
+        const double g_k4 = json_num(root_dict, @"k4", 0.0);
 
         id frames_obj = root_dict[@"frames"];
         if (![frames_obj isKindOfClass:[NSArray class]]) {
@@ -1351,12 +1351,19 @@ void append_views_from_transforms_json(
                 if (f_model.empty()) f_model = g_model;
                 const bool is_fisheye = (f_model == "OPENCV_FISHEYE" || f_model == "FISHEYE");
                 std::array<double, 4> dp{
-                    json_num(fd, @"k1", g_dp[0]),
-                    json_num(fd, @"k2", g_dp[1]),
-                    is_fisheye ? json_num(fd, @"k3", g_dp[2]) : json_num(fd, @"p1", g_dp[2]),
-                    is_fisheye ? json_num(fd, @"k4", g_dp[3]) : json_num(fd, @"p2", g_dp[3]),
+                    json_num(fd, @"k1", g_k1),
+                    json_num(fd, @"k2", g_k2),
+                    is_fisheye ? json_num(fd, @"k3", g_k3) : json_num(fd, @"p1", g_p1),
+                    is_fisheye ? json_num(fd, @"k4", g_k4) : json_num(fd, @"p2", g_p2),
                 };
                 const int model_id = parse_transforms_camera_model(f_model, dp);
+                if (model_id == 0 || model_id == 1) {
+                    dp = {0.0, 0.0, 0.0, 0.0};
+                } else if (model_id == 2) {
+                    dp[1] = dp[2] = dp[3] = 0.0;
+                } else if (model_id == 3) {
+                    dp[2] = dp[3] = 0.0;
+                }
                 const bool needs_remap = (model_id == 5) || has_nonzero_distortion(dp) ||
                                          has_offcenter_principal_point(raw_w, raw_h, cx, cy);
                 const bool do_undistort = opts.undistort && needs_remap;
