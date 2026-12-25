@@ -67,6 +67,18 @@ struct CommitFeedbackState {
 constexpr size_t kMaxCmdSlots = 6;
 constexpr size_t kInitialUniformArenaBytes = 256u * 1024u;
 
+struct CmdSlot;
+
+struct CmdHandle {
+    CmdSlot* slot = nullptr;
+    uint64_t expected_gen = 0;
+    uint64_t signal_value = 0;
+    double gpu_ms = 0.0;
+    std::string error_msg;
+    bool committed = false;
+    bool completed = false;
+};
+
 struct CmdSlot {
     MetalContext* owner = nullptr;
     id<MTL4CommandBuffer> cb = nil;
@@ -80,6 +92,8 @@ struct CmdSlot {
     std::vector<id<MTLBuffer>> retired_arenas;
     std::shared_ptr<CommitFeedbackState> feedback;
     uint64_t signal_value = 0;
+    uint64_t gen = 0;
+    CmdHandle* active_handle = nullptr;
     bool in_use = false;
     bool committed = false;
 
@@ -174,19 +188,71 @@ struct MetalContext::Impl {
     uint64_t next_event_val = 0;
     mutable std::mutex slot_mu;
 
-    CmdSlot* acquire_slot(MetalContext* owner, id<MTLDevice> dev, id<MTLSharedEvent> event) {
+    void complete_slot(CmdSlot* slot, bool mark_handle_completed) {
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)slot->owner->shared_event_;
+        uint64_t sig = 0;
+        std::shared_ptr<CommitFeedbackState> fb_state;
+        {
+            std::lock_guard<std::mutex> lk(slot_mu);
+            if (!slot->in_use || !slot->committed) return;
+            sig = slot->signal_value;
+            fb_state = slot->feedback;
+        }
+
+        const bool timed_out = ![ev waitUntilSignaledValue:sig timeoutMS:60000];
+        double gpu_ms = 0.0;
+        std::string err_msg;
+        if (timed_out) {
+            err_msg = "Metal 4 command buffer timed out waiting for event value " + std::to_string(sig);
+        } else if (fb_state) {
+            std::unique_lock<std::mutex> lk(fb_state->mu);
+            fb_state->cv.wait_for(lk, std::chrono::milliseconds(500),
+                                  [&]() { return fb_state->done; });
+            if (fb_state->done) {
+                gpu_ms = fb_state->gpu_ms;
+                err_msg = fb_state->error_msg;
+            }
+        }
+
+        [slot->allocator reset];
+        slot->retired_arenas.clear();
+        slot->used_allocs.clear();
+        {
+            std::lock_guard<std::mutex> lk(slot_mu);
+            if (mark_handle_completed && slot->active_handle) {
+                slot->active_handle->gpu_ms = gpu_ms;
+                slot->active_handle->error_msg = err_msg;
+                slot->active_handle->completed = true;
+            }
+            slot->active_handle = nullptr;
+            slot->feedback.reset();
+            slot->committed = false;
+            slot->in_use = false;
+        }
+    }
+
+    CmdHandle* acquire_handle(MetalContext* owner, id<MTLDevice> dev, id<MTLSharedEvent> event) {
+        (void)event;
+        (void)owner;
+        (void)dev;
         for (;;) {
             {
                 std::lock_guard<std::mutex> lk(slot_mu);
                 for (auto& s : slots) {
                     if (!s->in_use) {
                         s->in_use = true;
+                        ++s->gen;
                         s->reset_for_begin();
-                        return s.get();
+                        auto* h = new CmdHandle();
+                        h->slot = s.get();
+                        h->expected_gen = s->gen;
+                        s->active_handle = h;
+                        return h;
                     }
                 }
             }
-            // All slots busy: wait for the oldest committed slot to finish.
+            // All slots busy: wait for the oldest committed slot to finish, recording its
+            // completion into its still-outstanding CmdHandle so the caller never aliases slots.
             CmdSlot* oldest = nullptr;
             {
                 std::lock_guard<std::mutex> lk(slot_mu);
@@ -200,10 +266,7 @@ struct MetalContext::Impl {
                 throw std::runtime_error("Metal 4 command buffer slot pool exhausted (more than " +
                                          std::to_string(kMaxCmdSlots) + " open un-committed buffers)");
             }
-            (void)event;
-            (void)owner;
-            (void)dev;
-            MetalContext::wait_completed(oldest);
+            complete_slot(oldest, true);
         }
     }
 };
@@ -406,7 +469,7 @@ MetalContext::~MetalContext() {
         // Wait for any outstanding committed command buffers before releasing resources.
         for (auto& s : impl_->slots) {
             if (s->in_use && s->committed) {
-                try { wait_completed(s.get()); } catch (...) {}
+                try { impl_->complete_slot(s.get(), true); } catch (...) {}
             }
         }
         delete impl_;
@@ -471,13 +534,17 @@ void* MetalContext::begin_command_buffer() const {
     @autoreleasepool {
         id<MTLDevice> dev = (__bridge id<MTLDevice>)device_;
         id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event_;
-        return impl_->acquire_slot(const_cast<MetalContext*>(this), dev, ev);
+        return impl_->acquire_handle(const_cast<MetalContext*>(this), dev, ev);
     }
 }
 
 uint64_t MetalContext::commit_async_signal(void* cmd_buf) {
     @autoreleasepool {
-        CmdSlot* slot = static_cast<CmdSlot*>(cmd_buf);
+        CmdHandle* h = static_cast<CmdHandle*>(cmd_buf);
+        if (!h || h->completed || !h->slot || h->slot->gen != h->expected_gen) {
+            throw std::runtime_error("Metal 4 commit_async_signal called on invalid or completed handle");
+        }
+        CmdSlot* slot = h->slot;
         MetalContext* ctx = slot->owner;
         id<MTL4CommandQueue> q4 = (__bridge id<MTL4CommandQueue>)ctx->queue4_;
         id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)ctx->shared_event_;
@@ -507,6 +574,8 @@ uint64_t MetalContext::commit_async_signal(void* cmd_buf) {
             sig = ++ctx->impl_->next_event_val;
             slot->signal_value = sig;
             slot->committed = true;
+            h->signal_value = sig;
+            h->committed = true;
             ctx->last_signal_value_ = sig;
         }
         const id<MTL4CommandBuffer> cbs[1] = { slot->cb };
@@ -522,11 +591,33 @@ void MetalContext::commit_async(void* cmd_buf) {
 
 double MetalContext::wait_completed(void* cmd_buf) {
     @autoreleasepool {
-        CmdSlot* slot = static_cast<CmdSlot*>(cmd_buf);
-        MetalContext* ctx = slot->owner;
-        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)ctx->shared_event_;
-        const uint64_t sig = slot->signal_value;
+        std::unique_ptr<CmdHandle> h(static_cast<CmdHandle*>(cmd_buf));
+        if (!h) return 0.0;
+        if (h->completed) {
+            if (!h->error_msg.empty()) {
+                throw std::runtime_error("Metal 4 command buffer error: " + h->error_msg);
+            }
+            return h->gpu_ms;
+        }
+        CmdSlot* slot = h->slot;
+        MetalContext* ctx = slot ? slot->owner : nullptr;
+        if (!slot || !ctx) return 0.0;
 
+        uint64_t sig = 0;
+        std::shared_ptr<CommitFeedbackState> fb_state;
+        {
+            std::lock_guard<std::mutex> lk(ctx->impl_->slot_mu);
+            if (h->completed) {
+                if (!h->error_msg.empty()) {
+                    throw std::runtime_error("Metal 4 command buffer error: " + h->error_msg);
+                }
+                return h->gpu_ms;
+            }
+            sig = h->signal_value;
+            fb_state = slot->feedback;
+        }
+
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)ctx->shared_event_;
         if (![ev waitUntilSignaledValue:sig timeoutMS:60000]) {
             throw std::runtime_error("Metal 4 command buffer timed out waiting for event value " +
                                      std::to_string(sig));
@@ -534,13 +625,13 @@ double MetalContext::wait_completed(void* cmd_buf) {
 
         double gpu_ms = 0.0;
         std::string err_msg;
-        if (slot->feedback) {
-            std::unique_lock<std::mutex> lk(slot->feedback->mu);
-            slot->feedback->cv.wait_for(lk, std::chrono::milliseconds(500),
-                                        [&]() { return slot->feedback->done; });
-            if (slot->feedback->done) {
-                gpu_ms = slot->feedback->gpu_ms;
-                err_msg = slot->feedback->error_msg;
+        if (fb_state) {
+            std::unique_lock<std::mutex> lk(fb_state->mu);
+            fb_state->cv.wait_for(lk, std::chrono::milliseconds(500),
+                                  [&]() { return fb_state->done; });
+            if (fb_state->done) {
+                gpu_ms = fb_state->gpu_ms;
+                err_msg = fb_state->error_msg;
             }
         }
 
@@ -549,9 +640,13 @@ double MetalContext::wait_completed(void* cmd_buf) {
         slot->used_allocs.clear();
         {
             std::lock_guard<std::mutex> lk(ctx->impl_->slot_mu);
-            slot->feedback.reset();
-            slot->committed = false;
-            slot->in_use = false;
+            if (slot->active_handle == h.get()) {
+                slot->active_handle = nullptr;
+                slot->feedback.reset();
+                slot->committed = false;
+                slot->in_use = false;
+            }
+            h->completed = true;
         }
 
         if (!err_msg.empty()) {
@@ -581,7 +676,11 @@ void MetalContext::drain_residency() const {
 
 void* MetalContext::begin_compute_encoder(void* cmd_buf) const {
     @autoreleasepool {
-        CmdSlot* slot = static_cast<CmdSlot*>(cmd_buf);
+        CmdHandle* h = static_cast<CmdHandle*>(cmd_buf);
+        if (!h || h->completed || !h->slot || h->slot->gen != h->expected_gen) {
+            throw std::runtime_error("Metal 4 begin_compute_encoder called on invalid or completed handle");
+        }
+        CmdSlot* slot = h->slot;
         id<MTL4ComputeCommandEncoder> enc = [slot->cb computeCommandEncoder];
         if (!enc) throw std::runtime_error("Failed to create Metal 4 compute command encoder");
         [enc setArgumentTable:slot->arg_table];

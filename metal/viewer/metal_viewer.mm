@@ -1549,21 +1549,18 @@ int main(int argc, char** argv) {
                     }
                     const IgsCamera cam = igs::camera_of(path_cam.pose(), vw, vh);
                     const IgsCamera rcam = fx_scaler ? igs::camera_of(path_cam.pose(), rw, rh) : cam;
-                    uint64_t ev_val = 0;
                     id<MTLTexture> rtex = fx_scaler ? splat_low_tex : splat_tex;
                     if (rmode == ViewMode::Splats) {
+                        // Sync render in export so indirect pair-overflow replays before encoding the frame.
                         rasterizer.render_to_texture(
                             to_metal_camera(rcam), rw, rh, model.background, rscale,
-                            (__bridge void*)rtex, &ev_val);
+                            (__bridge void*)rtex, nullptr);
                     } else if (rmode == ViewMode::Depth) {
                         rasterizer.render_depth_to_texture(
                             to_metal_camera(rcam), rw, rh, d_near, d_far, rscale,
-                            (__bridge void*)rtex, &ev_val);
+                            (__bridge void*)rtex, nullptr);
                     }
                     id<MTLCommandBuffer> cb = [queue commandBuffer];
-                    if (ev_val > 0) {
-                        [cb encodeWaitForEvent:(__bridge id<MTLEvent>)ctx.mtl_shared_event() value:ev_val];
-                    }
                     if (fx_scaler && (rmode == ViewMode::Splats || rmode == ViewMode::Depth)) {
                         fx_scaler.colorTexture = splat_low_tex;
                         fx_scaler.outputTexture = splat_tex;
@@ -1810,6 +1807,10 @@ int main(int argc, char** argv) {
 
         id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device();
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx.mtl_queue();
+        id<MTL4CommandQueue> queue4 = (__bridge id<MTL4CommandQueue>)ctx.mtl_queue4();
+        id<MTLSharedEvent> present_done_ev = [dev newSharedEvent];
+        present_done_ev.signaledValue = 0;
+        uint64_t present_done_val = 0;
         NSWindow* nswin = glfwGetCocoaWindow(window);
         CAMetalLayer* layer = [CAMetalLayer layer];
         layer.device = dev;
@@ -2278,6 +2279,13 @@ int main(int argc, char** argv) {
                 }
                 uint64_t ev_val = 0;
                 id<MTLTexture> rtex = use_fx_now ? splat_low_tex : splat_tex;
+                if (panel.mode == ViewMode::Splats || panel.mode == ViewMode::Depth) {
+                    // Ensure the prior legacy queue presentation has finished sampling splat_tex / splat_low_tex
+                    // before Metal 4 overwrites it.
+                    if (present_done_val > 0) {
+                        [queue4 waitForEvent:present_done_ev value:present_done_val];
+                    }
+                }
                 if (panel.mode == ViewMode::Splats) {
                     const auto t = rasterizer.render_to_texture(
                         to_metal_camera(rcam), rw, rh, model.background, panel.scale,
@@ -2349,6 +2357,7 @@ int main(int argc, char** argv) {
                 ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), cb, enc);
                 [enc endEncoding];
 
+                [cb encodeSignalEvent:present_done_ev value:++present_done_val];
                 [cb presentDrawable:drawable];
                 [cb commit];
                 if (ui_action != UiAction::None) {

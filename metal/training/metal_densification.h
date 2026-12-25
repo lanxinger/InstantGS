@@ -27,7 +27,8 @@ public:
     void reset_stats();
     void reset_freq_stats();
 
-    void encode_accumulate_step_stats(void* encoder, uint32_t width, uint32_t height);
+    void encode_accumulate_step_stats(void* encoder, uint32_t width, uint32_t height,
+                                      const MetalBuffer* indirect_state = nullptr);
     void accumulate_step_stats(uint32_t width, uint32_t height, void* external_cmd_buf = nullptr);
     void accumulate_freq_stats(
         const CameraParams& cam,
@@ -54,6 +55,7 @@ public:
 
     void apply_opacity_decay(float decay);
     void reorder_morton();
+    const MetalBuffer& densification_stats_buf() const { return densification_stats_; }
 
 private:
     void ensure_capacity(uint32_t cap);

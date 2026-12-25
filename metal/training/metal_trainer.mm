@@ -41,21 +41,85 @@ MetalTrainer::MetalTrainer(MetalContext& ctx, MetalRasterizer& rasterizer)
 
 MetalTrainer::~MetalTrainer() {
     try {
-        flush_async();
+        flush_async_impl(false);
     } catch (...) {
     }
 }
 
 void MetalTrainer::flush_async() const {
+    flush_async_impl(true);
+}
+
+uint32_t MetalTrainer::replay_indirect_b1_sync(const PendingIndirectStep& st, double& out_ms) {
+    uint32_t last_pairs = 0u;
+    out_ms = 0.0;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        void* cb = ctx_.begin_command_buffer();
+        void* enc = ctx_.begin_compute_encoder(cb);
+        rast_.encode_training_prepare_and_bin_indirect(enc, st.cam, st.width, st.height, st.scale_modifier, pred_chw_);
+        rast_.encode_forward_training_render_indirect(enc, st.width, st.height, st.bg, pred_chw_,
+                                                      st.use_depth ? &pred_depth_ : nullptr);
+        if (st.use_app) {
+            encode_appearance_forward(enc, st.view_id, st.width, st.height, pred_chw_, pred_app_chw_);
+            encode_loss(enc, pred_app_chw_, *st.target, st.width, st.height, st.loss_cfg,
+                        dL_dapp_, st.mask, st.valid_pixels);
+            encode_appearance_backward(enc, st.view_id, st.width, st.height, pred_chw_, dL_dapp_, dL_dpixels_);
+        } else {
+            encode_loss(enc, pred_chw_, *st.target, st.width, st.height, st.loss_cfg,
+                        dL_dpixels_, st.mask, st.valid_pixels);
+        }
+        if (st.use_depth) {
+            encode_depth_loss(enc, pred_depth_, *st.depth, rast_.final_T_buf(), st.width, st.height,
+                              st.depth_cfg, dL_ddepth_, st.mask);
+            rast_.encode_backward_render_depth(enc, st.width, st.height, st.bg, dL_dpixels_, dL_ddepth_,
+                                               pred_depth_, projected_grads_, grad_depth_proj_, true);
+            rast_.encode_backward_preprocess_indirect(enc, st.cam, st.width, st.height, st.scale_modifier,
+                                                      projected_grads_, grad_means3D_, grad_scales_,
+                                                      grad_rotations_, grad_opacities_, grad_sh_dc_,
+                                                      grad_sh_rest_, &grad_depth_proj_);
+        } else {
+            rast_.encode_backward_render(enc, st.width, st.height, st.bg, dL_dpixels_, projected_grads_, true);
+            rast_.encode_backward_preprocess_indirect(enc, st.cam, st.width, st.height, st.scale_modifier,
+                                                      projected_grads_, grad_means3D_, grad_scales_,
+                                                      grad_rotations_, grad_opacities_, grad_sh_dc_,
+                                                      grad_sh_rest_);
+        }
+        if (st.encode_step_stats) {
+            active_indirect_state_ = &rast_.indirect_state_buf();
+            st.encode_step_stats(enc, 0u, st.width, st.height);
+            active_indirect_state_ = nullptr;
+        }
+        apply_adam_on_encoder(enc, st.adam_cfg, &rast_.indirect_state_buf(), true);
+        if (st.use_app) encode_appearance_adam(enc, st.view_id, st.adam_cfg, &rast_.indirect_state_buf(), false);
+        MetalContext::end_compute_encoder(enc);
+
+        out_ms = MetalContext::commit_and_wait(cb);
+        uint32_t total_pairs = 0u;
+        const bool overflow = rast_.read_indirect_overflow(total_pairs);
+        rast_.record_indirect_pairs(total_pairs);
+        last_pairs = total_pairs;
+        if (!overflow) return last_pairs;
+        if (step_ > 0u) --step_;
+        if (st.use_app && st.view_id < app_steps_.size() && app_steps_[st.view_id] > 0u) {
+            --app_steps_[st.view_id];
+        }
+        rast_.ensure_indirect_pair_capacity(
+            std::max(total_pairs * 3u / 2u, rast_.indirect_pair_capacity() * 2u));
+    }
+    return last_pairs;
+}
+
+void MetalTrainer::flush_async_impl(bool allow_replay) const {
     if (!pending_cb2_) return;
     void* cb = pending_cb2_;
     const bool was_indirect = pending_was_indirect_;
     const uint32_t app_view = pending_app_view_;
+    PendingIndirectStep retry = std::move(pending_retry_);
+    pending_retry_ = PendingIndirectStep{};
     pending_cb2_ = nullptr;
     pending_was_indirect_ = false;
     pending_app_view_ = 0xFFFFFFFFu;
     last_completed_cb2_ms_ = MetalContext::wait_completed(cb);
-    pending_handles_.clear();
     if (was_indirect) {
         uint32_t total_pairs = 0u;
         const bool overflow = rast_.read_indirect_overflow(total_pairs);
@@ -67,9 +131,21 @@ void MetalTrainer::flush_async() const {
             }
             rast_.ensure_indirect_pair_capacity(
                 std::max(total_pairs * 3u / 2u, rast_.indirect_pair_capacity() * 2u));
+            if (allow_replay && retry.valid && retry.target != nullptr) {
+                double replay_ms = 0.0;
+                const_cast<MetalTrainer*>(this)->replay_indirect_b1_sync(retry, replay_ms);
+                last_completed_cb2_ms_ = replay_ms;
+                const float* acc = loss_accum_.data_as<float>();
+                last_completed_loss_ = acc[0];
+                const float mse = acc[1];
+                last_completed_psnr_ = mse > 0.0f
+                    ? static_cast<float>(-10.0 * std::log10(static_cast<double>(mse))) : 99.0f;
+            }
+            pending_handles_.clear();
             return;
         }
     }
+    pending_handles_.clear();
     const float* acc = loss_accum_.data_as<float>();
     last_completed_loss_ = acc[0];
     const float mse = acc[1];
@@ -676,7 +752,11 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                                                               grad_rotations_, grad_opacities_, grad_sh_dc_,
                                                               grad_sh_rest_);
                 }
-                if (opts.encode_step_stats) opts.encode_step_stats(enc, 0u, vw, vh);
+                if (opts.encode_step_stats) {
+                    active_indirect_state_ = &rast_.indirect_state_buf();
+                    opts.encode_step_stats(enc, 0u, vw, vh);
+                    active_indirect_state_ = nullptr;
+                }
                 apply_adam_on_encoder(enc, adam_cfg, &rast_.indirect_state_buf(), true);
                 if (use_app) encode_appearance_adam(enc, view_id, adam_cfg, &rast_.indirect_state_buf(), false);
                 MetalContext::end_compute_encoder(enc);
@@ -686,6 +766,23 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     pending_cb2_ = cb;
                     pending_was_indirect_ = true;
                     pending_app_view_ = use_app ? view_id : 0xFFFFFFFFu;
+                    pending_retry_.valid = true;
+                    pending_retry_.cam = cams[0];
+                    pending_retry_.target = targets[0];
+                    pending_retry_.mask = mask_ptr;
+                    pending_retry_.depth = depth_ptr;
+                    pending_retry_.width = vw;
+                    pending_retry_.height = vh;
+                    pending_retry_.valid_pixels = vp;
+                    pending_retry_.bg = bg;
+                    pending_retry_.loss_cfg = loss_cfg;
+                    pending_retry_.adam_cfg = adam_cfg;
+                    pending_retry_.depth_cfg = opts.depth_cfg;
+                    pending_retry_.scale_modifier = opts.scale_modifier;
+                    pending_retry_.use_app = use_app;
+                    pending_retry_.use_depth = use_depth;
+                    pending_retry_.view_id = view_id;
+                    pending_retry_.encode_step_stats = opts.encode_step_stats;
                     pending_handles_ = std::move(const_cast<BatchOptions&>(opts).pinned_handles);
                     res.loss = last_completed_loss_;
                     res.psnr = last_completed_psnr_;

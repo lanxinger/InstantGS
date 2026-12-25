@@ -107,18 +107,30 @@ void DensityManager::reset_freq_stats() {
     zero_buf(ctx_.mtl_device(), freq_stats_, static_cast<size_t>(P) * sizeof(FreqStats));
 }
 
-void DensityManager::encode_accumulate_step_stats(void* encoder, uint32_t width, uint32_t height) {
+void DensityManager::encode_accumulate_step_stats(
+    void* encoder, uint32_t width, uint32_t height, const MetalBuffer* indirect_state) {
     const uint32_t P = rast_.gaussian_count();
     if (P == 0u) return;
     ensure_capacity(P);
     densification_stats_.resize(ctx_.mtl_device(), static_cast<size_t>(P) * sizeof(DensificationStats));
     DensityStatsUniforms u{P, width, height, 0u};
-    ctx_.encode_compute(encoder, "accumulate_densification_stats",
-                        {{rast_.visible_mask_buf().mtl_buffer(), 0},
-                         {trainer_.projected_grads_buf().mtl_buffer(), 0},
-                         {densification_stats_.mtl_buffer(), 0}},
-                        {{&u, sizeof(u)}},
-                        P, 1, 1, 128, 1, 1);
+    if (indirect_state != nullptr && indirect_state->valid()) {
+        ctx_.encode_compute_indirect(
+            encoder, "accumulate_densification_stats",
+            {{rast_.visible_mask_buf().mtl_buffer(), 0},
+             {trainer_.projected_grads_buf().mtl_buffer(), 0},
+             {densification_stats_.mtl_buffer(), 0}},
+            {{&u, sizeof(u)}},
+            indirect_state->binding(offsetof(IndirectPipelineState, args_bwd_prep)),
+            128, 1, 1, true);
+    } else {
+        ctx_.encode_compute(encoder, "accumulate_densification_stats",
+                            {{rast_.visible_mask_buf().mtl_buffer(), 0},
+                             {trainer_.projected_grads_buf().mtl_buffer(), 0},
+                             {densification_stats_.mtl_buffer(), 0}},
+                            {{&u, sizeof(u)}},
+                            P, 1, 1, 128, 1, 1);
+    }
 }
 
 void DensityManager::accumulate_step_stats(uint32_t width, uint32_t height, void* external_cmd_buf) {
