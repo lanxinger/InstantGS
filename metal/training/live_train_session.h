@@ -10,6 +10,7 @@
 #include "metal/cli/colmap_loader.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
+#include "metal/training/camera_pose_optimizer.h"
 #include "metal/training/metal_densification.h"
 #include "metal/training/metal_trainer.h"
 #include "metal/training/training_schedule.h"
@@ -75,6 +76,7 @@ private:
     LossConfig loss_cfg_{};
     std::unique_ptr<MetalTrainer> trainer_;
     std::unique_ptr<DensityManager> density_;
+    CameraPoseOptimizer pose_opt_;
     std::array<std::vector<MetalBuffer>, 3> st_maps_;
     std::mt19937 rng_;
     std::uniform_int_distribution<size_t> view_dist_;

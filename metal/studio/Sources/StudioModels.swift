@@ -199,6 +199,9 @@ struct TrainingParams {
     var undistort: Bool = true
     var alphaMasks: Bool = false
     var invertMasks: Bool = false
+    var optPoses: Bool = false
+    var poseLR: Double = 1.0e-4
+    var poseFromIter: Int = 100
     var outputDir: String = ""
 
     mutating func apply(_ preset: TrainingPreset) {

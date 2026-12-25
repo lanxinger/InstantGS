@@ -77,6 +77,9 @@ namespace fs = std::filesystem;
         _alphaMasks = NO;
         _invertMasks = NO;
         _maxSHDegree = 3;
+        _optPoses = NO;
+        _poseLR = 1.0e-4f;
+        _poseFromIter = 100;
     }
     return self;
 }
@@ -1319,6 +1322,10 @@ void populate_transforms_probe(
         tc.mcmc_grad_weight = config.mcmcGradWeight;
         tc.depth_mode = std::min(3u, config.depthMode);
         tc.lambda_depth = config.lambdaDepth;
+        tc.opt_poses = config.optPoses;
+        tc.pose_lr_init = config.poseLR > 0.0f ? config.poseLR : 1.0e-4f;
+        tc.pose_lr_final = tc.pose_lr_init * 0.01f;
+        tc.pose_from_iter = config.poseFromIter;
         tc.async_pipeline = true;
 
         _rast->set_2dgs(tc.use_2dgs);
@@ -1488,6 +1495,14 @@ void populate_transforms_probe(
         _rast->flush_pending_texture();
         const bool is_2d = _rast->is_2dgs();
         const float cbm = _live->config().compact_box_mult;
+        // Propagate any refined camera poses from --opt-poses into _model.train_cameras.
+        const auto& tv = _live->scene().train_views;
+        if (tv.size() == _model.train_cameras.size()) {
+            for (size_t i = 0; i < tv.size(); ++i) {
+                _model.train_cameras[i].position = tv[i].position;
+                _model.train_cameras[i].rotation = tv[i].rotation;
+            }
+        }
         igs_metal::OwnedGaussianData owned = read_rasterizer_owned(*_rast, is_2d);
         _live.reset();
         _cachedGTTex = nil;

@@ -172,7 +172,7 @@ struct BackwardPreprocessUniforms {
     float filter_2d_var;
     uint32_t has_filter_3d;
     uint32_t has_depth_grad;
-    uint32_t flags;           // bit 0 = is_2dgs, bit 1 = has_normal_grad
+    uint32_t flags;           // bit 0 = is_2dgs, bit 1 = has_normal_grad, bit 2 = opt_pose
 };
 IGS_STATIC_ASSERT(sizeof(BackwardPreprocessUniforms) == 128, "BackwardPreprocessUniforms size");
 

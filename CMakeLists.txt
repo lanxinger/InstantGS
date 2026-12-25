@@ -209,6 +209,13 @@ if(INSTANTGS_BUILD_TESTS)
     )
     target_compile_options(instantgs-metal-wave11-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(instantgs-metal-wave11-test PRIVATE instantgs_metal)
+
+    # Wave 12 verification executable (SE(3) camera pose optimization, extended lens distortion, raw Polycam/Record3D loaders).
+    add_executable(instantgs-metal-wave12-test
+        metal/tests/test_wave12.mm
+    )
+    target_compile_options(instantgs-metal-wave12-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(instantgs-metal-wave12-test PRIVATE instantgs_metal)
 endif()
 
 if(INSTANTGS_BUILD_CLI)

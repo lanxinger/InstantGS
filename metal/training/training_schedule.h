@@ -72,6 +72,13 @@ struct TrainConfig {
     uint32_t mcmc_interval = 50;
     float mcmc_grad_weight = 1.0f;
 
+    // Wave 12: Joint camera SE(3) pose refinement (--opt_poses).
+    bool opt_poses = false;
+    float pose_lr_init = 1.0e-4f;
+    float pose_lr_final = 1.0e-6f;
+    uint32_t pose_from_iter = 100;
+    float pose_reg = 1.0e-4f;
+
     // Densification & pruning.
     uint32_t densify_from_iter = 60;
     uint32_t densify_until_iter = 700;

@@ -44,6 +44,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL alphaMasks;
 @property (nonatomic, assign) BOOL invertMasks;
 @property (nonatomic, assign) uint32_t maxSHDegree;
+@property (nonatomic, assign) BOOL optPoses;
+@property (nonatomic, assign) float poseLR;
+@property (nonatomic, assign) uint32_t poseFromIter;
 @end
 
 @interface IGSTrainingSnapshot : NSObject

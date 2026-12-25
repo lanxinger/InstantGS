@@ -570,6 +570,9 @@ final class StudioViewModel: ObservableObject {
                             let dm = (obj["depth_mode"] as? String) ?? "pearson_disp"
                             self.params.depthMode = (dm == "metric") ? 1 : 3
                         }
+                        if let recOpt = obj["recommend_opt_poses"] as? Bool, recOpt {
+                            self.params.optPoses = true
+                        }
                         let kindStr = (obj["capture_kind"] as? String) ?? newProbe.kind
                         let reg = (obj["registered_views"] as? Int) ?? newProbe.viewCount
                         self.log(.success, "Pose estimation complete (\(kindStr), \(reg) views) -> handing off to Live Metal 4.1 training")
@@ -687,6 +690,9 @@ final class StudioViewModel: ObservableObject {
         cfg.undistort = params.undistort
         cfg.alphaMasks = params.alphaMasks
         cfg.invertMasks = params.invertMasks
+        cfg.optPoses = params.optPoses
+        cfg.poseLR = Float(params.poseLR)
+        cfg.poseFromIter = UInt32(max(0, params.poseFromIter))
 
         let eng = engine
         workerQueue.async { [weak self] in

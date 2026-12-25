@@ -153,6 +153,18 @@ struct ConfigureInspectorView: View {
                             .font(.caption)
                         Toggle("Per-View Affine Appearance", isOn: $vm.params.useAppearance)
                             .font(.caption)
+                        Toggle("Joint Camera Pose Refinement (SE3)", isOn: $vm.params.optPoses)
+                            .font(.caption.weight(.medium))
+                        if vm.params.optPoses {
+                            HStack {
+                                Text("Pose LR")
+                                    .font(.caption2)
+                                Spacer()
+                                Text(String(format: "%.1e", vm.params.poseLR))
+                                    .font(.caption2.monospacedDigit())
+                            }
+                            Slider(value: $vm.params.poseLR, in: 1e-5...1e-3, step: 1e-5)
+                        }
 
                         Divider()
 

@@ -94,26 +94,31 @@ kernel void backward_preprocess(
     device float* grad_sh_rest               [[buffer(14)]],
     device const float* filter_3d_var        [[buffer(15)]],
     device const float* grad_depth_proj      [[buffer(16)]],
-    constant BackwardPreprocessUniforms& u   [[buffer(17)]],
-    uint idx                                 [[thread_position_in_grid]])
+    device atomic<float>* grad_cam_pose      [[buffer(17)]],
+    constant BackwardPreprocessUniforms& u   [[buffer(18)]],
+    uint idx                                 [[thread_position_in_grid]],
+    uint lane                                [[thread_index_in_simdgroup]])
 {
-    if (idx >= u.num_gaussians) return;
+    const bool opt_pose = ((u.flags & 4u) != 0u);
+    float3 pose_gw = float3(0.0f);
+    float3 pose_gv = float3(0.0f);
 
-    const uint64_t i3 = uint64_t(idx) * 3u;
-    const uint64_t i4 = uint64_t(idx) * 4u;
-    const uint64_t i45 = uint64_t(idx) * uint64_t(IGS_SH_REST_VALUES);
+    if (idx < u.num_gaussians) {
+        const uint64_t i3 = uint64_t(idx) * 3u;
+        const uint64_t i4 = uint64_t(idx) * 4u;
+        const uint64_t i45 = uint64_t(idx) * uint64_t(IGS_SH_REST_VALUES);
 
-    // Zero all output gradients first.
-    grad_means3D[i3] = 0.0f; grad_means3D[i3 + 1u] = 0.0f; grad_means3D[i3 + 2u] = 0.0f;
-    grad_scales_raw[i3] = 0.0f; grad_scales_raw[i3 + 1u] = 0.0f; grad_scales_raw[i3 + 2u] = 0.0f;
-    grad_rotations[i4] = 0.0f; grad_rotations[i4 + 1u] = 0.0f; grad_rotations[i4 + 2u] = 0.0f; grad_rotations[i4 + 3u] = 0.0f;
-    grad_opacities[idx] = 0.0f;
-    grad_sh_dc[i3] = 0.0f; grad_sh_dc[i3 + 1u] = 0.0f; grad_sh_dc[i3 + 2u] = 0.0f;
-    for (uint64_t k = 0; k < uint64_t(IGS_SH_REST_VALUES); ++k) {
-        grad_sh_rest[i45 + k] = 0.0f;
-    }
+        // Zero all output gradients first.
+        grad_means3D[i3] = 0.0f; grad_means3D[i3 + 1u] = 0.0f; grad_means3D[i3 + 2u] = 0.0f;
+        grad_scales_raw[i3] = 0.0f; grad_scales_raw[i3 + 1u] = 0.0f; grad_scales_raw[i3 + 2u] = 0.0f;
+        grad_rotations[i4] = 0.0f; grad_rotations[i4 + 1u] = 0.0f; grad_rotations[i4 + 2u] = 0.0f; grad_rotations[i4 + 3u] = 0.0f;
+        grad_opacities[idx] = 0.0f;
+        grad_sh_dc[i3] = 0.0f; grad_sh_dc[i3 + 1u] = 0.0f; grad_sh_dc[i3 + 2u] = 0.0f;
+        for (uint64_t k = 0; k < uint64_t(IGS_SH_REST_VALUES); ++k) {
+            grad_sh_rest[i45 + k] = 0.0f;
+        }
 
-    if (visible_mask[idx] == 0u) return;
+        if (visible_mask[idx] != 0u) {
 
     const uint64_t gbase = uint64_t(idx) * uint64_t(IGS_PROJ_GRAD_FIELDS);
     const float dL_dmx = projected_grads[gbase + IGS_GRAD_MEAN_X];
@@ -330,64 +335,137 @@ kernel void backward_preprocess(
     grad_means3D[i3 + 0u] = total_mean_grad.x;
     grad_means3D[i3 + 1u] = total_mean_grad.y;
     grad_means3D[i3 + 2u] = total_mean_grad.z;
+
+    if (opt_pose) {
+        // Exact left-multiplicative camera-frame SE(3) tangent gradients (w, v):
+        //   R_v' = exp([w]_x) R_v,  t_v' = exp([w]_x) t_v + v.
+        // 1) Position p_c' = exp([w]_x) p_c + v  =>  g_v += dL_dp_cam, g_w += cross(p_c, dL_dp_cam)
+        // 2) Covariance m_k = s_eff[k] * (R_v * R_row_k), u0.k = dot(m_k, J_row0), u1.k = dot(m_k, J_row1)
+        //    => g_w += sum_k cross(m_k, dL_dm_k)
+        // 3) SH view dir c_w' = -R_v'^T t_v' = c_w - R_v^T v  =>  g_v += R_v * dL_dmean_sh
+        const float3 Rv_r0 = float3(u.viewmatrix[0], u.viewmatrix[4], u.viewmatrix[8]);
+        const float3 Rv_r1 = float3(u.viewmatrix[1], u.viewmatrix[5], u.viewmatrix[9]);
+        const float3 Rv_r2 = float3(u.viewmatrix[2], u.viewmatrix[6], u.viewmatrix[10]);
+        const float3 p_cam = float3(px, py, pz);
+        const float3 m0 = s_eff.x * float3(dot(Rv_r0, R_row0), dot(Rv_r1, R_row0), dot(Rv_r2, R_row0));
+        const float3 m1 = s_eff.y * float3(dot(Rv_r0, R_row1), dot(Rv_r1, R_row1), dot(Rv_r2, R_row1));
+        const float3 m2 = s_eff.z * float3(dot(Rv_r0, R_row2), dot(Rv_r1, R_row2), dot(Rv_r2, R_row2));
+        const float3 gm0 = float3(dL_du0.x * J00, dL_du1.x * J11, dL_du0.x * J02 + dL_du1.x * J12);
+        const float3 gm1 = float3(dL_du0.y * J00, dL_du1.y * J11, dL_du0.y * J02 + dL_du1.y * J12);
+        const float3 gm2 = float3(dL_du0.z * J00, dL_du1.z * J11, dL_du0.z * J02 + dL_du1.z * J12);
+        const float3 g_w_cov = cross(m0, gm0) + cross(m1, gm1) + cross(m2, gm2);
+        const float3 g_v_sh = float3(dot(Rv_r0, dL_dmean_sh), dot(Rv_r1, dL_dmean_sh), dot(Rv_r2, dL_dmean_sh));
+        pose_gw = cross(p_cam, dL_dp_cam) + g_w_cov;
+        pose_gv = dL_dp_cam + g_v_sh;
+    }
+        }
+    }
+
+    if (opt_pose) {
+        const float swx = simd_sum(pose_gw.x);
+        const float swy = simd_sum(pose_gw.y);
+        const float swz = simd_sum(pose_gw.z);
+        const float svx = simd_sum(pose_gv.x);
+        const float svy = simd_sum(pose_gv.y);
+        const float svz = simd_sum(pose_gv.z);
+        if (lane == 0u) {
+            if (swx != 0.0f) atomic_fetch_add_explicit(&grad_cam_pose[0], swx, memory_order_relaxed);
+            if (swy != 0.0f) atomic_fetch_add_explicit(&grad_cam_pose[1], swy, memory_order_relaxed);
+            if (swz != 0.0f) atomic_fetch_add_explicit(&grad_cam_pose[2], swz, memory_order_relaxed);
+            if (svx != 0.0f) atomic_fetch_add_explicit(&grad_cam_pose[3], svx, memory_order_relaxed);
+            if (svy != 0.0f) atomic_fetch_add_explicit(&grad_cam_pose[4], svy, memory_order_relaxed);
+            if (svz != 0.0f) atomic_fetch_add_explicit(&grad_cam_pose[5], svz, memory_order_relaxed);
+        }
+    }
 }
 
-// Adds analytical normal-consistency rotation gradients from grad_normal_proj into grad_rotations.
+// Adds analytical normal-consistency rotation gradients from grad_normal_proj into grad_rotations
+// (and optional camera SE(3) rotation gradient into grad_cam_pose[0..2]).
 kernel void backward_add_normal_grad(
     device const float* rotations_raw        [[buffer(0)]],
     device const uint8_t* visible_mask       [[buffer(1)]],
     device const uint8_t* normal_meta        [[buffer(2)]],
     device const float* grad_normal_proj     [[buffer(3)]],
     device float* grad_rotations             [[buffer(4)]],
-    constant BackwardPreprocessUniforms& u   [[buffer(5)]],
-    uint idx                                 [[thread_position_in_grid]])
+    device atomic<float>* grad_cam_pose      [[buffer(5)]],
+    constant BackwardPreprocessUniforms& u   [[buffer(6)]],
+    uint idx                                 [[thread_position_in_grid]],
+    uint lane                                [[thread_index_in_simdgroup]])
 {
-    if (idx >= u.num_gaussians || visible_mask[idx] == 0u) return;
-    const uint64_t n3 = uint64_t(idx) * 3u;
-    const uint64_t i4 = uint64_t(idx) * 4u;
-    const float3 g_ncam = float3(grad_normal_proj[n3], grad_normal_proj[n3 + 1u], grad_normal_proj[n3 + 2u]);
-    if (g_ncam.x == 0.0f && g_ncam.y == 0.0f && g_ncam.z == 0.0f) return;
+    const bool opt_pose = ((u.flags & 4u) != 0u);
+    float3 pose_gw = float3(0.0f);
 
-    const uint8_t meta = normal_meta[idx];
-    const uint32_t axis = meta & 3u;
-    const float s_flip = (meta & 4u) ? -1.0f : 1.0f;
+    if (idx < u.num_gaussians && visible_mask[idx] != 0u) {
+        const uint64_t n3 = uint64_t(idx) * 3u;
+        const uint64_t i4 = uint64_t(idx) * 4u;
+        const float3 g_ncam = float3(grad_normal_proj[n3], grad_normal_proj[n3 + 1u], grad_normal_proj[n3 + 2u]);
+        if (g_ncam.x != 0.0f || g_ncam.y != 0.0f || g_ncam.z != 0.0f) {
+            const uint8_t meta = normal_meta[idx];
+            const uint32_t axis = meta & 3u;
+            const float s_flip = (meta & 4u) ? -1.0f : 1.0f;
 
-    // Backprop through W2C_rot (viewmatrix is W2C^T row-major).
-    const float3 g_nw = s_flip * float3(
-        u.viewmatrix[0] * g_ncam.x + u.viewmatrix[1] * g_ncam.y + u.viewmatrix[2] * g_ncam.z,
-        u.viewmatrix[4] * g_ncam.x + u.viewmatrix[5] * g_ncam.y + u.viewmatrix[6] * g_ncam.z,
-        u.viewmatrix[8] * g_ncam.x + u.viewmatrix[9] * g_ncam.y + u.viewmatrix[10] * g_ncam.z);
+            // Backprop through W2C_rot (viewmatrix is W2C^T row-major).
+            const float3 g_nw = s_flip * float3(
+                u.viewmatrix[0] * g_ncam.x + u.viewmatrix[1] * g_ncam.y + u.viewmatrix[2] * g_ncam.z,
+                u.viewmatrix[4] * g_ncam.x + u.viewmatrix[5] * g_ncam.y + u.viewmatrix[6] * g_ncam.z,
+                u.viewmatrix[8] * g_ncam.x + u.viewmatrix[9] * g_ncam.y + u.viewmatrix[10] * g_ncam.z);
 
-    // Row `axis` of R gets g_nw (G_r0/1/2 are rows of dL/dR, matching covariance convention).
-    float3 G_r0 = float3(0.0f), G_r1 = float3(0.0f), G_r2 = float3(0.0f);
-    if (axis == 0u)      { G_r0 = g_nw; }
-    else if (axis == 1u) { G_r1 = g_nw; }
-    else                 { G_r2 = g_nw; }
+            float3 G_r0 = float3(0.0f), G_r1 = float3(0.0f), G_r2 = float3(0.0f);
+            if (axis == 0u)      { G_r0 = g_nw; }
+            else if (axis == 1u) { G_r1 = g_nw; }
+            else                 { G_r2 = g_nw; }
 
-    const float4 q_raw = float4(rotations_raw[i4], rotations_raw[i4 + 1u], rotations_raw[i4 + 2u], rotations_raw[i4 + 3u]);
-    const float n2 = dot(q_raw, q_raw);
-    const bool q_clamped = (n2 < 1.0e-24f);
-    const float inv_n = rsqrt(max(n2, 1.0e-24f));
-    const float4 q = q_raw * inv_n;
-    const float qr = q.x, qx = q.y, qy = q.z, qz = q.w;
-    const float tr = 2.0f * qr;
-    const float3 ta = 2.0f * float3(qx, qy, qz);
-    const float sym_xy = G_r0.y + G_r1.x;
-    const float sym_xz = G_r0.z + G_r2.x;
-    const float sym_yz = G_r1.z + G_r2.y;
-    const float skw_xy = G_r0.y - G_r1.x;
-    const float skw_xz = G_r2.x - G_r0.z;
-    const float skw_yz = G_r1.z - G_r2.y;
+            const float4 q_raw = float4(rotations_raw[i4], rotations_raw[i4 + 1u], rotations_raw[i4 + 2u], rotations_raw[i4 + 3u]);
+            const float n2 = dot(q_raw, q_raw);
+            const bool q_clamped = (n2 < 1.0e-24f);
+            const float inv_n = rsqrt(max(n2, 1.0e-24f));
+            const float4 q = q_raw * inv_n;
+            const float qr = q.x, qx = q.y, qy = q.z, qz = q.w;
+            const float tr = 2.0f * qr;
+            const float3 ta = 2.0f * float3(qx, qy, qz);
+            const float sym_xy = G_r0.y + G_r1.x;
+            const float sym_xz = G_r0.z + G_r2.x;
+            const float sym_yz = G_r1.z + G_r2.y;
+            const float skw_xy = G_r0.y - G_r1.x;
+            const float skw_xz = G_r2.x - G_r0.z;
+            const float skw_yz = G_r1.z - G_r2.y;
 
-    const float4 dL_dq = float4(
-        ta.z * skw_xy + ta.y * skw_xz + ta.x * skw_yz,
-        ta.y * sym_xy + ta.z * sym_xz + tr * skw_yz - 4.0f * qx * (G_r1.y + G_r2.z),
-        ta.x * sym_xy + tr * skw_xz + ta.z * sym_yz - 4.0f * qy * (G_r0.x + G_r2.z),
-        tr * skw_xy + ta.x * sym_xz + ta.y * sym_yz - 4.0f * qz * (G_r0.x + G_r1.y));
-    const float g_dot_q = q_clamped ? 0.0f : dot(dL_dq, q);
-    const float4 dL_dq_raw = (dL_dq - q * g_dot_q) * inv_n;
-    grad_rotations[i4 + 0u] += dL_dq_raw.x;
-    grad_rotations[i4 + 1u] += dL_dq_raw.y;
-    grad_rotations[i4 + 2u] += dL_dq_raw.z;
-    grad_rotations[i4 + 3u] += dL_dq_raw.w;
+            const float4 dL_dq = float4(
+                ta.z * skw_xy + ta.y * skw_xz + ta.x * skw_yz,
+                ta.y * sym_xy + ta.z * sym_xz + tr * skw_yz - 4.0f * qx * (G_r1.y + G_r2.z),
+                ta.x * sym_xy + tr * skw_xz + ta.z * sym_yz - 4.0f * qy * (G_r0.x + G_r2.z),
+                tr * skw_xy + ta.x * sym_xz + ta.y * sym_yz - 4.0f * qz * (G_r0.x + G_r1.y));
+            const float g_dot_q = q_clamped ? 0.0f : dot(dL_dq, q);
+            const float4 dL_dq_raw = (dL_dq - q * g_dot_q) * inv_n;
+            grad_rotations[i4 + 0u] += dL_dq_raw.x;
+            grad_rotations[i4 + 1u] += dL_dq_raw.y;
+            grad_rotations[i4 + 2u] += dL_dq_raw.z;
+            grad_rotations[i4 + 3u] += dL_dq_raw.w;
+
+            if (opt_pose) {
+                const float3 R0 = float3(1.0f - 2.0f * (qy * qy + qz * qz), 2.0f * (qx * qy - qr * qz), 2.0f * (qx * qz + qr * qy));
+                const float3 R1 = float3(2.0f * (qx * qy + qr * qz), 1.0f - 2.0f * (qx * qx + qz * qz), 2.0f * (qy * qz - qr * qx));
+                const float3 R2 = float3(2.0f * (qx * qz - qr * qy), 2.0f * (qy * qz + qr * qx), 1.0f - 2.0f * (qx * qx + qy * qy));
+                const float3 n_world = s_flip * ((axis == 0u) ? float3(R0.x, R1.x, R2.x)
+                                               : ((axis == 1u) ? float3(R0.y, R1.y, R2.y)
+                                                               : float3(R0.z, R1.z, R2.z)));
+                const float3 n_cam = float3(
+                    u.viewmatrix[0] * n_world.x + u.viewmatrix[4] * n_world.y + u.viewmatrix[8] * n_world.z,
+                    u.viewmatrix[1] * n_world.x + u.viewmatrix[5] * n_world.y + u.viewmatrix[9] * n_world.z,
+                    u.viewmatrix[2] * n_world.x + u.viewmatrix[6] * n_world.y + u.viewmatrix[10] * n_world.z);
+                pose_gw = cross(n_cam, g_ncam);
+            }
+        }
+    }
+
+    if (opt_pose) {
+        const float swx = simd_sum(pose_gw.x);
+        const float swy = simd_sum(pose_gw.y);
+        const float swz = simd_sum(pose_gw.z);
+        if (lane == 0u) {
+            if (swx != 0.0f) atomic_fetch_add_explicit(&grad_cam_pose[0], swx, memory_order_relaxed);
+            if (swy != 0.0f) atomic_fetch_add_explicit(&grad_cam_pose[1], swy, memory_order_relaxed);
+            if (swz != 0.0f) atomic_fetch_add_explicit(&grad_cam_pose[2], swz, memory_order_relaxed);
+        }
+    }
 }

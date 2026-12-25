@@ -985,7 +985,8 @@ void MetalRasterizer::encode_backward_preprocess_indirect(
     MetalBuffer& grad_opacities,
     MetalBuffer& grad_sh_dc,
     MetalBuffer& grad_sh_rest,
-    const MetalBuffer* grad_depth_proj) {
+    const MetalBuffer* grad_depth_proj,
+    MetalBuffer* grad_cam_pose) {
     if (count_ == 0u) return;
     void* dev = ctx_.mtl_device();
     const size_t P = static_cast<size_t>(count_);
@@ -997,6 +998,12 @@ void MetalRasterizer::encode_backward_preprocess_indirect(
     grad_sh_rest.resize(dev, P * IGS_SH_REST_VALUES * sizeof(float));
 
     const bool has_dg = (grad_depth_proj != nullptr && grad_depth_proj->valid());
+    const bool opt_pose = (grad_cam_pose != nullptr);
+    if (opt_pose) {
+        grad_cam_pose->resize(dev, 6u * sizeof(float));
+    } else if (!dummy_pose_grad_.valid()) {
+        dummy_pose_grad_.resize(dev, 6u * sizeof(float));
+    }
     BackwardPreprocessUniforms bpu{};
     std::memcpy(bpu.viewmatrix, cam.viewmatrix, sizeof(bpu.viewmatrix));
     bpu.cam_pos[0] = cam.campos[0];
@@ -1013,12 +1020,13 @@ void MetalRasterizer::encode_backward_preprocess_indirect(
     bpu.filter_2d_var = filter_2d_var_;
     bpu.has_filter_3d = has_filter_3d_ ? 1u : 0u;
     bpu.has_depth_grad = has_dg ? 1u : 0u;
-    bpu.flags = is_2dgs_ ? 1u : 0u;
+    bpu.flags = (is_2dgs_ ? 1u : 0u) | (opt_pose ? 4u : 0u);
 
     BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
     BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
     BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
     BufferBinding dg = has_dg ? grad_depth_proj->binding() : opacities_.binding();
+    BufferBinding pg = opt_pose ? grad_cam_pose->binding() : dummy_pose_grad_.binding();
 
     ctx_.encode_compute_indirect(encoder, "backward_preprocess",
                                  {means3D_.binding(), scales_raw_.binding(), rotations_.binding(),
@@ -1026,7 +1034,7 @@ void MetalRasterizer::encode_backward_preprocess_indirect(
                                   visible_mask_.binding(), projected_grads_buf.binding(),
                                   grad_means3D.binding(), grad_scales_raw.binding(), grad_rotations.binding(),
                                   grad_opacities.binding(), grad_sh_dc.binding(), grad_sh_rest.binding(),
-                                  f3d, dg},
+                                  f3d, dg, pg},
                                  {{&bpu, sizeof(bpu)}},
                                  indirect_state_.binding(offsetof(IndirectPipelineState, args_bwd_prep)),
                                  128, 1, 1, true);
@@ -2052,8 +2060,16 @@ void MetalRasterizer::encode_backward_add_normal_grad(
     float scale_modifier,
     const MetalBuffer& grad_normal_proj_buf,
     MetalBuffer& grad_rotations,
-    bool indirect) {
+    bool indirect,
+    MetalBuffer* grad_cam_pose) {
     if (count_ == 0u || !normal_meta_.valid() || !grad_normal_proj_buf.valid()) return;
+    void* dev = ctx_.mtl_device();
+    const bool opt_pose = (grad_cam_pose != nullptr);
+    if (opt_pose) {
+        grad_cam_pose->resize(dev, 6u * sizeof(float));
+    } else if (!dummy_pose_grad_.valid()) {
+        dummy_pose_grad_.resize(dev, 6u * sizeof(float));
+    }
     BackwardPreprocessUniforms bpu{};
     std::memcpy(bpu.viewmatrix, cam.viewmatrix, sizeof(bpu.viewmatrix));
     bpu.cam_pos[0] = cam.campos[0];
@@ -2063,12 +2079,13 @@ void MetalRasterizer::encode_backward_add_normal_grad(
     bpu.focal_y = static_cast<float>(height) / (2.0f * cam.tan_fovy);
     bpu.scale_modifier = scale_modifier;
     bpu.num_gaussians = count_;
-    bpu.flags = (is_2dgs_ ? 1u : 0u) | 2u;
+    bpu.flags = (is_2dgs_ ? 1u : 0u) | 2u | (opt_pose ? 4u : 0u);
+    BufferBinding pg = opt_pose ? grad_cam_pose->binding() : dummy_pose_grad_.binding();
     if (indirect) {
         ctx_.encode_compute_indirect(encoder, "backward_add_normal_grad",
                                      {rotations_.binding(), visible_mask_.binding(),
                                       normal_meta_.binding(), grad_normal_proj_buf.binding(),
-                                      grad_rotations.binding()},
+                                      grad_rotations.binding(), pg},
                                      {{&bpu, sizeof(bpu)}},
                                      indirect_state_.binding(offsetof(IndirectPipelineState, args_bwd_prep)),
                                      128, 1, 1, true);
@@ -2076,7 +2093,7 @@ void MetalRasterizer::encode_backward_add_normal_grad(
         ctx_.encode_compute(encoder, "backward_add_normal_grad",
                             {rotations_.binding(), visible_mask_.binding(),
                              normal_meta_.binding(), grad_normal_proj_buf.binding(),
-                             grad_rotations.binding()},
+                             grad_rotations.binding(), pg},
                             {{&bpu, sizeof(bpu)}},
                             count_, 1, 1, 128, 1, 1, true);
     }
@@ -2382,7 +2399,8 @@ void MetalRasterizer::encode_backward_preprocess(
     MetalBuffer& grad_opacities,
     MetalBuffer& grad_sh_dc,
     MetalBuffer& grad_sh_rest,
-    const MetalBuffer* grad_depth_proj) {
+    const MetalBuffer* grad_depth_proj,
+    MetalBuffer* grad_cam_pose) {
     if (count_ == 0u) return;
     void* dev = ctx_.mtl_device();
     const size_t P = static_cast<size_t>(count_);
@@ -2394,6 +2412,12 @@ void MetalRasterizer::encode_backward_preprocess(
     grad_sh_rest.resize(dev, P * IGS_SH_REST_VALUES * sizeof(float));
 
     const bool has_dg = (grad_depth_proj != nullptr && grad_depth_proj->valid());
+    const bool opt_pose = (grad_cam_pose != nullptr);
+    if (opt_pose) {
+        grad_cam_pose->resize(dev, 6u * sizeof(float));
+    } else if (!dummy_pose_grad_.valid()) {
+        dummy_pose_grad_.resize(dev, 6u * sizeof(float));
+    }
     BackwardPreprocessUniforms bpu{};
     std::memcpy(bpu.viewmatrix, cam.viewmatrix, sizeof(bpu.viewmatrix));
     bpu.cam_pos[0] = cam.campos[0];
@@ -2410,12 +2434,13 @@ void MetalRasterizer::encode_backward_preprocess(
     bpu.filter_2d_var = filter_2d_var_;
     bpu.has_filter_3d = has_filter_3d_ ? 1u : 0u;
     bpu.has_depth_grad = has_dg ? 1u : 0u;
-    bpu.flags = is_2dgs_ ? 1u : 0u;
+    bpu.flags = (is_2dgs_ ? 1u : 0u) | (opt_pose ? 4u : 0u);
 
     BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
     BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
     BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
     BufferBinding dg = has_dg ? grad_depth_proj->binding() : opacities_.binding();
+    BufferBinding pg = opt_pose ? grad_cam_pose->binding() : dummy_pose_grad_.binding();
 
     ctx_.encode_compute(encoder, "backward_preprocess",
                         {means3D_.binding(),
@@ -2434,7 +2459,8 @@ void MetalRasterizer::encode_backward_preprocess(
                          grad_sh_dc.binding(),
                          grad_sh_rest.binding(),
                          f3d,
-                         dg},
+                         dg,
+                         pg},
                         {{&bpu, sizeof(bpu)}},
                         count_, 1, 1, 128, 1, 1);
 }
@@ -2451,16 +2477,21 @@ double MetalRasterizer::backward_preprocess(
     MetalBuffer& grad_sh_dc,
     MetalBuffer& grad_sh_rest,
     void* external_cmd_buf,
-    const MetalBuffer* grad_depth_proj) {
+    const MetalBuffer* grad_depth_proj,
+    MetalBuffer* grad_cam_pose) {
     if (compact_fp16_) {
         throw std::runtime_error("MetalRasterizer: training requires FP32 layout; call disable_compact_fp16() first");
     }
     if (count_ == 0u) return 0.0;
     void* cb = external_cmd_buf ? external_cmd_buf : ctx_.begin_command_buffer();
     void* enc = ctx_.begin_compute_encoder(cb);
+    if (grad_cam_pose) {
+        grad_cam_pose->resize(ctx_.mtl_device(), 6u * sizeof(float));
+        ctx_.encode_fill_buffer(enc, grad_cam_pose->binding(), 6u * sizeof(float), 0u, false);
+    }
     encode_backward_preprocess(enc, cam, width, height, scale_modifier, projected_grads_buf,
                                grad_means3D, grad_scales_raw, grad_rotations, grad_opacities,
-                               grad_sh_dc, grad_sh_rest, grad_depth_proj);
+                               grad_sh_dc, grad_sh_rest, grad_depth_proj, grad_cam_pose);
     MetalContext::end_compute_encoder(enc);
     if (!external_cmd_buf) {
         return MetalContext::commit_and_wait(cb);

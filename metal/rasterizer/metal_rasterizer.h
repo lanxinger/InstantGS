@@ -202,7 +202,8 @@ public:
         float scale_modifier,
         const MetalBuffer& grad_normal_proj_buf,
         MetalBuffer& grad_rotations,
-        bool indirect = false);
+        bool indirect = false,
+        MetalBuffer* grad_cam_pose = nullptr);
 
     void encode_backward_preprocess_indirect(
         void* encoder,
@@ -216,7 +217,8 @@ public:
         MetalBuffer& grad_opacities,
         MetalBuffer& grad_sh_dc,
         MetalBuffer& grad_sh_rest,
-        const MetalBuffer* grad_depth_proj = nullptr);
+        const MetalBuffer* grad_depth_proj = nullptr,
+        MetalBuffer* grad_cam_pose = nullptr);
 
     void encode_forward_training_render(
         void* encoder,
@@ -273,7 +275,8 @@ public:
         MetalBuffer& grad_opacities,
         MetalBuffer& grad_sh_dc,
         MetalBuffer& grad_sh_rest,
-        const MetalBuffer* grad_depth_proj = nullptr);
+        const MetalBuffer* grad_depth_proj = nullptr,
+        MetalBuffer* grad_cam_pose = nullptr);
 
     // Wave 6: Mip-Splatting 2D screen-space low-pass filter & 3D smoothing filter.
     void set_filter_2d_var(float v) { filter_2d_var_ = v; }
@@ -333,7 +336,8 @@ public:
         MetalBuffer& grad_sh_dc,
         MetalBuffer& grad_sh_rest,
         void* external_cmd_buf = nullptr,
-        const MetalBuffer* grad_depth_proj = nullptr);
+        const MetalBuffer* grad_depth_proj = nullptr,
+        MetalBuffer* grad_cam_pose = nullptr);
 
     // Direct GPU parameter buffer accessors (for in-place Adam, densification, and PLY export).
     uint32_t sh_degree() const { return sh_degree_; }
@@ -493,6 +497,7 @@ private:
 
     // Wave 7: GPU-driven indirect pipeline state.
     MetalBuffer indirect_state_;
+    MetalBuffer dummy_pose_grad_;
     uint32_t indirect_pair_capacity_ = 0;
     uint32_t last_pairs_ = 0;
     uint32_t last_indirect_total_ = 0;
