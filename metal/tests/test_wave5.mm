@@ -59,6 +59,29 @@ void write_png_rgb(const std::string& path, uint32_t W, uint32_t H, const std::v
     }
 }
 
+void write_png_rgba(const std::string& path, uint32_t W, uint32_t H, const std::vector<uint8_t>& rgba) {
+    @autoreleasepool {
+        fs::create_directories(fs::path(path).parent_path());
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGDataProviderRef dp = CGDataProviderCreateWithData(nullptr, rgba.data(), rgba.size(), nullptr);
+        CGImageRef img = CGImageCreate(
+            W, H, 8, 32, W * 4u, cs,
+            static_cast<CGBitmapInfo>(kCGBitmapByteOrderDefault) |
+                static_cast<CGBitmapInfo>(kCGImageAlphaLast),
+            dp, nullptr, false, kCGRenderingIntentDefault);
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+        CGImageDestinationRef dst = CGImageDestinationCreateWithURL(
+            (__bridge CFURLRef)url, (__bridge CFStringRef)UTTypePNG.identifier, 1, nullptr);
+        CGImageDestinationAddImage(dst, img, nullptr);
+        const bool ok = CGImageDestinationFinalize(dst);
+        CFRelease(dst);
+        CGImageRelease(img);
+        CGDataProviderRelease(dp);
+        CGColorSpaceRelease(cs);
+        if (!ok) throw std::runtime_error("Failed to write RGBA PNG: " + path);
+    }
+}
+
 void write_png_gray(const std::string& path, uint32_t W, uint32_t H, const std::vector<uint8_t>& gray) {
     @autoreleasepool {
         fs::create_directories(fs::path(path).parent_path());
@@ -993,6 +1016,59 @@ void test_9_codex_wave5_regressions(MetalContext& ctx) {
             fs::remove_all(db);
         }
         check(max_diff == 0, "masked downscale was not bit-exact invariant to ignored RGB");
+
+        // 9f-alpha: --alpha_masks downscale must ignore alpha=127 neighbors before resizing RGB.
+        auto make_alpha_scene = [&](const std::string& dir, uint8_t bad_r, uint8_t bad_g, uint8_t bad_b) {
+            fs::remove_all(dir);
+            fs::create_directories(dir + "/images");
+            std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+            for (uint32_t y = 0; y < H; ++y) {
+                for (uint32_t x = 0; x < W; ++x) {
+                    const size_t p = size_t(y) * W + x;
+                    if (x < 31u) {
+                        rgba[4 * p + 0] = 40u; rgba[4 * p + 1] = 80u; rgba[4 * p + 2] = 120u; rgba[4 * p + 3] = 255u;
+                    } else {
+                        rgba[4 * p + 0] = bad_r; rgba[4 * p + 1] = bad_g; rgba[4 * p + 2] = bad_b; rgba[4 * p + 3] = 127u;
+                    }
+                }
+            }
+            write_png_rgba(dir + "/images/0000.png", W, H, rgba);
+            std::ofstream jf(dir + "/transforms.json");
+            jf << "{\n\"w\":64,\"h\":64,\"camera_angle_x\":0.9,\"frames\":[\n"
+               << "{\"file_path\":\"images/0000.png\","
+               << "\"transform_matrix\":[[1,0,0,0],[0,1,0,0],[0,0,1,2],[0,0,0,1]]}\n]}\n";
+            jf.close();
+            SceneLoadOptions opts{};
+            opts.resolution = 2;
+            opts.alpha_masks = true;
+            opts.masks_dir = "none";
+            return load_scene(ctx, dir, opts);
+        };
+        {
+            const std::string da = "/tmp/igs_wave5_ares_a", db = "/tmp/igs_wave5_ares_b";
+            auto sa = make_alpha_scene(da, 255u, 0u, 0u);
+            auto sb = make_alpha_scene(db, 0u, 255u, 255u);
+            const auto& va = sa.train_views[0];
+            const auto& vb = sb.train_views[0];
+            const size_t plane = size_t(va.width) * va.height;
+            check(va.has_mask && std::memcmp(va.mask_chw.data(), vb.mask_chw.data(), plane) == 0,
+                  "alpha downscale mask mismatch");
+            const uint8_t* ra = va.image_chw.data_as<uint8_t>();
+            const uint8_t* rb = vb.image_chw.data_as<uint8_t>();
+            const uint8_t* m = va.mask_chw.data_as<uint8_t>();
+            for (size_t i = 0; i < plane; ++i) {
+                if (m[i] == 0u) continue;
+                for (size_t c = 0; c < 3u; ++c) {
+                    max_diff = std::max(max_diff, std::abs(int(ra[c * plane + i]) - int(rb[c * plane + i])));
+                }
+                check(std::abs(int(ra[i]) - 40) <= 1 && std::abs(int(ra[plane + i]) - 80) <= 1 &&
+                      std::abs(int(ra[2 * plane + i]) - 120) <= 1,
+                      "alpha downscale RGB contaminated by alpha=127 pixels");
+            }
+            check(max_diff == 0, "alpha downscale was not bit-exact invariant to ignored RGB");
+            fs::remove_all(da);
+            fs::remove_all(db);
+        }
 
         // 9g: Streaming release during load (train keeps mips only; test releases full-res immediately).
         const std::string ds = "/tmp/igs_wave5_stream_load";

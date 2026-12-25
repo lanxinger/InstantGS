@@ -912,9 +912,9 @@ void decode_raw_view(
         out_w = W;
         out_h = H;
 
-        // Decode at native resolution before resizing whenever an external mask (or inverted alpha mask)
+        // Decode at native resolution before resizing whenever any mask (external or alpha)
         // is combined with resampling, so ignored pixels never bleed into valid RGB targets.
-        const bool mask_before_resize = (!mask_path.empty() || (use_alpha_mask && invert_mask)) && (img_w != W || img_h != H);
+        const bool mask_before_resize = (!mask_path.empty() || use_alpha_mask) && (img_w != W || img_h != H);
         const uint32_t dec_w = mask_before_resize ? img_w : W;
         const uint32_t dec_h = mask_before_resize ? img_h : H;
 
