@@ -1515,7 +1515,7 @@ void export_sog(const std::string& path, const ExportGaussianData& data, const S
     @autoreleasepool {
         NSMutableDictionary* meta = [NSMutableDictionary dictionary];
         meta[@"version"] = @3;
-        meta[@"asset"] = @{@"generator": @"instantgs-metal v0.8.0"};
+        meta[@"asset"] = @{@"generator": @"instantgs-metal v0.9.0"};
         meta[@"count"] = @(P);
         if (!data.model.empty()) {
             meta[@"model"] = [NSString stringWithUTF8String:data.model.c_str()];
