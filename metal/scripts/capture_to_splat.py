@@ -192,6 +192,7 @@ def main() -> int:
     ap.add_argument("--low-vram", action="store_true", help="Force bounded LRU image cache")
     ap.add_argument("--mesh-res", type=int, default=256, help="TSDF grid max resolution for USDZ export")
     ap.add_argument("--mesh-views", type=int, default=64, help="Views integrated into TSDF")
+    ap.add_argument("--no-sog", action="store_true", help="Skip PlayCanvas SOG v3 export")
     ap.add_argument("--no-usdz", action="store_true", help="Skip TSDF USDZ mesh export")
     ap.add_argument("--train-bin", default=None, help="Explicit path to instantgs-train binary")
     args = ap.parse_args()
@@ -207,6 +208,7 @@ def main() -> int:
     model_dir = out_dir / "model"
     splat_out = out_dir / "scene.splat"
     spz_out = out_dir / "scene.spz"
+    sog_out = out_dir / "scene.sog"
     usdz_out = out_dir / "scene.usdz"
 
     cmd = [
@@ -219,6 +221,8 @@ def main() -> int:
         "--export_splat", str(splat_out),
         "--export_spz", str(spz_out),
     ]
+    if not args.no_sog:
+        cmd.extend(["--export_sog", str(sog_out)])
     if args.eval:
         cmd.append("--eval")
     if not args.no_bilagrid:

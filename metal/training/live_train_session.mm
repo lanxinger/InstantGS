@@ -316,4 +316,8 @@ void LiveTrainSession::export_spz(const std::string& path, uint8_t fractional_bi
     trainer_->export_spz(path, fractional_bits);
 }
 
+void LiveTrainSession::export_sog(const std::string& path, uint32_t sh_palette_size) const {
+    trainer_->export_sog(path, sh_palette_size);
+}
+
 }  // namespace igs_metal

@@ -305,6 +305,7 @@ public:
     void export_ply(const std::string& path) const;
     void export_splat(const std::string& path) const;
     void export_spz(const std::string& path, uint8_t fractional_bits = 12) const;
+    void export_sog(const std::string& path, uint32_t sh_palette_size = 0) const;
 
     MetalBuffer& pred_buf() { return pred_chw_; }
     MetalBuffer& pred_depth_buf() { return pred_depth_; }

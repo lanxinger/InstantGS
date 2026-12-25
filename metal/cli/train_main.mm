@@ -40,7 +40,7 @@ constexpr const char* kUsage =
     "[--bilagrid] [--bilagrid_lr F] [--bilagrid_tv F] "
     "[--2dgs] [--lambda_normal F] [--normal_from_iter N] "
     "[--low_vram] [--image_cache_mb N] "
-    "[--export_splat PATH] [--export_spz PATH] "
+    "[--export_splat PATH] [--export_spz PATH] [--export_sog PATH] [--sog_palette N] "
     "[--export_mesh PATH] [--export_usdz PATH] [--mesh_res N] [--mesh_views N]";
 
 constexpr float kShC0 = 0.28209479177387814f;
@@ -95,7 +95,8 @@ EvalMetrics eval_views_metrics(
 int main(int argc, char** argv) {
     try {
         std::string source_path, model_path;
-        std::string export_splat_path, export_spz_path, export_mesh_path, export_usdz_path;
+        std::string export_splat_path, export_spz_path, export_sog_path, export_mesh_path, export_usdz_path;
+        uint32_t sog_palette = 0;
         uint32_t mesh_res = 256;
         uint32_t mesh_views = 64;
         bool lambda_normal_explicit = false;
@@ -205,6 +206,10 @@ int main(int argc, char** argv) {
                 export_splat_path = next();
             } else if (a == "--export_spz") {
                 export_spz_path = next();
+            } else if (a == "--export_sog") {
+                export_sog_path = next();
+            } else if (a == "--sog_palette") {
+                sog_palette = static_cast<uint32_t>(std::max(0, std::stoi(next())));
             } else if (a == "--bilagrid") {
                 cfg.use_bilagrid = true;
             } else if (a == "--bilagrid_lr") {
@@ -603,6 +608,22 @@ int main(int argc, char** argv) {
             const double mb = double(std::filesystem::file_size(export_spz_path)) / (1024.0 * 1024.0);
             std::printf("Exported .spz to %s (%.2f MB, %.2fx vs PLY)\n",
                         export_spz_path.c_str(), mb, mb > 0.0 ? ply_mb / mb : 0.0);
+        }
+        if (!export_sog_path.empty()) {
+            const auto t_s0 = std::chrono::steady_clock::now();
+            trainer.export_sog(export_sog_path, sog_palette);
+            const double s_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_s0).count();
+            double bytes = 0.0;
+            if (std::filesystem::is_directory(export_sog_path)) {
+                for (const auto& entry : std::filesystem::directory_iterator(export_sog_path)) {
+                    if (entry.is_regular_file()) bytes += double(entry.file_size());
+                }
+            } else if (std::filesystem::is_regular_file(export_sog_path)) {
+                bytes = double(std::filesystem::file_size(export_sog_path));
+            }
+            const double mb = bytes / (1024.0 * 1024.0);
+            std::printf("Exported .sog (v3) to %s (%.2f MB, %.2fx vs PLY) in %.2fs\n",
+                        export_sog_path.c_str(), mb, mb > 0.0 ? ply_mb / mb : 0.0, s_s);
         }
         if (!export_mesh_path.empty() || !export_usdz_path.empty()) {
             igs_metal::TSDFExtractConfig mcfg{};

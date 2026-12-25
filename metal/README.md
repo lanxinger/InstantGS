@@ -134,12 +134,15 @@ Example:
 | `--sh_degree` | `3` | Maximum spherical harmonics degree (`0..3`) |
 | `--export_splat PATH` | off | Export antimatter15 / web-viewer `.splat` (32 B/Gaussian) |
 | `--export_spz PATH` | off | Export Niantic Scaniverse `.spz` v2 (gzip via `libz`) |
+| `--export_sog PATH` | off | Export PlayCanvas **SOG v3** (`.sog` ZIP bundle, or directory / `meta.json`; static `libwebp` lossless, ImageIO PNG fallback) |
+| `--sog_palette N` | `0` (auto) | Fixed SH palette size for `--export_sog` (`0` = exact for `P <= 1024`, up to `16384` auto, max `262144`) |
 
 ## Native Metal Viewer & Live Training (`instantgs-viewer`)
 
-View a trained checkpoint, or open a standalone `.spz`, `.splat`, or `.ply` directly (auto-framed orbit cameras):
+View a trained checkpoint, or open a standalone `.sog` (v2/v3), SOG `meta.json`/folder, `.spz`, `.splat`, or `.ply` directly (auto-framed orbit cameras):
 ```bash
 ./build/instantgs-viewer -m ./out/truck_1k
+./build/instantgs-viewer ./out/truck.sog
 ./build/instantgs-viewer ./out/truck.spz
 ./build/instantgs-viewer ./out/truck.splat
 ```
@@ -166,8 +169,8 @@ Headless split-screen Ground Truth comparison PNG:
 Controls:
 - **Camera**: `W A S D` move, `Q / E` down/up, `RMB + drag` look, `RMB + wheel` speed, `Shift` faster, `U / O` roll
 - **Modes & inspection**: `V` Free/Follow camera, `Space` pause follow, `Left / Right` step camera, `P` snap nearest, `C` toggle camera frustums, `Mode` dropdown (`Splats` / `Depth` / `Initial Points` / `Ellipsoids`), `2D Filter` selector (`Mip 0.1` / `EWA 0.3` / `Off`), `FX Spat` / `FX Temp` selectors (`Off` / `0.67x` / `0.5x`, CLI `--upscale FLOAT --upscale_mode spatial|temporal`), `M` toggle Quant8/FP32 SH precision (with live VRAM readout), `Min α` / `Max scale` filters (`--min-opacity`, `--max-scale`), `Exposure` / `Gamma` sliders (`--exposure`, `--gamma`)
-- **Keyframes & drag-and-drop**: `B` add camera keyframe (`Play`, `Save JSON`, `Clear`, `Export MP4` in panel; load via `--keyframes PATH.json`), drag-and-drop `.spz` / `.splat` / `.ply` / model folder onto the window to hot-reload
-- **Live training**: `T` pause/resume training, `G` toggle split-screen Ground Truth comparison (drag divider with LMB), `K` save checkpoint PLY (`+1` step, `steps/frame` cycle `1/2/4/8`, `Save SPZ`, and `Save Splat` in UI panel)
+- **Keyframes & drag-and-drop**: `B` add camera keyframe (`Play`, `Save JSON`, `Clear`, `Export MP4` in panel; load via `--keyframes PATH.json`), drag-and-drop `.sog` / `meta.json` / `.spz` / `.splat` / `.ply` / model folder onto the window to hot-reload
+- **Live training**: `T` pause/resume training, `G` toggle split-screen Ground Truth comparison (drag divider with LMB), `K` save checkpoint PLY (`+1` step, `steps/frame` cycle `1/2/4/8`, `SPZ`, `SOG`, and `Splat` export buttons in UI panel)
 - **General**: `H` hide UI, `F11` fullscreen, `Esc` quit
 
 ## Verified Apple M4 Pro Benchmarks
@@ -289,6 +292,8 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (`1,000` iterations, `--eval
 | `train -r 2 1k --bilagrid` | 551,748 | **18.72** | **53.4** | **1,379.2 MB** | **21.11 / 0.7835** | **20.01 / 0.7666** (`+0.56 dB` vs Wave 3/4) |
 
 *TSDF mesh on `playroom` (`--mesh_res 128 --mesh_views 48`): **`277,377` verts / `541,314` tris** extracted in **`0.09s`**, exported to `37.19 MB` `.usdz` (validated with Apple `/usr/bin/usdchecker`: `Success!`).*
+
+*PlayCanvas SOG v3 compression on `playroom` (`-r 2 --iterations 1000 --mip_splatting`, `323,342` Gaussians, SH deg 3): `.ply` **`72.78 MB`** → `.spz` **`5.55 MB` (`13.11×`)** → **`.sog` v3 `4.86 MB` (`14.98×` vs PLY)** in **`4.80s`** (`shN.count = 16,384`, lossless WebP via statically linked `libwebp`, zero runtime dylib deps).*
 
 *Note: `Test LPIPS` uses real AlexNet LPIPS (`lpips 0.1.4` on PyTorch MPS) evaluated over held-out `i % 8 == 0` views. On `playroom`, held-out test quality peaks around 3k–7k iterations before mildly overfitting at 30k (`35.66 dB` train vs `28.53 dB` test).*
 

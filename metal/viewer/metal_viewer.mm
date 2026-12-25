@@ -54,7 +54,7 @@ constexpr const char* kUsage =
     "instantgs-viewer [-m MODEL_OR_FILE | FILE] [--iteration N] [--headless-png PATH] [--width W] [--height H] "
     "[--mode splats|depth|points|ellipsoids] [--cameras] [--scale S] [--min-opacity A] [--max-scale S] "
     "[--exposure EV] [--gamma G] [--upscale F] [--upscale_mode spatial|temporal] [--keyframes PATH.json]\n"
-    "  FILE may be a model directory, .spz, .splat, or standalone .ply\n"
+    "  FILE may be a model directory, .sog (v2/v3), SOG meta.json, .spz, .splat, or standalone .ply\n"
     "  Export: [--export-frames DIR] [--export-video PATH.mp4] [--num-frames N] [--video-fps F] [--keyframes PATH.json]\n"
     "Live training: instantgs-viewer --train -s SOURCE_PATH [-m OUT_MODEL] [-i images] [-r RES] "
     "[--iterations N] [--steps-per-frame K] [--split-gt RATIO] [--eval] [--white_background] "
@@ -69,7 +69,7 @@ enum class CameraMode { Free, Follow };
 enum class UpscaleMode { Spatial = 0, Temporal = 1 };
 enum class UiAction {
     None, ToggleCamera, TogglePause, Snap, Previous, Next, Jump,
-    ToggleTrainPause, TrainSingleStep, SaveCheckpoint, SaveSpz, SaveSplat,
+    ToggleTrainPause, TrainSingleStep, SaveCheckpoint, SaveSpz, SaveSog, SaveSplat,
     CycleStepsPerFrame, ToggleSplitGT, ToggleShMode,
     AddKeyframe, ClearKeyframes, PlayKeyframes, SaveKeyframes, ExportKeyframeVideo
 };
@@ -482,6 +482,8 @@ struct StagedViewerScene {
     std::vector<float> sh_rest_f;
     uint32_t sh_degree = 0;
     float compact_box_mult = 0.25f;
+    bool is_2dgs = false;
+    float sog_filter_2d_var = -1.0f;
     std::string log_msg;
 };
 
@@ -491,14 +493,22 @@ StagedViewerScene stage_viewer_scene(
     int win_w, int win_h,
     igs_metal::MetalContext& ctx) {
     StagedViewerScene st{};
-    const std::string ext = std::filesystem::is_regular_file(path) ? lower_ext(path) : "";
-    if (ext == ".spz" || ext == ".splat") {
+    const bool is_file = std::filesystem::is_regular_file(path);
+    const std::string ext = is_file ? lower_ext(path) : "";
+    const std::string fname = std::filesystem::path(path).filename().string();
+    const bool is_sog_dir = std::filesystem::is_directory(path) &&
+                            std::filesystem::is_regular_file(std::filesystem::path(path) / "meta.json");
+    const bool is_sog_file = is_file && (ext == ".sog" || fname == "meta.json");
+    if (is_sog_file || is_sog_dir || ext == ".spz" || ext == ".splat") {
         igs_metal::OwnedGaussianData owned;
-        if (ext == ".spz") igs_metal::load_spz(path, owned);
+        if (is_sog_file || is_sog_dir) igs_metal::load_sog(path, owned);
+        else if (ext == ".spz") igs_metal::load_spz(path, owned);
         else igs_metal::load_splat(path, owned);
 
         st.sh_degree = owned.sh_degree;
         st.compact_box_mult = 0.25f;
+        st.is_2dgs = (owned.model == "2dgs");
+        if (owned.model == "antialiased") st.sog_filter_2d_var = 0.1f;
         if (owned.sh_degree > 0u && !owned.sh_rest_f.empty()) {
             st.sh_rest_f = std::move(owned.sh_rest_f);
         }
@@ -513,9 +523,10 @@ StagedViewerScene stage_viewer_scene(
 
         st.model.model_path = path;
         build_orbit_cameras_from_points(st.ply.xyz.data(), static_cast<uint32_t>(st.ply.count), win_w, win_h, st.model);
+        const std::string mtag = owned.model.empty() ? "" : (", model=" + owned.model);
         st.log_msg = "InstantGS Metal Viewer loaded " + std::to_string(st.ply.count) +
                      " Gaussians from " + path + " (SH deg " + std::to_string(st.ply.sh_degree) +
-                     ") on " + ctx.device_name() + "\n";
+                     mtag + ") on " + ctx.device_name() + "\n";
     } else if (ext == ".ply") {
         st.ply = igs::load_ply(path);
         st.model.model_path = path;
@@ -574,6 +585,7 @@ void commit_viewer_scene(
         scene.sh_rest_q = st.sh_q.data();
         scene.sh_rest_q_bytes = st.sh_q.size();
     }
+    rasterizer.set_2dgs(st.is_2dgs);
     rasterizer.upload_gaussians(scene);
     model = std::move(st.model);
     ply = std::move(st.ply);
@@ -1077,18 +1089,22 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
 
             // Compressed exports + Split-screen GT toggle row.
             const float by2 = by + 28.0f;
-            box(13, by2, 56, 22, 6, soft);
-            text(41, by2 + 11, "Save SPZ", 10, mint, 1, true);
-            if (button("tr_spz", 13, by2, 56, 22)) action = UiAction::SaveSpz;
+            box(13, by2, 42, 22, 6, soft);
+            text(34, by2 + 11, "SPZ", 10, mint, 1, true);
+            if (button("tr_spz", 13, by2, 42, 22)) action = UiAction::SaveSpz;
 
-            box(73, by2, 60, 22, 6, soft);
-            text(103, by2 + 11, "Save Splat", 10, mint, 1, true);
-            if (button("tr_splat", 73, by2, 60, 22)) action = UiAction::SaveSplat;
+            box(58, by2, 42, 22, 6, soft);
+            text(79, by2 + 11, "SOG", 10, mint, 1, true);
+            if (button("tr_sog", 58, by2, 42, 22)) action = UiAction::SaveSog;
 
-            box(137, by2, 64, 22, 6, p.split_gt ? IM_COL32(123, 233, 205, 55) : soft);
-            text(169, by2 + 11, p.split_gt ? "GT On [G]" : "Split [G]", 10,
+            box(103, by2, 44, 22, 6, soft);
+            text(125, by2 + 11, "Splat", 10, mint, 1, true);
+            if (button("tr_splat", 103, by2, 44, 22)) action = UiAction::SaveSplat;
+
+            box(150, by2, 51, 22, 6, p.split_gt ? IM_COL32(123, 233, 205, 55) : soft);
+            text(175.5f, by2 + 11, p.split_gt ? "GT [G]" : "Split", 10,
                  p.split_available ? (p.split_gt ? mint : white) : grey, 1, true);
-            if (button("tr_split", 137, by2, 64, 22) && p.split_available) action = UiAction::ToggleSplitGT;
+            if (button("tr_split", 150, by2, 51, 22) && p.split_available) action = UiAction::ToggleSplitGT;
 
             if (!p.save_status.empty()) {
                 text(14, by2 + 30.0f, p.save_status, 10, mint);
@@ -1286,6 +1302,7 @@ int main(int argc, char** argv) {
         bool initial_split_gt = false;
         float initial_split_x = 0.5f;
         bool lambda_depth_explicit = false;
+        bool filter_2d_explicit = false;
         igs_metal::SceneLoadOptions load_opts{};
         igs_metal::TrainConfig tcfg{};
         ViewMode initial_mode = ViewMode::Splats;
@@ -1345,6 +1362,7 @@ int main(int argc, char** argv) {
                 tcfg.mip_3d_filter_size = std::max(0.0f, std::stof(next()));
             } else if (arg == "--filter_2d_var") {
                 tcfg.filter_2d_var = std::max(0.0f, std::stof(next()));
+                filter_2d_explicit = true;
             } else if (arg == "--depths") {
                 load_opts.depths_dir = next();
             } else if (arg == "--depth_mode") {
@@ -1510,8 +1528,11 @@ int main(int argc, char** argv) {
                       << " SfM points, " << cs.train_views.size() << " train views on "
                       << ctx.device_name() << "\n";
         } else {
-            commit_viewer_scene(stage_viewer_scene(model_path, iteration, win_w, win_h, ctx),
-                                rasterizer, model, ply, sfm_points);
+            auto staged = stage_viewer_scene(model_path, iteration, win_w, win_h, ctx);
+            if (!filter_2d_explicit && staged.sog_filter_2d_var >= 0.0f) {
+                tcfg.filter_2d_var = staged.sog_filter_2d_var;
+            }
+            commit_viewer_scene(std::move(staged), rasterizer, model, ply, sfm_points);
         }
 
         std::vector<igs::CameraEntry> user_keyframes;
@@ -2212,6 +2233,20 @@ int main(int argc, char** argv) {
                                 panel.save_status = msg;
                             }
                             break;
+                        case UiAction::SaveSog:
+                            if (live_session) {
+                                const bool was_q = !rasterizer.sh_rest_is_float();
+                                rasterizer.switch_to_float_sh_rest();
+                                const std::string p_out = model.model_path + "/export_iter_" +
+                                    std::to_string(live_session->iteration()) + ".sog";
+                                live_session->export_sog(p_out);
+                                if (was_q) rasterizer.switch_to_quantized_sh_rest();
+                                const double mb = double(std::filesystem::file_size(p_out)) / (1024.0 * 1024.0);
+                                char msg[64];
+                                std::snprintf(msg, sizeof(msg), "Saved .sog (%.1f MB)", mb);
+                                panel.save_status = msg;
+                            }
+                            break;
                         case UiAction::SaveSplat:
                             if (live_session) {
                                 const bool was_q = !rasterizer.sh_rest_is_float();
@@ -2345,7 +2380,9 @@ int main(int argc, char** argv) {
                         camera_gt_views.clear();
                         gt_tex = nil;
                         gt_tex_cam = SIZE_MAX;
+                        const float drop_f2d = staged.sog_filter_2d_var;
                         commit_viewer_scene(std::move(staged), rasterizer, model, ply, sfm_points);
+                        if (drop_f2d >= 0.0f) panel.filter_2d_var = drop_f2d;
                         overlays.invalidate_buffers();
                         free_cam = new_free;
                         follow_cam = std::move(new_follow);

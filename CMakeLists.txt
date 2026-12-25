@@ -69,6 +69,7 @@ add_library(instantgs_metal STATIC
     metal/training/live_train_session.mm
     metal/cli/colmap_loader.mm
     metal/common/exporters.cpp
+    metal/common/sog_io.mm
     metal/common/mesh_export.mm
 )
 add_dependencies(instantgs_metal instantgs_metallib)
@@ -88,6 +89,46 @@ target_link_libraries(instantgs_metal PUBLIC
     "-framework UniformTypeIdentifiers"
     z
 )
+
+# Optional libwebp for native PlayCanvas SOG v3 WebP encoding/decoding (prefer static for portable binaries/wheels).
+find_path(WEBP_INCLUDE_DIR
+    NAMES webp/encode.h
+    HINTS /opt/homebrew/opt/webp/include /usr/local/opt/webp/include /opt/homebrew/include /usr/local/include
+)
+find_library(WEBP_STATIC_LIB
+    NAMES libwebp.a
+    HINTS /opt/homebrew/opt/webp/lib /usr/local/opt/webp/lib
+    NO_DEFAULT_PATH
+)
+find_library(SHARPYUV_STATIC_LIB
+    NAMES libsharpyuv.a
+    HINTS /opt/homebrew/opt/webp/lib /usr/local/opt/webp/lib
+    NO_DEFAULT_PATH
+)
+if(WEBP_INCLUDE_DIR AND WEBP_STATIC_LIB)
+    target_compile_definitions(instantgs_metal PUBLIC IGS_HAVE_LIBWEBP=1)
+    target_include_directories(instantgs_metal PRIVATE "${WEBP_INCLUDE_DIR}")
+    if(SHARPYUV_STATIC_LIB)
+        target_link_libraries(instantgs_metal PUBLIC "${WEBP_STATIC_LIB}" "${SHARPYUV_STATIC_LIB}")
+    else()
+        target_link_libraries(instantgs_metal PUBLIC "${WEBP_STATIC_LIB}")
+    endif()
+    message(STATUS "SOG v3: using static libwebp (${WEBP_STATIC_LIB})")
+else()
+    find_library(WEBP_SHARED_LIB
+        NAMES webp
+        HINTS /opt/homebrew/opt/webp/lib /usr/local/opt/webp/lib /opt/homebrew/lib /usr/local/lib
+    )
+    if(WEBP_INCLUDE_DIR AND WEBP_SHARED_LIB)
+        target_compile_definitions(instantgs_metal PUBLIC IGS_HAVE_LIBWEBP=1)
+        target_include_directories(instantgs_metal PRIVATE "${WEBP_INCLUDE_DIR}")
+        target_link_libraries(instantgs_metal PUBLIC "${WEBP_SHARED_LIB}")
+        message(STATUS "SOG v3: using shared libwebp (${WEBP_SHARED_LIB})")
+    else()
+        target_compile_definitions(instantgs_metal PUBLIC IGS_HAVE_LIBWEBP=0)
+        message(STATUS "SOG v3: libwebp not found; using ImageIO lossless PNG fallback")
+    endif()
+endif()
 
 if(INSTANTGS_BUILD_TESTS)
     # Verification & benchmark executable.

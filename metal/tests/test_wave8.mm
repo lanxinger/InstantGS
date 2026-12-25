@@ -1,4 +1,8 @@
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include "metal/common/exporters.h"
 #include "metal/common/mesh_export.h"
@@ -752,6 +756,262 @@ void test_6_2dgs_planar_densification(MetalContext& ctx) {
     std::printf("  [PASS] Test 6 (2DGS planar densification)       long_axis=in-plane  struct=kz1  prune=ok\n");
 }
 
+// Helper for Test 7c: write an unpremultiplied RGBA8 PNG via ImageIO.
+void write_test_png_rgba(const std::string& path, uint32_t w, uint32_t h, const uint8_t* rgba) {
+    CFDataRef raw = CFDataCreate(kCFAllocatorDefault, rgba, CFIndex(size_t(w) * h * 4u));
+    CGDataProviderRef prov = CGDataProviderCreateWithCFData(raw);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGImageRef img = CGImageCreate(w, h, 8, 32, size_t(w) * 4u, cs,
+                                   static_cast<CGBitmapInfo>(kCGBitmapByteOrderDefault) | static_cast<CGBitmapInfo>(kCGImageAlphaLast),
+                                   prov, nullptr, false, kCGRenderingIntentDefault);
+    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+    CGImageDestinationRef dst = CGImageDestinationCreateWithURL(
+        (__bridge CFURLRef)url, (__bridge CFStringRef)UTTypePNG.identifier, 1, nullptr);
+    check(img && dst, "ImageIO test PNG setup failed");
+    CGImageDestinationAddImage(dst, img, nullptr);
+    check(CGImageDestinationFinalize(dst), "ImageIO test PNG finalize failed");
+    CFRelease(dst);
+    CGImageRelease(img);
+    CGColorSpaceRelease(cs);
+    CGDataProviderRelease(prov);
+    CFRelease(raw);
+}
+
+// --- Test 7: PlayCanvas SOG v3 round-trip (bundled & unbundled), over-unity/4-band, v2 read, P=0/1 ---
+void test_7_sog_v3_roundtrip_and_v2_read(MetalContext& ctx) {
+    // 7a. Bundled .sog v3 round-trip (P = 2048, SH deg 3, model = "antialiased").
+    double psnr_a = 0.0;
+    {
+        const uint32_t P = 2048, W = 96, H = 72;
+        std::mt19937 rng(807);
+        std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+        std::uniform_real_distribution<float> shd(-0.08f, 0.08f);
+        std::vector<float> xyz(P * 3), sc(P * 3), rot(P * 4), op(P), dc(P * 3), rest(P * 45);
+        for (uint32_t i = 0; i < P; ++i) {
+            xyz[3*i+0] = 0.8f * ud(rng); xyz[3*i+1] = 0.8f * ud(rng); xyz[3*i+2] = 0.4f * ud(rng);
+            sc[3*i+0] = std::log(0.06f + 0.04f * std::fabs(ud(rng)));
+            sc[3*i+1] = std::log(0.06f + 0.04f * std::fabs(ud(rng)));
+            sc[3*i+2] = std::log(0.05f + 0.03f * std::fabs(ud(rng)));
+            float q0 = 0.7f + 0.3f * ud(rng), q1 = 0.5f * ud(rng), q2 = 0.5f * ud(rng), q3 = 0.5f * ud(rng);
+            float n = std::sqrt(q0*q0 + q1*q1 + q2*q2 + q3*q3);
+            rot[4*i+0] = q0/n; rot[4*i+1] = q1/n; rot[4*i+2] = q2/n; rot[4*i+3] = q3/n;
+            op[i] = 0.5f + 2.0f * std::fabs(ud(rng));
+            dc[3*i+0] = 1.2f * ud(rng); dc[3*i+1] = 1.2f * ud(rng); dc[3*i+2] = 1.2f * ud(rng);
+            for (int k = 0; k < 45; ++k) rest[45*i+k] = shd(rng);
+        }
+        CameraParams cam = make_lookat_cam({0.0f, 0.0f, -2.5f}, 0.55f);
+        MetalRasterizer r_ref(ctx);
+        r_ref.set_filter_2d_var(0.1f);
+        GaussianScene gs_ref{P, 3, 0.25f, xyz.data(), sc.data(), rot.data(), op.data(), dc.data(), nullptr, 0, rest.data()};
+        r_ref.upload_gaussians(gs_ref);
+        std::vector<float> ref_img;
+        r_ref.render_to_buffer(cam, W, H, {0, 0, 0}, 1.0f, ref_img);
+
+        MetalTrainer tr(ctx, r_ref);
+        const std::string sog_p = "/tmp/igs_w8_7a.sog";
+        tr.export_sog(sog_p);
+
+        const int uz_rc = std::system(("unzip -t " + sog_p + " >/dev/null 2>&1").c_str());
+        check(uz_rc == 0, "unzip -t failed on exported .sog v3 archive");
+        // Check meta.json reports version 3 and model "antialiased".
+        const int meta_rc = std::system(
+            ("unzip -p " + sog_p + " meta.json | grep -q '\"version\":3' && "
+             "unzip -p " + sog_p + " meta.json | grep -q '\"antialiased\"'").c_str());
+        check(meta_rc == 0, "exported .sog meta.json missing version 3 or model=antialiased");
+
+        OwnedGaussianData loaded;
+        load_sog(sog_p, loaded);
+        check(loaded.count == P && loaded.sh_degree == 3u && loaded.model == "antialiased",
+              "loaded bundled .sog v3 metadata mismatch");
+
+        MetalRasterizer r_tst(ctx);
+        r_tst.set_filter_2d_var(0.1f);
+        GaussianScene gs_tst{loaded.count, loaded.sh_degree, 0.25f,
+                             loaded.means3D.data(), loaded.scales_raw.data(), loaded.rotations.data(),
+                             loaded.opacities.data(), loaded.sh_dc.data(), nullptr, 0, loaded.sh_rest_f.data()};
+        r_tst.upload_gaussians(gs_tst);
+        std::vector<float> tst_img;
+        r_tst.render_to_buffer(cam, W, H, {0, 0, 0}, 1.0f, tst_img);
+        double mse = 0.0;
+        for (size_t i = 0; i < ref_img.size(); ++i) {
+            const double d = double(ref_img[i]) - double(tst_img[i]);
+            mse += d * d;
+        }
+        mse /= double(ref_img.size());
+        psnr_a = (mse > 0.0) ? (-10.0 * std::log10(mse)) : 99.0;
+        std::filesystem::remove(sog_p);
+        check(psnr_a > 38.0, "bundled SOG v3 round-trip PSNR below 38 dB");
+    }
+
+    // 7b. Unbundled SOG v3 directory (P = 64, 2DGS model = "2dgs").
+    double psnr_b = 0.0;
+    {
+        const uint32_t P = 64, W = 64, H = 48;
+        std::mt19937 rng(808);
+        std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+        std::vector<float> xyz(P * 3), sc(P * 3), rot(P * 4), op(P, 2.0f), dc(P * 3), rest(P * 45, 0.0f);
+        for (uint32_t i = 0; i < P; ++i) {
+            xyz[3*i+0] = ud(rng); xyz[3*i+1] = ud(rng); xyz[3*i+2] = 0.3f * ud(rng);
+            sc[3*i+0] = std::log(0.14f); sc[3*i+1] = std::log(0.11f); sc[3*i+2] = std::log(0.09f);
+            float q0 = 0.8f, q1 = 0.3f * ud(rng), q2 = 0.3f * ud(rng), q3 = 0.3f * ud(rng);
+            float n = std::sqrt(q0*q0 + q1*q1 + q2*q2 + q3*q3);
+            rot[4*i+0] = q0/n; rot[4*i+1] = q1/n; rot[4*i+2] = q2/n; rot[4*i+3] = q3/n;
+            dc[3*i+0] = 0.5f + ud(rng); dc[3*i+1] = 0.3f + ud(rng); dc[3*i+2] = 0.2f + ud(rng);
+            for (int k = 0; k < 45; ++k) rest[45*i+k] = 0.04f * ud(rng);
+        }
+        CameraParams cam = make_lookat_cam({0.0f, 0.0f, -2.2f}, 0.55f);
+        MetalRasterizer r_2d(ctx);
+        r_2d.set_2dgs(true);
+        GaussianScene gs{P, 3, 0.25f, xyz.data(), sc.data(), rot.data(), op.data(), dc.data(), nullptr, 0, rest.data()};
+        r_2d.upload_gaussians(gs);
+        std::vector<float> ref_img;
+        r_2d.render_to_buffer(cam, W, H, {0, 0, 0}, 1.0f, ref_img);
+
+        const std::string dir = "/tmp/igs_w8_sog_dir";
+        std::filesystem::remove_all(dir);
+        MetalTrainer tr(ctx, r_2d);
+        tr.export_sog(dir + "/meta.json");
+#if IGS_HAVE_LIBWEBP
+        const std::string iext = ".webp";
+#else
+        const std::string iext = ".png";
+#endif
+        for (const char* stem : {"means_l", "means_u", "scales", "quats", "sh0", "shN_centroids", "shN_labels"}) {
+            check(std::filesystem::is_regular_file(dir + "/" + stem + iext),
+                  "unbundled SOG v3 missing texture file");
+        }
+
+        OwnedGaussianData ld_dir, ld_meta;
+        load_sog(dir, ld_dir);
+        load_sog(dir + "/meta.json", ld_meta);
+        check(ld_dir.count == P && ld_meta.count == P &&
+              ld_dir.model == "2dgs" && ld_meta.model == "2dgs",
+              "unbundled SOG v3 dir/meta load mismatch");
+        for (uint32_t i = 0; i < P; ++i) {
+            check(ld_dir.scales_raw[3u * i + 2u] <= -12.0f, "SOG v3 2DGS scale_2 not planar");
+        }
+
+        MetalRasterizer r_3d(ctx);
+        GaussianScene gs3{ld_dir.count, ld_dir.sh_degree, 0.25f,
+                          ld_dir.means3D.data(), ld_dir.scales_raw.data(), ld_dir.rotations.data(),
+                          ld_dir.opacities.data(), ld_dir.sh_dc.data(), nullptr, 0, ld_dir.sh_rest_f.data()};
+        r_3d.upload_gaussians(gs3);
+        std::vector<float> tst_img;
+        r_3d.render_to_buffer(cam, W, H, {0, 0, 0}, 1.0f, tst_img);
+        double mse = 0.0;
+        for (size_t i = 0; i < ref_img.size(); ++i) {
+            const double d = double(ref_img[i]) - double(tst_img[i]);
+            mse += d * d;
+        }
+        mse /= double(ref_img.size());
+        psnr_b = (mse > 0.0) ? (-10.0 * std::log10(mse)) : 99.0;
+        std::filesystem::remove_all(dir);
+        check(psnr_b > 42.0, "unbundled SOG v3 2DGS round-trip PSNR below 42 dB");
+    }
+
+    // 7c. SOG v3 over-unity opacity + 4-band SH + SOG v2 smallest-three backward compatibility.
+    {
+        const std::string d3 = "/tmp/igs_w8_sog_v3ext";
+        std::filesystem::remove_all(d3);
+        std::filesystem::create_directories(d3);
+        std::vector<uint8_t> ml(4 * 4 * 4, 0u), mu(4 * 4 * 4, 0u), sc(4 * 4 * 4, 0u),
+                             qt(4 * 4 * 4, 128u), s0(4 * 4 * 4, 0u), lbl(4 * 4 * 4, 0u);
+        qt[3] = 255u;
+        s0[3] = 255u;  // over-unity opacity A = (255/204)^2 = 1.5625 -> clamped to 1.0 on load
+        write_test_png_rgba(d3 + "/ml.png", 4, 4, ml.data());
+        write_test_png_rgba(d3 + "/mu.png", 4, 4, mu.data());
+        write_test_png_rgba(d3 + "/sc.png", 4, 4, sc.data());
+        write_test_png_rgba(d3 + "/qt.png", 4, 4, qt.data());
+        write_test_png_rgba(d3 + "/s0.png", 4, 4, s0.data());
+        write_test_png_rgba(d3 + "/lb.png", 4, 4, lbl.data());
+        // 4-band centroids: width = 64 * 24 = 1536, height = 1
+        std::vector<uint8_t> cent(1536 * 1 * 4, 0u);
+        for (int c = 0; c < 24; ++c) {
+            cent[c * 4 + 0] = 10u; cent[c * 4 + 1] = 11u; cent[c * 4 + 2] = 12u; cent[c * 4 + 3] = 255u;
+        }
+        write_test_png_rgba(d3 + "/cn.png", 1536, 1, cent.data());
+        auto make_cb = []() {
+            std::string s = "[";
+            for (int i = 0; i < 256; ++i) {
+                if (i) s += ",";
+                s += std::to_string(float(i) * 0.01f);
+            }
+            return s + "]";
+        };
+        {
+            std::ofstream mf(d3 + "/meta.json");
+            mf << "{\"version\":3,\"count\":1,\"opacity\":{\"max\":1.5625},"
+               << "\"means\":{\"mins\":[0,0,0],\"maxs\":[1,1,1],\"files\":[\"ml.png\",\"mu.png\"]},"
+               << "\"scales\":{\"codebook\":" << make_cb() << ",\"files\":[\"sc.png\"]},"
+               << "\"quats\":{\"files\":[\"qt.png\"]},"
+               << "\"sh0\":{\"codebook\":" << make_cb() << ",\"files\":[\"s0.png\"]},"
+               << "\"shN\":{\"count\":1,\"bands\":4,\"codebook\":" << make_cb()
+               << ",\"files\":[\"cn.png\",\"lb.png\"]}}";
+        }
+        OwnedGaussianData o3;
+        load_sog(d3, o3);
+        const float sig3 = 1.0f / (1.0f + std::exp(-o3.opacities[0]));
+        check(o3.count == 1u && o3.sh_degree == 3u && sig3 > 0.9999f,
+              "SOG v3 over-unity / 4-band decode failed");
+        check(std::fabs(o3.sh_rest_f[0] - 0.10f) < 1e-4f &&
+              std::fabs(o3.sh_rest_f[15] - 0.11f) < 1e-4f &&
+              std::fabs(o3.sh_rest_f[30] - 0.12f) < 1e-4f,
+              "SOG v3 4-band SH coefficient mapping failed");
+        std::filesystem::remove_all(d3);
+
+        // SOG v2 smallest-three quaternion (identity: max_comp=0 -> tag=252, rgb=128) + linear opacity.
+        const std::string d2 = "/tmp/igs_w8_sog_v2";
+        std::filesystem::remove_all(d2);
+        std::filesystem::create_directories(d2);
+        std::vector<uint8_t> qt2(4 * 4 * 4, 128u), s02(4 * 4 * 4, 0u);
+        qt2[3] = 252u;
+        s02[3] = 128u;  // linear ~0.502
+        write_test_png_rgba(d2 + "/ml.png", 4, 4, ml.data());
+        write_test_png_rgba(d2 + "/mu.png", 4, 4, mu.data());
+        write_test_png_rgba(d2 + "/sc.png", 4, 4, sc.data());
+        write_test_png_rgba(d2 + "/qt.png", 4, 4, qt2.data());
+        write_test_png_rgba(d2 + "/s0.png", 4, 4, s02.data());
+        {
+            std::ofstream mf(d2 + "/meta.json");
+            mf << "{\"version\":2,\"count\":1,"
+               << "\"means\":{\"mins\":[0,0,0],\"maxs\":[1,1,1],\"files\":[\"ml.png\",\"mu.png\"]},"
+               << "\"scales\":{\"codebook\":" << make_cb() << ",\"files\":[\"sc.png\"]},"
+               << "\"quats\":{\"files\":[\"qt.png\"]},"
+               << "\"sh0\":{\"codebook\":" << make_cb() << ",\"files\":[\"s0.png\"]}}";
+        }
+        OwnedGaussianData o2;
+        load_sog(d2, o2);
+        const float sig2 = 1.0f / (1.0f + std::exp(-o2.opacities[0]));
+        check(o2.count == 1u && std::fabs(o2.rotations[0] - 1.0f) < 0.02f &&
+              std::fabs(sig2 - 128.0f / 255.0f) < 0.01f,
+              "SOG v2 backward-compatible decode failed");
+        std::filesystem::remove_all(d2);
+    }
+
+    // 7d. Degenerate P = 1 (zero-span AABB) and P = 0 round-trip.
+    {
+        const std::string p1 = "/tmp/igs_w8_sog_p1.sog";
+        const std::string p0 = "/tmp/igs_w8_sog_p0.sog";
+        float xyz[3] = {1.5f, -2.0f, 0.25f}, sc[3] = {-1.0f, -1.0f, -1.0f},
+              rot[4] = {1, 0, 0, 0}, op[1] = {1.0f}, dc[3] = {0.2f, 0.3f, 0.4f};
+        ExportGaussianData d1{1, 0, xyz, sc, rot, op, dc, nullptr, ""};
+        ExportGaussianData d0{};
+        export_sog(p1, d1);
+        export_sog(p0, d0);
+        OwnedGaussianData o1, o0;
+        load_sog(p1, o1);
+        load_sog(p0, o0);
+        check(o1.count == 1u && std::isfinite(o1.means3D[0]) && std::fabs(o1.means3D[0] - 1.5f) < 1e-4f,
+              "SOG P=1 zero-span round-trip failed");
+        check(o0.count == 0u, "SOG P=0 round-trip failed");
+        std::filesystem::remove(p1);
+        std::filesystem::remove(p0);
+    }
+
+    std::printf("  [PASS] Test 7 (SOG v3 bundled/dir + v2 + P=0/1) psnr_3d=%.2f dB  psnr_2d=%.2f dB  v2/4band=OK\n",
+                psnr_a, psnr_b);
+}
+
 }  // namespace
 
 int main() {
@@ -764,6 +1024,7 @@ int main() {
         test_4_temporal_gbuffer_motion(ctx);
         test_5_2dgs_export_parity(ctx);
         test_6_2dgs_planar_densification(ctx);
+        test_7_sog_v3_roundtrip_and_v2_read(ctx);
         std::printf("\nALL WAVE 8 TESTS PASSED.\n");
         return 0;
     } catch (const std::exception& e) {

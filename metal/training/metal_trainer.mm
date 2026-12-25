@@ -1441,4 +1441,23 @@ void MetalTrainer::export_spz(const std::string& path, uint8_t fractional_bits) 
     igs_metal::export_spz(path, d, fractional_bits);
 }
 
+void MetalTrainer::export_sog(const std::string& path, uint32_t sh_palette_size) const {
+    flush_async();
+    std::vector<float> sc_baked, op_baked;
+    bake_3d_filter_for_export(rast_, sc_baked, op_baked);
+    ExportGaussianData d{};
+    d.count = rast_.gaussian_count();
+    d.sh_degree = rast_.sh_degree();
+    d.means3D = rast_.means3D_buf().data_as<float>();
+    d.scales_raw = sc_baked.empty() ? rast_.scales_raw_buf().data_as<float>() : sc_baked.data();
+    d.rotations = rast_.rotations_buf().data_as<float>();
+    d.opacities = op_baked.empty() ? rast_.opacities_buf().data_as<float>() : op_baked.data();
+    d.sh_dc = rast_.sh_dc_buf().data_as<float>();
+    d.sh_rest_f = rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr;
+    d.model = rast_.is_2dgs() ? "2dgs" : (rast_.filter_2d_var() > 0.0f ? "antialiased" : "");
+    SogExportOptions opts{};
+    opts.sh_palette_size = sh_palette_size;
+    igs_metal::export_sog(path, d, opts);
+}
+
 }  // namespace igs_metal

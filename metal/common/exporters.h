@@ -15,6 +15,7 @@ struct ExportGaussianData {
     const float* opacities = nullptr;   // [P]     logit opacity
     const float* sh_dc = nullptr;       // [P * 3]
     const float* sh_rest_f = nullptr;   // [P * 3 * 15] channel-major (nullable)
+    std::string model;                  // optional SOG v3 model tag: "", "antialiased", or "2dgs"
 };
 
 struct OwnedGaussianData {
@@ -26,6 +27,12 @@ struct OwnedGaussianData {
     std::vector<float> opacities;   // [P]
     std::vector<float> sh_dc;       // [P * 3]
     std::vector<float> sh_rest_f;   // [P * 3 * 15]
+    std::string model;              // "", "antialiased", or "2dgs"
+};
+
+struct SogExportOptions {
+    uint32_t sh_palette_size = 0;  // 0 = auto (exact for P <= 1024; up to 16384 for large scenes)
+    int webp_level = 6;            // libwebp lossless preset 0..9 (6 matches PlayCanvas)
 };
 
 // Exports antimatter15 / web-viewer compatible .splat (32 bytes/Gaussian, importance-sorted).
@@ -39,5 +46,12 @@ void load_spz(const std::string& path, OwnedGaussianData& out);
 
 // Loads an antimatter15 / web-viewer .splat file (32 bytes/Gaussian) into InstantGS host float arrays.
 void load_splat(const std::string& path, OwnedGaussianData& out);
+
+// Exports PlayCanvas SOG v3 (.sog ZIP bundle, or unbundled directory / meta.json path).
+void export_sog(const std::string& path, const ExportGaussianData& data,
+                const SogExportOptions& opts = {});
+
+// Loads PlayCanvas SOG v3 or v2 (.sog ZIP bundle, unbundled directory, or meta.json path).
+void load_sog(const std::string& path, OwnedGaussianData& out);
 
 }  // namespace igs_metal
