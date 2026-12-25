@@ -1,0 +1,1893 @@
+#import "IGSStudioEngine.h"
+
+#import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <mach/mach.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "metal/cli/colmap_loader.h"
+#include "metal/common/exporters.h"
+#include "metal/common/mesh_export.h"
+#include "metal/rasterizer/metal_rasterizer.h"
+#include "metal/runtime/metal_context.h"
+#include "metal/shaders/shader_types.h"
+#include "metal/training/live_train_session.h"
+#include "metal/training/metal_trainer.h"
+#include "metal/training/training_schedule.h"
+#include "viewer/camera.h"
+#include "viewer/model.h"
+
+namespace fs = std::filesystem;
+
+@implementation IGSProbeResult
+- (instancetype)init {
+    if ((self = [super init])) {
+        _path = @"";
+        _kind = @"Unknown";
+        _previewImagePaths = @[];
+        _recommendedOutputDir = @"";
+        _detailSummary = @"";
+    }
+    return self;
+}
+@end
+
+@implementation IGSTrainConfig
+- (instancetype)init {
+    if ((self = [super init])) {
+        _sourcePath = @"";
+        _outputDir = @"";
+        _iterations = 3000;
+        _resolution = 2;
+        _evalSplit = YES;
+        _progressive = YES;
+        _whiteBackground = NO;
+        _lowVramMB = 0;
+        _useMipSplatting = YES;
+        _use2DGS = NO;
+        _lambdaNormal = 0.0f;
+        _lambdaDistort = 0.0f;
+        _useBilaGrid = YES;
+        _useAppearance = NO;
+        _useMCMC = NO;
+        _mcmcCap = 150000;
+        _mcmcGradWeight = 1.0f;
+        _depthsDir = @"";
+        _depthMode = 3;  // pearson_disp
+        _lambdaDepth = 0.0f;
+        _masksDir = @"";
+        _undistort = YES;
+        _alphaMasks = NO;
+        _invertMasks = NO;
+        _maxSHDegree = 3;
+    }
+    return self;
+}
+@end
+
+@implementation IGSTrainingSnapshot
+- (instancetype)init {
+    if ((self = [super init])) {
+        _sceneName = @"";
+    }
+    return self;
+}
+@end
+
+@implementation IGSEvalResult
+@end
+
+@implementation IGSSceneBounds
+@end
+
+@implementation IGSMeshExportConfig
+- (instancetype)init {
+    if ((self = [super init])) {
+        _resolution = 192;
+        _maxViews = 48;
+        _targetFaces = 40000;
+        _bakeTexture = YES;
+        _photoProject = YES;
+        _photoViews = 32;
+        _atlasRes = 2048;
+    }
+    return self;
+}
+@end
+
+@implementation IGSExportResult
+- (instancetype)init {
+    if ((self = [super init])) {
+        _outputPath = @"";
+        _summary = @"";
+    }
+    return self;
+}
+@end
+
+namespace {
+
+NSString* const kStudioErrorDomain = @"io.github.lanxinger.instantgs.studio";
+
+void set_error(NSError* _Nullable * _Nullable err, NSInteger code, const std::string& msg) {
+    if (!err) return;
+    NSString* ns = [NSString stringWithUTF8String:msg.c_str()];
+    if (!ns) ns = @"Unknown error";
+    *err = [NSError errorWithDomain:kStudioErrorDomain
+                               code:code
+                           userInfo:@{NSLocalizedDescriptionKey: ns}];
+}
+
+std::string to_lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+double process_rss_mb() {
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+        return static_cast<double>(info.resident_size) / (1024.0 * 1024.0);
+    }
+    return 0.0;
+}
+
+igs_metal::CameraParams to_metal_camera(const IgsCamera& cam) {
+    igs_metal::CameraParams out{};
+    std::memcpy(out.viewmatrix, cam.view, sizeof(cam.view));
+    std::memcpy(out.campos, cam.campos, sizeof(cam.campos));
+    out.tan_fovx = cam.tan_fovx;
+    out.tan_fovy = cam.tan_fovy;
+    return out;
+}
+
+std::array<float, 3> rotate_vec_by_mat3(const std::array<double, 9>& R, float x, float y, float z) {
+    return {
+        static_cast<float>(R[0] * x + R[1] * y + R[2] * z),
+        static_cast<float>(R[3] * x + R[4] * y + R[5] * z),
+        static_cast<float>(R[6] * x + R[7] * y + R[8] * z),
+    };
+}
+
+std::array<double, 9> mat3_mul(const std::array<double, 9>& A, const std::array<double, 9>& B) {
+    std::array<double, 9> C{};
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            C[r * 3 + c] = A[r * 3 + 0] * B[0 * 3 + c] +
+                           A[r * 3 + 1] * B[1 * 3 + c] +
+                           A[r * 3 + 2] * B[2 * 3 + c];
+    return C;
+}
+
+std::array<double, 4> quat_mul(const std::array<double, 4>& a, const std::array<double, 4>& b) {
+    return {
+        a[0]*b[0] - a[1]*b[1] - a[2]*b[2] - a[3]*b[3],
+        a[0]*b[1] + a[1]*b[0] + a[2]*b[3] - a[3]*b[2],
+        a[0]*b[2] - a[1]*b[3] + a[2]*b[0] + a[3]*b[1],
+        a[0]*b[3] + a[1]*b[2] - a[2]*b[1] + a[3]*b[0],
+    };
+}
+
+std::array<double, 4> quat_from_mat3(const std::array<double, 9>& R) {
+    const double tr = R[0] + R[4] + R[8];
+    double w, x, y, z;
+    if (tr > 0.0) {
+        const double s = std::sqrt(tr + 1.0) * 2.0;
+        w = 0.25 * s;
+        x = (R[7] - R[5]) / s;
+        y = (R[2] - R[6]) / s;
+        z = (R[3] - R[1]) / s;
+    } else if (R[0] > R[4] && R[0] > R[8]) {
+        const double s = std::sqrt(1.0 + R[0] - R[4] - R[8]) * 2.0;
+        w = (R[7] - R[5]) / s;
+        x = 0.25 * s;
+        y = (R[1] + R[3]) / s;
+        z = (R[2] + R[6]) / s;
+    } else if (R[4] > R[8]) {
+        const double s = std::sqrt(1.0 + R[4] - R[0] - R[8]) * 2.0;
+        w = (R[2] - R[6]) / s;
+        x = (R[1] + R[3]) / s;
+        y = 0.25 * s;
+        z = (R[5] + R[7]) / s;
+    } else {
+        const double s = std::sqrt(1.0 + R[8] - R[0] - R[4]) * 2.0;
+        w = (R[3] - R[1]) / s;
+        x = (R[2] + R[6]) / s;
+        y = (R[5] + R[7]) / s;
+        z = 0.25 * s;
+    }
+    const double n = std::sqrt(w*w + x*x + y*y + z*z);
+    if (n > 1e-12) { w /= n; x /= n; y /= n; z /= n; }
+    return {w, x, y, z};
+}
+
+std::array<double, 9> mat3_from_axis_angle(NSInteger axis, double rad) {
+    const double c = std::cos(rad), s = std::sin(rad);
+    if (axis == 0) return {1, 0, 0,  0, c, -s,  0, s, c};
+    if (axis == 1) return {c, 0, s,  0, 1, 0,  -s, 0, c};
+    return {c, -s, 0,  s, c, 0,  0, 0, 1};
+}
+
+std::array<double, 9> compute_auto_level_rot(
+    const std::vector<float>& xyz,
+    const std::vector<uint8_t>& alive,
+    const std::vector<igs::CameraEntry>& cams) {
+    double mean[3] = {0, 0, 0};
+    size_t cnt = 0;
+    const size_t P = alive.size();
+    const size_t step = std::max<size_t>(1, P / 25000);
+    for (size_t i = 0; i < P; i += step) {
+        if (!alive[i]) continue;
+        mean[0] += xyz[3 * i + 0];
+        mean[1] += xyz[3 * i + 1];
+        mean[2] += xyz[3 * i + 2];
+        ++cnt;
+    }
+    if (cnt < 3) return {1, 0, 0,  0, 1, 0,  0, 0, 1};
+    mean[0] /= cnt; mean[1] /= cnt; mean[2] /= cnt;
+
+    double A[3][3] = {};
+    for (size_t i = 0; i < P; i += step) {
+        if (!alive[i]) continue;
+        const double x = xyz[3 * i + 0] - mean[0];
+        const double y = xyz[3 * i + 1] - mean[1];
+        const double z = xyz[3 * i + 2] - mean[2];
+        A[0][0] += x*x; A[0][1] += x*y; A[0][2] += x*z;
+        A[1][1] += y*y; A[1][2] += y*z; A[2][2] += z*z;
+    }
+    A[1][0] = A[0][1]; A[2][0] = A[0][2]; A[2][1] = A[1][2];
+    double V[3][3] = {{1,0,0}, {0,1,0}, {0,0,1}};
+    for (int it = 0; it < 24; ++it) {
+        int p = 0, q = 1;
+        double mx = std::fabs(A[0][1]);
+        if (std::fabs(A[0][2]) > mx) { mx = std::fabs(A[0][2]); p = 0; q = 2; }
+        if (std::fabs(A[1][2]) > mx) { mx = std::fabs(A[1][2]); p = 1; q = 2; }
+        if (mx < 1e-12) break;
+        const double tau = (A[q][q] - A[p][p]) / (2.0 * A[p][q]);
+        const double t = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                                      : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+        const double c = 1.0 / std::sqrt(1.0 + t * t), s = t * c;
+        const double app = A[p][p], aqq = A[q][q], apq = A[p][q];
+        A[p][p] = app - t * apq; A[q][q] = aqq + t * apq; A[p][q] = A[q][p] = 0.0;
+        for (int k = 0; k < 3; ++k) if (k != p && k != q) {
+            const double akp = A[k][p], akq = A[k][q];
+            A[k][p] = A[p][k] = c * akp - s * akq;
+            A[k][q] = A[q][k] = s * akp + c * akq;
+        }
+        for (int k = 0; k < 3; ++k) {
+            const double vkp = V[k][p], vkq = V[k][q];
+            V[k][p] = c * vkp - s * vkq;
+            V[k][q] = s * vkp + c * vkq;
+        }
+    }
+    int min_i = 0;
+    if (A[1][1] < A[min_i][min_i]) min_i = 1;
+    if (A[2][2] < A[min_i][min_i]) min_i = 2;
+    std::array<double, 3> n = {V[0][min_i], V[1][min_i], V[2][min_i]};
+    const double nlen = std::sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
+    if (nlen < 1e-12) return {1, 0, 0,  0, 1, 0,  0, 0, 1};
+    n[0] /= nlen; n[1] /= nlen; n[2] /= nlen;
+
+    // Align sign with camera centroid side (or mean camera up).
+    if (!cams.empty()) {
+        double cmean[3] = {0, 0, 0};
+        for (const auto& cm : cams) {
+            cmean[0] += cm.position[0];
+            cmean[1] += cm.position[1];
+            cmean[2] += cm.position[2];
+        }
+        cmean[0] /= cams.size(); cmean[1] /= cams.size(); cmean[2] /= cams.size();
+        const double side = (cmean[0] - mean[0]) * n[0] +
+                            (cmean[1] - mean[1]) * n[1] +
+                            (cmean[2] - mean[2]) * n[2];
+        if (side > 0.0) { n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2]; }  // COLMAP +Y is down
+    } else if (n[1] < 0.0) {
+        n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2];
+    }
+
+    // Minimal rotation mapping n -> (0, 1, 0)
+    const double target[3] = {0.0, 1.0, 0.0};
+    const double vx = n[1] * target[2] - n[2] * target[1];
+    const double vy = n[2] * target[0] - n[0] * target[2];
+    const double vz = n[0] * target[1] - n[1] * target[0];
+    const double c = n[0] * target[0] + n[1] * target[1] + n[2] * target[2];
+    if (c > 0.999999) return {1, 0, 0,  0, 1, 0,  0, 0, 1};
+    if (c < -0.999999) return {1, 0, 0,  0, -1, 0,  0, 0, -1};
+    const double k = 1.0 / (1.0 + c);
+    return {
+        1.0 + k * (-vz*vz - vy*vy),  k * vx*vy - vz,              k * vx*vz + vy,
+        k * vx*vy + vz,              1.0 + k * (-vz*vz - vx*vx),  k * vy*vz - vx,
+        k * vx*vz - vy,              k * vy*vz + vx,              1.0 + k * (-vy*vy - vx*vx),
+    };
+}
+
+void write_png_bgra(const std::string& path, const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
+    const auto parent = fs::path(path).parent_path();
+    if (!parent.empty()) fs::create_directories(parent);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        const_cast<uint8_t*>(bgra.data()), w, h, 8, size_t(w) * 4u, cs,
+        static_cast<uint32_t>(kCGImageAlphaPremultipliedFirst) | static_cast<uint32_t>(kCGBitmapByteOrder32Little));
+    CGColorSpaceRelease(cs);
+    if (!ctx) throw std::runtime_error("Failed to create CGContext for PNG");
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!img) throw std::runtime_error("Failed to create CGImage for PNG");
+    CFURLRef url = (__bridge CFURLRef)[NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+    CGImageDestinationRef dst = CGImageDestinationCreateWithURL(
+        url, (__bridge CFStringRef)UTTypePNG.identifier, 1, nullptr);
+    if (!dst) {
+        CGImageRelease(img);
+        throw std::runtime_error("Failed to open PNG destination: " + path);
+    }
+    CGImageDestinationAddImage(dst, img, nullptr);
+    const bool ok = CGImageDestinationFinalize(dst);
+    CFRelease(dst);
+    CGImageRelease(img);
+    if (!ok) throw std::runtime_error("Failed to write PNG: " + path);
+}
+
+void write_ply_file(const std::string& path, const igs_metal::ExportGaussianData& d) {
+    const uint32_t P = d.count;
+    const auto parent = fs::path(path).parent_path();
+    if (!parent.empty()) fs::create_directories(parent);
+    std::ofstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("Failed to open PLY for writing: " + path);
+
+    f << "ply\n"
+      << "format binary_little_endian 1.0\n"
+      << "element vertex " << P << "\n"
+      << "property float x\nproperty float y\nproperty float z\n"
+      << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n";
+    for (int i = 0; i < IGS_SH_REST_VALUES; ++i) f << "property float f_rest_" << i << "\n";
+    f << "property float opacity\n"
+      << "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+      << "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+      << "end_header\n";
+
+    const float zeros[IGS_SH_REST_VALUES] = {};
+    for (uint32_t i = 0; i < P; ++i) {
+        f.write(reinterpret_cast<const char*>(d.means3D + 3u * i), 3u * sizeof(float));
+        f.write(reinterpret_cast<const char*>(d.sh_dc + 3u * i), 3u * sizeof(float));
+        f.write(reinterpret_cast<const char*>(d.sh_rest_f ? (d.sh_rest_f + size_t(IGS_SH_REST_VALUES) * i) : zeros),
+                IGS_SH_REST_VALUES * sizeof(float));
+        f.write(reinterpret_cast<const char*>(d.opacities + i), sizeof(float));
+        f.write(reinterpret_cast<const char*>(d.scales_raw + 3u * i), 3u * sizeof(float));
+        f.write(reinterpret_cast<const char*>(d.rotations + 4u * i), 4u * sizeof(float));
+    }
+    if (!f) throw std::runtime_error("Failed while writing PLY: " + path);
+}
+
+void collect_preview_images(const fs::path& dir, std::vector<std::string>& out, size_t max_count = 16) {
+    if (!fs::is_directory(dir) || out.size() >= max_count) return;
+    std::vector<fs::path> imgs;
+    for (const auto& e : fs::directory_iterator(dir)) {
+        if (!e.is_regular_file()) continue;
+        const std::string ext = to_lower(e.path().extension().string());
+        if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp") {
+            imgs.push_back(e.path());
+        }
+    }
+    std::sort(imgs.begin(), imgs.end());
+    if (imgs.empty()) return;
+    const size_t want = std::min(imgs.size(), max_count - out.size());
+    for (size_t i = 0; i < want; ++i) {
+        const size_t idx = (want == 1) ? 0 : (i * (imgs.size() - 1)) / (want - 1);
+        out.push_back(imgs[idx].string());
+    }
+}
+
+size_t count_images_in(const fs::path& dir) {
+    if (!fs::is_directory(dir)) return 0;
+    size_t n = 0;
+    for (const auto& e : fs::directory_iterator(dir)) {
+        if (!e.is_regular_file()) continue;
+        const std::string ext = to_lower(e.path().extension().string());
+        if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp" || ext == ".tif" || ext == ".tiff") {
+            ++n;
+        }
+    }
+    return n;
+}
+
+bool is_video_ext(const std::string& ext) {
+    return ext == ".mov" || ext == ".mp4" || ext == ".m4v" || ext == ".mkv" || ext == ".avi";
+}
+
+struct EditSnapshot {
+    std::vector<uint8_t> alive;
+    std::array<double, 9> rot{1, 0, 0,  0, 1, 0,  0, 0, 1};
+    std::array<double, 3> trans{0, 0, 0};
+    float scale = 1.0f;
+};
+
+struct StudioEditState {
+    bool has_base = false;
+    uint32_t base_count = 0;
+    uint32_t sh_degree = 0;
+    float compact_box_mult = 0.25f;
+    bool is_2dgs = false;
+    std::string model_tag;
+    std::string source_path;
+    std::vector<float> base_xyz;
+    std::vector<float> base_scale;
+    std::vector<float> base_rot;
+    std::vector<float> base_op;
+    std::vector<float> base_op_lin;
+    std::vector<float> base_dc;
+    std::vector<float> base_rest_f;
+
+    EditSnapshot cur;
+    std::vector<EditSnapshot> undo_stack;
+    std::vector<EditSnapshot> redo_stack;
+    std::vector<float> cur_xyz;
+    std::array<float, 3> bmin{-1, -1, -1};
+    std::array<float, 3> bmax{1, 1, 1};
+
+    void clear() { *this = StudioEditState{}; }
+
+    void push_undo() {
+        if (!has_base) return;
+        undo_stack.push_back(cur);
+        if (undo_stack.size() > 10) undo_stack.erase(undo_stack.begin());
+        redo_stack.clear();
+    }
+
+    size_t alive_count() const {
+        size_t n = 0;
+        for (uint8_t a : cur.alive) n += a;
+        return n;
+    }
+
+    void recompute_bounds() {
+        cur_xyz.resize(size_t(base_count) * 3u);
+        float mn[3] = {1e30f, 1e30f, 1e30f};
+        float mx[3] = {-1e30f, -1e30f, -1e30f};
+        size_t n = 0;
+        for (uint32_t i = 0; i < base_count; ++i) {
+            const float sx = base_xyz[3 * i + 0] * cur.scale;
+            const float sy = base_xyz[3 * i + 1] * cur.scale;
+            const float sz = base_xyz[3 * i + 2] * cur.scale;
+            const auto r = rotate_vec_by_mat3(cur.rot, sx, sy, sz);
+            const float tx = r[0] + static_cast<float>(cur.trans[0]);
+            const float ty = r[1] + static_cast<float>(cur.trans[1]);
+            const float tz = r[2] + static_cast<float>(cur.trans[2]);
+            cur_xyz[3 * i + 0] = tx;
+            cur_xyz[3 * i + 1] = ty;
+            cur_xyz[3 * i + 2] = tz;
+            if (cur.alive[i]) {
+                mn[0] = std::min(mn[0], tx); mx[0] = std::max(mx[0], tx);
+                mn[1] = std::min(mn[1], ty); mx[1] = std::max(mx[1], ty);
+                mn[2] = std::min(mn[2], tz); mx[2] = std::max(mx[2], tz);
+                ++n;
+            }
+        }
+        if (n == 0) {
+            bmin = {-1, -1, -1};
+            bmax = {1, 1, 1};
+        } else {
+            bmin = {mn[0], mn[1], mn[2]};
+            bmax = {mx[0], mx[1], mx[2]};
+        }
+    }
+
+    void build_transformed(igs_metal::OwnedGaussianData& out) const {
+        out = igs_metal::OwnedGaussianData{};
+        out.sh_degree = sh_degree;
+        out.model = model_tag;
+        const size_t alive_n = alive_count();
+        out.count = static_cast<uint32_t>(alive_n);
+        if (alive_n == 0) return;
+
+        out.means3D.reserve(alive_n * 3u);
+        out.scales_raw.reserve(alive_n * 3u);
+        out.rotations.reserve(alive_n * 4u);
+        out.opacities.reserve(alive_n);
+        out.sh_dc.reserve(alive_n * 3u);
+        const bool has_rest = !base_rest_f.empty() && sh_degree > 0;
+        if (has_rest) out.sh_rest_f.reserve(alive_n * IGS_SH_REST_VALUES);
+        const bool has_opl = !base_op_lin.empty();
+        if (has_opl) out.opacity_linear.reserve(alive_n);
+
+        const float log_s = std::log(std::max(cur.scale, 1e-6f));
+        const auto qr = quat_from_mat3(cur.rot);
+
+        for (uint32_t i = 0; i < base_count; ++i) {
+            if (!cur.alive[i]) continue;
+            const float sx = base_xyz[3 * i + 0] * cur.scale;
+            const float sy = base_xyz[3 * i + 1] * cur.scale;
+            const float sz = base_xyz[3 * i + 2] * cur.scale;
+            const auto p = rotate_vec_by_mat3(cur.rot, sx, sy, sz);
+            out.means3D.push_back(p[0] + static_cast<float>(cur.trans[0]));
+            out.means3D.push_back(p[1] + static_cast<float>(cur.trans[1]));
+            out.means3D.push_back(p[2] + static_cast<float>(cur.trans[2]));
+
+            out.scales_raw.push_back(base_scale[3 * i + 0] + log_s);
+            out.scales_raw.push_back(base_scale[3 * i + 1] + log_s);
+            out.scales_raw.push_back(is_2dgs ? base_scale[3 * i + 2] : (base_scale[3 * i + 2] + log_s));
+
+            const std::array<double, 4> qb = {
+                base_rot[4 * i + 0], base_rot[4 * i + 1], base_rot[4 * i + 2], base_rot[4 * i + 3]
+            };
+            const auto qo = quat_mul(qr, qb);
+            out.rotations.push_back(static_cast<float>(qo[0]));
+            out.rotations.push_back(static_cast<float>(qo[1]));
+            out.rotations.push_back(static_cast<float>(qo[2]));
+            out.rotations.push_back(static_cast<float>(qo[3]));
+
+            out.opacities.push_back(base_op[i]);
+            if (has_opl) out.opacity_linear.push_back(base_op_lin[i]);
+            out.sh_dc.push_back(base_dc[3 * i + 0]);
+            out.sh_dc.push_back(base_dc[3 * i + 1]);
+            out.sh_dc.push_back(base_dc[3 * i + 2]);
+            if (has_rest) {
+                const float* rp = base_rest_f.data() + size_t(i) * IGS_SH_REST_VALUES;
+                out.sh_rest_f.insert(out.sh_rest_f.end(), rp, rp + IGS_SH_REST_VALUES);
+            }
+        }
+    }
+
+    void init_from_owned(const igs_metal::OwnedGaussianData& d, float cbm, const std::string& src) {
+        clear();
+        has_base = true;
+        base_count = d.count;
+        sh_degree = d.sh_degree;
+        compact_box_mult = cbm;
+        is_2dgs = (d.model == "2dgs");
+        model_tag = d.model;
+        source_path = src;
+        base_xyz = d.means3D;
+        base_scale = d.scales_raw;
+        base_rot = d.rotations;
+        base_op = d.opacities;
+        base_op_lin = d.opacity_linear;
+        base_dc = d.sh_dc;
+        base_rest_f = d.sh_rest_f;
+        cur.alive.assign(d.count, 1u);
+        cur.rot = {1, 0, 0,  0, 1, 0,  0, 0, 1};
+        cur.trans = {0, 0, 0};
+        cur.scale = 1.0f;
+        recompute_bounds();
+    }
+};
+
+std::string find_metallib_path(NSString* explicitPath) {
+    if (explicitPath && explicitPath.length > 0) {
+        std::string p = [explicitPath UTF8String];
+        if (fs::is_regular_file(p)) return p;
+    }
+    NSString* execDir = [[NSBundle mainBundle].executablePath stringByDeletingLastPathComponent];
+    if (execDir) {
+        fs::path cand = fs::path([execDir UTF8String]) / "instantgs_metal.metallib";
+        if (fs::is_regular_file(cand)) return cand.string();
+    }
+    NSString* resDir = [NSBundle mainBundle].resourcePath;
+    if (resDir) {
+        fs::path cand = fs::path([resDir UTF8String]) / "instantgs_metal.metallib";
+        if (fs::is_regular_file(cand)) return cand.string();
+    }
+    return "";
+}
+
+struct CompactRestoreGuard {
+    igs_metal::MetalRasterizer& rast;
+    bool restore = false;
+    explicit CompactRestoreGuard(igs_metal::MetalRasterizer& r) : rast(r), restore(r.is_compact_fp16()) {
+        if (restore) rast.disable_compact_fp16();
+    }
+    ~CompactRestoreGuard() {
+        if (restore && !rast.is_compact_fp16()) rast.enable_compact_fp16();
+    }
+};
+
+igs_metal::OwnedGaussianData read_rasterizer_owned(igs_metal::MetalRasterizer& rast, bool is_2dgs) {
+    igs_metal::OwnedGaussianData out;
+    const uint32_t P = rast.gaussian_count();
+    out.count = P;
+    out.sh_degree = rast.sh_degree();
+    out.model = is_2dgs ? "2dgs" : (rast.filter_2d_var() > 0.0f ? "antialiased" : "");
+    if (P == 0) return out;
+
+    const float* m = rast.means3D_buf().data_as<float>();
+    const float* sc = rast.scales_raw_buf().data_as<float>();
+    const float* r = rast.rotations_buf().data_as<float>();
+    const float* op = rast.opacities_buf().data_as<float>();
+    const float* dc = rast.sh_dc_buf().data_as<float>();
+    out.means3D.assign(m, m + size_t(P) * 3u);
+    out.rotations.assign(r, r + size_t(P) * 4u);
+    out.sh_dc.assign(dc, dc + size_t(P) * 3u);
+    out.scales_raw.resize(size_t(P) * 3u);
+    out.opacities.resize(size_t(P));
+
+    const bool has_f3d = rast.has_filter_3d() && rast.filter_3d_var_buf().valid();
+    const float* f3d = has_f3d ? rast.filter_3d_var_buf().data_as<float>() : nullptr;
+    for (uint32_t i = 0; i < P; ++i) {
+        const float s3d_sq = has_f3d ? std::max(f3d[i], 0.0f) : 0.0f;
+        float c3d = 1.0f;
+        const uint32_t n_axes = is_2dgs ? 2u : 3u;
+        for (uint32_t k = 0; k < n_axes; ++k) {
+            const float sr = std::exp(sc[3u * i + k]);
+            if (has_f3d && s3d_sq > 0.0f) {
+                const float se = std::sqrt(sr * sr + s3d_sq);
+                out.scales_raw[3u * i + k] = std::log(std::max(se, 1.0e-12f));
+                c3d *= (sr / se);
+            } else {
+                out.scales_raw[3u * i + k] = sc[3u * i + k];
+            }
+        }
+        if (is_2dgs) {
+            out.scales_raw[3u * i + 2u] = std::min(
+                -12.0f, std::min(out.scales_raw[3u * i + 0u], out.scales_raw[3u * i + 1u]) - 6.0f);
+        }
+        if (has_f3d) {
+            const float sig = 1.0f / (1.0f + std::exp(-op[i]));
+            const float sig_b = std::clamp(sig * c3d, 1.0e-6f, 1.0f - 1.0e-6f);
+            out.opacities[i] = std::log(sig_b / (1.0f - sig_b));
+        } else {
+            out.opacities[i] = op[i];
+        }
+    }
+    if (out.sh_degree > 0 && rast.sh_rest_is_float() && rast.sh_rest_f_buf().valid()) {
+        const float* rf = rast.sh_rest_f_buf().data_as<float>();
+        out.sh_rest_f.assign(rf, rf + size_t(P) * IGS_SH_REST_VALUES);
+    }
+    return out;
+}
+
+igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianData& d) {
+    igs_metal::ExportGaussianData ex{};
+    ex.count = d.count;
+    ex.sh_degree = d.sh_degree;
+    ex.means3D = d.means3D.data();
+    ex.scales_raw = d.scales_raw.data();
+    ex.rotations = d.rotations.data();
+    ex.opacities = d.opacities.data();
+    ex.sh_dc = d.sh_dc.data();
+    ex.sh_rest_f = d.sh_rest_f.empty() ? nullptr : d.sh_rest_f.data();
+    ex.opacity_linear = d.opacity_linear.empty() ? nullptr : d.opacity_linear.data();
+    ex.model = d.model;
+    return ex;
+}
+
+}  // namespace
+
+@implementation IGSStudioEngine {
+    std::recursive_mutex _mu;
+    std::unique_ptr<igs_metal::MetalContext> _ctx;
+    std::unique_ptr<igs_metal::MetalRasterizer> _rast;
+    std::unique_ptr<igs_metal::LiveTrainSession> _live;
+    StudioEditState _edit;
+    igs::ModelFolder _model;
+    igs::FreeCamera _cam;
+    std::array<double, 3> _orbitTarget;
+    NSInteger _camIndex;
+    bool _hasScene;
+    bool _preferFP16;
+    std::string _sceneName;
+    std::string _outputDir;
+    std::string _lastExportPLY;
+    id<MTLTexture> _cachedGTTex;
+    NSInteger _cachedGTCamIndex;
+}
+
+- (nullable instancetype)initWithMetallibPath:(nullable NSString *)metallibPath
+                                        error:(NSError * _Nullable * _Nullable)error {
+    if ((self = [super init])) {
+        try {
+            const std::string mpath = find_metallib_path(metallibPath);
+            _ctx = std::make_unique<igs_metal::MetalContext>(mpath);
+            _rast = std::make_unique<igs_metal::MetalRasterizer>(*_ctx);
+            _orbitTarget = {0.0, 0.0, 0.0};
+            _camIndex = 0;
+            _hasScene = false;
+            _preferFP16 = true;
+            _cachedGTCamIndex = -1;
+        } catch (const std::exception& e) {
+            set_error(error, 1, e.what());
+            return nil;
+        }
+    }
+    return self;
+}
+
+- (id<MTLDevice>)device {
+    return (__bridge id<MTLDevice>)_ctx->mtl_device();
+}
+
+- (id<MTLCommandQueue>)commandQueue {
+    return (__bridge id<MTLCommandQueue>)_ctx->mtl_queue();
+}
+
+- (NSString *)deviceName {
+    const std::string name = _ctx ? _ctx->device_name() : "Metal";
+    return [NSString stringWithUTF8String:name.c_str()];
+}
+
+- (BOOL)hasScene {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    return _hasScene;
+}
+
+- (BOOL)isLiveTraining {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    return _live != nullptr;
+}
+
+- (BOOL)isEditing {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    return _live == nullptr && _edit.has_base;
+}
+
+- (BOOL)compactFP16 {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    return _rast && _rast->is_compact_fp16();
+}
+
++ (IGSProbeResult *)probeInputAtPath:(NSString *)path {
+    IGSProbeResult* res = [[IGSProbeResult alloc] init];
+    if (!path || path.length == 0) return res;
+    const fs::path p([path UTF8String]);
+    res.path = path;
+    if (!fs::exists(p)) {
+        res.detailSummary = @"Path does not exist";
+        return res;
+    }
+
+    const std::string stem = p.stem().string();
+    const fs::path parent = p.parent_path();
+    const fs::path recOut = parent / (stem + "_instantgs");
+    res.recommendedOutputDir = [NSString stringWithUTF8String:recOut.string().c_str()];
+
+    std::vector<std::string> previews;
+    if (fs::is_regular_file(p)) {
+        const std::string ext = to_lower(p.extension().string());
+        const std::string fname = to_lower(p.filename().string());
+        if (is_video_ext(ext)) {
+            res.kind = @"Video";
+            res.isVideo = YES;
+            res.detailSummary = @"Video file (frame extraction + COLMAP / DA3 ready)";
+        } else if (ext == ".sog" || fname == "meta.json") {
+            res.kind = @"SOG";
+            res.isTrainedScene = YES;
+            res.detailSummary = @"PlayCanvas SOG v3/v2 compressed splat scene";
+        } else if (ext == ".spz") {
+            res.kind = @"SPZ";
+            res.isTrainedScene = YES;
+            res.detailSummary = @"Scaniverse SPZ v2 Gaussian splat scene";
+        } else if (ext == ".splat") {
+            res.kind = @"Splat";
+            res.isTrainedScene = YES;
+            res.detailSummary = @"32 B/Gaussian web-viewer splat file";
+        } else if (ext == ".ply") {
+            res.kind = @"PLY";
+            res.isTrainedScene = YES;
+            res.detailSummary = @"Gaussian Splatting PLY point cloud";
+        } else {
+            res.detailSummary = @"Unsupported file format";
+        }
+        return res;
+    }
+
+    // Directory probes
+    if (fs::is_regular_file(p / "meta.json") && !fs::is_regular_file(p / "transforms.json")) {
+        res.kind = @"SOG";
+        res.isTrainedScene = YES;
+        res.detailSummary = @"Unbundled PlayCanvas SOG directory";
+        return res;
+    }
+    if (fs::is_regular_file(p / "config.json") && fs::is_directory(p / "point_cloud")) {
+        res.kind = @"ModelFolder";
+        res.isTrainedScene = YES;
+        res.detailSummary = @"Trained InstantGS model folder";
+        return res;
+    }
+    if (fs::is_directory(p / "sparse" / "0") || fs::is_regular_file(p / "cameras.bin") || fs::is_regular_file(p / "cameras.txt")) {
+        res.kind = @"COLMAP";
+        const fs::path imgDir = fs::is_directory(p / "images") ? (p / "images") : (p / "images_2");
+        res.viewCount = static_cast<NSInteger>(count_images_in(imgDir));
+        collect_preview_images(imgDir, previews);
+        res.hasSparsePoints = fs::is_regular_file(p / "sparse" / "0" / "points3D.bin") ||
+                              fs::is_regular_file(p / "sparse" / "0" / "points3D.txt") ||
+                              fs::is_regular_file(p / "points3D.ply");
+        res.hasMasks = fs::is_directory(p / "masks");
+        res.hasSensorDepth = fs::is_directory(p / "depths") || fs::is_directory(p / "depth");
+        res.detailSummary = [NSString stringWithFormat:@"COLMAP dataset · %ld images", (long)res.viewCount];
+    } else if (fs::is_directory(p / "keyframes" / "images") && fs::is_directory(p / "keyframes" / "cameras")) {
+        res.kind = @"Polycam";
+        res.viewCount = static_cast<NSInteger>(count_images_in(p / "keyframes" / "images"));
+        collect_preview_images(p / "keyframes" / "images", previews);
+        res.hasSensorDepth = fs::is_directory(p / "keyframes" / "depth");
+        res.detailSummary = [NSString stringWithFormat:@"Polycam capture · %ld views%@",
+                             (long)res.viewCount, res.hasSensorDepth ? @" · LiDAR depth" : @""];
+    } else if (fs::is_regular_file(p / "transforms.json") || fs::is_regular_file(p / "transforms_train.json")) {
+        const fs::path tf = fs::is_regular_file(p / "transforms.json") ? (p / "transforms.json") : (p / "transforms_train.json");
+        res.kind = @"Nerfstudio";
+        res.hasMasks = fs::is_directory(p / "masks");
+        res.hasSensorDepth = fs::is_directory(p / "depths") || fs::is_directory(p / "depth");
+        res.hasSparsePoints = fs::is_regular_file(p / "points3D.ply");
+        NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:tf.c_str()]];
+        if (data) {
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([obj isKindOfClass:[NSDictionary class]]) {
+                id frames = ((NSDictionary*)obj)[@"frames"];
+                if ([frames isKindOfClass:[NSArray class]]) {
+                    NSArray* arr = (NSArray*)frames;
+                    res.viewCount = static_cast<NSInteger>(arr.count);
+                    const size_t want = std::min<size_t>(arr.count, 16);
+                    for (size_t i = 0; i < want; ++i) {
+                        const size_t idx = (want == 1) ? 0 : (i * (arr.count - 1)) / (want - 1);
+                        id f = arr[idx];
+                        if (![f isKindOfClass:[NSDictionary class]]) continue;
+                        id fp = ((NSDictionary*)f)[@"file_path"];
+                        if (![fp isKindOfClass:[NSString class]]) continue;
+                        fs::path ip = p / [(NSString*)fp UTF8String];
+                        if (!fs::is_regular_file(ip)) {
+                            for (const char* ext : {".jpg", ".jpeg", ".png"}) {
+                                fs::path cand = ip;
+                                cand.replace_extension(ext);
+                                if (fs::is_regular_file(cand)) { ip = cand; break; }
+                            }
+                        }
+                        if (fs::is_regular_file(ip)) previews.push_back(ip.string());
+                        if (!res.hasSensorDepth && ((NSDictionary*)f)[@"depth_file_path"] != nil) {
+                            res.hasSensorDepth = YES;
+                        }
+                    }
+                }
+            }
+        }
+        res.detailSummary = [NSString stringWithFormat:@"transforms.json dataset · %ld views", (long)res.viewCount];
+    } else if (fs::is_directory(p / "images")) {
+        res.viewCount = static_cast<NSInteger>(count_images_in(p / "images"));
+        collect_preview_images(p / "images", previews);
+        res.detailSummary = [NSString stringWithFormat:@"Image folder (%ld images, no camera poses yet)", (long)res.viewCount];
+    } else {
+        const size_t direct = count_images_in(p);
+        if (direct > 0) {
+            res.viewCount = static_cast<NSInteger>(direct);
+            collect_preview_images(p, previews);
+            res.detailSummary = [NSString stringWithFormat:@"Image folder (%ld images, no camera poses yet)", (long)res.viewCount];
+        } else {
+            res.detailSummary = @"Unrecognized folder layout";
+        }
+    }
+
+    NSMutableArray<NSString*>* nsPrev = [NSMutableArray arrayWithCapacity:previews.size()];
+    for (const auto& s : previews) {
+        [nsPrev addObject:[NSString stringWithUTF8String:s.c_str()]];
+    }
+    res.previewImagePaths = nsPrev;
+    return res;
+}
+
+- (void)_resetOrbitTargetFromEditBounds {
+    _orbitTarget = {
+        0.5 * (_edit.bmin[0] + _edit.bmax[0]),
+        0.5 * (_edit.bmin[1] + _edit.bmax[1]),
+        0.5 * (_edit.bmin[2] + _edit.bmax[2]),
+    };
+}
+
+- (void)_resetOrbitTargetFromExtent {
+    if (!_model.train_cameras.empty()) {
+        // Focus along forward axis of current camera at ~0.6 * extent, or scene centroid
+        double cx = 0, cy = 0, cz = 0;
+        for (const auto& e : _model.train_cameras) {
+            cx += e.position[0]; cy += e.position[1]; cz += e.position[2];
+        }
+        const double inv = 1.0 / double(_model.train_cameras.size());
+        _orbitTarget = {cx * inv, cy * inv, cz * inv};
+        if (_edit.has_base) {
+            _orbitTarget = {
+                0.5 * (_edit.bmin[0] + _edit.bmax[0]),
+                0.5 * (_edit.bmin[1] + _edit.bmax[1]),
+                0.5 * (_edit.bmin[2] + _edit.bmax[2]),
+            };
+        }
+    } else if (_edit.has_base) {
+        [self _resetOrbitTargetFromEditBounds];
+    } else {
+        _orbitTarget = {0.0, 0.0, 0.0};
+    }
+}
+
+- (void)_uploadEditToRasterizer {
+    if (!_edit.has_base) return;
+    igs_metal::OwnedGaussianData tx;
+    _edit.build_transformed(tx);
+    igs_metal::GaussianScene gs{};
+    gs.count = tx.count;
+    gs.sh_degree = tx.sh_degree;
+    gs.compact_box_mult = _edit.compact_box_mult;
+    gs.means3D = tx.means3D.data();
+    gs.scales_raw = tx.scales_raw.data();
+    gs.rotations = tx.rotations.data();
+    gs.opacities = tx.opacities.data();
+    gs.sh_dc = tx.sh_dc.data();
+    gs.sh_rest_f = tx.sh_rest_f.empty() ? nullptr : tx.sh_rest_f.data();
+    gs.opacity_linear = tx.opacity_linear.empty() ? nullptr : tx.opacity_linear.data();
+    gs.compact_fp16 = _preferFP16;
+    _rast->set_2dgs(_edit.is_2dgs);
+    _rast->upload_gaussians(gs);
+}
+
+- (BOOL)loadTrainedSceneAtPath:(NSString *)path error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    try {
+        if (_live) {
+            _live->trainer().flush_async();
+            _live.reset();
+        }
+        _cachedGTTex = nil;
+        _cachedGTCamIndex = -1;
+
+        const std::string sp([path UTF8String]);
+        const fs::path p(sp);
+        if (!fs::exists(p)) throw std::runtime_error("Scene path not found: " + sp);
+        const std::string ext = to_lower(p.extension().string());
+        const std::string fname = to_lower(p.filename().string());
+
+        igs_metal::OwnedGaussianData owned;
+        float cbm = 0.25f;
+        igs::ModelFolder mf;
+
+        if (fs::is_directory(p) && fs::is_regular_file(p / "config.json") && fs::is_directory(p / "point_cloud")) {
+            mf = igs::load_model_folder(sp, -1);
+            const igs::PlyGaussians ply = igs::load_ply(mf.ply_path);
+            cbm = static_cast<float>(mf.compact_box_mult > 0 ? mf.compact_box_mult : 0.25);
+            owned.count = static_cast<uint32_t>(ply.count);
+            owned.sh_degree = static_cast<uint32_t>(ply.sh_degree);
+            owned.means3D = ply.xyz;
+            owned.scales_raw = ply.scale;
+            owned.rotations = ply.rotation;
+            owned.opacities = ply.opacity;
+            owned.sh_dc = ply.f_dc;
+            owned.sh_rest_f = ply.f_rest;
+        } else if (ext == ".sog" || fname == "meta.json" || (fs::is_directory(p) && fs::is_regular_file(p / "meta.json"))) {
+            igs_metal::load_sog(sp, owned);
+            mf.model_path = sp;
+        } else if (ext == ".spz") {
+            igs_metal::load_spz(sp, owned);
+            mf.model_path = sp;
+        } else if (ext == ".splat") {
+            igs_metal::load_splat(sp, owned);
+            mf.model_path = sp;
+        } else if (ext == ".ply") {
+            const igs::PlyGaussians ply = igs::load_ply(sp);
+            owned.count = static_cast<uint32_t>(ply.count);
+            owned.sh_degree = static_cast<uint32_t>(ply.sh_degree);
+            owned.means3D = ply.xyz;
+            owned.scales_raw = ply.scale;
+            owned.rotations = ply.rotation;
+            owned.opacities = ply.opacity;
+            owned.sh_dc = ply.f_dc;
+            owned.sh_rest_f = ply.f_rest;
+            mf.model_path = sp;
+        } else {
+            throw std::runtime_error("Unsupported scene file: " + sp);
+        }
+
+        _edit.init_from_owned(owned, cbm, sp);
+        [self _uploadEditToRasterizer];
+
+        const float dx = _edit.bmax[0] - _edit.bmin[0];
+        const float dy = _edit.bmax[1] - _edit.bmin[1];
+        const float dz = _edit.bmax[2] - _edit.bmin[2];
+        const double diag = std::max(0.5, double(std::sqrt(dx*dx + dy*dy + dz*dz)));
+        if (mf.cameras_extent <= 0.0) mf.cameras_extent = diag * 0.6;
+        _model = std::move(mf);
+        _sceneName = p.filename().string();
+        _outputDir = p.parent_path().string();
+        _hasScene = true;
+        _camIndex = 0;
+
+        if (!_model.train_cameras.empty()) {
+            _cam.reset(_model.train_cameras[0], _model.cameras_extent);
+            _cam.level_up(_model.train_cameras);
+            [self _resetOrbitTargetFromExtent];
+        } else {
+            igs::CameraEntry synth{};
+            const std::array<double, 3> c = {
+                0.5 * (_edit.bmin[0] + _edit.bmax[0]),
+                0.5 * (_edit.bmin[1] + _edit.bmax[1]),
+                0.5 * (_edit.bmin[2] + _edit.bmax[2]),
+            };
+            synth.width = 1280; synth.height = 720;
+            synth.fx = 1000.0; synth.fy = 1000.0;
+            synth.rotation = {1, 0, 0,  0, 1, 0,  0, 0, 1};
+            synth.position = {c[0], c[1], c[2] - _model.cameras_extent * 1.4};
+            _cam.reset(synth, _model.cameras_extent);
+            _orbitTarget = c;
+        }
+        return YES;
+    } catch (const std::exception& e) {
+        set_error(error, 2, e.what());
+        return NO;
+    }
+}
+
+- (BOOL)startTrainingWithConfig:(IGSTrainConfig *)config error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    try {
+        if (_live) {
+            _live->trainer().flush_async();
+            _live.reset();
+        }
+        _edit.clear();
+        _cachedGTTex = nil;
+        _cachedGTCamIndex = -1;
+
+        igs_metal::SceneLoadOptions lo{};
+        lo.resolution = config.resolution;
+        lo.eval_split = config.evalSplit;
+        lo.undistort = config.undistort;
+        lo.alpha_masks = config.alphaMasks;
+        lo.invert_masks = config.invertMasks;
+        lo.image_cache_mb = static_cast<size_t>(config.lowVramMB);
+        if (config.depthsDir && config.depthsDir.length > 0) lo.depths_dir = [config.depthsDir UTF8String];
+        if (config.masksDir && config.masksDir.length > 0) lo.masks_dir = [config.masksDir UTF8String];
+
+        const std::string srcPath([config.sourcePath UTF8String]);
+        igs_metal::ColmapScene scene = igs_metal::load_scene(*_ctx, srcPath, lo);
+
+        igs_metal::TrainConfig tc{};
+        tc.iterations = std::max(1u, config.iterations);
+        tc.max_sh_degree = std::min(3u, config.maxSHDegree);
+        tc.white_background = config.whiteBackground;
+        tc.use_mip_splatting = config.useMipSplatting;
+        tc.use_2dgs = config.use2DGS;
+        tc.lambda_normal = config.lambdaNormal;
+        tc.lambda_distort = config.lambdaDistort;
+        tc.use_bilagrid = config.useBilaGrid;
+        tc.use_appearance = config.useAppearance;
+        tc.use_mcmc = config.useMCMC;
+        tc.mcmc_cap = std::max(1000u, config.mcmcCap);
+        tc.mcmc_grad_weight = config.mcmcGradWeight;
+        tc.depth_mode = std::min(3u, config.depthMode);
+        tc.lambda_depth = config.lambdaDepth;
+        tc.async_pipeline = true;
+
+        _rast->set_2dgs(tc.use_2dgs);
+        if (_rast->is_compact_fp16()) _rast->disable_compact_fp16();
+
+        _live = std::make_unique<igs_metal::LiveTrainSession>(
+            *_ctx, *_rast, std::move(scene), tc,
+            config.progressive, true, config.evalSplit, false, lo.image_cache_mb);
+
+        // Populate ModelFolder cameras for unified viewport navigation & mesh export
+        igs::ModelFolder mf;
+        mf.model_path = (config.outputDir && config.outputDir.length > 0)
+            ? std::string([config.outputDir UTF8String])
+            : (fs::path(srcPath).parent_path() / (fs::path(srcPath).stem().string() + "_instantgs")).string();
+        mf.compact_box_mult = tc.compact_box_mult;
+        mf.cameras_extent = _live->scene().cameras_extent;
+        mf.background = _live->background();
+        mf.eval = config.evalSplit;
+        for (const auto& v : _live->scene().train_views) {
+            igs::CameraEntry e{};
+            e.id = v.id; e.name = v.stem;
+            e.width = static_cast<int>(v.width); e.height = static_cast<int>(v.height);
+            e.position = v.position; e.rotation = v.rotation;
+            e.fx = v.fx; e.fy = v.fy;
+            mf.train_cameras.push_back(std::move(e));
+        }
+        for (const auto& v : _live->scene().test_views) {
+            igs::CameraEntry e{};
+            e.id = v.id; e.name = v.stem;
+            e.width = static_cast<int>(v.width); e.height = static_cast<int>(v.height);
+            e.position = v.position; e.rotation = v.rotation;
+            e.fx = v.fx; e.fy = v.fy;
+            mf.test_cameras.push_back(std::move(e));
+        }
+        _model = std::move(mf);
+        _outputDir = _model.model_path;
+        _sceneName = fs::path(srcPath).filename().string();
+        _hasScene = true;
+        _camIndex = 0;
+
+        if (!_model.train_cameras.empty()) {
+            _cam.reset(_model.train_cameras[0], _model.cameras_extent);
+            _cam.level_up(_model.train_cameras);
+            [self _resetOrbitTargetFromExtent];
+        }
+        return YES;
+    } catch (const std::exception& e) {
+        set_error(error, 3, e.what());
+        return NO;
+    }
+}
+
+- (IGSTrainingSnapshot *)currentSnapshot {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    IGSTrainingSnapshot* s = [[IGSTrainingSnapshot alloc] init];
+    s.sceneName = [NSString stringWithUTF8String:_sceneName.c_str()];
+    s.memoryMB = process_rss_mb();
+    s.compactFP16 = _rast && _rast->is_compact_fp16();
+    s.is2DGS = _rast && _rast->is_2dgs();
+    s.cameraCount = static_cast<NSInteger>(_model.train_cameras.size());
+    s.currentCameraIndex = _camIndex;
+    if (_live) {
+        s.isLiveTraining = YES;
+        s.isEditing = NO;
+        s.iteration = _live->iteration();
+        s.maxIterations = _live->max_iterations();
+        s.gaussianCount = _live->gaussian_count();
+        s.aliveCount = s.gaussianCount;
+        s.shDegree = _live->sh_degree();
+        s.mipLevel = _live->last_level();
+        s.batchSize = _live->last_batch_size();
+        s.loss = _live->last_loss();
+        s.psnr = _live->last_psnr();
+        s.elapsedSec = _live->train_elapsed_s();
+        s.itersPerSec = (s.elapsedSec > 1e-4) ? (double(s.iteration) / s.elapsedSec) : 0.0;
+        s.isFinished = _live->is_finished();
+        s.splitGTAvailable = !_live->scene().train_views.empty();
+    } else if (_edit.has_base) {
+        s.isLiveTraining = NO;
+        s.isEditing = YES;
+        s.gaussianCount = _rast ? _rast->gaussian_count() : 0;
+        s.aliveCount = static_cast<uint32_t>(_edit.alive_count());
+        s.shDegree = _edit.sh_degree;
+        s.canUndo = !_edit.undo_stack.empty();
+        s.canRedo = !_edit.redo_stack.empty();
+        s.isFinished = YES;
+    }
+    return s;
+}
+
+- (IGSTrainingSnapshot *)stepTraining:(uint32_t)steps {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (_live && !_live->is_finished()) {
+        try {
+            _live->step(std::max(1u, steps));
+        } catch (const std::exception&) {
+            // Leave snapshot reflecting last valid state
+        }
+    }
+    return [self currentSnapshot];
+}
+
+- (nullable IGSEvalResult *)evaluateSession:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!_live) {
+        set_error(error, 4, "Evaluation requires an active training session.");
+        return nil;
+    }
+    try {
+        const auto t0 = std::chrono::steady_clock::now();
+        _live->trainer().flush_async();
+        _rast->flush_pending_texture();
+        auto eval_list = [&](const std::vector<igs_metal::ColmapView>& views,
+                             float& outP, float& outS, NSInteger& outN) {
+            double sp = 0.0, ss = 0.0;
+            size_t cnt = 0;
+            for (const auto& v : views) {
+                @autoreleasepool {
+                    auto h = _live->image_cache().acquire_full_res(*_ctx, v);
+                    if (!h.img || !h.img->valid()) continue;
+                    const igs_metal::MetalBuffer* mask_p = (h.mask && h.mask->valid()) ? h.mask : nullptr;
+                    if (mask_p && h.valid_pixels == 0u) continue;
+                    _rast->forward_training(v.camera, v.width, v.height, _live->background(), 1.0f,
+                                            _live->trainer().pred_buf());
+                    float p = 0.0f, s = 0.0f;
+                    _live->trainer().eval_psnr_ssim(_live->trainer().pred_buf(), *h.img,
+                                                    v.width, v.height, p, s, mask_p, h.valid_pixels);
+                    sp += p; ss += s; ++cnt;
+                }
+            }
+            outN = static_cast<NSInteger>(cnt);
+            outP = (cnt > 0) ? static_cast<float>(sp / double(cnt)) : 0.0f;
+            outS = (cnt > 0) ? static_cast<float>(ss / double(cnt)) : 0.0f;
+        };
+        IGSEvalResult* r = [[IGSEvalResult alloc] init];
+        float tp = 0, ts = 0, ep = 0, es = 0;
+        NSInteger tn = 0, en = 0;
+        eval_list(_live->scene().train_views, tp, ts, tn);
+        eval_list(_live->scene().test_views, ep, es, en);
+        r.trainPSNR = tp; r.trainSSIM = ts; r.trainViews = tn;
+        r.testPSNR = ep; r.testSSIM = es; r.testViews = en;
+        r.elapsedSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return r;
+    } catch (const std::exception& e) {
+        set_error(error, 5, e.what());
+        return nil;
+    }
+}
+
+- (BOOL)handoffLiveToEdit:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!_live) {
+        if (_edit.has_base) return YES;
+        set_error(error, 6, "No live training session to hand off.");
+        return NO;
+    }
+    try {
+        _live->trainer().flush_async();
+        _rast->flush_pending_texture();
+        const bool is_2d = _rast->is_2dgs();
+        const float cbm = _live->config().compact_box_mult;
+        igs_metal::OwnedGaussianData owned = read_rasterizer_owned(*_rast, is_2d);
+        _live.reset();
+        _cachedGTTex = nil;
+        _cachedGTCamIndex = -1;
+
+        _edit.init_from_owned(owned, cbm, _model.model_path);
+        [self _uploadEditToRasterizer];
+        return YES;
+    } catch (const std::exception& e) {
+        set_error(error, 7, e.what());
+        return NO;
+    }
+}
+
+- (void)setCompactFP16:(BOOL)enabled {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    _preferFP16 = enabled;
+    if (_live || !_rast) return;
+    if (enabled && !_rast->is_compact_fp16()) _rast->enable_compact_fp16();
+    else if (!enabled && _rast->is_compact_fp16()) _rast->disable_compact_fp16();
+}
+
+- (void)closeScene {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (_live) {
+        _live->trainer().flush_async();
+        _live.reset();
+    }
+    _edit.clear();
+    _model = igs::ModelFolder{};
+    _cachedGTTex = nil;
+    _cachedGTCamIndex = -1;
+    _hasScene = false;
+    _sceneName.clear();
+    _camIndex = 0;
+}
+
+- (BOOL)renderToTexture:(id<MTLTexture>)texture
+                  width:(uint32_t)width
+                 height:(uint32_t)height
+             renderMode:(NSInteger)renderMode
+             splatScale:(float)splatScale
+                frameMs:(double * _Nullable)outMs
+                  error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!_hasScene || !_rast || _rast->gaussian_count() == 0 || width == 0 || height == 0 || !texture) {
+        return NO;
+    }
+    try {
+        if (_live) _live->trainer().flush_async();
+        const IgsCamera ic = igs::camera_of(_cam.pose, static_cast<int>(width), static_cast<int>(height));
+        const igs_metal::CameraParams mcam = to_metal_camera(ic);
+        igs_metal::RenderTimings t{};
+        if (renderMode == 1) {
+            const float d_near = std::max(0.2f, float(0.25 * _model.cameras_extent));
+            const float d_far = std::max(d_near + 1.0f, float(2.0 * _model.cameras_extent));
+            t = _rast->render_depth_to_texture(mcam, width, height, d_near, d_far, splatScale,
+                                               (__bridge void*)texture, nullptr);
+        } else {
+            t = _rast->render_to_texture(mcam, width, height, _model.background, splatScale,
+                                         (__bridge void*)texture, nullptr);
+        }
+        if (outMs) *outMs = t.total_ms;
+        return YES;
+    } catch (const std::exception& e) {
+        set_error(error, 8, e.what());
+        return NO;
+    }
+}
+
+- (nullable id<MTLTexture>)gtTextureForCurrentCamera {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!_live || _live->scene().train_views.empty()) return nil;
+    const NSInteger nv = static_cast<NSInteger>(_live->scene().train_views.size());
+    const NSInteger idx = std::clamp<NSInteger>(_camIndex, 0, nv - 1);
+    if (_cachedGTTex && _cachedGTCamIndex == idx) return _cachedGTTex;
+    try {
+        const auto& tv = _live->scene().train_views[static_cast<size_t>(idx)];
+        auto h = _live->image_cache().acquire_full_res(*_ctx, tv);
+        if (!h.img || !h.img->valid()) return nil;
+        const uint32_t w = tv.width, hh = tv.height;
+        const size_t plane = size_t(w) * size_t(hh);
+        const uint8_t* src = h.img->data_as<uint8_t>();
+        std::vector<uint8_t> bgra(plane * 4u);
+        for (size_t i = 0; i < plane; ++i) {
+            bgra[4 * i + 0] = src[2 * plane + i];
+            bgra[4 * i + 1] = src[plane + i];
+            bgra[4 * i + 2] = src[i];
+            bgra[4 * i + 3] = 255;
+        }
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)_ctx->mtl_device();
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:w
+                                                                                     height:hh
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+        if (!tex) return nil;
+        [tex replaceRegion:MTLRegionMake2D(0, 0, w, hh)
+               mipmapLevel:0
+                 withBytes:bgra.data()
+               bytesPerRow:w * 4u];
+        _cachedGTTex = tex;
+        _cachedGTCamIndex = idx;
+        return tex;
+    } catch (...) {
+        return nil;
+    }
+}
+
+- (void)orbitDeltaX:(float)dx dy:(float)dy {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    const double sens = 0.0055;
+    // Rotate camera position & orientation around _orbitTarget
+    const auto& R = _cam.pose.rotation;
+    const auto& p = _cam.pose.position;
+    double rel[3] = {p[0] - _orbitTarget[0], p[1] - _orbitTarget[1], p[2] - _orbitTarget[2]};
+    const double dist = std::max(0.05, std::sqrt(rel[0]*rel[0] + rel[1]*rel[1] + rel[2]*rel[2]));
+
+    // Yaw around world up (_cam.up), pitch around camera right
+    const auto yawR = mat3_from_axis_angle(1, -double(dx) * sens);
+    const double r_yaw[3] = {
+        yawR[0]*rel[0] + yawR[1]*rel[1] + yawR[2]*rel[2],
+        yawR[3]*rel[0] + yawR[4]*rel[1] + yawR[5]*rel[2],
+        yawR[6]*rel[0] + yawR[7]*rel[1] + yawR[8]*rel[2],
+    };
+    const std::array<double, 9> newR_yaw = mat3_mul(yawR, R);
+    // Camera right vector = column 0 of newR_yaw
+    const double ax = newR_yaw[0], ay = newR_yaw[3], az = newR_yaw[6];
+    const double th = double(dy) * sens;
+    const double c = std::cos(th), s = std::sin(th), omc = 1.0 - c;
+    const std::array<double, 9> pitchR = {
+        c + ax*ax*omc,      ax*ay*omc - az*s,   ax*az*omc + ay*s,
+        ay*ax*omc + az*s,   c + ay*ay*omc,      ay*az*omc - ax*s,
+        az*ax*omc - ay*s,   az*ay*omc + ax*s,   c + az*az*omc,
+    };
+    const double r_new[3] = {
+        pitchR[0]*r_yaw[0] + pitchR[1]*r_yaw[1] + pitchR[2]*r_yaw[2],
+        pitchR[3]*r_yaw[0] + pitchR[4]*r_yaw[1] + pitchR[5]*r_yaw[2],
+        pitchR[6]*r_yaw[0] + pitchR[7]*r_yaw[1] + pitchR[8]*r_yaw[2],
+    };
+    const double nlen = std::sqrt(r_new[0]*r_new[0] + r_new[1]*r_new[1] + r_new[2]*r_new[2]);
+    const double sc = (nlen > 1e-6) ? (dist / nlen) : 1.0;
+    _cam.pose.position = {
+        _orbitTarget[0] + r_new[0] * sc,
+        _orbitTarget[1] + r_new[1] * sc,
+        _orbitTarget[2] + r_new[2] * sc,
+    };
+    _cam.pose.rotation = mat3_mul(pitchR, newR_yaw);
+}
+
+- (void)panDeltaX:(float)dx dy:(float)dy {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    const auto& R = _cam.pose.rotation;
+    const double scale = std::max(0.001, _model.cameras_extent * 0.0018);
+    // Columns 0 (right) and 1 (down) of c2w
+    const double mx = (-double(dx) * R[0] - double(dy) * R[1]) * scale;
+    const double my = (-double(dx) * R[3] - double(dy) * R[4]) * scale;
+    const double mz = (-double(dx) * R[6] - double(dy) * R[7]) * scale;
+    _cam.pose.position[0] += mx; _cam.pose.position[1] += my; _cam.pose.position[2] += mz;
+    _orbitTarget[0] += mx; _orbitTarget[1] += my; _orbitTarget[2] += mz;
+}
+
+- (void)zoomDelta:(float)delta {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    const double rel[3] = {
+        _cam.pose.position[0] - _orbitTarget[0],
+        _cam.pose.position[1] - _orbitTarget[1],
+        _cam.pose.position[2] - _orbitTarget[2],
+    };
+    const double factor = std::clamp(std::exp(-double(delta) * 0.12), 0.7, 1.45);
+    const double curD = std::sqrt(rel[0]*rel[0] + rel[1]*rel[1] + rel[2]*rel[2]);
+    if (curD < 0.02 && factor < 1.0) return;
+    _cam.pose.position = {
+        _orbitTarget[0] + rel[0] * factor,
+        _orbitTarget[1] + rel[1] * factor,
+        _orbitTarget[2] + rel[2] * factor,
+    };
+}
+
+- (void)flyForward:(float)forward right:(float)right up:(float)up dt:(float)dt fast:(BOOL)fast {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    const auto prev = _cam.pose.position;
+    _cam.move(forward, right, up, dt, fast);
+    _orbitTarget[0] += (_cam.pose.position[0] - prev[0]);
+    _orbitTarget[1] += (_cam.pose.position[1] - prev[1]);
+    _orbitTarget[2] += (_cam.pose.position[2] - prev[2]);
+}
+
+- (void)turntableStepDt:(float)dt {
+    [self orbitDeltaX:dt * 28.0f dy:0.0f];
+}
+
+- (void)jumpToCameraIndex:(NSInteger)index {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (_model.train_cameras.empty()) return;
+    const NSInteger n = static_cast<NSInteger>(_model.train_cameras.size());
+    _camIndex = ((index % n) + n) % n;
+    _cam.set_pose(igs::pose_of_entry(_model.train_cameras[static_cast<size_t>(_camIndex)]));
+    _cachedGTTex = nil;
+    _cachedGTCamIndex = -1;
+}
+
+- (void)stepCameraDelta:(NSInteger)delta {
+    [self jumpToCameraIndex:_camIndex + delta];
+}
+
+- (void)resetCamera {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!_model.train_cameras.empty()) {
+        _camIndex = 0;
+        _cam.reset(_model.train_cameras[0], _model.cameras_extent);
+        [self _resetOrbitTargetFromExtent];
+    } else if (_edit.has_base) {
+        const std::array<double, 3> c = {
+            0.5 * (_edit.bmin[0] + _edit.bmax[0]),
+            0.5 * (_edit.bmin[1] + _edit.bmax[1]),
+            0.5 * (_edit.bmin[2] + _edit.bmax[2]),
+        };
+        igs::CameraEntry synth{};
+        synth.width = 1280; synth.height = 720; synth.fx = 1000.0; synth.fy = 1000.0;
+        synth.rotation = {1, 0, 0,  0, 1, 0,  0, 0, 1};
+        synth.position = {c[0], c[1], c[2] - _model.cameras_extent * 1.4};
+        _cam.reset(synth, _model.cameras_extent);
+        _orbitTarget = c;
+    }
+}
+
+- (void)setCameraFovY:(float)degrees {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    const double rad = std::clamp<double>(degrees, 15.0, 120.0) * M_PI / 180.0;
+    _cam.pose.tan_fovy = std::tan(rad * 0.5);
+    _cam.pose.tan_fovx = 0.0;
+}
+
+- (BOOL)saveViewportPNGToPath:(NSString *)path
+                        width:(uint32_t)width
+                       height:(uint32_t)height
+                   renderMode:(NSInteger)renderMode
+                   splatScale:(float)splatScale
+                        error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    try {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)_ctx->mtl_device();
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:width
+                                                                                     height:height
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+        if (![self renderToTexture:tex width:width height:height renderMode:renderMode
+                        splatScale:splatScale frameMs:nullptr error:error]) {
+            return NO;
+        }
+        std::vector<uint8_t> bgra(size_t(width) * size_t(height) * 4u);
+        [tex getBytes:bgra.data()
+          bytesPerRow:width * 4u
+           fromRegion:MTLRegionMake2D(0, 0, width, height)
+          mipmapLevel:0];
+        write_png_bgra([path UTF8String], bgra, width, height);
+        return YES;
+    } catch (const std::exception& e) {
+        set_error(error, 9, e.what());
+        return NO;
+    }
+}
+
+- (IGSSceneBounds *)sceneBounds {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    IGSSceneBounds* b = [[IGSSceneBounds alloc] init];
+    if (_edit.has_base) {
+        b.minX = _edit.bmin[0]; b.minY = _edit.bmin[1]; b.minZ = _edit.bmin[2];
+        b.maxX = _edit.bmax[0]; b.maxY = _edit.bmax[1]; b.maxZ = _edit.bmax[2];
+        b.aliveCount = static_cast<NSInteger>(_edit.alive_count());
+        b.totalCount = static_cast<NSInteger>(_edit.base_count);
+    } else {
+        const float e = static_cast<float>(_model.cameras_extent > 0 ? _model.cameras_extent : 1.0);
+        b.minX = -e; b.minY = -e; b.minZ = -e;
+        b.maxX = e; b.maxY = e; b.maxZ = e;
+        b.aliveCount = _rast ? static_cast<NSInteger>(_rast->gaussian_count()) : 0;
+        b.totalCount = b.aliveCount;
+    }
+    const float dx = b.maxX - b.minX, dy = b.maxY - b.minY, dz = b.maxZ - b.minZ;
+    b.extent = std::max(0.1f, std::sqrt(dx*dx + dy*dy + dz*dz));
+    return b;
+}
+
+- (void)cropBoxMinX:(float)minX minY:(float)minY minZ:(float)minZ
+               maxX:(float)maxX maxY:(float)maxY maxZ:(float)maxZ
+         keepInside:(BOOL)keepInside {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!_edit.has_base || _live) return;
+    _edit.push_undo();
+    for (uint32_t i = 0; i < _edit.base_count; ++i) {
+        if (!_edit.cur.alive[i]) continue;
+        const float x = _edit.cur_xyz[3 * i + 0];
+        const float y = _edit.cur_xyz[3 * i + 1];
+        const float z = _edit.cur_xyz[3 * i + 2];
+        const bool in = (x >= minX && x <= maxX && y >= minY && y <= maxY && z >= minZ && z <= maxZ);
+        if (keepInside ? !in : in) _edit.cur.alive[i] = 0u;
+    }
+    _edit.recompute_bounds();
+    [self _uploadEditToRasterizer];
+}
+
+- (void)cropSphereCenterX:(float)cx cy:(float)cy cz:(float)cz
+                   radius:(float)radius
+               keepInside:(BOOL)keepInside {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!_edit.has_base || _live) return;
+    _edit.push_undo();
+    const float r2 = radius * radius;
+    for (uint32_t i = 0; i < _edit.base_count; ++i) {
+        if (!_edit.cur.alive[i]) continue;
+        const float dx = _edit.cur_xyz[3 * i + 0] - cx;
+        const float dy = _edit.cur_xyz[3 * i + 1] - cy;
+        const float dz = _edit.cur_xyz[3 * i + 2] - cz;
+        const bool in = (dx*dx + dy*dy + dz*dz) <= r2;
+        if (keepInside ? !in : in) _edit.cur.alive[i] = 0u;
+    }
+    _edit.recompute_bounds();
+    [self _uploadEditToRasterizer];
+}
+
+- (void)autoLevelPCA {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!_edit.has_base || _live) return;
+    _edit.push_undo();
+    const auto Rlvl = compute_auto_level_rot(_edit.cur_xyz, _edit.cur.alive, _model.train_cameras);
+    _edit.cur.rot = mat3_mul(Rlvl, _edit.cur.rot);
+    const auto nt = rotate_vec_by_mat3(Rlvl, _edit.cur.trans[0], _edit.cur.trans[1], _edit.cur.trans[2]);
+    _edit.cur.trans = {nt[0], nt[1], nt[2]};
+    _edit.recompute_bounds();
+    [self _resetOrbitTargetFromEditBounds];
+    [self _uploadEditToRasterizer];
+}
+
+- (void)recenterScene {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!_edit.has_base || _live) return;
+    _edit.push_undo();
+    double mx = 0, my = 0, mz = 0;
+    size_t n = 0;
+    for (uint32_t i = 0; i < _edit.base_count; ++i) {
+        if (!_edit.cur.alive[i]) continue;
+        mx += _edit.cur_xyz[3 * i + 0];
+        my += _edit.cur_xyz[3 * i + 1];
+        mz += _edit.cur_xyz[3 * i + 2];
+        ++n;
+    }
+    if (n > 0) {
+        _edit.cur.trans[0] -= mx / double(n);
+        _edit.cur.trans[1] -= my / double(n);
+        _edit.cur.trans[2] -= mz / double(n);
+    }
+    _edit.recompute_bounds();
+    [self _resetOrbitTargetFromEditBounds];
+    [self _uploadEditToRasterizer];
+}
+
+- (void)scaleSceneBy:(float)factor {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!_edit.has_base || _live || factor <= 0.0f) return;
+    _edit.push_undo();
+    _edit.cur.scale *= factor;
+    _edit.cur.trans[0] *= factor;
+    _edit.cur.trans[1] *= factor;
+    _edit.cur.trans[2] *= factor;
+    _edit.recompute_bounds();
+    [self _resetOrbitTargetFromEditBounds];
+    [self _uploadEditToRasterizer];
+}
+
+- (void)rotateSceneAxis:(NSInteger)axis degrees:(float)degrees {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!_edit.has_base || _live) return;
+    _edit.push_undo();
+    const auto dR = mat3_from_axis_angle(axis, double(degrees) * M_PI / 180.0);
+    _edit.cur.rot = mat3_mul(dR, _edit.cur.rot);
+    const auto nt = rotate_vec_by_mat3(dR, _edit.cur.trans[0], _edit.cur.trans[1], _edit.cur.trans[2]);
+    _edit.cur.trans = {nt[0], nt[1], nt[2]};
+    _edit.recompute_bounds();
+    [self _resetOrbitTargetFromEditBounds];
+    [self _uploadEditToRasterizer];
+}
+
+- (BOOL)decimateToCount:(uint32_t)targetCount error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!_edit.has_base || _live) {
+        set_error(error, 10, "Decimation is available in Edit mode.");
+        return NO;
+    }
+    try {
+        igs_metal::OwnedGaussianData curData;
+        _edit.build_transformed(curData);
+        if (targetCount == 0 || targetCount >= curData.count) return YES;
+        igs_metal::OwnedGaussianData dec;
+        igs_metal::decimate_gaussians(make_export_view(curData), targetCount, dec, _ctx.get());
+        _edit.init_from_owned(dec, _edit.compact_box_mult, _edit.source_path);
+        [self _uploadEditToRasterizer];
+        return YES;
+    } catch (const std::exception& e) {
+        set_error(error, 11, e.what());
+        return NO;
+    }
+}
+
+- (void)undoEdit {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!_edit.has_base || _edit.undo_stack.empty() || _live) return;
+    _edit.redo_stack.push_back(_edit.cur);
+    _edit.cur = std::move(_edit.undo_stack.back());
+    _edit.undo_stack.pop_back();
+    _edit.recompute_bounds();
+    [self _uploadEditToRasterizer];
+}
+
+- (void)redoEdit {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!_edit.has_base || _edit.redo_stack.empty() || _live) return;
+    _edit.undo_stack.push_back(_edit.cur);
+    _edit.cur = std::move(_edit.redo_stack.back());
+    _edit.redo_stack.pop_back();
+    _edit.recompute_bounds();
+    [self _uploadEditToRasterizer];
+}
+
+- (igs_metal::OwnedGaussianData)_gatherForExportWithDecimate:(uint32_t)dec {
+    igs_metal::OwnedGaussianData src;
+    if (_live) {
+        _live->trainer().flush_async();
+        _rast->flush_pending_texture();
+        src = read_rasterizer_owned(*_rast, _rast->is_2dgs());
+    } else if (_edit.has_base) {
+        _edit.build_transformed(src);
+    } else {
+        throw std::runtime_error("No scene loaded for export.");
+    }
+    if (dec > 0 && dec < src.count) {
+        igs_metal::OwnedGaussianData d;
+        igs_metal::decimate_gaussians(make_export_view(src), dec, d, _ctx.get());
+        return d;
+    }
+    return src;
+}
+
+- (IGSExportResult *)_makeExportResultPath:(const std::string&)path
+                                   startT:(std::chrono::steady_clock::time_point)t0
+                                    count:(NSInteger)count
+                                  summary:(const std::string&)summary {
+    IGSExportResult* r = [[IGSExportResult alloc] init];
+    r.outputPath = [NSString stringWithUTF8String:path.c_str()];
+    r.elapsedSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    r.gaussianCount = count;
+    std::error_code ec;
+    const auto sz = fs::file_size(path, ec);
+    r.fileSizeBytes = ec ? 0 : static_cast<uint64_t>(sz);
+    r.summary = [NSString stringWithUTF8String:summary.c_str()];
+    return r;
+}
+
+- (nullable IGSExportResult *)exportSOGToPath:(NSString *)path
+                                  paletteSize:(uint32_t)paletteSize
+                                decimateCount:(uint32_t)decimateCount
+                                        error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    try {
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string outP([path UTF8String]);
+        const auto parent = fs::path(outP).parent_path();
+        if (!parent.empty()) fs::create_directories(parent);
+        const igs_metal::OwnedGaussianData data = [self _gatherForExportWithDecimate:decimateCount];
+        igs_metal::SogExportOptions opts{};
+        opts.sh_palette_size = paletteSize;
+        opts.gpu_ctx = _ctx.get();
+        igs_metal::export_sog(outP, make_export_view(data), opts);
+        return [self _makeExportResultPath:outP startT:t0 count:data.count
+                                   summary:"PlayCanvas SOG v3 (GPU k-means)"];
+    } catch (const std::exception& e) {
+        set_error(error, 12, e.what());
+        return nil;
+    }
+}
+
+- (nullable IGSExportResult *)exportSPZToPath:(NSString *)path
+                               fractionalBits:(uint8_t)fractionalBits
+                                decimateCount:(uint32_t)decimateCount
+                                        error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    try {
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string outP([path UTF8String]);
+        const auto parent = fs::path(outP).parent_path();
+        if (!parent.empty()) fs::create_directories(parent);
+        const igs_metal::OwnedGaussianData data = [self _gatherForExportWithDecimate:decimateCount];
+        igs_metal::export_spz(outP, make_export_view(data), fractionalBits == 0 ? 12 : fractionalBits);
+        return [self _makeExportResultPath:outP startT:t0 count:data.count
+                                   summary:"Scaniverse SPZ v2"];
+    } catch (const std::exception& e) {
+        set_error(error, 13, e.what());
+        return nil;
+    }
+}
+
+- (nullable IGSExportResult *)exportSplatToPath:(NSString *)path
+                                  decimateCount:(uint32_t)decimateCount
+                                          error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    try {
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string outP([path UTF8String]);
+        const auto parent = fs::path(outP).parent_path();
+        if (!parent.empty()) fs::create_directories(parent);
+        const igs_metal::OwnedGaussianData data = [self _gatherForExportWithDecimate:decimateCount];
+        igs_metal::export_splat(outP, make_export_view(data));
+        return [self _makeExportResultPath:outP startT:t0 count:data.count
+                                   summary:"Web-viewer .splat (32 B/G)"];
+    } catch (const std::exception& e) {
+        set_error(error, 14, e.what());
+        return nil;
+    }
+}
+
+- (nullable IGSExportResult *)exportPLYCheckpointToDir:(NSString *)pathOrDir
+                                                 error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    try {
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string target([pathOrDir UTF8String]);
+        if (_live) {
+            _live->save_checkpoint(target);
+            const std::string plyPath = target + "/point_cloud/iteration_" +
+                                        std::to_string(_live->iteration()) + "/point_cloud.ply";
+            return [self _makeExportResultPath:plyPath startT:t0 count:_live->gaussian_count()
+                                       summary:"Full InstantGS checkpoint (PLY + cameras + config)"];
+        }
+        const igs_metal::OwnedGaussianData data = [self _gatherForExportWithDecimate:0];
+        fs::path tp(target);
+        const std::string outPly = (to_lower(tp.extension().string()) == ".ply")
+            ? target
+            : (tp / "scene_edited.ply").string();
+        write_ply_file(outPly, make_export_view(data));
+        return [self _makeExportResultPath:outPly startT:t0 count:data.count
+                                   summary:"Standalone 3DGS PLY"];
+    } catch (const std::exception& e) {
+        set_error(error, 15, e.what());
+        return nil;
+    }
+}
+
+- (nullable IGSExportResult *)exportMeshToPath:(NSString *)path
+                                        config:(IGSMeshExportConfig *)config
+                                         error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!_hasScene || _rast->gaussian_count() == 0) {
+        set_error(error, 16, "No scene loaded for mesh export.");
+        return nil;
+    }
+    if (_model.train_cameras.empty()) {
+        set_error(error, 17, "Mesh export requires camera poses (train a scene or open an InstantGS model folder).");
+        return nil;
+    }
+    try {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (_live) _live->trainer().flush_async();
+        _rast->flush_pending_texture();
+
+        std::vector<igs_metal::CameraParams> mcams;
+        std::vector<uint32_t> mw, mh;
+        mcams.reserve(_model.train_cameras.size());
+        mw.reserve(_model.train_cameras.size());
+        mh.reserve(_model.train_cameras.size());
+
+        for (const auto& e : _model.train_cameras) {
+            igs::CameraEntry etx = e;
+            if (!_live && _edit.has_base) {
+                const auto& R = _edit.cur.rot;
+                const auto& t = _edit.cur.trans;
+                const double s = double(_edit.cur.scale);
+                const double px = e.position[0] * s;
+                const double py = e.position[1] * s;
+                const double pz = e.position[2] * s;
+                etx.position[0] = R[0]*px + R[1]*py + R[2]*pz + t[0];
+                etx.position[1] = R[3]*px + R[4]*py + R[5]*pz + t[1];
+                etx.position[2] = R[6]*px + R[7]*py + R[8]*pz + t[2];
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        etx.rotation[r * 3 + c] =
+                            R[r * 3 + 0] * e.rotation[0 * 3 + c] +
+                            R[r * 3 + 1] * e.rotation[1 * 3 + c] +
+                            R[r * 3 + 2] * e.rotation[2 * 3 + c];
+            }
+            const int ew = std::max(1, etx.width);
+            const int eh = std::max(1, etx.height);
+            const float sc = (std::max(ew, eh) > 640) ? (640.0f / float(std::max(ew, eh))) : 1.0f;
+            const uint32_t rwm = std::max(16u, static_cast<uint32_t>(std::lround(float(ew) * sc)));
+            const uint32_t rhm = std::max(16u, static_cast<uint32_t>(std::lround(float(eh) * sc)));
+            int iwm = static_cast<int>(rwm), ihm = static_cast<int>(rhm);
+            const IgsCamera ic = igs::camera_from_entry(etx, iwm, ihm);
+            mcams.push_back(to_metal_camera(ic));
+            mw.push_back(rwm);
+            mh.push_back(rhm);
+        }
+
+        CompactRestoreGuard guard(*_rast);
+        igs_metal::TSDFExtractConfig mcfg{};
+        mcfg.resolution = config.resolution > 0 ? config.resolution : 192;
+        mcfg.max_views = config.maxViews > 0 ? config.maxViews : 48;
+        mcfg.target_faces = config.targetFaces;
+        mcfg.bake_texture = config.bakeTexture;
+        mcfg.photo_project = config.photoProject;
+        mcfg.photo_views = config.photoViews > 0 ? config.photoViews : 32;
+        mcfg.atlas_res = config.atlasRes > 0 ? config.atlasRes : 2048;
+        mcfg.bg = _model.background;
+
+        std::vector<igs_metal::ViewImageCache::Handle> pv_handles;
+        std::vector<igs_metal::PhotoBakeView> pviews;
+        if (_live && !_live->scene().train_views.empty() && mcfg.bake_texture && mcfg.photo_project) {
+            const auto& tviews = _live->scene().train_views;
+            const uint32_t nv = static_cast<uint32_t>(tviews.size());
+            const uint32_t ns = std::min(nv, std::max(1u, mcfg.photo_views));
+            pv_handles.reserve(ns);
+            pviews.reserve(ns);
+            for (uint32_t s = 0; s < ns; ++s) {
+                const uint32_t vi = (ns == 1u) ? 0u : static_cast<uint32_t>((uint64_t(s) * (nv - 1u)) / (ns - 1u));
+                const auto& tv = tviews[vi];
+                auto h = _live->image_cache().acquire_full_res(*_ctx, tv);
+                if (!h.img || !h.img->valid()) continue;
+                igs_metal::PhotoBakeView pv{};
+                pv.cam = tv.camera;
+                pv.width = tv.width;
+                pv.height = tv.height;
+                pv.rgb_chw_u8 = h.img->data_as<uint8_t>();
+                pv.mask_u8 = (h.mask && h.mask->valid()) ? h.mask->data_as<uint8_t>() : nullptr;
+                pv_handles.push_back(std::move(h));
+                pviews.push_back(pv);
+            }
+        }
+
+        const auto mesh = igs_metal::extract_tsdf_mesh(
+            *_ctx, *_rast, mcams, mw, mh, mcfg, pviews.empty() ? nullptr : &pviews);
+        pv_handles.clear();
+        if (mesh.faces.empty()) {
+            throw std::runtime_error("TSDF mesh extraction produced 0 faces.");
+        }
+        const std::string outP([path UTF8String]);
+        const auto parent = fs::path(outP).parent_path();
+        if (!parent.empty()) fs::create_directories(parent);
+        igs_metal::export_mesh_auto(outP, mesh);
+
+        std::ostringstream oss;
+        oss << mesh.faces.size() << " tris · " << mesh.positions.size() << " verts";
+        if (mcfg.bake_texture && !mesh.texture_encoded.empty()) {
+            oss << " · " << mcfg.atlas_res << "² " << (mcfg.photo_project ? "photo" : "TSDF") << " atlas";
+        }
+        IGSExportResult* r = [self _makeExportResultPath:outP startT:t0
+                                                   count:static_cast<NSInteger>(_rast->gaussian_count())
+                                                 summary:oss.str()];
+        r.faceCount = static_cast<NSInteger>(mesh.faces.size());
+        r.vertexCount = static_cast<NSInteger>(mesh.positions.size());
+        return r;
+    } catch (const std::exception& e) {
+        set_error(error, 18, e.what());
+        return nil;
+    }
+}
+
+@end

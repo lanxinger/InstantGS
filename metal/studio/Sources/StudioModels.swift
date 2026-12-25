@@ -1,0 +1,277 @@
+import Foundation
+import SwiftUI
+
+enum PipelineStage: String, CaseIterable, Identifiable {
+    case ingest
+    case configure
+    case train
+    case edit
+    case export
+
+    var id: String { rawValue }
+
+    var stepNumber: Int {
+        switch self {
+        case .ingest: return 1
+        case .configure: return 2
+        case .train: return 3
+        case .edit: return 4
+        case .export: return 5
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .ingest: return "Ingest"
+        case .configure: return "Configure"
+        case .train: return "Live Train"
+        case .edit: return "Inspect & Edit"
+        case .export: return "Export"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .ingest: return "Video, COLMAP, Polycam or scene"
+        case .configure: return "Presets, depth, 2DGS & MCMC"
+        case .train: return "Real-time Metal 4.1 training"
+        case .edit: return "Crop, level, decimate & inspect"
+        case .export: return "SOG, SPZ, USDZ, GLB & PLY"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .ingest: return "square.and.arrow.down.on.square"
+        case .configure: return "slider.horizontal.3"
+        case .train: return "bolt.fill"
+        case .edit: return "cube.transparent"
+        case .export: return "square.and.arrow.up.on.square"
+        }
+    }
+}
+
+enum TrainingPreset: String, CaseIterable, Identifiable {
+    case fastPreview
+    case balanced3DGS
+    case surface2DGS
+    case compactMCMC
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .fastPreview: return "Fast Preview"
+        case .balanced3DGS: return "Balanced 3DGS"
+        case .surface2DGS: return "Surface & Mesh"
+        case .compactMCMC: return "Compact MCMC"
+        }
+    }
+
+    var badge: String {
+        switch self {
+        case .fastPreview: return "1k · ~5s"
+        case .balanced3DGS: return "3k · BilaGrid"
+        case .surface2DGS: return "2DGS · Distort"
+        case .compactMCMC: return "150k cap"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .fastPreview: return "Quick lookdev run with Mip-Splatting anti-aliasing."
+        case .balanced3DGS: return "Full quality 3DGS with per-view bilateral exposure correction."
+        case .surface2DGS: return "Planar 2DGS + normal consistency + Welford L2 depth distortion for crisp meshes."
+        case .compactMCMC: return "Gradient-weighted 3DGS-MCMC capped at 150k splats for tiny exports."
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .fastPreview: return "hare.fill"
+        case .balanced3DGS: return "sparkles"
+        case .surface2DGS: return "hexagon.fill"
+        case .compactMCMC: return "shippingbox.fill"
+        }
+    }
+}
+
+enum MonoDepthMode: String, CaseIterable, Identifiable {
+    case auto = "auto"
+    case on = "on"
+    case off = "off"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto: return "Auto (DA3 if no LiDAR)"
+        case .on: return "Always On (DA3)"
+        case .off: return "Off"
+        }
+    }
+}
+
+struct PreprocessOptions {
+    var videoFPS: Double = 2.0
+    var maxFrames: Int = 150
+    var monoDepthMode: MonoDepthMode = .auto
+    var depthModel: String = "depth-anything/DA3MONO-LARGE"
+    var coremlPath: String = ""
+}
+
+struct TrainingParams {
+    var preset: TrainingPreset = .balanced3DGS
+    var iterations: Int = 3000
+    var resolution: Int = 2   // -1=auto, 1, 2, 4, 8
+    var maxSHDegree: Int = 3
+    var evalSplit: Bool = true
+    var progressive: Bool = true
+    var whiteBackground: Bool = false
+    var lowVramMB: Int = 0
+    var useMipSplatting: Bool = true
+    var useBilaGrid: Bool = true
+    var useAppearance: Bool = false
+    var use2DGS: Bool = false
+    var lambdaNormal: Double = 0.05
+    var lambdaDistort: Double = 2.0
+    var useMCMC: Bool = false
+    var mcmcCap: Int = 150_000
+    var mcmcGradWeight: Double = 1.0
+    var useDepthSupervision: Bool = false
+    var depthsDir: String = ""
+    var depthMode: Int = 3  // 0=inv, 1=metric, 2=pearson, 3=pearson_disp
+    var lambdaDepth: Double = 0.1
+    var masksDir: String = ""
+    var undistort: Bool = true
+    var alphaMasks: Bool = false
+    var invertMasks: Bool = false
+    var outputDir: String = ""
+
+    mutating func apply(_ preset: TrainingPreset) {
+        self.preset = preset
+        switch preset {
+        case .fastPreview:
+            iterations = 1000
+            resolution = 2
+            useMipSplatting = true
+            useBilaGrid = false
+            use2DGS = false
+            useMCMC = false
+            lambdaNormal = 0.0
+            lambdaDistort = 0.0
+        case .balanced3DGS:
+            iterations = 3000
+            resolution = 2
+            useMipSplatting = true
+            useBilaGrid = true
+            use2DGS = false
+            useMCMC = false
+            lambdaNormal = 0.0
+            lambdaDistort = 0.0
+        case .surface2DGS:
+            iterations = 3000
+            resolution = 2
+            useMipSplatting = true
+            useBilaGrid = false
+            use2DGS = true
+            useMCMC = false
+            lambdaNormal = 0.05
+            lambdaDistort = 2.0
+        case .compactMCMC:
+            iterations = 3000
+            resolution = 2
+            useMipSplatting = true
+            useBilaGrid = false
+            use2DGS = false
+            useMCMC = true
+            mcmcCap = 150_000
+            mcmcGradWeight = 1.0
+            lambdaNormal = 0.0
+            lambdaDistort = 0.0
+        }
+    }
+}
+
+struct MetricSample: Identifiable {
+    let id: Int
+    let iteration: Int
+    let loss: Double
+    let psnr: Double
+    let gaussians: Int
+    let elapsed: Double
+}
+
+struct ExportJobSelection {
+    var outputDir: String = ""
+    var baseName: String = "scene"
+    var exportSOG: Bool = true
+    var sogPaletteSize: Int = 0
+    var exportSPZ: Bool = true
+    var spzFractionalBits: Int = 12
+    var exportSplat: Bool = false
+    var exportPLY: Bool = true
+    var decimateTarget: Int = 0
+
+    var exportUSDZ: Bool = true
+    var exportGLB: Bool = true
+    var exportOBJ: Bool = false
+    var meshResolution: Int = 192
+    var meshMaxViews: Int = 48
+    var meshTargetFaces: Int = 40_000
+    var meshBakeTexture: Bool = true
+    var meshPhotoProject: Bool = true
+    var meshPhotoViews: Int = 32
+    var meshAtlasRes: Int = 2048
+}
+
+struct ExportArtifact: Identifiable {
+    let id = UUID()
+    let format: String
+    let url: URL
+    let sizeBytes: UInt64
+    let elapsedSec: Double
+    let summary: String
+    let timestamp: Date
+}
+
+struct LogEntry: Identifiable {
+    enum Level {
+        case info
+        case success
+        case warning
+        case error
+    }
+    let id = UUID()
+    let timestamp: Date
+    let level: Level
+    let message: String
+}
+
+struct LocalDatasetItem: Identifiable {
+    let id = UUID()
+    let name: String
+    let url: URL
+    let kind: String
+    let detail: String
+}
+
+extension Color {
+    static let igsAccent = Color(red: 0.28, green: 0.88, blue: 0.74)
+    static let igsAccentBlue = Color(red: 0.26, green: 0.70, blue: 0.98)
+    static let igsSurface = Color(nsColor: .controlBackgroundColor).opacity(0.55)
+    static let igsCard = Color.white.opacity(0.055)
+    static let igsCardBorder = Color.white.opacity(0.10)
+}
+
+func formatBytes(_ bytes: UInt64) -> String {
+    let formatter = ByteCountFormatter()
+    formatter.allowedUnits = [.useKB, .useMB, .useGB]
+    formatter.countStyle = .file
+    return formatter.string(fromByteCount: Int64(bytes))
+}
+
+func formatCount(_ n: Int) -> String {
+    if n >= 1_000_000 { return String(format: "%.2fM", Double(n) / 1_000_000.0) }
+    if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000.0) }
+    return "\(n)"
+}
