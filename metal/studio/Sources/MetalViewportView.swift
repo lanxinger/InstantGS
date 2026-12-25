@@ -247,7 +247,12 @@ struct MetalViewportRepresentable: NSViewRepresentable {
 
     final class Coordinator: NSObject, MTKViewDelegate {
         weak var vm: StudioViewModel?
-        private var offscreenTex: MTLTexture?
+        private let ringSize = 3
+        private var offscreenRing: [MTLTexture?] = [nil, nil, nil]
+        private var slotLastBlitVal: [UInt64] = [0, 0, 0]
+        private var presentEvent: MTLSharedEvent?
+        private var nextEventVal: UInt64 = 1
+        private var lastRenderedSlot: Int = 0
         private var texW: Int = 0
         private var texH: Int = 0
         private var lastTick: CFTimeInterval = CACurrentMediaTime()
@@ -256,6 +261,7 @@ struct MetalViewportRepresentable: NSViewRepresentable {
 
         init(vm: StudioViewModel) {
             self.vm = vm
+            self.presentEvent = vm.engine.device.makeSharedEvent()
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
@@ -264,11 +270,11 @@ struct MetalViewportRepresentable: NSViewRepresentable {
             lastDrawnRevision = UInt64.max
         }
 
-        private func ensureOffscreenTexture(device: MTLDevice, width: Int, height: Int) -> MTLTexture? {
-            if let t = offscreenTex, texW == width, texH == height {
-                return t
+        private func ensureOffscreenRing(device: MTLDevice, width: Int, height: Int) -> Bool {
+            if texW == width && texH == height && offscreenRing[0] != nil {
+                return true
             }
-            guard width > 0, height > 0 else { return nil }
+            guard width > 0, height > 0 else { return false }
             let desc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .bgra8Unorm,
                 width: width,
@@ -277,11 +283,19 @@ struct MetalViewportRepresentable: NSViewRepresentable {
             )
             desc.usage = [.shaderWrite, .shaderRead]
             desc.storageMode = .private
-            let tex = device.makeTexture(descriptor: desc)
-            offscreenTex = tex
+            var ring: [MTLTexture?] = []
+            ring.reserveCapacity(ringSize)
+            for _ in 0..<ringSize {
+                guard let tex = device.makeTexture(descriptor: desc) else { return false }
+                ring.append(tex)
+            }
+            offscreenRing = ring
+            slotLastBlitVal = [0, 0, 0]
+            lastRenderedSlot = 0
             texW = width
             texH = height
-            return tex
+            lastDrawnRevision = UInt64.max
+            return true
         }
 
         func draw(in view: MTKView) {
@@ -316,39 +330,54 @@ struct MetalViewportRepresentable: NSViewRepresentable {
                 return
             }
 
-            guard let splatTex = ensureOffscreenTexture(device: vm.engine.device, width: w, height: h) else {
+            guard ensureOffscreenRing(device: vm.engine.device, width: w, height: h) else {
                 return
             }
 
             let rev = vm.viewportRevision
             let needsRender = (rev != lastDrawnRevision) || vm.isRunningTraining
-            var ms: Double = 0
+            var useSlot = lastRenderedSlot
             if needsRender {
-                let ok: Bool
-                do {
-                    try vm.engine.render(
-                        to: splatTex,
-                        width: UInt32(w),
-                        height: UInt32(h),
-                        renderMode: vm.renderMode,
-                        splatScale: vm.splatScale,
-                        frameMs: &ms
-                    )
-                    ok = true
-                } catch {
-                    ok = false
+                let signaled = presentEvent?.signaledValue ?? UInt64.max
+                var freeSlot: Int?
+                for off in 1...ringSize {
+                    let cand = (lastRenderedSlot + off) % ringSize
+                    if signaled >= slotLastBlitVal[cand] {
+                        freeSlot = cand
+                        break
+                    }
                 }
-                if ok {
-                    lastDrawnRevision = rev
-                    if now - lastMsReport >= 0.15 {
-                        lastMsReport = now
-                        let capturedMs = ms
-                        Task { @MainActor in vm.frameMs = capturedMs }
+                if let targetSlot = freeSlot, let targetTex = offscreenRing[targetSlot] {
+                    var ms: Double = 0
+                    let ok: Bool
+                    do {
+                        try vm.engine.render(
+                            to: targetTex,
+                            width: UInt32(w),
+                            height: UInt32(h),
+                            renderMode: vm.renderMode,
+                            splatScale: vm.splatScale,
+                            frameMs: &ms
+                        )
+                        ok = true
+                    } catch {
+                        ok = false
+                    }
+                    if ok {
+                        lastRenderedSlot = targetSlot
+                        useSlot = targetSlot
+                        lastDrawnRevision = rev
+                        if now - lastMsReport >= 0.15 {
+                            lastMsReport = now
+                            let capturedMs = ms
+                            Task { @MainActor in vm.frameMs = capturedMs }
+                        }
                     }
                 }
             }
 
-            guard let cb = vm.engine.commandQueue.makeCommandBuffer(),
+            guard let splatTex = offscreenRing[useSlot],
+                  let cb = vm.engine.commandQueue.makeCommandBuffer(),
                   let blit = cb.makeBlitCommandEncoder() else { return }
 
             if vm.splitGT && vm.renderMode == 0,
@@ -393,6 +422,12 @@ struct MetalViewportRepresentable: NSViewRepresentable {
             }
 
             blit.endEncoding()
+            if let ev = presentEvent {
+                let sig = nextEventVal
+                nextEventVal &+= 1
+                cb.encodeSignalEvent(ev, value: sig)
+                slotLastBlitVal[useSlot] = sig
+            }
             cb.present(drawable)
             cb.commit()
         }

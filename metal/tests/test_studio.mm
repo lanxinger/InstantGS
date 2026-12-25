@@ -220,6 +220,34 @@ int main() {
             check([polyPr.kind isEqualToString:@"Unknown"],
                   "Raw Polycam keyframes folder must require transforms.json export before training");
 
+            // 10b. Direct transforms.json file probe
+            const std::string tfDir = outDir + "/tf_single";
+            fs::create_directories(tfDir);
+            const std::string tfFile = tfDir + "/transforms.json";
+            {
+                std::ofstream tff(tfFile);
+                tff << "{\"frames\":[{\"file_path\":\"a.png\"},{\"file_path\":\"b.png\"}]}";
+            }
+            IGSProbeResult* tfPr = [IGSStudioEngine probeInputAtPath:[NSString stringWithUTF8String:tfFile.c_str()]];
+            check([tfPr.kind isEqualToString:@"Nerfstudio"] && tfPr.viewCount == 2,
+                  "Direct transforms.json file must probe as Nerfstudio with frame count");
+
+            // 10c. Empty-scene crop must clear the render target instead of leaving stale pixels
+            IGSSceneBounds* bFull = [eng sceneBounds];
+            [eng cropBoxMinX:bFull.minX - 1.0f minY:bFull.minY - 1.0f minZ:bFull.minZ - 1.0f
+                        maxX:bFull.maxX + 1.0f maxY:bFull.maxY + 1.0f maxZ:bFull.maxZ + 1.0f
+                  keepInside:NO];
+            check([eng sceneBounds].aliveCount == 0, "Delete Inside full bounds must leave 0 alive splats");
+            check([eng renderToTexture:texRGB width:W height:H renderMode:0 splatScale:1.0f frameMs:nullptr error:&err],
+                  "Empty-scene renderToTexture must succeed and clear background");
+            std::vector<uint8_t> cleared(W * H * 4u, 99);
+            [texRGB getBytes:cleared.data() bytesPerRow:W * 4u fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+            size_t stale = 0;
+            for (size_t i = 0; i < W * H; ++i) {
+                if (cleared[4 * i + 0] > 0 || cleared[4 * i + 1] > 0 || cleared[4 * i + 2] > 0) ++stale;
+            }
+            check(stale == 0, "Empty-scene render must clear every pixel to background color");
+
             // 11. SH3 rotation invariance check: rotate 1-splat SH3 scene by 90deg around Y and compare
             // rendered RGB with camera rotated by the same 90deg (mean color must match closely).
             {

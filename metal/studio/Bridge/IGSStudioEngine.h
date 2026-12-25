@@ -132,6 +132,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)loadTrainedSceneAtPath:(NSString *)path error:(NSError * _Nullable * _Nullable)error;
 - (BOOL)startTrainingWithConfig:(IGSTrainConfig *)config error:(NSError * _Nullable * _Nullable)error;
 - (IGSTrainingSnapshot *)stepTraining:(uint32_t)steps;
+- (nullable IGSTrainingSnapshot *)stepTraining:(uint32_t)steps error:(NSError * _Nullable * _Nullable)error NS_SWIFT_NAME(stepTrainingChecked(_:));
 - (IGSTrainingSnapshot *)currentSnapshot;
 - (nullable IGSEvalResult *)evaluateSession:(NSError * _Nullable * _Nullable)error;
 - (BOOL)handoffLiveToEdit:(NSError * _Nullable * _Nullable)error;

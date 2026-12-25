@@ -826,6 +826,49 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
     return ex;
 }
 
+void populate_transforms_probe(
+    const fs::path& tf_path,
+    const fs::path& base_dir,
+    IGSProbeResult* res,
+    std::vector<std::string>& previews) {
+    res.kind = @"Nerfstudio";
+    res.hasMasks = fs::is_directory(base_dir / "masks");
+    res.hasSensorDepth = fs::is_directory(base_dir / "depths") || fs::is_directory(base_dir / "depth");
+    res.hasSparsePoints = fs::is_regular_file(base_dir / "points3D.ply");
+    NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:tf_path.c_str()]];
+    if (data) {
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([obj isKindOfClass:[NSDictionary class]]) {
+            id frames = ((NSDictionary*)obj)[@"frames"];
+            if ([frames isKindOfClass:[NSArray class]]) {
+                NSArray* arr = (NSArray*)frames;
+                res.viewCount = static_cast<NSInteger>(arr.count);
+                const size_t want = std::min<size_t>(arr.count, 16);
+                for (size_t i = 0; i < want; ++i) {
+                    const size_t idx = (want == 1) ? 0 : (i * (arr.count - 1)) / (want - 1);
+                    id f = arr[idx];
+                    if (![f isKindOfClass:[NSDictionary class]]) continue;
+                    id fp = ((NSDictionary*)f)[@"file_path"];
+                    if (![fp isKindOfClass:[NSString class]]) continue;
+                    fs::path ip = base_dir / [(NSString*)fp UTF8String];
+                    if (!fs::is_regular_file(ip)) {
+                        for (const char* ext : {".jpg", ".jpeg", ".png"}) {
+                            fs::path cand = ip;
+                            cand.replace_extension(ext);
+                            if (fs::is_regular_file(cand)) { ip = cand; break; }
+                        }
+                    }
+                    if (fs::is_regular_file(ip)) previews.push_back(ip.string());
+                    if (!res.hasSensorDepth && ((NSDictionary*)f)[@"depth_file_path"] != nil) {
+                        res.hasSensorDepth = YES;
+                    }
+                }
+            }
+        }
+    }
+    res.detailSummary = [NSString stringWithFormat:@"transforms.json dataset · %ld views", (long)res.viewCount];
+}
+
 }  // namespace
 
 @implementation IGSStudioEngine {
@@ -954,6 +997,17 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
             res.kind = @"PLY";
             res.isTrainedScene = YES;
             res.detailSummary = @"Gaussian Splatting PLY point cloud";
+        } else if (fname == "transforms.json" || fname == "transforms_train.json" || ext == ".json") {
+            NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:p.c_str()]];
+            id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+            if ([obj isKindOfClass:[NSDictionary class]] && [((NSDictionary*)obj)[@"frames"] isKindOfClass:[NSArray class]]) {
+                populate_transforms_probe(p, p.parent_path(), res, previews);
+                NSMutableArray<NSString*>* nsPrev = [NSMutableArray arrayWithCapacity:previews.size()];
+                for (const auto& s : previews) [nsPrev addObject:[NSString stringWithUTF8String:s.c_str()]];
+                res.previewImagePaths = nsPrev;
+            } else {
+                res.detailSummary = @"Unsupported JSON file (expected transforms.json with frames array)";
+            }
         } else {
             res.detailSummary = @"Unsupported file format";
         }
@@ -993,42 +1047,7 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
                              (long)res.viewCount];
     } else if (fs::is_regular_file(p / "transforms.json") || fs::is_regular_file(p / "transforms_train.json")) {
         const fs::path tf = fs::is_regular_file(p / "transforms.json") ? (p / "transforms.json") : (p / "transforms_train.json");
-        res.kind = @"Nerfstudio";
-        res.hasMasks = fs::is_directory(p / "masks");
-        res.hasSensorDepth = fs::is_directory(p / "depths") || fs::is_directory(p / "depth");
-        res.hasSparsePoints = fs::is_regular_file(p / "points3D.ply");
-        NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:tf.c_str()]];
-        if (data) {
-            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            if ([obj isKindOfClass:[NSDictionary class]]) {
-                id frames = ((NSDictionary*)obj)[@"frames"];
-                if ([frames isKindOfClass:[NSArray class]]) {
-                    NSArray* arr = (NSArray*)frames;
-                    res.viewCount = static_cast<NSInteger>(arr.count);
-                    const size_t want = std::min<size_t>(arr.count, 16);
-                    for (size_t i = 0; i < want; ++i) {
-                        const size_t idx = (want == 1) ? 0 : (i * (arr.count - 1)) / (want - 1);
-                        id f = arr[idx];
-                        if (![f isKindOfClass:[NSDictionary class]]) continue;
-                        id fp = ((NSDictionary*)f)[@"file_path"];
-                        if (![fp isKindOfClass:[NSString class]]) continue;
-                        fs::path ip = p / [(NSString*)fp UTF8String];
-                        if (!fs::is_regular_file(ip)) {
-                            for (const char* ext : {".jpg", ".jpeg", ".png"}) {
-                                fs::path cand = ip;
-                                cand.replace_extension(ext);
-                                if (fs::is_regular_file(cand)) { ip = cand; break; }
-                            }
-                        }
-                        if (fs::is_regular_file(ip)) previews.push_back(ip.string());
-                        if (!res.hasSensorDepth && ((NSDictionary*)f)[@"depth_file_path"] != nil) {
-                            res.hasSensorDepth = YES;
-                        }
-                    }
-                }
-            }
-        }
-        res.detailSummary = [NSString stringWithFormat:@"transforms.json dataset · %ld views", (long)res.viewCount];
+        populate_transforms_probe(tf, p, res, previews);
     } else if (fs::is_directory(p / "images")) {
         res.viewCount = static_cast<NSInteger>(count_images_in(p / "images"));
         collect_preview_images(p / "images", previews);
@@ -1336,12 +1355,19 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
 }
 
 - (IGSTrainingSnapshot *)stepTraining:(uint32_t)steps {
+    NSError* ignored = nil;
+    IGSTrainingSnapshot* snap = [self stepTraining:steps error:&ignored];
+    return snap ? snap : [self currentSnapshot];
+}
+
+- (nullable IGSTrainingSnapshot *)stepTraining:(uint32_t)steps error:(NSError * _Nullable * _Nullable)error {
     std::lock_guard<std::recursive_mutex> lk(_mu);
     if (_live && !_live->is_finished()) {
         try {
             _live->step(std::max(1u, steps));
-        } catch (const std::exception&) {
-            // Leave snapshot reflecting last valid state
+        } catch (const std::exception& e) {
+            set_error(error, 19, e.what());
+            return nil;
         }
     }
     return [self currentSnapshot];
@@ -1462,7 +1488,7 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
         // Avoid stalling the UI thread while a background export or evaluation holds the engine lock.
         return NO;
     }
-    if (!_hasScene || !_rast || _rast->gaussian_count() == 0 || width == 0 || height == 0 || !texture) {
+    if (!_hasScene || !_rast || width == 0 || height == 0 || !texture) {
         return NO;
     }
     try {
@@ -1470,12 +1496,13 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
         const IgsCamera ic = igs::camera_of(_cam.pose, static_cast<int>(width), static_cast<int>(height));
         const igs_metal::CameraParams mcam = to_metal_camera(ic);
         igs_metal::RenderTimings t{};
-        if (renderMode == 1) {
+        if (renderMode == 1 && _rast->gaussian_count() > 0) {
             const float d_near = std::max(0.2f, float(0.25 * _model.cameras_extent));
             const float d_far = std::max(d_near + 1.0f, float(2.0 * _model.cameras_extent));
             t = _rast->render_depth_to_texture(mcam, width, height, d_near, d_far, splatScale,
                                                (__bridge void*)texture, nullptr);
         } else {
+            // Handles gaussian_count() == 0 natively by clearing texture to background color.
             t = _rast->render_to_texture(mcam, width, height, _model.background, splatScale,
                                          (__bridge void*)texture, nullptr);
         }
@@ -1493,7 +1520,7 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
 
 - (nullable id<MTLTexture>)gtTextureForCurrentCameraWithWidth:(uint32_t)reqW height:(uint32_t)reqH {
     std::unique_lock<std::recursive_mutex> lk(_mu, std::try_to_lock);
-    if (!lk.owns_lock()) return _cachedGTTex;
+    if (!lk.owns_lock()) return nil;
     if (!_live || _live->scene().train_views.empty()) return nil;
     const NSInteger nv = static_cast<NSInteger>(_live->scene().train_views.size());
     const NSInteger idx = std::clamp<NSInteger>(_camIndex, 0, nv - 1);

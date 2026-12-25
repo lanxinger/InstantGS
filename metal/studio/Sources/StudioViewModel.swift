@@ -177,7 +177,7 @@ final class StudioViewModel: ObservableObject {
         panel.allowsMultipleSelection = false
         panel.message = "Select a capture folder (COLMAP, Polycam, transforms.json), video, or trained splat scene"
         panel.allowedContentTypes = [
-            .folder, .movie, .mpeg4Movie, .quickTimeMovie,
+            .folder, .json, .movie, .mpeg4Movie, .quickTimeMovie,
             UTType(filenameExtension: "sog") ?? .data,
             UTType(filenameExtension: "spz") ?? .data,
             UTType(filenameExtension: "splat") ?? .data,
@@ -489,9 +489,13 @@ final class StudioViewModel: ObservableObject {
                     self.isPreprocessing = false
                     self.preprocessTask = nil
                     if rc == 0 {
+                        let modelDir = URL(fileURLWithPath: outDir).appendingPathComponent("model")
                         let sog = URL(fileURLWithPath: outDir).appendingPathComponent("scene.sog")
                         self.log(.success, "Video pipeline completed -> \(outDir)")
-                        if FileManager.default.fileExists(atPath: sog.path) {
+                        // Prefer model/ folder so camera poses are preserved for Edit -> USDZ/GLB/OBJ mesh export.
+                        if FileManager.default.fileExists(atPath: modelDir.appendingPathComponent("config.json").path) {
+                            self.loadTrainedScene(url: modelDir)
+                        } else if FileManager.default.fileExists(atPath: sog.path) {
                             self.loadTrainedScene(url: sog)
                         }
                     } else {
@@ -644,9 +648,23 @@ final class StudioViewModel: ObservableObject {
         guard isRunningTraining else { return }
         let eng = engine
         workerQueue.async { [weak self] in
-            let snap = eng.stepTraining(4)
+            var stepErr: String?
+            var snap: IGSTrainingSnapshot?
+            do {
+                snap = try eng.stepTrainingChecked(4)
+            } catch {
+                stepErr = error.localizedDescription
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if let stepErr {
+                    self.isRunningTraining = false
+                    self.lastError = "Training step failed: \(stepErr)"
+                    self.statusMessage = "Training halted (error)"
+                    self.log(.error, self.lastError!)
+                    return
+                }
+                guard let snap else { return }
                 self.snapshot = snap
                 let now = CACurrentMediaTime()
                 if now - self.lastChartSampleTime >= 0.06 || snap.isFinished {
