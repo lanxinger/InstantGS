@@ -428,7 +428,7 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (macOS 27.4 / Metal 4.1) usi
 *Note: Scaling `iters > 8000` to ~9 structure-densify waves (`structure_densification_interval = 1000` @ 15k / `1600` @ 30k, `densification_interval = 200`, `max_growth_ratio_per_step = 0.25`) keeps `15k` runs under `900k` splats at `88–109 it/s` with zero overfitting on `playroom` (`30.54 dB / 0.9124`).*
 
 ### Releases & Continuous Integration
-- Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.7.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.7.0-metal) (`instantgs-metal-v0.7.0-macos-arm64.tar.gz`, `InstantGS-v0.7.0-macos-arm64.app.zip`, `instantgs_metal-0.7.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal).
+- Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.8.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.8.0-metal) (`instantgs-metal-v0.8.0-macos-arm64.tar.gz`, `InstantGSStudio-v0.8.0-macos-arm64.app.zip`, `InstantGS-v0.8.0-macos-arm64.app.zip`, `instantgs_metal-0.8.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
 
 ### Running Verification Suites
