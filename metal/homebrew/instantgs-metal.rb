@@ -1,8 +1,8 @@
 class InstantgsMetal < Formula
   desc "Apple Silicon (Metal 4.1, macOS 27+) port of InstantGS 3D Gaussian Splatting trainer & viewer"
   homepage "https://github.com/lanxinger/InstantGS"
-  url "https://github.com/lanxinger/InstantGS/archive/refs/tags/v0.8.0-metal.tar.gz"
-  sha256 "89a79437b82fd2e19efa6ee12efd4adf876ea01d2092f867381b0c0194ddff5f"
+  url "https://github.com/lanxinger/InstantGS/archive/refs/tags/v0.9.0-metal.tar.gz"
+  sha256 "7d835ec83e2eb27ac86ca72b15bd9d520b0c02eefd309185a998bd6c11e26513"
   head "https://github.com/lanxinger/InstantGS.git", branch: "main"
   license "Apache-2.0"
 
