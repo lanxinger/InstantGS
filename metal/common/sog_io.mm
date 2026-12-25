@@ -1,3 +1,5 @@
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
@@ -701,41 +703,60 @@ void kmeans_subset(const float* data,
         return;
     }
 
+    // Pack subset into contiguous [M x dim] so Accelerate cblas_sgemm runs on Apple Silicon AMX.
+    std::vector<float> X_sub(M * size_t(dim));
+    std::vector<double> w_sub(M);
+    for (size_t m = 0; m < M; ++m) {
+        const uint32_t gi = members[m];
+        std::memcpy(X_sub.data() + m * size_t(dim), data + size_t(gi) * size_t(dim), size_t(dim) * sizeof(float));
+        w_sub[m] = weights ? std::max(double(weights[gi]), 1.0e-8) : 1.0;
+    }
+
     // Deterministic weighted reservoir/spaced initialization.
     std::mt19937 rng(seed);
     std::uniform_int_distribution<size_t> ud(0, M - 1);
     for (uint32_t k = 0; k < K; ++k) {
         const size_t pick = (k == 0) ? 0 : ((k * M) / K + ud(rng) % std::max<size_t>(1, M / K)) % M;
         std::memcpy(out_centroids.data() + size_t(k) * dim,
-                    data + size_t(members[pick]) * dim, size_t(dim) * sizeof(float));
+                    X_sub.data() + pick * size_t(dim), size_t(dim) * sizeof(float));
     }
 
+    std::vector<float> dists(M * size_t(K));
+    std::vector<float> c_norm2(K);
     std::vector<double> acc(size_t(K) * size_t(dim), 0.0);
     std::vector<double> wsum(K, 0.0);
     for (int it = 0; it < iters; ++it) {
+        for (uint32_t k = 0; k < K; ++k) {
+            const float* ck = out_centroids.data() + size_t(k) * dim;
+            float n2 = 0.0f;
+            for (int d = 0; d < dim; ++d) n2 += ck[d] * ck[d];
+            c_norm2[k] = n2;
+        }
+        // dists[m, k] = -2 * dot(X_sub[m], C[k])  (x_norm2 cancels in argmin over k).
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                    static_cast<int>(M), static_cast<int>(K), dim,
+                    -2.0f, X_sub.data(), dim,
+                    out_centroids.data(), dim,
+                    0.0f, dists.data(), static_cast<int>(K));
+
         std::fill(acc.begin(), acc.end(), 0.0);
         std::fill(wsum.begin(), wsum.end(), 0.0);
 
         for (size_t m = 0; m < M; ++m) {
-            const uint32_t gi = members[m];
-            const float* x = data + size_t(gi) * dim;
+            const float* row = dists.data() + m * size_t(K);
             float best_d = std::numeric_limits<float>::infinity();
             uint32_t best_k = 0u;
             for (uint32_t k = 0; k < K; ++k) {
-                const float* ck = out_centroids.data() + size_t(k) * dim;
-                float d2 = 0.0f;
-                for (int d = 0; d < dim; ++d) {
-                    const float diff = x[d] - ck[d];
-                    d2 += diff * diff;
-                }
+                const float d2 = row[k] + c_norm2[k];
                 if (d2 < best_d) {
                     best_d = d2;
                     best_k = k;
                 }
             }
             out_local_labels[m] = best_k;
-            const double w = weights ? std::max(double(weights[gi]), 1.0e-8) : 1.0;
+            const double w = w_sub[m];
             wsum[best_k] += w;
+            const float* x = X_sub.data() + m * size_t(dim);
             double* ak = acc.data() + size_t(best_k) * dim;
             for (int d = 0; d < dim; ++d) ak[d] += w * double(x[d]);
         }
@@ -749,7 +770,7 @@ void kmeans_subset(const float* data,
             } else {
                 const size_t pick = ud(rng);
                 std::memcpy(out_centroids.data() + size_t(k) * dim,
-                            data + size_t(members[pick]) * dim, size_t(dim) * sizeof(float));
+                            X_sub.data() + pick * size_t(dim), size_t(dim) * sizeof(float));
             }
         }
     }
@@ -1038,7 +1059,7 @@ void export_sog(const std::string& path, const ExportGaussianData& data, const S
         sh0_rgba[4u * i + 0u] = dc_cb.labels[3u * g + 0u];
         sh0_rgba[4u * i + 1u] = dc_cb.labels[3u * g + 1u];
         sh0_rgba[4u * i + 2u] = dc_cb.labels[3u * g + 2u];
-        const float alpha = sigmoidf_safe(data.opacities[g]);
+        const float alpha = data.opacity_linear ? data.opacity_linear[g] : sigmoidf_safe(data.opacities[g]);
         const uint8_t b = to_u8(204.0 * std::sqrt(std::max(0.0, double(alpha))));
         sh0_rgba[4u * i + 3u] = b;
         if (b > max_op_byte) max_op_byte = b;
@@ -1416,8 +1437,11 @@ void load_sog(const std::string& path, OwnedGaussianData& out) {
         out.scales_raw.resize(size_t(P) * 3u);
         out.rotations.resize(size_t(P) * 4u);
         out.opacities.resize(P);
+        out.opacity_linear.clear();
         out.sh_dc.resize(size_t(P) * 3u);
         out.sh_degree = 0u;
+        bool any_over_unity = false;
+        std::vector<float> tmp_op_lin(P, 0.0f);
 
         for (uint32_t i = 0; i < P; ++i) {
             const size_t p4 = size_t(i) * 4u;
@@ -1429,10 +1453,12 @@ void load_sog(const std::string& path, OwnedGaussianData& out) {
                 out.scales_raw[3u * i + c] = sc_cb[img_sc.rgba[p4 + c]];
                 out.sh_dc[3u * i + c] = dc_cb[img_s0.rgba[p4 + c]];
             }
-            const float lin_a = v3
-                ? std::min(1.0f, static_cast<float>(std::pow(double(img_s0.rgba[p4 + 3u]) / 204.0, 2.0)))
+            const float raw_a = v3
+                ? static_cast<float>(std::pow(double(img_s0.rgba[p4 + 3u]) / 204.0, 2.0))
                 : (static_cast<float>(img_s0.rgba[p4 + 3u]) / 255.0f);
-            out.opacities[i] = inv_sigmoidf_safe(lin_a);
+            tmp_op_lin[i] = raw_a;
+            if (v3 && raw_a > 1.0f) any_over_unity = true;
+            out.opacities[i] = inv_sigmoidf_safe(std::min(1.0f, raw_a));
 
             float q4[4];
             if (v3) {
@@ -1504,7 +1530,235 @@ void load_sog(const std::string& path, OwnedGaussianData& out) {
                 }
             }
         }
+        if (any_over_unity) {
+            out.opacity_linear = std::move(tmp_op_lin);
+        }
     }
+}
+
+namespace {
+
+void jacobi_eigen_3x3(const double A_in[3][3], double evals[3], double evecs[3][3]) {
+    double A[3][3];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            A[i][j] = 0.5 * (A_in[i][j] + A_in[j][i]);
+            evecs[i][j] = (i == j) ? 1.0 : 0.0;
+        }
+    for (int it = 0; it < 24; ++it) {
+        int p = 0, q = 1;
+        double mx = std::fabs(A[0][1]);
+        if (std::fabs(A[0][2]) > mx) { mx = std::fabs(A[0][2]); p = 0; q = 2; }
+        if (std::fabs(A[1][2]) > mx) { mx = std::fabs(A[1][2]); p = 1; q = 2; }
+        if (mx < 1.0e-15) break;
+        const double app = A[p][p], aqq = A[q][q], apq = A[p][q];
+        const double tau = (aqq - app) / (2.0 * apq);
+        const double t = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                                      : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+        const double c = 1.0 / std::sqrt(1.0 + t * t);
+        const double s = t * c;
+        A[p][p] = app - t * apq;
+        A[q][q] = aqq + t * apq;
+        A[p][q] = A[q][p] = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            if (k == p || k == q) continue;
+            const double akp = A[k][p], akq = A[k][q];
+            A[k][p] = A[p][k] = c * akp - s * akq;
+            A[k][q] = A[q][k] = s * akp + c * akq;
+        }
+        for (int k = 0; k < 3; ++k) {
+            const double vkp = evecs[k][p], vkq = evecs[k][q];
+            evecs[k][p] = c * vkp - s * vkq;
+            evecs[k][q] = s * vkp + c * vkq;
+        }
+    }
+    for (int i = 0; i < 3; ++i) evals[i] = std::max(A[i][i], 1.0e-12);
+    // Ensure right-handed basis (det == +1).
+    const double det = evecs[0][0] * (evecs[1][1] * evecs[2][2] - evecs[1][2] * evecs[2][1])
+                     - evecs[0][1] * (evecs[1][0] * evecs[2][2] - evecs[1][2] * evecs[2][0])
+                     + evecs[0][2] * (evecs[1][0] * evecs[2][1] - evecs[1][1] * evecs[2][0]);
+    if (det < 0.0) {
+        for (int k = 0; k < 3; ++k) evecs[k][2] = -evecs[k][2];
+    }
+}
+
+void rot3_to_quat_wxyz(const double R[3][3], float q[4]) {
+    // R is the rotation matrix whose rows match preprocess.metal's covariance convention
+    // (cov = R^T * S^2 * R -> pass evecs transposed if needed).
+    const double tr = R[0][0] + R[1][1] + R[2][2];
+    double qw, qx, qy, qz;
+    if (tr > 0.0) {
+        const double S = std::sqrt(tr + 1.0) * 2.0;
+        qw = 0.25 * S;
+        qx = (R[2][1] - R[1][2]) / S;
+        qy = (R[0][2] - R[2][0]) / S;
+        qz = (R[1][0] - R[0][1]) / S;
+    } else if (R[0][0] > R[1][1] && R[0][0] > R[2][2]) {
+        const double S = std::sqrt(1.0 + R[0][0] - R[1][1] - R[2][2]) * 2.0;
+        qw = (R[2][1] - R[1][2]) / S;
+        qx = 0.25 * S;
+        qy = (R[0][1] + R[1][0]) / S;
+        qz = (R[0][2] + R[2][0]) / S;
+    } else if (R[1][1] > R[2][2]) {
+        const double S = std::sqrt(1.0 + R[1][1] - R[0][0] - R[2][2]) * 2.0;
+        qw = (R[0][2] - R[2][0]) / S;
+        qx = (R[0][1] + R[1][0]) / S;
+        qy = 0.25 * S;
+        qz = (R[1][2] + R[2][1]) / S;
+    } else {
+        const double S = std::sqrt(1.0 + R[2][2] - R[0][0] - R[1][1]) * 2.0;
+        qw = (R[1][0] - R[0][1]) / S;
+        qx = (R[0][2] + R[2][0]) / S;
+        qy = (R[1][2] + R[2][1]) / S;
+        qz = 0.25 * S;
+    }
+    const double n = std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+    const double inv = (n > 0.0) ? ((qw < 0.0 ? -1.0 : 1.0) / n) : 1.0;
+    q[0] = static_cast<float>(qw * inv);
+    q[1] = static_cast<float>(qx * inv);
+    q[2] = static_cast<float>(qy * inv);
+    q[3] = static_cast<float>(qz * inv);
+}
+
+}  // namespace
+
+void decimate_gaussians(const ExportGaussianData& in, uint32_t target_count, OwnedGaussianData& out) {
+    out = OwnedGaussianData{};
+    const uint32_t P = in.count;
+    if (P == 0u || target_count == 0u) return;
+
+    const uint32_t T = std::min(P, target_count);
+    const bool has_rest = (in.sh_degree > 0u && in.sh_rest_f != nullptr);
+    const bool is_2dgs = (in.model == "2dgs");
+    out.count = T;
+    out.sh_degree = has_rest ? std::min(in.sh_degree, 3u) : 0u;
+    out.model = in.model;
+    out.means3D.resize(size_t(T) * 3u);
+    out.scales_raw.resize(size_t(T) * 3u);
+    out.rotations.resize(size_t(T) * 4u);
+    out.opacities.resize(T);
+    out.sh_dc.resize(size_t(T) * 3u);
+    if (has_rest) out.sh_rest_f.assign(size_t(T) * IGS_SH_REST_VALUES, 0.0f);
+
+    if (T == P) {
+        std::memcpy(out.means3D.data(), in.means3D, size_t(P) * 3u * sizeof(float));
+        std::memcpy(out.scales_raw.data(), in.scales_raw, size_t(P) * 3u * sizeof(float));
+        std::memcpy(out.rotations.data(), in.rotations, size_t(P) * 4u * sizeof(float));
+        std::memcpy(out.opacities.data(), in.opacities, size_t(P) * sizeof(float));
+        std::memcpy(out.sh_dc.data(), in.sh_dc, size_t(P) * 3u * sizeof(float));
+        if (has_rest) std::memcpy(out.sh_rest_f.data(), in.sh_rest_f, size_t(P) * IGS_SH_REST_VALUES * sizeof(float));
+        if (in.opacity_linear) out.opacity_linear.assign(in.opacity_linear, in.opacity_linear + P);
+        return;
+    }
+
+    const std::vector<uint32_t> order = morton_order(in.means3D, P);
+    std::vector<float> tmp_op_lin(T, 0.0f);
+    bool any_over_unity = false;
+
+    for (uint32_t t = 0; t < T; ++t) {
+        const size_t lo = (size_t(t) * P) / T;
+        const size_t hi = (size_t(t + 1u) * P) / T;
+        double w_sum = 0.0;
+        double mass_sum = 0.0;
+        double mu[3] = {0.0, 0.0, 0.0};
+        double dc[3] = {0.0, 0.0, 0.0};
+
+        for (size_t idx = lo; idx < hi; ++idx) {
+            const uint32_t g = order[idx];
+            const double a = std::max(0.0, double(in.opacity_linear ? in.opacity_linear[g] : sigmoidf_safe(in.opacities[g])));
+            const float s0 = in.scales_raw[3u * g + 0u];
+            const float s1 = in.scales_raw[3u * g + 1u];
+            const float s2 = in.scales_raw[3u * g + 2u];
+            const double log_area = double(std::max(s0, s1) + std::max(std::min(s0, s1), s2));
+            const double area = std::exp(std::clamp(log_area, -40.0, 20.0));
+            const double w = std::max(1.0e-8, a * std::sqrt(area));
+            w_sum += w;
+            mass_sum += a * area;
+            for (int c = 0; c < 3; ++c) {
+                mu[c] += w * double(in.means3D[3u * g + c]);
+                dc[c] += w * double(in.sh_dc[3u * g + c]);
+            }
+        }
+        const double inv_w = (w_sum > 0.0) ? (1.0 / w_sum) : 1.0;
+        for (int c = 0; c < 3; ++c) {
+            mu[c] *= inv_w;
+            dc[c] *= inv_w;
+            out.means3D[3u * t + c] = static_cast<float>(mu[c]);
+            out.sh_dc[3u * t + c] = static_cast<float>(dc[c]);
+        }
+
+        // Accumulate merged 3x3 world covariance matching preprocess.metal's row convention.
+        double cov[3][3] = {};
+        for (size_t idx = lo; idx < hi; ++idx) {
+            const uint32_t g = order[idx];
+            const double a = std::max(0.0, double(in.opacity_linear ? in.opacity_linear[g] : sigmoidf_safe(in.opacities[g])));
+            const float s0 = in.scales_raw[3u * g + 0u];
+            const float s1 = in.scales_raw[3u * g + 1u];
+            const float s2 = in.scales_raw[3u * g + 2u];
+            const double log_area = double(std::max(s0, s1) + std::max(std::min(s0, s1), s2));
+            const double area = std::exp(std::clamp(log_area, -40.0, 20.0));
+            const double w = std::max(1.0e-8, a * std::sqrt(area));
+
+            double qr = in.rotations[4u * g + 0u], qx = in.rotations[4u * g + 1u],
+                   qy = in.rotations[4u * g + 2u], qz = in.rotations[4u * g + 3u];
+            const double qn = std::sqrt(qr*qr + qx*qx + qy*qy + qz*qz);
+            if (qn > 0.0) { qr /= qn; qx /= qn; qy /= qn; qz /= qn; }
+            else { qr = 1.0; qx = qy = qz = 0.0; }
+            const double rows[3][3] = {
+                {1.0 - 2.0*(qy*qy + qz*qz), 2.0*(qx*qy + qr*qz), 2.0*(qx*qz - qr*qy)},
+                {2.0*(qx*qy - qr*qz), 1.0 - 2.0*(qx*qx + qz*qz), 2.0*(qy*qz + qr*qx)},
+                {2.0*(qx*qz + qr*qy), 2.0*(qy*qz - qr*qx), 1.0 - 2.0*(qx*qx + qy*qy)},
+            };
+            const double s2_axis[3] = {
+                std::exp(std::clamp(2.0 * double(s0), -40.0, 20.0)),
+                std::exp(std::clamp(2.0 * double(s1), -40.0, 20.0)),
+                is_2dgs ? 0.0 : std::exp(std::clamp(2.0 * double(s2), -40.0, 20.0)),
+            };
+            const double dm[3] = {
+                double(in.means3D[3u * g + 0u]) - mu[0],
+                double(in.means3D[3u * g + 1u]) - mu[1],
+                double(in.means3D[3u * g + 2u]) - mu[2],
+            };
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    double cv = dm[r] * dm[c];
+                    for (int k = 0; k < 3; ++k) cv += s2_axis[k] * rows[k][r] * rows[k][c];
+                    cov[r][c] += w * cv;
+                }
+            }
+
+            if (has_rest) {
+                const float* src = in.sh_rest_f + size_t(g) * IGS_SH_REST_VALUES;
+                float* dst = out.sh_rest_f.data() + size_t(t) * IGS_SH_REST_VALUES;
+                for (int k = 0; k < IGS_SH_REST_VALUES; ++k) dst[k] += static_cast<float>(w * inv_w * double(src[k]));
+            }
+        }
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                cov[r][c] *= inv_w;
+
+        double evals[3], evecs[3][3];
+        jacobi_eigen_3x3(cov, evals, evecs);
+        // quat_to_rot_cols in preprocess.metal stores R_std = evecs (columns R0,R1,R2 = rows of R),
+        // so R_std^T * diag(evals) * R_std? No: cov = sum s_k^2 row_k(R)^T row_k(R) = evecs * diag(evals) * evecs^T,
+        // and row_k(R) = col_k(R_std) = col_k(evecs). Thus rot3_to_quat_wxyz takes R_std = evecs.
+        rot3_to_quat_wxyz(evecs, out.rotations.data() + 4u * t);
+        const float ls0 = static_cast<float>(0.5 * std::log(evals[0]));
+        const float ls1 = static_cast<float>(0.5 * std::log(evals[1]));
+        const float ls2 = is_2dgs ? std::min(-12.0f, std::min(ls0, ls1) - 6.0f)
+                                  : static_cast<float>(0.5 * std::log(evals[2]));
+        out.scales_raw[3u * t + 0u] = ls0;
+        out.scales_raw[3u * t + 1u] = ls1;
+        out.scales_raw[3u * t + 2u] = ls2;
+
+        const double area_merged = std::exp(std::clamp(double(std::max(ls0, ls1) + std::max(std::min(ls0, ls1), ls2)), -40.0, 20.0));
+        const float a_merged = std::clamp(static_cast<float>(mass_sum / std::max(area_merged, 1.0e-12)), 1.0e-4f, 1.5625f);
+        tmp_op_lin[t] = a_merged;
+        if (a_merged > 1.0f) any_over_unity = true;
+        out.opacities[t] = inv_sigmoidf_safe(std::min(1.0f, a_merged));
+    }
+
+    if (any_over_unity) out.opacity_linear = std::move(tmp_op_lin);
 }
 
 }  // namespace igs_metal

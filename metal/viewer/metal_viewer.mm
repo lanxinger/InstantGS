@@ -48,6 +48,32 @@
 
 extern char** environ;
 
+// Lightweight Apple Event open-file queue for double-clicking files into InstantGS.app.
+static std::vector<std::string> g_apple_event_open_paths;
+
+@interface InstantGSOpenHandler : NSObject
+- (void)handleOpenDocumentsEvent:(NSAppleEventDescriptor*)event withReplyEvent:(NSAppleEventDescriptor*)reply;
+@end
+
+@implementation InstantGSOpenHandler
+- (void)handleOpenDocumentsEvent:(NSAppleEventDescriptor*)event withReplyEvent:(NSAppleEventDescriptor*)reply {
+    (void)reply;
+    NSAppleEventDescriptor* list = [event paramDescriptorForKeyword:keyDirectObject];
+    if (!list) return;
+    const NSInteger count = [list numberOfItems];
+    if (count == 0) {
+        NSString* p = [[list fileURLValue] path];
+        if (p) g_apple_event_open_paths.emplace_back([p UTF8String]);
+        return;
+    }
+    for (NSInteger i = 1; i <= count; ++i) {
+        NSAppleEventDescriptor* item = [list descriptorAtIndex:i];
+        NSString* p = [[item fileURLValue] path];
+        if (p) g_apple_event_open_paths.emplace_back([p UTF8String]);
+    }
+}
+@end
+
 namespace {
 
 constexpr const char* kUsage =
@@ -62,6 +88,7 @@ constexpr const char* kUsage =
     "[--masks DIR|none] [--alpha_masks] [--invert_masks] [--no_undistort] "
     "[--appearance] [--bilagrid] [--bilagrid_lr F] [--bilagrid_tv F] "
     "[--2dgs] [--lambda_normal F] [--normal_from_iter N] "
+    "[--mcmc] [--mcmc_cap N] [--mcmc_noise_lr F] "
     "[--lambda_opacity_reg F] [--low_vram]";
 
 enum class ViewMode { Splats, Depth, Points, Ellipsoids };
@@ -71,7 +98,11 @@ enum class UiAction {
     None, ToggleCamera, TogglePause, Snap, Previous, Next, Jump,
     ToggleTrainPause, TrainSingleStep, SaveCheckpoint, SaveSpz, SaveSog, SaveSplat,
     CycleStepsPerFrame, ToggleSplitGT, ToggleShMode,
-    AddKeyframe, ClearKeyframes, PlayKeyframes, SaveKeyframes, ExportKeyframeVideo
+    AddKeyframe, ClearKeyframes, PlayKeyframes, SaveKeyframes, ExportKeyframeVideo,
+    OpenFileDialog,
+    ToggleEditPanel, EditUndo, EditRedo, EditResetCrop, EditCropInside, EditCropOutside,
+    EditAutoLevel, EditRecenter, EditScaleHalf, EditScaleDouble,
+    EditExportSog, EditExportSpz, EditExportSplat, EditExportPly
 };
 
 struct PanelState {
@@ -129,6 +160,23 @@ struct PanelState {
     // Camera keyframe editor.
     size_t keyframe_count = 0;
     bool playing_keyframes = false;
+    // Welcome screen (when launched with no scene).
+    bool welcome_mode = false;
+    // Interactive scene cleanup & editing (view mode).
+    bool edit_open = false;
+    bool edit_available = false;
+    bool edit_crop_enabled = false;
+    bool edit_crop_sphere = false;
+    bool edit_brush_mode = false;
+    float edit_brush_radius = 36.0f;
+    float edit_scene_min[3] = {-1.0f, -1.0f, -1.0f};
+    float edit_scene_max[3] = {1.0f, 1.0f, 1.0f};
+    float edit_box_min[3] = {-1.0f, -1.0f, -1.0f};
+    float edit_box_max[3] = {1.0f, 1.0f, 1.0f};
+    size_t edit_alive_count = 0;
+    size_t edit_total_count = 0;
+    size_t edit_undo_count = 0;
+    size_t edit_redo_count = 0;
 };
 
 struct OverlayFonts {
@@ -480,12 +528,371 @@ struct StagedViewerScene {
     std::vector<igs::Point> sfm_points;
     std::vector<int8_t> sh_q;
     std::vector<float> sh_rest_f;
+    std::vector<float> opacity_linear;
     uint32_t sh_degree = 0;
     float compact_box_mult = 0.25f;
     bool is_2dgs = false;
+    std::string model_tag;
     float sog_filter_2d_var = -1.0f;
     std::string log_msg;
 };
+
+struct QuatMat3 {
+    double r[9];
+};
+
+std::array<float, 4> mat3_to_quat_std(const double m[9]) {
+    // Matches quat_to_rot_cols in preprocess.metal (standard column-major rot mat3).
+    const double m00 = m[0], m01 = m[1], m02 = m[2];
+    const double m10 = m[3], m11 = m[4], m12 = m[5];
+    const double m20 = m[6], m21 = m[7], m22 = m[8];
+    const double tr = m00 + m11 + m22;
+    double qw, qx, qy, qz;
+    if (tr > 0.0) {
+        const double S = std::sqrt(tr + 1.0) * 2.0;
+        qw = 0.25 * S; qx = (m21 - m12) / S; qy = (m02 - m20) / S; qz = (m10 - m01) / S;
+    } else if (m00 > m11 && m00 > m22) {
+        const double S = std::sqrt(1.0 + m00 - m11 - m22) * 2.0;
+        qw = (m21 - m12) / S; qx = 0.25 * S; qy = (m01 + m10) / S; qz = (m02 + m20) / S;
+    } else if (m11 > m22) {
+        const double S = std::sqrt(1.0 + m11 - m00 - m22) * 2.0;
+        qw = (m02 - m20) / S; qx = (m01 + m10) / S; qy = 0.25 * S; qz = (m12 + m21) / S;
+    } else {
+        const double S = std::sqrt(1.0 + m22 - m00 - m11) * 2.0;
+        qw = (m10 - m01) / S; qx = (m02 + m20) / S; qy = (m12 + m21) / S; qz = 0.25 * S;
+    }
+    const double n = std::sqrt(qw*qw + qx*qx + qy*qy + qz*qz);
+    const double inv = (n > 0.0) ? ((qw < 0.0 ? -1.0 : 1.0) / n) : 1.0;
+    return {float(qw * inv), float(qx * inv), float(qy * inv), float(qz * inv)};
+}
+
+std::array<float, 4> quat_mul_wxyz(const std::array<float, 4>& a, const float b[4]) {
+    const float aw = a[0], ax = a[1], ay = a[2], az = a[3];
+    const float bw = b[0], bx = b[1], by = b[2], bz = b[3];
+    return {
+        aw*bw - ax*bx - ay*by - az*bz,
+        aw*bx + ax*bw + ay*bz - az*by,
+        aw*by - ax*bz + ay*bw + az*bx,
+        aw*bz + ax*by - ay*bx + az*bw,
+    };
+}
+
+void write_binary_ply(const std::string& path, const igs_metal::OwnedGaussianData& d) {
+    const uint32_t P = d.count;
+    const uint32_t n_rest = (d.sh_degree > 0u && !d.sh_rest_f.empty()) ? 45u : 0u;
+    const auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent);
+    std::ofstream out(path, std::ios::binary);
+    if (!out) throw std::runtime_error("Cannot open PLY for writing: " + path);
+    out << "ply\nformat binary_little_endian 1.0\nelement vertex " << P << "\n"
+        << "property float x\nproperty float y\nproperty float z\n"
+        << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n";
+    for (uint32_t k = 0; k < n_rest; ++k) out << "property float f_rest_" << k << "\n";
+    out << "property float opacity\n"
+        << "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+        << "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        << "end_header\n";
+    for (uint32_t i = 0; i < P; ++i) {
+        out.write(reinterpret_cast<const char*>(d.means3D.data() + 3u * i), 12);
+        out.write(reinterpret_cast<const char*>(d.sh_dc.data() + 3u * i), 12);
+        if (n_rest > 0u) out.write(reinterpret_cast<const char*>(d.sh_rest_f.data() + 45u * i), 45 * 4);
+        out.write(reinterpret_cast<const char*>(d.opacities.data() + i), 4);
+        out.write(reinterpret_cast<const char*>(d.scales_raw.data() + 3u * i), 12);
+        out.write(reinterpret_cast<const char*>(d.rotations.data() + 4u * i), 16);
+    }
+}
+
+struct EditSnapshot {
+    std::vector<uint8_t> alive;
+    std::array<float, 9> rot = {1,0,0, 0,1,0, 0,0,1};
+    std::array<float, 3> trans = {0,0,0};
+    float scale = 1.0f;
+};
+
+struct EditState {
+    bool has_base = false;
+    uint32_t base_count = 0;
+    uint32_t sh_degree = 0;
+    float compact_box_mult = 0.25f;
+    bool is_2dgs = false;
+    std::string model_tag;
+    std::string source_path;
+    std::vector<float> base_xyz;
+    std::vector<float> base_scale;
+    std::vector<float> base_rot;
+    std::vector<float> base_op;
+    std::vector<float> base_op_lin;
+    std::vector<float> base_dc;
+    std::vector<float> base_rest_f;
+
+    EditSnapshot cur;
+    std::vector<EditSnapshot> undo_stack;
+    std::vector<EditSnapshot> redo_stack;
+    std::vector<float> cur_xyz;  // cached transformed positions for fast crop/brush
+
+    void clear() {
+        *this = EditState{};
+    }
+
+    void init_from_staged(const igs::PlyGaussians& ply,
+                          const std::vector<float>& sh_rest_f,
+                          const std::vector<float>& op_lin,
+                          uint32_t sh_deg,
+                          float cbm,
+                          bool d2,
+                          const std::string& mtag,
+                          const std::string& src_path,
+                          PanelState& panel) {
+        clear();
+        const uint32_t P = static_cast<uint32_t>(ply.count);
+        if (P == 0u) return;
+        has_base = true;
+        base_count = P;
+        sh_degree = sh_deg;
+        compact_box_mult = cbm;
+        is_2dgs = d2;
+        model_tag = mtag;
+        source_path = src_path;
+        base_xyz = ply.xyz;
+        base_scale = ply.scale;
+        base_rot = ply.rotation;
+        base_op = ply.opacity;
+        base_op_lin = op_lin;
+        base_dc = ply.f_dc;
+        if (!sh_rest_f.empty()) base_rest_f = sh_rest_f;
+        else if (!ply.f_rest.empty()) base_rest_f = ply.f_rest;
+
+        cur.alive.assign(P, 1u);
+        cur.rot = {1,0,0, 0,1,0, 0,0,1};
+        cur.trans = {0,0,0};
+        cur.scale = 1.0f;
+        recompute_bounds(panel);
+        sync_panel(panel);
+    }
+
+    void push_undo() {
+        if (!has_base) return;
+        undo_stack.push_back(cur);
+        if (undo_stack.size() > 10) undo_stack.erase(undo_stack.begin());
+        redo_stack.clear();
+    }
+
+    void recompute_bounds(PanelState& panel) {
+        cur_xyz.resize(size_t(base_count) * 3u);
+        float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+        size_t alive_n = 0;
+        const auto& R = cur.rot;
+        const auto& t = cur.trans;
+        const float s = cur.scale;
+        for (uint32_t i = 0; i < base_count; ++i) {
+            const float x = base_xyz[3u * i + 0u] * s;
+            const float y = base_xyz[3u * i + 1u] * s;
+            const float z = base_xyz[3u * i + 2u] * s;
+            const float tx = R[0]*x + R[1]*y + R[2]*z + t[0];
+            const float ty = R[3]*x + R[4]*y + R[5]*z + t[1];
+            const float tz = R[6]*x + R[7]*y + R[8]*z + t[2];
+            cur_xyz[3u * i + 0u] = tx;
+            cur_xyz[3u * i + 1u] = ty;
+            cur_xyz[3u * i + 2u] = tz;
+            if (cur.alive[i]) {
+                mn[0] = std::min(mn[0], tx); mx[0] = std::max(mx[0], tx);
+                mn[1] = std::min(mn[1], ty); mx[1] = std::max(mx[1], ty);
+                mn[2] = std::min(mn[2], tz); mx[2] = std::max(mx[2], tz);
+                ++alive_n;
+            }
+        }
+        if (alive_n == 0) { mn[0] = mn[1] = mn[2] = -1.0f; mx[0] = mx[1] = mx[2] = 1.0f; }
+        for (int k = 0; k < 3; ++k) {
+            const float pad = std::max(0.1f * (mx[k] - mn[k]), 0.1f);
+            panel.edit_scene_min[k] = mn[k] - pad;
+            panel.edit_scene_max[k] = mx[k] + pad;
+            panel.edit_box_min[k] = mn[k];
+            panel.edit_box_max[k] = mx[k];
+        }
+    }
+
+    size_t alive_count() const {
+        size_t n = 0;
+        for (uint8_t a : cur.alive) n += a;
+        return n;
+    }
+
+    void sync_panel(PanelState& panel) const {
+        panel.edit_available = has_base;
+        panel.edit_alive_count = alive_count();
+        panel.edit_total_count = base_count;
+        panel.edit_undo_count = undo_stack.size();
+        panel.edit_redo_count = redo_stack.size();
+    }
+
+    igs_metal::OwnedGaussianData build_compacted() {
+        igs_metal::OwnedGaussianData out;
+        const size_t n_alive = alive_count();
+        out.count = static_cast<uint32_t>(n_alive);
+        const bool has_rest = (sh_degree > 0u && base_rest_f.size() >= size_t(base_count) * 45u);
+        out.sh_degree = has_rest ? sh_degree : 0u;
+        out.model = model_tag;
+        out.means3D.resize(n_alive * 3u);
+        out.scales_raw.resize(n_alive * 3u);
+        out.rotations.resize(n_alive * 4u);
+        out.opacities.resize(n_alive);
+        out.sh_dc.resize(n_alive * 3u);
+        if (has_rest) out.sh_rest_f.resize(n_alive * 45u);
+        const bool has_lin = (base_op_lin.size() == base_count);
+        if (has_lin) out.opacity_linear.resize(n_alive);
+
+        const auto& R = cur.rot;
+        const auto& t = cur.trans;
+        const float s = cur.scale;
+        const float log_s = std::log(std::max(s, 1.0e-6f));
+        const double Rd[9] = {R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8]};
+        // preprocess.metal computes Cov = R_std(q) * S^2 * R_std(q)^T, so R_world * Cov * R_world^T
+        // requires R_std(q') = R_world * R_std(q) -> q' = mat3_to_quat_std(R_world) * q.
+        const auto qR = mat3_to_quat_std(Rd);
+        const bool is_rot = (std::fabs(R[0] - 1.0f) > 1e-5f || std::fabs(R[4] - 1.0f) > 1e-5f || std::fabs(R[8] - 1.0f) > 1e-5f);
+
+        size_t dst = 0;
+        for (uint32_t i = 0; i < base_count; ++i) {
+            if (!cur.alive[i]) continue;
+            const float x = base_xyz[3u * i + 0u] * s;
+            const float y = base_xyz[3u * i + 1u] * s;
+            const float z = base_xyz[3u * i + 2u] * s;
+            out.means3D[3u * dst + 0u] = R[0]*x + R[1]*y + R[2]*z + t[0];
+            out.means3D[3u * dst + 1u] = R[3]*x + R[4]*y + R[5]*z + t[1];
+            out.means3D[3u * dst + 2u] = R[6]*x + R[7]*y + R[8]*z + t[2];
+            out.scales_raw[3u * dst + 0u] = base_scale[3u * i + 0u] + log_s;
+            out.scales_raw[3u * dst + 1u] = base_scale[3u * i + 1u] + log_s;
+            out.scales_raw[3u * dst + 2u] = base_scale[3u * i + 2u] + log_s;
+            if (is_rot) {
+                const auto q = quat_mul_wxyz(qR, base_rot.data() + 4u * i);
+                std::memcpy(out.rotations.data() + 4u * dst, q.data(), 16);
+            } else {
+                std::memcpy(out.rotations.data() + 4u * dst, base_rot.data() + 4u * i, 16);
+            }
+            out.opacities[dst] = base_op[i];
+            if (has_lin) out.opacity_linear[dst] = base_op_lin[i];
+            std::memcpy(out.sh_dc.data() + 3u * dst, base_dc.data() + 3u * i, 12);
+            if (has_rest) std::memcpy(out.sh_rest_f.data() + 45u * dst, base_rest_f.data() + 45u * i, 45 * 4);
+            ++dst;
+        }
+        return out;
+    }
+
+    void upload_to_rasterizer(igs_metal::MetalRasterizer& rast, PanelState& panel) {
+        if (!has_base) return;
+        const auto d = build_compacted();
+        igs_metal::GaussianScene gs{};
+        gs.count = d.count;
+        gs.sh_degree = d.sh_degree;
+        gs.compact_box_mult = compact_box_mult;
+        gs.means3D = d.means3D.data();
+        gs.scales_raw = d.scales_raw.data();
+        gs.rotations = d.rotations.data();
+        gs.opacities = d.opacities.data();
+        gs.opacity_linear = d.opacity_linear.empty() ? nullptr : d.opacity_linear.data();
+        gs.sh_dc = d.sh_dc.data();
+        gs.sh_rest_f = d.sh_rest_f.empty() ? nullptr : d.sh_rest_f.data();
+        rast.set_2dgs(is_2dgs);
+        rast.upload_gaussians(gs);
+        panel.gaussians = d.count;
+        sync_panel(panel);
+    }
+
+    std::string edited_export_path(const std::string& ext) const {
+        std::filesystem::path p(source_path);
+        if (std::filesystem::is_directory(p)) return (p / ("scene_edited" + ext)).string();
+        return (p.parent_path() / (p.stem().string() + "_edited" + ext)).string();
+    }
+};
+
+void compute_auto_level_rotation(const std::vector<float>& cur_xyz,
+                                 const std::vector<uint8_t>& alive,
+                                 const std::vector<igs::CameraEntry>& cams,
+                                 double out_R[9]) {
+    // PCA of alive points -> align smallest-variance axis (floor normal) to scene +Y.
+    double mean[3] = {0,0,0};
+    size_t cnt = 0;
+    const size_t P = alive.size();
+    const size_t step = std::max<size_t>(1, P / 25000);
+    for (size_t i = 0; i < P; i += step) {
+        if (!alive[i]) continue;
+        mean[0] += cur_xyz[3*i+0]; mean[1] += cur_xyz[3*i+1]; mean[2] += cur_xyz[3*i+2];
+        ++cnt;
+    }
+    if (cnt < 3) {
+        out_R[0]=out_R[4]=out_R[8]=1; out_R[1]=out_R[2]=out_R[3]=out_R[5]=out_R[6]=out_R[7]=0;
+        return;
+    }
+    mean[0] /= cnt; mean[1] /= cnt; mean[2] /= cnt;
+    double A[3][3] = {};
+    for (size_t i = 0; i < P; i += step) {
+        if (!alive[i]) continue;
+        const double x = cur_xyz[3*i+0] - mean[0];
+        const double y = cur_xyz[3*i+1] - mean[1];
+        const double z = cur_xyz[3*i+2] - mean[2];
+        A[0][0]+=x*x; A[0][1]+=x*y; A[0][2]+=x*z;
+        A[1][1]+=y*y; A[1][2]+=y*z; A[2][2]+=z*z;
+    }
+    A[1][0]=A[0][1]; A[2][0]=A[0][2]; A[2][1]=A[1][2];
+    double V[3][3] = {{1,0,0},{0,1,0},{0,0,1}};
+    for (int it = 0; it < 24; ++it) {
+        int p=0, q=1;
+        double mx = std::fabs(A[0][1]);
+        if (std::fabs(A[0][2]) > mx) { mx = std::fabs(A[0][2]); p=0; q=2; }
+        if (std::fabs(A[1][2]) > mx) { mx = std::fabs(A[1][2]); p=1; q=2; }
+        if (mx < 1e-12) break;
+        const double tau = (A[q][q] - A[p][p]) / (2.0 * A[p][q]);
+        const double t = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau*tau)))
+                                      : (-1.0 / (-tau + std::sqrt(1.0 + tau*tau)));
+        const double c = 1.0 / std::sqrt(1.0 + t*t), s = t * c;
+        const double app=A[p][p], aqq=A[q][q], apq=A[p][q];
+        A[p][p]=app-t*apq; A[q][q]=aqq+t*apq; A[p][q]=A[q][p]=0;
+        for (int k=0;k<3;++k) if (k!=p && k!=q) {
+            const double akp=A[k][p], akq=A[k][q];
+            A[k][p]=A[p][k]=c*akp-s*akq; A[k][q]=A[q][k]=s*akp+c*akq;
+        }
+        for (int k=0;k<3;++k) {
+            const double vkp=V[k][p], vkq=V[k][q];
+            V[k][p]=c*vkp-s*vkq; V[k][q]=s*vkp+c*vkq;
+        }
+    }
+    int min_i = 0;
+    if (A[1][1] < A[min_i][min_i]) min_i = 1;
+    if (A[2][2] < A[min_i][min_i]) min_i = 2;
+    double n[3] = {V[0][min_i], V[1][min_i], V[2][min_i]};
+    // Choose sign matching average camera down (+Y in InstantGS) vector.
+    double ref_y[3] = {0, 1, 0};
+    if (!cams.empty()) {
+        double sy[3] = {0, 0, 0};
+        for (const auto& c : cams) {
+            sy[0] += c.rotation[1]; sy[1] += c.rotation[4]; sy[2] += c.rotation[7];
+        }
+        const double ln = std::sqrt(sy[0]*sy[0]+sy[1]*sy[1]+sy[2]*sy[2]);
+        if (ln > 1e-6) { ref_y[0]=sy[0]/ln; ref_y[1]=sy[1]/ln; ref_y[2]=sy[2]/ln; }
+    }
+    if (n[0]*ref_y[0] + n[1]*ref_y[1] + n[2]*ref_y[2] < 0.0) { n[0]=-n[0]; n[1]=-n[1]; n[2]=-n[2]; }
+    // Minimal Rodrigues rotation mapping n -> (0, 1, 0).
+    const double tgt[3] = {0, 1, 0};
+    const double vx = n[1]*tgt[2] - n[2]*tgt[1];
+    const double vy = n[2]*tgt[0] - n[0]*tgt[2];
+    const double vz = n[0]*tgt[1] - n[1]*tgt[0];
+    const double c = n[0]*tgt[0] + n[1]*tgt[1] + n[2]*tgt[2];
+    if (c > 0.999999) {
+        out_R[0]=out_R[4]=out_R[8]=1; out_R[1]=out_R[2]=out_R[3]=out_R[5]=out_R[6]=out_R[7]=0;
+        return;
+    }
+    const double k = 1.0 / (1.0 + std::max(c, -0.9999));
+    // R = I + [v]_x + [v]_x^2 * k
+    out_R[0] = 1.0 - (vz*vz + vy*vy)*k;
+    out_R[1] = -vz + vx*vy*k;
+    out_R[2] = vy + vx*vz*k;
+    out_R[3] = vz + vx*vy*k;
+    out_R[4] = 1.0 - (vz*vz + vx*vx)*k;
+    out_R[5] = -vx + vy*vz*k;
+    out_R[6] = -vy + vx*vz*k;
+    out_R[7] = vx + vy*vz*k;
+    out_R[8] = 1.0 - (vy*vy + vx*vx)*k;
+}
 
 StagedViewerScene stage_viewer_scene(
     const std::string& path,
@@ -508,7 +915,11 @@ StagedViewerScene stage_viewer_scene(
         st.sh_degree = owned.sh_degree;
         st.compact_box_mult = 0.25f;
         st.is_2dgs = (owned.model == "2dgs");
+        st.model_tag = owned.model;
         if (owned.model == "antialiased") st.sog_filter_2d_var = 0.1f;
+        if (!owned.opacity_linear.empty()) {
+            st.opacity_linear = std::move(owned.opacity_linear);
+        }
         if (owned.sh_degree > 0u && !owned.sh_rest_f.empty()) {
             st.sh_rest_f = std::move(owned.sh_rest_f);
         }
@@ -578,6 +989,7 @@ void commit_viewer_scene(
     scene.scales_raw = st.ply.scale.data();
     scene.rotations = st.ply.rotation.data();
     scene.opacities = st.ply.opacity.data();
+    scene.opacity_linear = st.opacity_linear.empty() ? nullptr : st.opacity_linear.data();
     scene.sh_dc = st.ply.f_dc.data();
     if (!st.sh_rest_f.empty()) {
         scene.sh_rest_f = st.sh_rest_f.data();
@@ -734,6 +1146,41 @@ public:
         ellipsoid_buf_ = nil;
         ellipsoid_count_ = 0;
         cameras_buf_ = nil;
+        crop_buf_ = nil;
+        crop_vert_count_ = 0;
+    }
+
+    void update_crop_wireframe(const PanelState& p) {
+        if (!p.edit_crop_enabled) { crop_vert_count_ = 0; return; }
+        std::vector<OverlayVertex> v;
+        const float r = 0.48f, g = 0.91f, b = 0.80f;
+        const float x0 = p.edit_box_min[0], y0 = p.edit_box_min[1], z0 = p.edit_box_min[2];
+        const float x1 = p.edit_box_max[0], y1 = p.edit_box_max[1], z1 = p.edit_box_max[2];
+        auto line = [&](float ax, float ay, float az, float bx, float by, float bz) {
+            v.push_back({ax, ay, az, r, g, b});
+            v.push_back({bx, by, bz, r, g, b});
+        };
+        if (p.edit_crop_sphere) {
+            const float cx = 0.5f * (x0 + x1), cy = 0.5f * (y0 + y1), cz = 0.5f * (z0 + z1);
+            const float rad = 0.5f * std::max({x1 - x0, y1 - y0, z1 - z0, 0.01f});
+            constexpr int N = 32;
+            for (int i = 0; i < N; ++i) {
+                const float a0 = float(2.0 * M_PI * i / N);
+                const float a1 = float(2.0 * M_PI * (i + 1) / N);
+                line(cx + rad*std::cos(a0), cy + rad*std::sin(a0), cz, cx + rad*std::cos(a1), cy + rad*std::sin(a1), cz);
+                line(cx + rad*std::cos(a0), cy, cz + rad*std::sin(a0), cx + rad*std::cos(a1), cy, cz + rad*std::sin(a1));
+                line(cx, cy + rad*std::cos(a0), cz + rad*std::sin(a0), cx, cy + rad*std::cos(a1), cz + rad*std::sin(a1));
+            }
+        } else {
+            line(x0,y0,z0, x1,y0,z0); line(x1,y0,z0, x1,y1,z0); line(x1,y1,z0, x0,y1,z0); line(x0,y1,z0, x0,y0,z0);
+            line(x0,y0,z1, x1,y0,z1); line(x1,y0,z1, x1,y1,z1); line(x1,y1,z1, x0,y1,z1); line(x0,y1,z1, x0,y0,z1);
+            line(x0,y0,z0, x0,y0,z1); line(x1,y0,z0, x1,y0,z1); line(x1,y1,z0, x1,y1,z1); line(x0,y1,z0, x0,y1,z1);
+        }
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx_.mtl_device();
+        crop_buf_ = [dev newBufferWithBytes:v.data()
+                                     length:v.size() * sizeof(OverlayVertex)
+                                    options:MTLResourceStorageModeShared];
+        crop_vert_count_ = v.size();
     }
 
     void rebuild_ellipsoids_from_rasterizer(igs_metal::MetalRasterizer& rast) {
@@ -830,6 +1277,13 @@ public:
             [enc drawPrimitives:MTLPrimitiveTypeLine
                     vertexStart:0 vertexCount:model_.train_cameras.size() * 16];
         }
+        if (crop_buf_ && crop_vert_count_ > 0) {
+            [enc setRenderPipelineState:camera_pso_];
+            [enc setVertexBuffer:crop_buf_ offset:0 atIndex:0];
+            [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeLine
+                    vertexStart:0 vertexCount:crop_vert_count_];
+        }
     }
 
 private:
@@ -849,6 +1303,8 @@ private:
     id<MTLBuffer> ellipsoid_buf_ = nil;
     NSUInteger ellipsoid_count_ = 0;
     id<MTLBuffer> cameras_buf_ = nil;
+    id<MTLBuffer> crop_buf_ = nil;
+    NSUInteger crop_vert_count_ = 0;
 };
 
 UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int fb_h) {
@@ -860,9 +1316,11 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
     constexpr ImU32 soft = IM_COL32(255, 255, 255, 19);
 
     const bool follow = p.camera == CameraMode::Follow;
+    const bool show_edit_toggle = (!p.live_training && p.expanded && !p.help && p.edit_available);
+    const float edit_extra = show_edit_toggle ? (p.edit_open ? 290.0f : 28.0f) : 0.0f;
     const float train_extra = (p.live_training && p.expanded && !p.help) ? 186.0f : 0.0f;
     const float inspect_extra = (p.expanded && !p.help) ? 284.0f : 0.0f;
-    const float h = (!p.expanded ? 107.0f : p.help ? 548.0f : follow ? 365.0f : 306.0f) + train_extra + inspect_extra;
+    const float h = (!p.expanded ? 107.0f : p.help ? 548.0f : follow ? 365.0f : 306.0f) + train_extra + inspect_extra + edit_extra;
     const auto screen = GetIO().DisplaySize;
     const float k = std::min({1.0f, screen.x / 246.0f, screen.y / (h + 32.0f)});
     const float x = screen.x - 230.0f * k, y = 16.0f * k;
@@ -1240,8 +1698,131 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
             text(169, ky2 + 10, "Export MP4", 10, p.keyframe_count >= 2 ? mint : grey, 1, true);
             if (button("kf_mp4", 137, ky2, 64, 20) && p.keyframe_count >= 2) action = UiAction::ExportKeyframeVideo;
 
-            if (!p.live_training && !p.save_status.empty()) {
+            if (!p.live_training && !p.save_status.empty() && !p.edit_open) {
                 text(14, ky2 + 27.0f, p.save_status, 10, mint);
+            }
+        }
+        // Collapsible interactive Edit section (view mode only).
+        if (show_edit_toggle) {
+            const float ey = (follow ? 324.0f : 276.0f) + 292.0f;
+            stroke(14, ey, 200, ey, line, 1);
+            text(14, ey + 15.0f, p.edit_open ? "Edit Scene" : "Edit Scene...", 12, mint, 0, true);
+            chevron(192, ey + 15.0f, p.edit_open ? -1 : 1);
+            if (button("edit_toggle", 10, ey + 3.0f, 194, 24)) action = UiAction::ToggleEditPanel;
+
+            if (p.edit_open) {
+                char cntb[64];
+                std::snprintf(cntb, sizeof(cntb), "%zu / %zu alive", p.edit_alive_count, p.edit_total_count);
+                text(14, ey + 35.0f, cntb, 10, grey);
+                box(116, ey + 26.0f, 41, 19, 5, p.edit_undo_count > 0 ? soft : IM_COL32(255,255,255,8));
+                text(136.5f, ey + 35.5f, "Undo", 9, p.edit_undo_count > 0 ? white : grey, 1, true);
+                if (button("ed_undo", 116, ey + 26.0f, 41, 19) && p.edit_undo_count > 0) action = UiAction::EditUndo;
+                box(160, ey + 26.0f, 41, 19, 5, p.edit_redo_count > 0 ? soft : IM_COL32(255,255,255,8));
+                text(180.5f, ey + 35.5f, "Redo", 9, p.edit_redo_count > 0 ? white : grey, 1, true);
+                if (button("ed_redo", 160, ey + 26.0f, 41, 19) && p.edit_redo_count > 0) action = UiAction::EditRedo;
+
+                // Crop toggle & Box/Sphere switch.
+                const float cy = ey + 52.0f;
+                box(13, cy, 56, 20, 5, p.edit_crop_enabled ? IM_COL32(123,233,205,55) : soft);
+                text(41, cy + 10, p.edit_crop_enabled ? "Crop On" : "Crop Off", 9, p.edit_crop_enabled ? mint : white, 1, true);
+                if (button("ed_crop_en", 13, cy, 56, 20)) p.edit_crop_enabled = !p.edit_crop_enabled;
+                box(73, cy, 42, 20, 5, !p.edit_crop_sphere ? IM_COL32(123,233,205,45) : soft);
+                text(94, cy + 10, "Box", 9, !p.edit_crop_sphere ? mint : white, 1, true);
+                if (button("ed_box", 73, cy, 42, 20)) p.edit_crop_sphere = false;
+                box(119, cy, 42, 20, 5, p.edit_crop_sphere ? IM_COL32(123,233,205,45) : soft);
+                text(140, cy + 10, "Sphere", 9, p.edit_crop_sphere ? mint : white, 1, true);
+                if (button("ed_sph", 119, cy, 42, 20)) p.edit_crop_sphere = true;
+                box(165, cy, 36, 20, 5, soft);
+                text(183, cy + 10, "Reset", 9, white, 1, true);
+                if (button("ed_rst", 165, cy, 36, 20)) action = UiAction::EditResetCrop;
+
+                // Compact X/Y/Z min & max sliders (ImGui native SliderFloat for precision).
+                SetCursorScreenPos(at(14, cy + 25.0f));
+                PushItemWidth(86 * k);
+                PushStyleVar(ImGuiStyleVar_FramePadding, {3 * k, 2 * k});
+                PushStyleVar(ImGuiStyleVar_ItemSpacing, {4 * k, 3 * k});
+                PushFont(fonts.regular ? fonts.regular : ImGui::GetFont(), 10 * k);
+                const char* axes[3] = {"X", "Y", "Z"};
+                for (int ax = 0; ax < 3; ++ax) {
+                    const float lo = p.edit_scene_min[ax], hi = p.edit_scene_max[ax];
+                    char id0[16], id1[16];
+                    std::snprintf(id0, sizeof(id0), "##mn%d", ax);
+                    std::snprintf(id1, sizeof(id1), "##mx%d", ax);
+                    SetCursorScreenPos(at(14, cy + 25.0f + ax * 20.0f));
+                    TextColored(ImVec4(0.73f, 0.76f, 0.79f, 1.0f), "%s", axes[ax]);
+                    SetCursorScreenPos(at(26, cy + 23.0f + ax * 20.0f));
+                    if (SliderFloat(id0, &p.edit_box_min[ax], lo, hi, "%.2f")) {
+                        p.edit_box_min[ax] = std::min(p.edit_box_min[ax], p.edit_box_max[ax]);
+                        p.edit_crop_enabled = true;
+                    }
+                    SetCursorScreenPos(at(115, cy + 23.0f + ax * 20.0f));
+                    if (SliderFloat(id1, &p.edit_box_max[ax], lo, hi, "%.2f")) {
+                        p.edit_box_max[ax] = std::max(p.edit_box_max[ax], p.edit_box_min[ax]);
+                        p.edit_crop_enabled = true;
+                    }
+                }
+                PopFont();
+                PopStyleVar(2);
+                PopItemWidth();
+
+                const float cby = cy + 88.0f;
+                box(13, cby, 91, 20, 5, soft);
+                text(58.5f, cby + 10, "Crop Inside", 10, mint, 1, true);
+                if (button("ed_cin", 13, cby, 91, 20)) action = UiAction::EditCropInside;
+                box(108, cby, 93, 20, 5, soft);
+                text(154.5f, cby + 10, "Crop Outside", 10, white, 1, true);
+                if (button("ed_cout", 108, cby, 93, 20)) action = UiAction::EditCropOutside;
+
+                // Brush Delete toggle + radius slider.
+                const float bry = cby + 26.0f;
+                box(13, bry, 92, 20, 5, p.edit_brush_mode ? IM_COL32(255,110,90,90) : soft);
+                text(59, bry + 10, p.edit_brush_mode ? "Brush: Shift+LMB" : "Brush Delete", 9,
+                     p.edit_brush_mode ? white : grey, 1, true);
+                if (button("ed_br_en", 13, bry, 92, 20)) p.edit_brush_mode = !p.edit_brush_mode;
+                SetCursorScreenPos(at(110, bry + 1.0f));
+                PushItemWidth(90 * k);
+                PushStyleVar(ImGuiStyleVar_FramePadding, {3 * k, 2 * k});
+                PushFont(fonts.regular ? fonts.regular : ImGui::GetFont(), 10 * k);
+                SliderFloat("##brad", &p.edit_brush_radius, 8.0f, 120.0f, "r=%.0fpx");
+                PopFont();
+                PopStyleVar();
+                PopItemWidth();
+
+                // Orientation & scale transforms.
+                const float xfy = bry + 26.0f;
+                box(13, xfy, 61, 20, 5, soft);
+                text(43.5f, xfy + 10, "Auto-Level", 9, white, 1, true);
+                if (button("ed_lvl", 13, xfy, 61, 20)) action = UiAction::EditAutoLevel;
+                box(77, xfy, 54, 20, 5, soft);
+                text(104, xfy + 10, "Recenter", 9, white, 1, true);
+                if (button("ed_rec", 77, xfy, 54, 20)) action = UiAction::EditRecenter;
+                box(134, xfy, 32, 20, 5, soft);
+                text(150, xfy + 10, "0.5x", 9, white, 1, true);
+                if (button("ed_sh", 134, xfy, 32, 20)) action = UiAction::EditScaleHalf;
+                box(169, xfy, 32, 20, 5, soft);
+                text(185, xfy + 10, "2x", 9, white, 1, true);
+                if (button("ed_sd", 169, xfy, 32, 20)) action = UiAction::EditScaleDouble;
+
+                // Export edited scene buttons.
+                const float exy = xfy + 26.0f;
+                text(14, exy - 4.0f, "Export Edited", 9, grey);
+                const float eby = exy + 6.0f;
+                box(13, eby, 44, 20, 5, soft);
+                text(35, eby + 10, "SOG", 9, mint, 1, true);
+                if (button("ed_sog", 13, eby, 44, 20)) action = UiAction::EditExportSog;
+                box(60, eby, 44, 20, 5, soft);
+                text(82, eby + 10, "SPZ", 9, mint, 1, true);
+                if (button("ed_spz", 60, eby, 44, 20)) action = UiAction::EditExportSpz;
+                box(107, eby, 46, 20, 5, soft);
+                text(130, eby + 10, "Splat", 9, white, 1, true);
+                if (button("ed_spl", 107, eby, 46, 20)) action = UiAction::EditExportSplat;
+                box(156, eby, 45, 20, 5, soft);
+                text(178.5f, eby + 10, "PLY", 9, white, 1, true);
+                if (button("ed_ply", 156, eby, 45, 20)) action = UiAction::EditExportPly;
+
+                if (!p.save_status.empty()) {
+                    text(14, eby + 31.0f, p.save_status, 10, mint);
+                }
             }
         }
         text(14, h - 20, "Controls", 13, mint);
@@ -1260,6 +1841,8 @@ struct InputState {
     double x = 0, y = 0, wheel = 0;
     std::vector<int> keys;
     std::vector<std::string> dropped_paths;
+    bool cmd_undo = false;
+    bool cmd_redo = false;
 };
 
 int parse_int(const std::string& opt, const std::string& text) {
@@ -1291,6 +1874,7 @@ int main(int argc, char** argv) {
         float upscale = 1.0f;
         UpscaleMode upscale_mode = UpscaleMode::Spatial;
         bool lambda_normal_explicit = false;
+        bool opacity_reg_explicit = false;
         int iteration = -1;
         int resolution = -1;
         int req_w = 0, req_h = 0;
@@ -1356,6 +1940,15 @@ int main(int argc, char** argv) {
                 tcfg.normal_from_iter = static_cast<uint32_t>(std::max(0, std::stoi(next())));
             } else if (arg == "--lambda_opacity_reg") {
                 tcfg.lambda_opacity_reg = std::max(0.0f, std::stof(next()));
+                opacity_reg_explicit = true;
+            } else if (arg == "--lambda_scale_reg") {
+                tcfg.lambda_scale_reg = std::max(0.0f, std::stof(next()));
+            } else if (arg == "--mcmc") {
+                tcfg.use_mcmc = true;
+            } else if (arg == "--mcmc_cap") {
+                tcfg.mcmc_cap = static_cast<uint32_t>(std::max(1, std::stoi(next())));
+            } else if (arg == "--mcmc_noise_lr") {
+                tcfg.mcmc_noise_lr = std::max(0.0f, std::stof(next()));
             } else if (arg == "--mip_splatting") {
                 tcfg.use_mip_splatting = true;
             } else if (arg == "--mip_3d_filter_size") {
@@ -1454,15 +2047,29 @@ int main(int argc, char** argv) {
             }
         }
         if (tcfg.use_2dgs && !lambda_normal_explicit) tcfg.lambda_normal = 0.05f;
+        if (tcfg.use_mcmc) {
+            if (!opacity_reg_explicit) tcfg.lambda_opacity_reg = 5.0e-4f;
+        }
         if (tcfg.use_bilagrid && tcfg.use_appearance) tcfg.use_appearance = false;
         if (live_train && source_path.empty()) {
             std::cerr << kUsage << "\n";
             return 2;
         }
-        if (!live_train && model_path.empty()) {
+        const bool is_offscreen = !headless_png.empty() || !export_frames_dir.empty() || !export_video_path.empty();
+        bool welcome_mode = (!live_train && model_path.empty());
+        if (welcome_mode && is_offscreen) {
             std::cerr << kUsage << "\n";
             return 2;
         }
+
+        // Register macOS Finder / Dock open-document Apple Event handler.
+        InstantGSOpenHandler* open_handler = [[InstantGSOpenHandler alloc] init];
+        [[NSAppleEventManager sharedAppleEventManager]
+            setEventHandler:open_handler
+                andSelector:@selector(handleOpenDocumentsEvent:withReplyEvent:)
+              forEventClass:kCoreEventClass
+                 andEventID:kAEOpenDocuments];
+        (void)open_handler;
 
         igs_metal::MetalContext ctx;
         igs_metal::MetalRasterizer rasterizer(ctx);
@@ -1476,6 +2083,8 @@ int main(int argc, char** argv) {
         int win_w = 1280, win_h = 720;
         if (req_w > 0) win_w = req_w;
         if (req_h > 0) win_h = req_h;
+        EditState edit;
+        PanelState panel;
 
         if (live_train) {
             if (!lambda_depth_explicit && !load_opts.depths_dir.empty() && load_opts.depths_dir != "none") {
@@ -1527,12 +2136,21 @@ int main(int argc, char** argv) {
             std::cout << "InstantGS Metal Live Viewer initialized with " << n_pts
                       << " SfM points, " << cs.train_views.size() << " train views on "
                       << ctx.device_name() << "\n";
+        } else if (welcome_mode) {
+            build_orbit_cameras_from_points(nullptr, 0u, win_w, win_h, model);
         } else {
             auto staged = stage_viewer_scene(model_path, iteration, win_w, win_h, ctx);
             if (!filter_2d_explicit && staged.sog_filter_2d_var >= 0.0f) {
                 tcfg.filter_2d_var = staged.sog_filter_2d_var;
             }
+            const std::vector<float> init_rest = staged.sh_rest_f;
+            const std::vector<float> init_oplin = staged.opacity_linear;
+            const uint32_t init_deg = staged.sh_degree;
+            const float init_cbm = staged.compact_box_mult;
+            const bool init_2dgs = staged.is_2dgs;
+            const std::string init_mtag = staged.model_tag;
             commit_viewer_scene(std::move(staged), rasterizer, model, ply, sfm_points);
+            edit.init_from_staged(ply, init_rest, init_oplin, init_deg, init_cbm, init_2dgs, init_mtag, model_path, panel);
         }
 
         std::vector<igs::CameraEntry> user_keyframes;
@@ -1960,9 +2578,17 @@ int main(int argc, char** argv) {
             static_cast<InputState*>(glfwGetWindowUserPointer(w))->wheel += dy;
         });
         glfwSetKeyCallback(window, [](GLFWwindow* w, int key, int, int action, int mods) {
-            const int chord = GLFW_MOD_CONTROL | GLFW_MOD_ALT | GLFW_MOD_SUPER;
-            if (action == GLFW_PRESS && !(mods & chord)) {
-                static_cast<InputState*>(glfwGetWindowUserPointer(w))->keys.push_back(key);
+            auto& st = *static_cast<InputState*>(glfwGetWindowUserPointer(w));
+            if (action == GLFW_PRESS) {
+                if ((mods & GLFW_MOD_SUPER) && key == GLFW_KEY_Z) {
+                    if (mods & GLFW_MOD_SHIFT) st.cmd_redo = true;
+                    else st.cmd_undo = true;
+                    return;
+                }
+                const int chord = GLFW_MOD_CONTROL | GLFW_MOD_ALT | GLFW_MOD_SUPER;
+                if (!(mods & chord)) {
+                    st.keys.push_back(key);
+                }
             }
         });
         glfwSetDropCallback(window, [](GLFWwindow* w, int count, const char** paths) {
@@ -2010,8 +2636,8 @@ int main(int argc, char** argv) {
         igs::FollowCamera follow_cam;
         follow_cam.build(model.train_cameras, model.cameras_extent);
 
-        PanelState panel;
         panel.mode = initial_mode;
+        panel.welcome_mode = welcome_mode;
         panel.show_cameras = initial_cameras;
         panel.points_available = !sfm_points.empty();
         panel.scale = initial_scale;
@@ -2057,6 +2683,8 @@ int main(int argc, char** argv) {
         id<MTLTexture> gt_tex = nil;
         size_t gt_tex_cam = SIZE_MAX;
         bool dragging_split = false;
+        bool brushing = false;
+        bool brush_pushed_undo = false;
         bool looking = false;
         double last_mx = 0, last_my = 0;
         auto prev_time = std::chrono::steady_clock::now();
@@ -2065,6 +2693,10 @@ int main(int argc, char** argv) {
         while (!glfwWindowShouldClose(window)) {
             @autoreleasepool {
                 glfwPollEvents();
+                if (!g_apple_event_open_paths.empty()) {
+                    for (auto& ap : g_apple_event_open_paths) input.dropped_paths.push_back(std::move(ap));
+                    g_apple_event_open_paths.clear();
+                }
                 const auto now = std::chrono::steady_clock::now();
                 const double dt = std::max(1e-5, std::chrono::duration<double>(now - prev_time).count());
                 prev_time = now;
@@ -2361,9 +2993,227 @@ int main(int argc, char** argv) {
                                 }
                             }
                             break;
+                        case UiAction::OpenFileDialog: {
+                            @autoreleasepool {
+                                NSOpenPanel* op = [NSOpenPanel openPanel];
+                                op.canChooseFiles = YES;
+                                op.canChooseDirectories = YES;
+                                op.allowsMultipleSelection = NO;
+                                op.message = @"Select a .sog, .spz, .splat, .ply file or InstantGS model folder";
+                                if ([op runModal] == NSModalResponseOK && op.URL.path) {
+                                    input.dropped_paths.emplace_back([op.URL.path UTF8String]);
+                                }
+                            }
+                            break;
+                        }
+                        case UiAction::ToggleEditPanel:
+                            panel.edit_open = !panel.edit_open;
+                            break;
+                        case UiAction::EditUndo:
+                            if (edit.has_base && !edit.undo_stack.empty()) {
+                                edit.redo_stack.push_back(edit.cur);
+                                edit.cur = edit.undo_stack.back();
+                                edit.undo_stack.pop_back();
+                                edit.recompute_bounds(panel);
+                                edit.upload_to_rasterizer(rasterizer, panel);
+                                overlays.invalidate_buffers();
+                                fx_temp_reset = true;
+                                panel.save_status = "Undo";
+                            }
+                            break;
+                        case UiAction::EditRedo:
+                            if (edit.has_base && !edit.redo_stack.empty()) {
+                                edit.undo_stack.push_back(edit.cur);
+                                edit.cur = edit.redo_stack.back();
+                                edit.redo_stack.pop_back();
+                                edit.recompute_bounds(panel);
+                                edit.upload_to_rasterizer(rasterizer, panel);
+                                overlays.invalidate_buffers();
+                                fx_temp_reset = true;
+                                panel.save_status = "Redo";
+                            }
+                            break;
+                        case UiAction::EditResetCrop:
+                            if (edit.has_base) {
+                                edit.recompute_bounds(panel);
+                                panel.save_status = "Reset crop bounds";
+                            }
+                            break;
+                        case UiAction::EditCropInside:
+                        case UiAction::EditCropOutside:
+                            if (edit.has_base) {
+                                const bool crop_inside = (a == UiAction::EditCropInside);
+                                edit.push_undo();
+                                const float x0 = panel.edit_box_min[0], y0 = panel.edit_box_min[1], z0 = panel.edit_box_min[2];
+                                const float x1 = panel.edit_box_max[0], y1 = panel.edit_box_max[1], z1 = panel.edit_box_max[2];
+                                const float cx = 0.5f * (x0 + x1), cy = 0.5f * (y0 + y1), cz = 0.5f * (z0 + z1);
+                                const float rad = 0.5f * std::max({x1 - x0, y1 - y0, z1 - z0, 0.01f});
+                                const float rad2 = rad * rad;
+                                size_t removed = 0;
+                                for (uint32_t i = 0; i < edit.base_count; ++i) {
+                                    if (!edit.cur.alive[i]) continue;
+                                    const float px = edit.cur_xyz[3u * i + 0u];
+                                    const float py = edit.cur_xyz[3u * i + 1u];
+                                    const float pz = edit.cur_xyz[3u * i + 2u];
+                                    bool inside = false;
+                                    if (panel.edit_crop_sphere) {
+                                        const float dx = px - cx, dy = py - cy, dz = pz - cz;
+                                        inside = (dx*dx + dy*dy + dz*dz) <= rad2;
+                                    } else {
+                                        inside = (px >= x0 && px <= x1 && py >= y0 && py <= y1 && pz >= z0 && pz <= z1);
+                                    }
+                                    if (crop_inside ? inside : !inside) {
+                                        edit.cur.alive[i] = 0u;
+                                        ++removed;
+                                    }
+                                }
+                                if (removed == 0) {
+                                    edit.undo_stack.pop_back();
+                                } else {
+                                    edit.upload_to_rasterizer(rasterizer, panel);
+                                    overlays.invalidate_buffers();
+                                    fx_temp_reset = true;
+                                }
+                                panel.save_status = "Cropped " + std::to_string(removed) + " splats";
+                            }
+                            break;
+                        case UiAction::EditAutoLevel:
+                            if (edit.has_base) {
+                                edit.push_undo();
+                                double c[3] = {0, 0, 0};
+                                size_t cnt = 0;
+                                for (uint32_t i = 0; i < edit.base_count; ++i) {
+                                    if (!edit.cur.alive[i]) continue;
+                                    c[0] += edit.cur_xyz[3u * i + 0u];
+                                    c[1] += edit.cur_xyz[3u * i + 1u];
+                                    c[2] += edit.cur_xyz[3u * i + 2u];
+                                    ++cnt;
+                                }
+                                if (cnt >= 3) {
+                                    c[0] /= double(cnt); c[1] /= double(cnt); c[2] /= double(cnt);
+                                    double Rlvl[9];
+                                    compute_auto_level_rotation(edit.cur_xyz, edit.cur.alive, model.train_cameras, Rlvl);
+                                    const auto oldR = edit.cur.rot;
+                                    for (int r = 0; r < 3; ++r) {
+                                        for (int k = 0; k < 3; ++k) {
+                                            edit.cur.rot[r * 3 + k] = static_cast<float>(
+                                                Rlvl[r * 3 + 0] * oldR[0 * 3 + k] +
+                                                Rlvl[r * 3 + 1] * oldR[1 * 3 + k] +
+                                                Rlvl[r * 3 + 2] * oldR[2 * 3 + k]);
+                                        }
+                                    }
+                                    const double dx = edit.cur.trans[0] - c[0];
+                                    const double dy = edit.cur.trans[1] - c[1];
+                                    const double dz = edit.cur.trans[2] - c[2];
+                                    edit.cur.trans[0] = static_cast<float>(Rlvl[0]*dx + Rlvl[1]*dy + Rlvl[2]*dz + c[0]);
+                                    edit.cur.trans[1] = static_cast<float>(Rlvl[3]*dx + Rlvl[4]*dy + Rlvl[5]*dz + c[1]);
+                                    edit.cur.trans[2] = static_cast<float>(Rlvl[6]*dx + Rlvl[7]*dy + Rlvl[8]*dz + c[2]);
+                                    edit.recompute_bounds(panel);
+                                    edit.upload_to_rasterizer(rasterizer, panel);
+                                    overlays.invalidate_buffers();
+                                    fx_temp_reset = true;
+                                    panel.save_status = "Auto-leveled scene";
+                                } else {
+                                    edit.undo_stack.pop_back();
+                                }
+                            }
+                            break;
+                        case UiAction::EditRecenter:
+                            if (edit.has_base) {
+                                edit.push_undo();
+                                double c[3] = {0, 0, 0};
+                                size_t cnt = 0;
+                                for (uint32_t i = 0; i < edit.base_count; ++i) {
+                                    if (!edit.cur.alive[i]) continue;
+                                    c[0] += edit.cur_xyz[3u * i + 0u];
+                                    c[1] += edit.cur_xyz[3u * i + 1u];
+                                    c[2] += edit.cur_xyz[3u * i + 2u];
+                                    ++cnt;
+                                }
+                                if (cnt > 0) {
+                                    edit.cur.trans[0] -= static_cast<float>(c[0] / double(cnt));
+                                    edit.cur.trans[1] -= static_cast<float>(c[1] / double(cnt));
+                                    edit.cur.trans[2] -= static_cast<float>(c[2] / double(cnt));
+                                    edit.recompute_bounds(panel);
+                                    edit.upload_to_rasterizer(rasterizer, panel);
+                                    overlays.invalidate_buffers();
+                                    fx_temp_reset = true;
+                                    panel.save_status = "Recentered at origin";
+                                } else {
+                                    edit.undo_stack.pop_back();
+                                }
+                            }
+                            break;
+                        case UiAction::EditScaleHalf:
+                        case UiAction::EditScaleDouble:
+                            if (edit.has_base) {
+                                const float k = (a == UiAction::EditScaleHalf) ? 0.5f : 2.0f;
+                                edit.push_undo();
+                                double c[3] = {0, 0, 0};
+                                size_t cnt = 0;
+                                for (uint32_t i = 0; i < edit.base_count; ++i) {
+                                    if (!edit.cur.alive[i]) continue;
+                                    c[0] += edit.cur_xyz[3u * i + 0u];
+                                    c[1] += edit.cur_xyz[3u * i + 1u];
+                                    c[2] += edit.cur_xyz[3u * i + 2u];
+                                    ++cnt;
+                                }
+                                const float cx = cnt ? float(c[0] / double(cnt)) : 0.0f;
+                                const float cy = cnt ? float(c[1] / double(cnt)) : 0.0f;
+                                const float cz = cnt ? float(c[2] / double(cnt)) : 0.0f;
+                                edit.cur.scale *= k;
+                                edit.cur.trans[0] = cx + k * (edit.cur.trans[0] - cx);
+                                edit.cur.trans[1] = cy + k * (edit.cur.trans[1] - cy);
+                                edit.cur.trans[2] = cz + k * (edit.cur.trans[2] - cz);
+                                edit.recompute_bounds(panel);
+                                edit.upload_to_rasterizer(rasterizer, panel);
+                                overlays.invalidate_buffers();
+                                fx_temp_reset = true;
+                                panel.save_status = (k < 1.0f) ? "Scaled 0.5x" : "Scaled 2x";
+                            }
+                            break;
+                        case UiAction::EditExportSog:
+                        case UiAction::EditExportSpz:
+                        case UiAction::EditExportSplat:
+                        case UiAction::EditExportPly:
+                            if (edit.has_base) {
+                                try {
+                                    const auto comp = edit.build_compacted();
+                                    igs_metal::ExportGaussianData ed{};
+                                    ed.count = comp.count;
+                                    ed.sh_degree = comp.sh_degree;
+                                    ed.means3D = comp.means3D.data();
+                                    ed.scales_raw = comp.scales_raw.data();
+                                    ed.rotations = comp.rotations.data();
+                                    ed.opacities = comp.opacities.data();
+                                    ed.opacity_linear = comp.opacity_linear.empty() ? nullptr : comp.opacity_linear.data();
+                                    ed.sh_dc = comp.sh_dc.data();
+                                    ed.sh_rest_f = comp.sh_rest_f.empty() ? nullptr : comp.sh_rest_f.data();
+                                    ed.model = comp.model;
+                                    std::string ext = ".ply";
+                                    if (a == UiAction::EditExportSog) ext = ".sog";
+                                    else if (a == UiAction::EditExportSpz) ext = ".spz";
+                                    else if (a == UiAction::EditExportSplat) ext = ".splat";
+                                    const std::string out_p = edit.edited_export_path(ext);
+                                    if (a == UiAction::EditExportSog) igs_metal::export_sog(out_p, ed);
+                                    else if (a == UiAction::EditExportSpz) igs_metal::export_spz(out_p, ed);
+                                    else if (a == UiAction::EditExportSplat) igs_metal::export_splat(out_p, ed);
+                                    else write_binary_ply(out_p, comp);
+                                    const double mb = double(std::filesystem::file_size(out_p)) / (1024.0 * 1024.0);
+                                    char msg[96];
+                                    std::snprintf(msg, sizeof(msg), "Saved %s (%.1f MB)",
+                                                  std::filesystem::path(out_p).filename().c_str(), mb);
+                                    panel.save_status = msg;
+                                } catch (const std::exception& e) {
+                                    panel.save_status = std::string("Export err: ") + e.what();
+                                }
+                            }
+                            break;
                         default: break;
                     }
                 };
+                if (input.cmd_undo) { input.cmd_undo = false; apply_action(UiAction::EditUndo); }
+                if (input.cmd_redo) { input.cmd_redo = false; apply_action(UiAction::EditRedo); }
                 if (!input.dropped_paths.empty()) {
                     const std::string drop_path = input.dropped_paths.back();
                     input.dropped_paths.clear();
@@ -2381,19 +3231,31 @@ int main(int argc, char** argv) {
                         gt_tex = nil;
                         gt_tex_cam = SIZE_MAX;
                         const float drop_f2d = staged.sog_filter_2d_var;
+                        const std::vector<float> init_rest = staged.sh_rest_f;
+                        const std::vector<float> init_oplin = staged.opacity_linear;
+                        const uint32_t init_deg = staged.sh_degree;
+                        const float init_cbm = staged.compact_box_mult;
+                        const bool init_2dgs = staged.is_2dgs;
+                        const std::string init_mtag = staged.model_tag;
                         commit_viewer_scene(std::move(staged), rasterizer, model, ply, sfm_points);
+                        edit.init_from_staged(ply, init_rest, init_oplin, init_deg, init_cbm, init_2dgs, init_mtag, drop_path, panel);
                         if (drop_f2d >= 0.0f) panel.filter_2d_var = drop_f2d;
                         overlays.invalidate_buffers();
                         free_cam = new_free;
                         follow_cam = std::move(new_follow);
+                        welcome_mode = false;
+                        panel.welcome_mode = false;
                         panel.live_training = false;
                         panel.split_available = false;
                         panel.split_gt = false;
+                        panel.edit_crop_enabled = false;
+                        panel.edit_brush_mode = false;
                         panel.points_available = !sfm_points.empty();
                         if (!panel.points_available && panel.mode == ViewMode::Points) panel.mode = ViewMode::Splats;
                         panel.camera_count = model.train_cameras.size();
                         panel.gaussians = ply.count;
                         panel.playing_keyframes = false;
+                        fx_temp_reset = true;
                         panel.save_status = "Loaded " + std::filesystem::path(drop_path).filename().string();
                     } catch (const std::exception& e) {
                         panel.save_status = std::string("Drop err: ") + e.what();
@@ -2485,11 +3347,15 @@ int main(int argc, char** argv) {
 
                 // Interactive split-screen divider dragging with LMB.
                 const bool lmb = glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+                const bool shift_held = glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
+                                        glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
                 if (panel.split_gt && lmb && !ImGui::GetIO().WantCaptureMouse && w > 0) {
                     dragging_split = true;
                     panel.split_x = std::clamp(static_cast<float>(input.x / double(w)), 0.02f, 0.98f);
                 } else if (!lmb) {
                     dragging_split = false;
+                    brushing = false;
+                    brush_pushed_undo = false;
                 }
                 (void)dragging_split;
 
@@ -2502,6 +3368,55 @@ int main(int argc, char** argv) {
 
                 const igs::Pose cur_pose = panel.camera == CameraMode::Follow ? follow_cam.pose() : free_cam.pose;
                 IgsCamera cur_cam = igs::camera_of(cur_pose, fbw, fbh);
+
+                // Shift + LMB Brush Delete in Edit mode.
+                if (!panel.live_training && !panel.welcome_mode && panel.edit_open &&
+                    panel.edit_brush_mode && edit.has_base && lmb && shift_held &&
+                    !ImGui::GetIO().WantCaptureMouse && w > 0 && h > 0) {
+                    brushing = true;
+                    const float sx_scale = float(fbw) / float(w);
+                    const float sy_scale = float(fbh) / float(h);
+                    const float mx_fb = static_cast<float>(input.x) * sx_scale;
+                    const float my_fb = static_cast<float>(input.y) * sy_scale;
+                    const float rad_fb = panel.edit_brush_radius * 0.5f * (sx_scale + sy_scale);
+                    const float rad_fb2 = rad_fb * rad_fb;
+                    const float fx = float(fbw) / (2.0f * cur_cam.tan_fovx);
+                    const float fy = float(fbh) / (2.0f * cur_cam.tan_fovy);
+                    const float cx = 0.5f * float(fbw);
+                    const float cy = 0.5f * float(fbh);
+                    const float* vm = cur_cam.view;
+                    bool any_deleted = false;
+                    for (uint32_t i = 0; i < edit.base_count; ++i) {
+                        if (!edit.cur.alive[i]) continue;
+                        const float px_w = edit.cur_xyz[3u * i + 0u];
+                        const float py_w = edit.cur_xyz[3u * i + 1u];
+                        const float pz_w = edit.cur_xyz[3u * i + 2u];
+                        const float pz = vm[2]*px_w + vm[6]*py_w + vm[10]*pz_w + vm[14];
+                        if (!(pz > IGS_NEAR_PLANE)) continue;
+                        const float px = vm[0]*px_w + vm[4]*py_w + vm[8]*pz_w + vm[12];
+                        const float py = vm[1]*px_w + vm[5]*py_w + vm[9]*pz_w + vm[13];
+                        const float sx = fx * px / pz + cx;
+                        const float sy = fy * py / pz + cy;
+                        const float dx = sx - mx_fb;
+                        const float dy = sy - my_fb;
+                        if (dx*dx + dy*dy <= rad_fb2) {
+                            if (!brush_pushed_undo) {
+                                edit.push_undo();
+                                brush_pushed_undo = true;
+                            }
+                            edit.cur.alive[i] = 0u;
+                            any_deleted = true;
+                        }
+                    }
+                    if (any_deleted) {
+                        edit.upload_to_rasterizer(rasterizer, panel);
+                        overlays.invalidate_buffers();
+                        fx_temp_reset = true;
+                    }
+                }
+                (void)brushing;
+
+                overlays.update_crop_wireframe(panel);
 
                 const bool active_split_gt = panel.split_gt && !panel.playing_keyframes;
                 if (active_split_gt && panel.camera_index < camera_gt_views.size()) {
@@ -2517,10 +3432,11 @@ int main(int argc, char** argv) {
                 if (!drawable) continue;
 
                 const uint32_t slot = static_cast<uint32_t>(frame_idx & 1u);
-                const bool use_temp_now = (fx_temp != nil && splat_low_tex[slot] != nil &&
+                const bool has_splats = (!panel.welcome_mode && rasterizer.gaussian_count() > 0u);
+                const bool use_temp_now = (has_splats && fx_temp != nil && splat_low_tex[slot] != nil &&
                                            depth_low_tex[slot] != nil && motion_low_tex[slot] != nil &&
                                            panel.mode == ViewMode::Splats);
-                const bool use_spat_now = (!use_temp_now && fx_scaler != nil && splat_low_tex[slot] != nil &&
+                const bool use_spat_now = (has_splats && !use_temp_now && fx_scaler != nil && splat_low_tex[slot] != nil &&
                                            (panel.mode == ViewMode::Splats || panel.mode == ViewMode::Depth));
                 const bool use_fx_now = (use_temp_now || use_spat_now);
                 IgsCamera rcam = use_fx_now ? igs::camera_of(cur_pose, rw, rh) : cur_cam;
@@ -2538,7 +3454,7 @@ int main(int argc, char** argv) {
 
                 uint64_t ev_val = 0;
                 id<MTLTexture> rtex = use_fx_now ? splat_low_tex[slot] : splat_tex[slot];
-                if (panel.mode == ViewMode::Splats || panel.mode == ViewMode::Depth) {
+                if (has_splats && (panel.mode == ViewMode::Splats || panel.mode == ViewMode::Depth)) {
                     // Double-buffered texture ring: wait only for this slot's prior legacy presentation.
                     if (present_done_val[slot] > 0) {
                         [queue4 waitForEvent:present_done_ev value:present_done_val[slot]];
@@ -2546,7 +3462,7 @@ int main(int argc, char** argv) {
                 }
                 float jx = 0.0f, jy = 0.0f;
                 BOOL temp_did_reset = NO;
-                if (use_temp_now) {
+                if (has_splats && use_temp_now) {
                     const igs_metal::CameraParams mrcam = to_metal_camera(rcam);
                     float cur_w2c[16], cur_c2w[16];
                     cam_matrices_from_params(mrcam, cur_w2c, cur_c2w);
@@ -2572,7 +3488,7 @@ int main(int argc, char** argv) {
                     const double inst_fps = 1.0 / dt;
                     smooth_fps = smooth_fps == 0.0 ? inst_fps : (0.9 * smooth_fps + 0.1 * inst_fps);
                     panel.fps = smooth_fps;
-                } else if (panel.mode == ViewMode::Splats) {
+                } else if (has_splats && panel.mode == ViewMode::Splats) {
                     const auto t = rasterizer.render_to_texture(
                         to_metal_camera(rcam), rw, rh, model.background, panel.scale,
                         (__bridge void*)rtex, &ev_val);
@@ -2580,7 +3496,7 @@ int main(int argc, char** argv) {
                     const double inst_fps = 1.0 / dt;
                     smooth_fps = smooth_fps == 0.0 ? inst_fps : (0.9 * smooth_fps + 0.1 * inst_fps);
                     panel.fps = smooth_fps;
-                } else if (panel.mode == ViewMode::Depth) {
+                } else if (has_splats && panel.mode == ViewMode::Depth) {
                     const float d_near = std::max(0.2f, float(0.25 * model.cameras_extent));
                     const float d_far = std::max(d_near + 1.0f, float(2.0 * model.cameras_extent));
                     const auto t = rasterizer.render_depth_to_texture(
@@ -2634,8 +3550,50 @@ int main(int argc, char** argv) {
                 io.DeltaTime = float(dt);
                 ImGui::NewFrame();
                 UiAction ui_action = UiAction::None;
-                if (!panel.hidden) {
+                if (panel.welcome_mode) {
+                    const float cw = 440.0f, ch = 200.0f;
+                    ImGui::SetNextWindowPos(ImVec2(0.5f * (float(w) - cw), 0.5f * (float(h) - ch)));
+                    ImGui::SetNextWindowSize(ImVec2(cw, ch));
+                    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.06f, 0.075f, 0.10f, 0.94f));
+                    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.48f, 0.91f, 0.80f, 0.35f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28.0f, 26.0f));
+                    ImGui::Begin("Welcome", nullptr,
+                                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+                    ImFont* f_bold = fonts.semibold ? fonts.semibold : ImGui::GetFont();
+                    ImFont* f_reg = fonts.regular ? fonts.regular : ImGui::GetFont();
+                    ImGui::PushFont(f_bold);
+                    ImGui::TextColored(ImVec4(0.48f, 0.91f, 0.80f, 1.0f), "InstantGS (Apple Silicon Metal)");
+                    ImGui::PopFont();
+                    ImGui::Dummy(ImVec2(0.0f, 8.0f));
+                    ImGui::PushFont(f_reg);
+                    ImGui::TextWrapped("Drop a .sog, .spz, .splat, .ply, or model folder anywhere in this window.");
+                    ImGui::Dummy(ImVec2(0.0f, 18.0f));
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.45f, 0.38f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.56f, 0.47f, 1.0f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
+                    if (ImGui::Button("Open File...", ImVec2(148.0f, 34.0f))) {
+                        ui_action = UiAction::OpenFileDialog;
+                    }
+                    ImGui::PopStyleVar();
+                    ImGui::PopStyleColor(2);
+                    if (!panel.save_status.empty()) {
+                        ImGui::SameLine(0.0f, 12.0f);
+                        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.45f, 1.0f), "%s", panel.save_status.c_str());
+                    }
+                    ImGui::PopFont();
+                    ImGui::End();
+                    ImGui::PopStyleVar(3);
+                    ImGui::PopStyleColor(2);
+                } else if (!panel.hidden) {
                     ui_action = draw_overlay_ui(fonts, panel, fbw, fbh);
+                }
+                if (!panel.live_training && !panel.welcome_mode && panel.edit_open && panel.edit_brush_mode && !panel.hidden) {
+                    ImGui::GetForegroundDrawList()->AddCircle(
+                        io.MousePos, panel.edit_brush_radius,
+                        shift_held ? IM_COL32(255, 110, 90, 230) : IM_COL32(123, 233, 205, 180),
+                        48, 1.8f);
                 }
                 if (active_split_gt && gt_tex) {
                     auto* bg = ImGui::GetBackgroundDrawList();
@@ -2648,7 +3606,7 @@ int main(int argc, char** argv) {
                 ImGui::Render();
 
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-                overlays.encode_scene(enc, splat_tex[slot], cur_cam, panel.mode, panel.show_cameras, panel.scale, fbw, fbh,
+                overlays.encode_scene(enc, has_splats ? splat_tex[slot] : nil, cur_cam, panel.mode, panel.show_cameras, panel.scale, fbw, fbh,
                                       gt_tex, active_split_gt && gt_tex != nil, panel.split_x,
                                       panel.exposure_ev, panel.gamma);
                 ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), cb, enc);

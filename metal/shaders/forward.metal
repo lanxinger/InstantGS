@@ -76,12 +76,20 @@ inline float3 evaluate_tile_pixel(
                     const float dx = pixf.x - xy.x;
                     const float dy = pixf.y - xy.y;
                     // conic_a, conic_b, conic_c already include +0.5 * log2(e).
-                    const float power = c.w
-                        - (con.x * dx * dx + con.z * dy * dy + 2.0f * con.y * dx * dy);
-                    if (power < IGS_MIN_ALPHA_LOG2) {
-                        continue;
+                    const float mahal = con.x * dx * dx + con.z * dy * dy + 2.0f * con.y * dx * dy;
+                    float alpha;
+                    if (c.w > 0.0f) {
+                        // SOG v3 §3.6 opaque-core profile (cutoff c = 3.0, f = exp(-4.5)).
+                        const float r2 = mahal * (2.0f / IGS_LOG2E);
+                        if (r2 > 9.0f) continue;
+                        const float s = max(0.0f, sqrt(max(r2, 0.0f)) - c.w * 3.0f) / max(1.0f - c.w, 1.0e-4f);
+                        alpha = min(IGS_MAX_ALPHA, max(0.0f, (exp(-0.5f * s * s) - 0.0111089965f) / 0.9888910035f));
+                        if (alpha < (1.0f / IGS_INV_MIN_ALPHA)) continue;
+                    } else {
+                        const float power = c.w - mahal;
+                        if (power < IGS_MIN_ALPHA_LOG2) continue;
+                        alpha = min(IGS_MAX_ALPHA, exp2(power));
                     }
-                    const float alpha = min(IGS_MAX_ALPHA, exp2(power));
                     const float next_T = T * (1.0f - alpha);
                     const float w = T * alpha;
                     C.x += w * c.x;
@@ -567,10 +575,19 @@ kernel void render_forward_temporal_gbuffer(
                     const float4 c = float4(shared_rgb[j]);
                     const float dx = pixf.x - xy.x;
                     const float dy = pixf.y - xy.y;
-                    const float power = c.w
-                        - (con.x * dx * dx + con.z * dy * dy + 2.0f * con.y * dx * dy);
-                    if (power < IGS_MIN_ALPHA_LOG2) continue;
-                    const float alpha = min(IGS_MAX_ALPHA, exp2(power));
+                    const float mahal = con.x * dx * dx + con.z * dy * dy + 2.0f * con.y * dx * dy;
+                    float alpha;
+                    if (c.w > 0.0f) {
+                        const float r2 = mahal * (2.0f / IGS_LOG2E);
+                        if (r2 > 9.0f) continue;
+                        const float s = max(0.0f, sqrt(max(r2, 0.0f)) - c.w * 3.0f) / max(1.0f - c.w, 1.0e-4f);
+                        alpha = min(IGS_MAX_ALPHA, max(0.0f, (exp(-0.5f * s * s) - 0.0111089965f) / 0.9888910035f));
+                        if (alpha < (1.0f / IGS_INV_MIN_ALPHA)) continue;
+                    } else {
+                        const float power = c.w - mahal;
+                        if (power < IGS_MIN_ALPHA_LOG2) continue;
+                        alpha = min(IGS_MAX_ALPHA, exp2(power));
+                    }
                     const float w = T * alpha;
                     C.x += w * c.x;
                     C.y += w * c.y;

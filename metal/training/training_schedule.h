@@ -62,6 +62,13 @@ struct TrainConfig {
     float lambda_normal = 0.0f;
     uint32_t normal_from_iter = 300;
 
+    // Wave 9: 3DGS-MCMC budget-controlled relocation & noise injection.
+    bool use_mcmc = false;
+    uint32_t mcmc_cap = 500000;
+    float mcmc_noise_lr = 5.0e3f;
+    float mcmc_min_opacity = 0.005f;
+    uint32_t mcmc_interval = 50;
+
     // Densification & pruning.
     uint32_t densify_from_iter = 60;
     uint32_t densify_until_iter = 700;

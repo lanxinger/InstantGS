@@ -1,3 +1,8 @@
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+
 #include "metal/common/mesh_export.h"
 #include "metal/shaders/shader_types.h"
 
@@ -10,9 +15,11 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <queue>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace igs_metal {
 namespace {
@@ -363,9 +370,666 @@ TriangleMesh extract_tsdf_mesh(
     }
     (void)was_float;
 
-    return marching_cubes_tsdf(
+    TriangleMesh mesh = marching_cubes_tsdf(
         tsdf_buf.data_as<float>(), weight_buf.data_as<float>(), rgb_buf.data_as<float>(),
         res_x, res_y, res_z, {min_x, min_y, min_z}, voxel_size, cfg.min_weight);
+    if (cfg.target_faces > 0u && mesh.faces.size() > cfg.target_faces) {
+        decimate_mesh_qem(mesh, cfg.target_faces);
+    }
+    if (cfg.bake_texture && !mesh.faces.empty()) {
+        bake_mesh_uv_atlas(
+            mesh, cfg.atlas_res,
+            rgb_buf.data_as<float>(), weight_buf.data_as<float>(),
+            res_x, res_y, res_z, {min_x, min_y, min_z}, voxel_size);
+    }
+    return mesh;
+}
+
+namespace {
+
+struct Quadric {
+    // Symmetric 4x4 matrix upper triangle:
+    // [q0 q1 q2 q3]
+    // [   q4 q5 q6]
+    // [      q7 q8]
+    // [         q9]
+    double q[10] = {};
+
+    void add_plane(double a, double b, double c, double d, double w = 1.0) {
+        q[0] += w * a * a; q[1] += w * a * b; q[2] += w * a * c; q[3] += w * a * d;
+        q[4] += w * b * b; q[5] += w * b * c; q[6] += w * b * d;
+        q[7] += w * c * c; q[8] += w * c * d;
+        q[9] += w * d * d;
+    }
+
+    Quadric operator+(const Quadric& o) const {
+        Quadric r;
+        for (int i = 0; i < 10; ++i) r.q[i] = q[i] + o.q[i];
+        return r;
+    }
+
+    double evaluate(double x, double y, double z) const {
+        return q[0] * x * x + 2.0 * q[1] * x * y + 2.0 * q[2] * x * z + 2.0 * q[3] * x
+             + q[4] * y * y + 2.0 * q[5] * y * z + 2.0 * q[6] * y
+             + q[7] * z * z + 2.0 * q[8] * z
+             + q[9];
+    }
+
+    bool solve_optimal(double out[3]) const {
+        const double a00 = q[0], a01 = q[1], a02 = q[2];
+        const double a11 = q[4], a12 = q[5], a22 = q[7];
+        const double b0 = -q[3], b1 = -q[6], b2 = -q[8];
+        const double c00 = a11 * a22 - a12 * a12;
+        const double c01 = a02 * a12 - a01 * a22;
+        const double c02 = a01 * a12 - a02 * a11;
+        const double det = a00 * c00 + a01 * c01 + a02 * c02;
+        if (!std::isfinite(det) || std::fabs(det) < 1.0e-12) return false;
+        const double inv = 1.0 / det;
+        const double c11 = a00 * a22 - a02 * a02;
+        const double c12 = a01 * a02 - a00 * a12;
+        const double c22 = a00 * a11 - a01 * a01;
+        out[0] = (c00 * b0 + c01 * b1 + c02 * b2) * inv;
+        out[1] = (c01 * b0 + c11 * b1 + c12 * b2) * inv;
+        out[2] = (c02 * b0 + c12 * b1 + c22 * b2) * inv;
+        return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
+    }
+};
+
+struct QemEdgeItem {
+    double cost = 0.0;
+    uint32_t u = 0;
+    uint32_t v = 0;
+    uint32_t vu = 0;
+    uint32_t vv = 0;
+    std::array<double, 3> p_opt = {0.0, 0.0, 0.0};
+    bool operator>(const QemEdgeItem& o) const { return cost > o.cost; }
+};
+
+void face_normal_vec(const std::array<float, 3>& a,
+                     const std::array<float, 3>& b,
+                     const std::array<float, 3>& c,
+                     double out[3], double& out_area2) {
+    const double e1x = double(b[0]) - double(a[0]);
+    const double e1y = double(b[1]) - double(a[1]);
+    const double e1z = double(b[2]) - double(a[2]);
+    const double e2x = double(c[0]) - double(a[0]);
+    const double e2y = double(c[1]) - double(a[1]);
+    const double e2z = double(c[2]) - double(a[2]);
+    out[0] = e1y * e2z - e1z * e2y;
+    out[1] = e1z * e2x - e1x * e2z;
+    out[2] = e1x * e2y - e1y * e2x;
+    out_area2 = std::sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
+    if (out_area2 > 1.0e-18) {
+        out[0] /= out_area2; out[1] /= out_area2; out[2] /= out_area2;
+    }
+}
+
+std::vector<uint8_t> encode_rgb8_jpeg(const uint8_t* rgb, uint32_t width, uint32_t height, float quality) {
+    @autoreleasepool {
+        const size_t n = size_t(width) * size_t(height);
+        std::vector<uint8_t> rgba(n * 4u, 255u);
+        for (size_t i = 0; i < n; ++i) {
+            rgba[4u * i + 0u] = rgb[3u * i + 0u];
+            rgba[4u * i + 1u] = rgb[3u * i + 1u];
+            rgba[4u * i + 2u] = rgb[3u * i + 2u];
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGDataProviderRef prov = CGDataProviderCreateWithData(nullptr, rgba.data(), rgba.size(), nullptr);
+        CGImageRef img = CGImageCreate(
+            width, height, 8, 32, size_t(width) * 4u, cs,
+            static_cast<CGBitmapInfo>(kCGBitmapByteOrderDefault) | static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipLast),
+            prov, nullptr, false, kCGRenderingIntentDefault);
+        NSMutableData* out_data = [NSMutableData data];
+        CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+            (__bridge CFMutableDataRef)out_data,
+            (__bridge CFStringRef)UTTypeJPEG.identifier,
+            1, nullptr);
+        if (!dest) {
+            CGImageRelease(img);
+            CGDataProviderRelease(prov);
+            CGColorSpaceRelease(cs);
+            throw std::runtime_error("Failed creating JPEG destination for mesh UV atlas");
+        }
+        NSDictionary* opts = @{(__bridge NSString*)kCGImageDestinationLossyCompressionQuality: @(quality)};
+        CGImageDestinationAddImage(dest, img, (__bridge CFDictionaryRef)opts);
+        const bool ok = CGImageDestinationFinalize(dest);
+        CFRelease(dest);
+        CGImageRelease(img);
+        CGDataProviderRelease(prov);
+        CGColorSpaceRelease(cs);
+        if (!ok) throw std::runtime_error("Failed encoding JPEG mesh UV atlas");
+        const uint8_t* ptr = static_cast<const uint8_t*>([out_data bytes]);
+        return std::vector<uint8_t>(ptr, ptr + [out_data length]);
+    }
+}
+
+void write_zip_entry_aligned(std::vector<uint8_t>& zip,
+                             const std::string& fname,
+                             const uint8_t* data, size_t len,
+                             uint32_t& out_crc, uint32_t& out_local_off) {
+    out_local_off = static_cast<uint32_t>(zip.size());
+    out_crc = static_cast<uint32_t>(crc32(0L, reinterpret_cast<const Bytef*>(data), static_cast<uInt>(len)));
+    const uint32_t data_size = static_cast<uint32_t>(len);
+    const size_t base_hdr = zip.size() + 30u + fname.size();
+    size_t extra_len = 0u;
+    if ((base_hdr % 64u) != 0u) {
+        size_t need = 64u - (base_hdr % 64u);
+        if (need < 4u) need += 64u;
+        extra_len = need;
+    }
+    append_le32(zip, 0x04034B50u);
+    append_le16(zip, 20u);
+    append_le16(zip, 0u);
+    append_le16(zip, 0u);  // STORE
+    append_le16(zip, 0u);
+    append_le16(zip, 0u);
+    append_le32(zip, out_crc);
+    append_le32(zip, data_size);
+    append_le32(zip, data_size);
+    append_le16(zip, uint16_t(fname.size()));
+    append_le16(zip, uint16_t(extra_len));
+    append_bytes(zip, fname.data(), fname.size());
+    if (extra_len >= 4u) {
+        append_le16(zip, 0x1986u);
+        append_le16(zip, uint16_t(extra_len - 4u));
+        for (size_t i = 4u; i < extra_len; ++i) zip.push_back(0u);
+    }
+    append_bytes(zip, data, len);
+}
+
+void write_zip_cd_entry(std::vector<uint8_t>& zip,
+                        const std::string& fname,
+                        uint32_t crc, uint32_t data_size, uint32_t local_off) {
+    append_le32(zip, 0x02014B50u);
+    append_le16(zip, 20u);
+    append_le16(zip, 20u);
+    append_le16(zip, 0u);
+    append_le16(zip, 0u);  // STORE
+    append_le16(zip, 0u);
+    append_le16(zip, 0u);
+    append_le32(zip, crc);
+    append_le32(zip, data_size);
+    append_le32(zip, data_size);
+    append_le16(zip, uint16_t(fname.size()));
+    append_le16(zip, 0u);
+    append_le16(zip, 0u);
+    append_le16(zip, 0u);
+    append_le16(zip, 0u);
+    append_le32(zip, 0u);
+    append_le32(zip, local_off);
+    append_bytes(zip, fname.data(), fname.size());
+}
+
+}  // namespace
+
+void decimate_mesh_qem(TriangleMesh& mesh, uint32_t target_faces) {
+    const uint32_t orig_f = static_cast<uint32_t>(mesh.faces.size());
+    const uint32_t nv = static_cast<uint32_t>(mesh.positions.size());
+    if (target_faces == 0u || orig_f <= target_faces || nv < 4u) return;
+
+    const bool has_colors = (mesh.colors.size() == nv);
+    std::vector<Quadric> quadrics(nv);
+    std::vector<std::vector<uint32_t>> vert_faces(nv);
+    std::vector<uint8_t> face_alive(orig_f, 1u);
+    std::vector<uint8_t> vert_alive(nv, 1u);
+    std::vector<uint32_t> vert_ver(nv, 0u);
+
+    std::unordered_map<uint64_t, uint32_t> edge_face_count;
+    edge_face_count.reserve(size_t(orig_f) * 2u);
+    std::unordered_map<uint64_t, uint32_t> edge_single_face;
+    edge_single_face.reserve(size_t(orig_f));
+
+    for (uint32_t fi = 0; fi < orig_f; ++fi) {
+        const auto& f = mesh.faces[fi];
+        if (f[0] == f[1] || f[1] == f[2] || f[2] == f[0]) {
+            face_alive[fi] = 0u;
+            continue;
+        }
+        double n[3], area2 = 0.0;
+        face_normal_vec(mesh.positions[f[0]], mesh.positions[f[1]], mesh.positions[f[2]], n, area2);
+        if (area2 > 1.0e-18) {
+            const auto& p0 = mesh.positions[f[0]];
+            const double d = -(n[0] * p0[0] + n[1] * p0[1] + n[2] * p0[2]);
+            for (int k = 0; k < 3; ++k) {
+                quadrics[f[k]].add_plane(n[0], n[1], n[2], d, 1.0);
+                vert_faces[f[k]].push_back(fi);
+            }
+        } else {
+            for (int k = 0; k < 3; ++k) vert_faces[f[k]].push_back(fi);
+        }
+        for (int k = 0; k < 3; ++k) {
+            const uint64_t ek = pack_edge_key(f[k], f[(k + 1) % 3]);
+            const uint32_t cnt = ++edge_face_count[ek];
+            if (cnt == 1u) edge_single_face[ek] = fi;
+        }
+    }
+
+    // Add perpendicular penalty planes on open boundary edges to preserve silhouettes.
+    for (const auto& [ek, cnt] : edge_face_count) {
+        if (cnt != 1u) continue;
+        const uint32_t a = static_cast<uint32_t>(ek >> 32);
+        const uint32_t b = static_cast<uint32_t>(ek & 0xFFFFFFFFull);
+        const uint32_t fi = edge_single_face[ek];
+        const auto& f = mesh.faces[fi];
+        double fn[3], fa2 = 0.0;
+        face_normal_vec(mesh.positions[f[0]], mesh.positions[f[1]], mesh.positions[f[2]], fn, fa2);
+        if (fa2 <= 1.0e-18) continue;
+        const double ex = double(mesh.positions[b][0]) - double(mesh.positions[a][0]);
+        const double ey = double(mesh.positions[b][1]) - double(mesh.positions[a][1]);
+        const double ez = double(mesh.positions[b][2]) - double(mesh.positions[a][2]);
+        double bn[3] = {
+            ey * fn[2] - ez * fn[1],
+            ez * fn[0] - ex * fn[2],
+            ex * fn[1] - ey * fn[0],
+        };
+        const double bl = std::sqrt(bn[0] * bn[0] + bn[1] * bn[1] + bn[2] * bn[2]);
+        if (bl < 1.0e-12) continue;
+        bn[0] /= bl; bn[1] /= bl; bn[2] /= bl;
+        const double bd = -(bn[0] * mesh.positions[a][0] + bn[1] * mesh.positions[a][1] + bn[2] * mesh.positions[a][2]);
+        quadrics[a].add_plane(bn[0], bn[1], bn[2], bd, 100.0);
+        quadrics[b].add_plane(bn[0], bn[1], bn[2], bd, 100.0);
+    }
+
+    auto make_edge_item = [&](uint32_t a, uint32_t b) -> QemEdgeItem {
+        if (a > b) std::swap(a, b);
+        const Quadric Q = quadrics[a] + quadrics[b];
+        const auto& pa = mesh.positions[a];
+        const auto& pb = mesh.positions[b];
+        const double elen = std::sqrt(
+            std::pow(double(pa[0]) - double(pb[0]), 2) +
+            std::pow(double(pa[1]) - double(pb[1]), 2) +
+            std::pow(double(pa[2]) - double(pb[2]), 2));
+
+        std::array<double, 3> p_best = {
+            0.5 * (double(pa[0]) + double(pb[0])),
+            0.5 * (double(pa[1]) + double(pb[1])),
+            0.5 * (double(pa[2]) + double(pb[2])),
+        };
+        double c_best = Q.evaluate(p_best[0], p_best[1], p_best[2]);
+        const double ca = Q.evaluate(pa[0], pa[1], pa[2]);
+        if (ca < c_best) { c_best = ca; p_best = {pa[0], pa[1], pa[2]}; }
+        const double cb = Q.evaluate(pb[0], pb[1], pb[2]);
+        if (cb < c_best) { c_best = cb; p_best = {pb[0], pb[1], pb[2]}; }
+
+        double p_opt[3];
+        if (Q.solve_optimal(p_opt)) {
+            const double mx = 0.5 * (double(pa[0]) + double(pb[0]));
+            const double my = 0.5 * (double(pa[1]) + double(pb[1]));
+            const double mz = 0.5 * (double(pa[2]) + double(pb[2]));
+            const double dmid = std::sqrt((p_opt[0] - mx) * (p_opt[0] - mx) +
+                                          (p_opt[1] - my) * (p_opt[1] - my) +
+                                          (p_opt[2] - mz) * (p_opt[2] - mz));
+            if (dmid <= 2.5 * std::max(elen, 1.0e-6)) {
+                const double co = Q.evaluate(p_opt[0], p_opt[1], p_opt[2]);
+                if (co < c_best) {
+                    c_best = co;
+                    p_best = {p_opt[0], p_opt[1], p_opt[2]};
+                }
+            }
+        }
+        return {std::max(0.0, c_best), a, b, vert_ver[a], vert_ver[b], p_best};
+    };
+
+    std::priority_queue<QemEdgeItem, std::vector<QemEdgeItem>, std::greater<QemEdgeItem>> pq;
+    for (const auto& [ek, _] : edge_face_count) {
+        const uint32_t a = static_cast<uint32_t>(ek >> 32);
+        const uint32_t b = static_cast<uint32_t>(ek & 0xFFFFFFFFull);
+        if (a != b) pq.push(make_edge_item(a, b));
+    }
+
+    uint32_t alive_faces = 0u;
+    for (uint8_t a : face_alive) alive_faces += a;
+
+    std::vector<uint32_t> nbr_scratch;
+    while (alive_faces > target_faces && !pq.empty()) {
+        const QemEdgeItem item = pq.top();
+        pq.pop();
+        const uint32_t u = item.u, v = item.v;
+        if (!vert_alive[u] || !vert_alive[v] || u == v) continue;
+        if (item.vu != vert_ver[u] || item.vv != vert_ver[v]) continue;
+
+        const std::array<float, 3> p_new = {
+            static_cast<float>(item.p_opt[0]),
+            static_cast<float>(item.p_opt[1]),
+            static_cast<float>(item.p_opt[2]),
+        };
+
+        // Check for triangle normal flips before committing collapse.
+        bool flip = false;
+        auto check_side = [&](uint32_t side, uint32_t other) {
+            for (uint32_t fi : vert_faces[side]) {
+                if (!face_alive[fi]) continue;
+                const auto f = mesh.faces[fi];
+                if (f[0] == other || f[1] == other || f[2] == other) continue;  // will vanish
+                double n_old[3], a_old = 0.0;
+                face_normal_vec(mesh.positions[f[0]], mesh.positions[f[1]], mesh.positions[f[2]], n_old, a_old);
+                if (a_old <= 1.0e-18) continue;
+                auto np0 = (f[0] == side) ? p_new : mesh.positions[f[0]];
+                auto np1 = (f[1] == side) ? p_new : mesh.positions[f[1]];
+                auto np2 = (f[2] == side) ? p_new : mesh.positions[f[2]];
+                double n_new[3], a_new = 0.0;
+                face_normal_vec(np0, np1, np2, n_new, a_new);
+                if (a_new > 1.0e-18 && (n_old[0] * n_new[0] + n_old[1] * n_new[1] + n_old[2] * n_new[2]) < 0.2) {
+                    flip = true;
+                    return;
+                }
+            }
+        };
+        check_side(u, v);
+        if (!flip) check_side(v, u);
+        if (flip) continue;
+
+        // Blend vertex color by relative distance to u and v.
+        if (has_colors) {
+            const auto& pu = mesh.positions[u];
+            const auto& pv = mesh.positions[v];
+            const double du = std::sqrt(std::pow(p_new[0] - pu[0], 2) + std::pow(p_new[1] - pu[1], 2) + std::pow(p_new[2] - pu[2], 2));
+            const double dv = std::sqrt(std::pow(p_new[0] - pv[0], 2) + std::pow(p_new[1] - pv[1], 2) + std::pow(p_new[2] - pv[2], 2));
+            const float t = (du + dv > 1.0e-12) ? static_cast<float>(du / (du + dv)) : 0.5f;
+            for (int k = 0; k < 3; ++k) {
+                mesh.colors[u][k] = (1.0f - t) * mesh.colors[u][k] + t * mesh.colors[v][k];
+            }
+        }
+
+        mesh.positions[u] = p_new;
+        quadrics[u] = quadrics[u] + quadrics[v];
+        vert_alive[v] = 0u;
+        ++vert_ver[u];
+
+        // Redirect faces from v to u and remove degenerate faces.
+        for (uint32_t fi : vert_faces[v]) {
+            if (!face_alive[fi]) continue;
+            auto& f = mesh.faces[fi];
+            for (int k = 0; k < 3; ++k) {
+                if (f[k] == v) f[k] = u;
+            }
+            if (f[0] == f[1] || f[1] == f[2] || f[2] == f[0]) {
+                face_alive[fi] = 0u;
+                --alive_faces;
+            } else {
+                vert_faces[u].push_back(fi);
+            }
+        }
+        vert_faces[v].clear();
+
+        // Compact vert_faces[u] and deduplicate neighbor edges.
+        nbr_scratch.clear();
+        size_t write_i = 0u;
+        for (size_t ri = 0u; ri < vert_faces[u].size(); ++ri) {
+            const uint32_t fi = vert_faces[u][ri];
+            if (!face_alive[fi]) continue;
+            const auto& f = mesh.faces[fi];
+            if (f[0] == f[1] || f[1] == f[2] || f[2] == f[0]) {
+                face_alive[fi] = 0u;
+                --alive_faces;
+                continue;
+            }
+            bool dup = false;
+            for (size_t j = 0u; j < write_i; ++j) {
+                if (vert_faces[u][j] == fi) { dup = true; break; }
+            }
+            if (!dup) {
+                vert_faces[u][write_i++] = fi;
+                for (int k = 0; k < 3; ++k) {
+                    if (f[k] != u && vert_alive[f[k]]) nbr_scratch.push_back(f[k]);
+                }
+            }
+        }
+        vert_faces[u].resize(write_i);
+        std::sort(nbr_scratch.begin(), nbr_scratch.end());
+        nbr_scratch.erase(std::unique(nbr_scratch.begin(), nbr_scratch.end()), nbr_scratch.end());
+        for (uint32_t nb : nbr_scratch) {
+            pq.push(make_edge_item(u, nb));
+        }
+    }
+
+    // Compact surviving vertices & faces.
+    std::vector<uint32_t> remap(nv, 0xFFFFFFFFu);
+    TriangleMesh out;
+    out.positions.reserve(nv);
+    if (has_colors) out.colors.reserve(nv);
+    out.faces.reserve(alive_faces);
+    for (uint32_t fi = 0; fi < orig_f; ++fi) {
+        if (!face_alive[fi]) continue;
+        std::array<uint32_t, 3> nf{};
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t ov = mesh.faces[fi][k];
+            if (remap[ov] == 0xFFFFFFFFu) {
+                remap[ov] = static_cast<uint32_t>(out.positions.size());
+                out.positions.push_back(mesh.positions[ov]);
+                if (has_colors) out.colors.push_back(mesh.colors[ov]);
+            }
+            nf[k] = remap[ov];
+        }
+        if (nf[0] != nf[1] && nf[1] != nf[2] && nf[2] != nf[0]) {
+            out.faces.push_back(nf);
+        }
+    }
+    compute_vertex_normals(out);
+    mesh = std::move(out);
+}
+
+void bake_mesh_uv_atlas(
+    TriangleMesh& mesh,
+    uint32_t atlas_res,
+    const float* tsdf_rgb,
+    const float* tsdf_weight,
+    uint32_t res_x, uint32_t res_y, uint32_t res_z,
+    const std::array<float, 3>& origin,
+    float voxel_size) {
+    const size_t nf = mesh.faces.size();
+    if (nf == 0u || mesh.positions.empty()) return;
+
+    const bool has_colors = (mesh.colors.size() == mesh.positions.size());
+    const bool has_normals = (mesh.normals.size() == mesh.positions.size());
+    const bool has_tsdf = (tsdf_rgb != nullptr && tsdf_weight != nullptr &&
+                           res_x >= 2u && res_y >= 2u && res_z >= 2u && voxel_size > 0.0f);
+
+    const uint32_t num_cells = static_cast<uint32_t>((nf + 1u) / 2u);
+    const uint32_t grid_n = std::max(1u, static_cast<uint32_t>(std::ceil(std::sqrt(double(num_cells)))));
+    uint32_t res = std::max(64u, atlas_res);
+    if (res < grid_n * 4u && grid_n * 4u <= 4096u) {
+        res = grid_n * 4u;
+    }
+    const float cell_f = float(res) / float(grid_n);
+    const float pad = std::min(1.25f, std::max(0.5f, 0.10f * cell_f));
+    const float diag_pad = pad * 1.41421356f;
+
+    // Unweld vertices so every triangle owns its own UV right-triangle island.
+    TriangleMesh out;
+    out.positions.resize(nf * 3u);
+    out.normals.resize(nf * 3u);
+    out.colors.resize(nf * 3u);
+    out.uvs.resize(nf * 3u);
+    out.faces.resize(nf);
+
+    std::vector<float> img_rgb(size_t(res) * size_t(res) * 3u, 0.0f);
+    std::vector<uint8_t> valid(size_t(res) * size_t(res), 0u);
+
+    auto sample_tsdf_color = [&](const std::array<float, 3>& p, std::array<float, 3>& c_out) -> bool {
+        if (!has_tsdf) return false;
+        const float gx = (p[0] - origin[0]) / voxel_size - 0.5f;
+        const float gy = (p[1] - origin[1]) / voxel_size - 0.5f;
+        const float gz = (p[2] - origin[2]) / voxel_size - 0.5f;
+        const int x0 = std::clamp(int(std::floor(gx)), 0, int(res_x) - 2);
+        const int y0 = std::clamp(int(std::floor(gy)), 0, int(res_y) - 2);
+        const int z0 = std::clamp(int(std::floor(gz)), 0, int(res_z) - 2);
+        const float fx = std::clamp(gx - float(x0), 0.0f, 1.0f);
+        const float fy = std::clamp(gy - float(y0), 0.0f, 1.0f);
+        const float fz = std::clamp(gz - float(z0), 0.0f, 1.0f);
+        float wsum = 0.0f, cr = 0.0f, cg = 0.0f, cb = 0.0f;
+        for (int dz = 0; dz < 2; ++dz) {
+            const float wz = dz ? fz : (1.0f - fz);
+            for (int dy = 0; dy < 2; ++dy) {
+                const float wy = dy ? fy : (1.0f - fy);
+                for (int dx = 0; dx < 2; ++dx) {
+                    const float wx = dx ? fx : (1.0f - fx);
+                    const uint64_t idx = (uint64_t(z0 + dz) * uint64_t(res_y) + uint64_t(y0 + dy)) * uint64_t(res_x) + uint64_t(x0 + dx);
+                    const float vw = tsdf_weight[idx];
+                    if (vw <= 1.0e-5f) continue;
+                    const float wt = wx * wy * wz * vw;
+                    wsum += wt;
+                    cr += wt * tsdf_rgb[idx * 3u + 0u];
+                    cg += wt * tsdf_rgb[idx * 3u + 1u];
+                    cb += wt * tsdf_rgb[idx * 3u + 2u];
+                }
+            }
+        }
+        if (wsum <= 1.0e-5f) return false;
+        c_out = {std::clamp(cr / wsum, 0.0f, 1.0f),
+                 std::clamp(cg / wsum, 0.0f, 1.0f),
+                 std::clamp(cb / wsum, 0.0f, 1.0f)};
+        return true;
+    };
+
+    for (size_t fi = 0; fi < nf; ++fi) {
+        const auto& f = mesh.faces[fi];
+        const size_t base = fi * 3u;
+        out.faces[fi] = {uint32_t(base), uint32_t(base + 1u), uint32_t(base + 2u)};
+        for (int k = 0; k < 3; ++k) {
+            out.positions[base + k] = mesh.positions[f[k]];
+            out.normals[base + k] = has_normals ? mesh.normals[f[k]] : std::array<float, 3>{0.0f, 1.0f, 0.0f};
+            out.colors[base + k] = has_colors ? mesh.colors[f[k]] : std::array<float, 3>{0.8f, 0.8f, 0.8f};
+        }
+
+        const uint32_t cell = static_cast<uint32_t>(fi / 2u);
+        const uint32_t cx = cell % grid_n;
+        const uint32_t cy = cell / grid_n;
+        const float x0 = float(cx) * cell_f;
+        const float y0 = float(cy) * cell_f;
+        const float x1 = x0 + cell_f;
+        const float y1 = y0 + cell_f;
+
+        float tx[3], ty[3];
+        if ((fi & 1u) == 0u) {
+            // Lower-left right triangle (in top-left image pixel coords).
+            tx[0] = x0 + pad; tx[1] = std::max(x0 + pad + 0.5f, x1 - pad - diag_pad); tx[2] = x0 + pad;
+            ty[0] = y0 + pad; ty[1] = y0 + pad; ty[2] = std::max(y0 + pad + 0.5f, y1 - pad - diag_pad);
+        } else {
+            // Upper-right right triangle.
+            tx[0] = x1 - pad; tx[1] = std::min(x1 - pad - 0.5f, x0 + pad + diag_pad); tx[2] = x1 - pad;
+            ty[0] = y1 - pad; ty[1] = y1 - pad; ty[2] = std::min(y1 - pad - 0.5f, y0 + pad + diag_pad);
+        }
+        for (int k = 0; k < 3; ++k) {
+            const float u = std::clamp(tx[k] / float(res), 0.0f, 1.0f);
+            const float v_top = std::clamp(ty[k] / float(res), 0.0f, 1.0f);
+            // Store UV in bottom-left convention (USDZ native; GLB flips to 1 - v).
+            out.uvs[base + k] = {u, 1.0f - v_top};
+        }
+
+        // Rasterize triangle in top-left image pixel coordinates.
+        const int min_px = std::clamp(int(std::floor(std::min({tx[0], tx[1], tx[2]}))), 0, int(res) - 1);
+        const int max_px = std::clamp(int(std::ceil(std::max({tx[0], tx[1], tx[2]}))), 0, int(res) - 1);
+        const int min_py = std::clamp(int(std::floor(std::min({ty[0], ty[1], ty[2]}))), 0, int(res) - 1);
+        const int max_py = std::clamp(int(std::ceil(std::max({ty[0], ty[1], ty[2]}))), 0, int(res) - 1);
+        const float denom = (ty[1] - ty[2]) * (tx[0] - tx[2]) + (tx[2] - tx[1]) * (ty[0] - ty[2]);
+        const bool deg_tri = (std::fabs(denom) < 1.0e-6f);
+        bool wrote_any = false;
+
+        for (int py = min_py; py <= max_py; ++py) {
+            for (int px = min_px; px <= max_px; ++px) {
+                const float cxp = float(px) + 0.5f;
+                const float cyp = float(py) + 0.5f;
+                float b0 = 1.0f / 3.0f, b1 = 1.0f / 3.0f, b2 = 1.0f / 3.0f;
+                if (!deg_tri) {
+                    b0 = ((ty[1] - ty[2]) * (cxp - tx[2]) + (tx[2] - tx[1]) * (cyp - ty[2])) / denom;
+                    b1 = ((ty[2] - ty[0]) * (cxp - tx[2]) + (tx[0] - tx[2]) * (cyp - ty[2])) / denom;
+                    b2 = 1.0f - b0 - b1;
+                    if (b0 < -0.05f || b1 < -0.05f || b2 < -0.05f) continue;
+                    b0 = std::max(0.0f, b0); b1 = std::max(0.0f, b1); b2 = std::max(0.0f, b2);
+                    const float bs = b0 + b1 + b2;
+                    if (bs > 0.0f) { b0 /= bs; b1 /= bs; b2 /= bs; }
+                }
+                const std::array<float, 3> wp = {
+                    b0 * out.positions[base][0] + b1 * out.positions[base + 1][0] + b2 * out.positions[base + 2][0],
+                    b0 * out.positions[base][1] + b1 * out.positions[base + 1][1] + b2 * out.positions[base + 2][1],
+                    b0 * out.positions[base][2] + b1 * out.positions[base + 1][2] + b2 * out.positions[base + 2][2],
+                };
+                std::array<float, 3> c{};
+                if (!sample_tsdf_color(wp, c)) {
+                    c = {
+                        b0 * out.colors[base][0] + b1 * out.colors[base + 1][0] + b2 * out.colors[base + 2][0],
+                        b0 * out.colors[base][1] + b1 * out.colors[base + 1][1] + b2 * out.colors[base + 2][1],
+                        b0 * out.colors[base][2] + b1 * out.colors[base + 1][2] + b2 * out.colors[base + 2][2],
+                    };
+                }
+                const size_t pidx = size_t(py) * size_t(res) + size_t(px);
+                img_rgb[pidx * 3u + 0u] = c[0];
+                img_rgb[pidx * 3u + 1u] = c[1];
+                img_rgb[pidx * 3u + 2u] = c[2];
+                valid[pidx] = 1u;
+                wrote_any = true;
+            }
+        }
+        if (!wrote_any) {
+            const int px = std::clamp(int((tx[0] + tx[1] + tx[2]) / 3.0f), 0, int(res) - 1);
+            const int py = std::clamp(int((ty[0] + ty[1] + ty[2]) / 3.0f), 0, int(res) - 1);
+            const size_t pidx = size_t(py) * size_t(res) + size_t(px);
+            const std::array<float, 3> wp = {
+                (out.positions[base][0] + out.positions[base + 1][0] + out.positions[base + 2][0]) / 3.0f,
+                (out.positions[base][1] + out.positions[base + 1][1] + out.positions[base + 2][1]) / 3.0f,
+                (out.positions[base][2] + out.positions[base + 1][2] + out.positions[base + 2][2]) / 3.0f,
+            };
+            std::array<float, 3> c{};
+            if (!sample_tsdf_color(wp, c)) {
+                c = {
+                    (out.colors[base][0] + out.colors[base + 1][0] + out.colors[base + 2][0]) / 3.0f,
+                    (out.colors[base][1] + out.colors[base + 1][1] + out.colors[base + 2][1]) / 3.0f,
+                    (out.colors[base][2] + out.colors[base + 1][2] + out.colors[base + 2][2]) / 3.0f,
+                };
+            }
+            img_rgb[pidx * 3u + 0u] = c[0];
+            img_rgb[pidx * 3u + 1u] = c[1];
+            img_rgb[pidx * 3u + 2u] = c[2];
+            valid[pidx] = 1u;
+        }
+    }
+
+    // 2-pass 8-neighbor gutter dilation so mip/bilinear filtering never samples black seams.
+    std::vector<float> next_rgb = img_rgb;
+    std::vector<uint8_t> next_valid = valid;
+    for (int pass = 0; pass < 2; ++pass) {
+        next_rgb = img_rgb;
+        next_valid = valid;
+        for (uint32_t y = 0; y < res; ++y) {
+            for (uint32_t x = 0; x < res; ++x) {
+                const size_t idx = size_t(y) * size_t(res) + size_t(x);
+                if (valid[idx]) continue;
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                int cnt = 0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    const int ny = int(y) + dy;
+                    if (ny < 0 || ny >= int(res)) continue;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int nx = int(x) + dx;
+                        if (nx < 0 || nx >= int(res) || (dx == 0 && dy == 0)) continue;
+                        const size_t nidx = size_t(ny) * size_t(res) + size_t(nx);
+                        if (!valid[nidx]) continue;
+                        r += img_rgb[nidx * 3u + 0u];
+                        g += img_rgb[nidx * 3u + 1u];
+                        b += img_rgb[nidx * 3u + 2u];
+                        ++cnt;
+                    }
+                }
+                if (cnt > 0) {
+                    next_rgb[idx * 3u + 0u] = r / float(cnt);
+                    next_rgb[idx * 3u + 1u] = g / float(cnt);
+                    next_rgb[idx * 3u + 2u] = b / float(cnt);
+                    next_valid[idx] = 1u;
+                }
+            }
+        }
+        img_rgb.swap(next_rgb);
+        valid.swap(next_valid);
+    }
+
+    std::vector<uint8_t> rgb_u8(size_t(res) * size_t(res) * 3u, 0u);
+    for (size_t i = 0; i < img_rgb.size(); ++i) {
+        rgb_u8[i] = static_cast<uint8_t>(std::clamp(std::lround(img_rgb[i] * 255.0f), 0L, 255L));
+    }
+    out.texture_encoded = encode_rgb8_jpeg(rgb_u8.data(), res, res, 0.88f);
+    out.texture_mime = "image/jpeg";
+    mesh = std::move(out);
 }
 
 void export_mesh_obj(const std::string& path, const TriangleMesh& mesh) {
@@ -406,6 +1070,7 @@ void export_mesh_glb(const std::string& path, const TriangleMesh& mesh) {
     }
     const size_t nv = mesh.positions.size();
     const size_t nf = mesh.faces.size();
+    const bool has_tex = (!mesh.texture_encoded.empty() && mesh.uvs.size() == nv);
 
     std::array<float, 3> pmin = mesh.positions[0], pmax = mesh.positions[0];
     for (const auto& p : mesh.positions) {
@@ -429,25 +1094,36 @@ void export_mesh_glb(const std::string& path, const TriangleMesh& mesh) {
         append_bytes(bin, def_n.data(), norm_bytes);
     }
 
-    const size_t col_off = bin.size();
-    const size_t col_bytes = nv * 12;
-    if (mesh.colors.size() == nv) {
-        auto srgb_to_linear = [](float c) -> float {
-            c = std::clamp(c, 0.0f, 1.0f);
-            return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
-        };
-        std::vector<std::array<float, 3>> lin_colors(nv);
+    size_t attr2_off = bin.size();
+    size_t attr2_bytes = 0;
+    if (has_tex) {
+        // Flip v from bottom-left (USDZ) to top-left (glTF 2.0 TEXCOORD_0).
+        std::vector<std::array<float, 2>> uv_gl(nv);
         for (size_t i = 0; i < nv; ++i) {
-            lin_colors[i] = {
-                srgb_to_linear(mesh.colors[i][0]),
-                srgb_to_linear(mesh.colors[i][1]),
-                srgb_to_linear(mesh.colors[i][2]),
-            };
+            uv_gl[i] = {mesh.uvs[i][0], 1.0f - mesh.uvs[i][1]};
         }
-        append_bytes(bin, lin_colors.data(), col_bytes);
+        attr2_bytes = nv * 8;
+        append_bytes(bin, uv_gl.data(), attr2_bytes);
     } else {
-        std::vector<std::array<float, 3>> def_c(nv, {0.8f, 0.8f, 0.8f});
-        append_bytes(bin, def_c.data(), col_bytes);
+        attr2_bytes = nv * 12;
+        if (mesh.colors.size() == nv) {
+            auto srgb_to_linear = [](float c) -> float {
+                c = std::clamp(c, 0.0f, 1.0f);
+                return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+            };
+            std::vector<std::array<float, 3>> lin_colors(nv);
+            for (size_t i = 0; i < nv; ++i) {
+                lin_colors[i] = {
+                    srgb_to_linear(mesh.colors[i][0]),
+                    srgb_to_linear(mesh.colors[i][1]),
+                    srgb_to_linear(mesh.colors[i][2]),
+                };
+            }
+            append_bytes(bin, lin_colors.data(), attr2_bytes);
+        } else {
+            std::vector<std::array<float, 3>> def_c(nv, {0.8f, 0.8f, 0.8f});
+            append_bytes(bin, def_c.data(), attr2_bytes);
+        }
     }
 
     const size_t idx_off = bin.size();
@@ -455,26 +1131,48 @@ void export_mesh_glb(const std::string& path, const TriangleMesh& mesh) {
     append_bytes(bin, mesh.faces.data(), idx_bytes);
     while (bin.size() % 4 != 0) bin.push_back(0);
 
+    size_t img_off = 0, img_bytes = 0;
+    if (has_tex) {
+        img_off = bin.size();
+        img_bytes = mesh.texture_encoded.size();
+        append_bytes(bin, mesh.texture_encoded.data(), img_bytes);
+        while (bin.size() % 4 != 0) bin.push_back(0);
+    }
+
     std::ostringstream js;
     js << std::fixed << std::setprecision(6);
+    const std::string mime = mesh.texture_mime.empty() ? "image/jpeg" : mesh.texture_mime;
     js << "{\"asset\":{\"version\":\"2.0\",\"generator\":\"InstantGS Metal\"},"
        << "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
-       << "\"nodes\":[{\"mesh\":0}],"
-       << "\"materials\":[{\"pbrMetallicRoughness\":{\"metallicFactor\":0.0,\"roughnessFactor\":0.85}}],"
-       << "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"COLOR_0\":2},"
-       << "\"indices\":3,\"material\":0}]}],"
-       << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+       << "\"nodes\":[{\"mesh\":0}],";
+    if (has_tex) {
+        js << "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},"
+           << "\"metallicFactor\":0.0,\"roughnessFactor\":0.85}}],"
+           << "\"samplers\":[{\"magFilter\":9729,\"minFilter\":9729,\"wrapS\":33071,\"wrapT\":33071}],"
+           << "\"images\":[{\"bufferView\":4,\"mimeType\":\"" << mime << "\"}],"
+           << "\"textures\":[{\"sampler\":0,\"source\":0}],"
+           << "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},"
+           << "\"indices\":3,\"material\":0}]}],";
+    } else {
+        js << "\"materials\":[{\"pbrMetallicRoughness\":{\"metallicFactor\":0.0,\"roughnessFactor\":0.85}}],"
+           << "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"COLOR_0\":2},"
+           << "\"indices\":3,\"material\":0}]}],";
+    }
+    js << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
        << "\"bufferViews\":["
        << "{\"buffer\":0,\"byteOffset\":" << pos_off << ",\"byteLength\":" << pos_bytes << ",\"target\":34962},"
        << "{\"buffer\":0,\"byteOffset\":" << norm_off << ",\"byteLength\":" << norm_bytes << ",\"target\":34962},"
-       << "{\"buffer\":0,\"byteOffset\":" << col_off << ",\"byteLength\":" << col_bytes << ",\"target\":34962},"
-       << "{\"buffer\":0,\"byteOffset\":" << idx_off << ",\"byteLength\":" << idx_bytes << ",\"target\":34963}"
-       << "],\"accessors\":["
+       << "{\"buffer\":0,\"byteOffset\":" << attr2_off << ",\"byteLength\":" << attr2_bytes << ",\"target\":34962},"
+       << "{\"buffer\":0,\"byteOffset\":" << idx_off << ",\"byteLength\":" << idx_bytes << ",\"target\":34963}";
+    if (has_tex) {
+        js << ",{\"buffer\":0,\"byteOffset\":" << img_off << ",\"byteLength\":" << img_bytes << "}";
+    }
+    js << "],\"accessors\":["
        << "{\"bufferView\":0,\"componentType\":5126,\"count\":" << nv << ",\"type\":\"VEC3\","
        << "\"min\":[" << pmin[0] << "," << pmin[1] << "," << pmin[2] << "],"
        << "\"max\":[" << pmax[0] << "," << pmax[1] << "," << pmax[2] << "]},"
        << "{\"bufferView\":1,\"componentType\":5126,\"count\":" << nv << ",\"type\":\"VEC3\"},"
-       << "{\"bufferView\":2,\"componentType\":5126,\"count\":" << nv << ",\"type\":\"VEC3\"},"
+       << "{\"bufferView\":2,\"componentType\":5126,\"count\":" << nv << ",\"type\":\"" << (has_tex ? "VEC2" : "VEC3") << "\"},"
        << "{\"bufferView\":3,\"componentType\":5125,\"count\":" << (nf * 3) << ",\"type\":\"SCALAR\"}"
        << "]}";
     std::string json = js.str();
@@ -503,6 +1201,7 @@ void export_mesh_usdz(const std::string& path, const TriangleMesh& mesh) {
     }
     const size_t nv = mesh.positions.size();
     const size_t nf = mesh.faces.size();
+    const bool has_tex = (!mesh.texture_encoded.empty() && mesh.uvs.size() == nv);
 
     std::ostringstream ua;
     ua << std::fixed << std::setprecision(5);
@@ -538,94 +1237,91 @@ void export_mesh_usdz(const std::string& path, const TriangleMesh& mesh) {
         const auto n = (i < mesh.normals.size()) ? mesh.normals[i] : std::array<float, 3>{0.0f, 1.0f, 0.0f};
         ua << "(" << n[0] << ", " << n[1] << ", " << n[2] << ")";
     }
-    ua << "] (\n            interpolation = \"vertex\"\n        )\n"
-       << "        color3f[] primvars:displayColor = [";
-    for (size_t i = 0; i < nv; ++i) {
-        if (i > 0) ua << ", ";
-        const auto c = (i < mesh.colors.size()) ? mesh.colors[i] : std::array<float, 3>{0.8f, 0.8f, 0.8f};
-        ua << "(" << c[0] << ", " << c[1] << ", " << c[2] << ")";
+    ua << "] (\n            interpolation = \"vertex\"\n        )\n";
+    if (has_tex) {
+        ua << "        texCoord2f[] primvars:st = [";
+        for (size_t i = 0; i < nv; ++i) {
+            if (i > 0) ua << ", ";
+            ua << "(" << mesh.uvs[i][0] << ", " << mesh.uvs[i][1] << ")";
+        }
+        ua << "] (\n            interpolation = \"vertex\"\n        )\n    }\n\n"
+           << "    def Material \"Material\"\n    {\n"
+           << "        token outputs:surface.connect = </Scene/Material/PreviewSurface.outputs:surface>\n"
+           << "        def Shader \"PreviewSurface\"\n        {\n"
+           << "            uniform token info:id = \"UsdPreviewSurface\"\n"
+           << "            color3f inputs:diffuseColor.connect = </Scene/Material/DiffuseTexture.outputs:rgb>\n"
+           << "            float inputs:metallic = 0\n"
+           << "            float inputs:roughness = 0.85\n"
+           << "            token outputs:surface\n"
+           << "        }\n"
+           << "        def Shader \"StReader\"\n        {\n"
+           << "            uniform token info:id = \"UsdPrimvarReader_float2\"\n"
+           << "            string inputs:varname = \"st\"\n"
+           << "            float2 outputs:result\n"
+           << "        }\n"
+           << "        def Shader \"DiffuseTexture\"\n        {\n"
+           << "            uniform token info:id = \"UsdUVTexture\"\n"
+           << "            asset inputs:file = @texture.jpg@\n"
+           << "            float2 inputs:st.connect = </Scene/Material/StReader.outputs:result>\n"
+           << "            token inputs:sourceColorSpace = \"sRGB\"\n"
+           << "            token inputs:wrapS = \"clamp\"\n"
+           << "            token inputs:wrapT = \"clamp\"\n"
+           << "            float3 outputs:rgb\n"
+           << "        }\n"
+           << "    }\n}\n";
+    } else {
+        ua << "        color3f[] primvars:displayColor = [";
+        for (size_t i = 0; i < nv; ++i) {
+            if (i > 0) ua << ", ";
+            const auto c = (i < mesh.colors.size()) ? mesh.colors[i] : std::array<float, 3>{0.8f, 0.8f, 0.8f};
+            ua << "(" << c[0] << ", " << c[1] << ", " << c[2] << ")";
+        }
+        ua << "] (\n            interpolation = \"vertex\"\n        )\n    }\n\n"
+           << "    def Material \"Material\"\n    {\n"
+           << "        token outputs:surface.connect = </Scene/Material/PreviewSurface.outputs:surface>\n"
+           << "        def Shader \"PreviewSurface\"\n        {\n"
+           << "            uniform token info:id = \"UsdPreviewSurface\"\n"
+           << "            color3f inputs:diffuseColor.connect = </Scene/Material/ColorReader.outputs:result>\n"
+           << "            float inputs:metallic = 0\n"
+           << "            float inputs:roughness = 0.85\n"
+           << "            token outputs:surface\n"
+           << "        }\n"
+           << "        def Shader \"ColorReader\"\n        {\n"
+           << "            uniform token info:id = \"UsdPrimvarReader_float3\"\n"
+           << "            string inputs:varname = \"displayColor\"\n"
+           << "            float3 outputs:result\n"
+           << "        }\n"
+           << "    }\n}\n";
     }
-    ua << "] (\n            interpolation = \"vertex\"\n        )\n    }\n\n"
-       << "    def Material \"Material\"\n    {\n"
-       << "        token outputs:surface.connect = </Scene/Material/PreviewSurface.outputs:surface>\n"
-       << "        def Shader \"PreviewSurface\"\n        {\n"
-       << "            uniform token info:id = \"UsdPreviewSurface\"\n"
-       << "            color3f inputs:diffuseColor.connect = </Scene/Material/ColorReader.outputs:result>\n"
-       << "            float inputs:metallic = 0\n"
-       << "            float inputs:roughness = 0.85\n"
-       << "            token outputs:surface\n"
-       << "        }\n"
-       << "        def Shader \"ColorReader\"\n        {\n"
-       << "            uniform token info:id = \"UsdPrimvarReader_float3\"\n"
-       << "            string inputs:varname = \"displayColor\"\n"
-       << "            float3 outputs:result\n"
-       << "        }\n"
-       << "    }\n}\n";
 
     const std::string usda = ua.str();
-    const std::string fname = "scene.usda";
-    const uint32_t data_crc = uint32_t(crc32(0L, reinterpret_cast<const Bytef*>(usda.data()), uInt(usda.size())));
-    const uint32_t data_size = uint32_t(usda.size());
-
-    // USDZ spec requires store-only (method 0) ZIP with 64-byte aligned payload offset.
     std::vector<uint8_t> zip;
-    const size_t base_hdr = 30 + fname.size();
-    size_t extra_len = 0;
-    if ((base_hdr % 64) != 0) {
-        size_t need = 64 - (base_hdr % 64);
-        if (need < 4) need += 64;
-        extra_len = need;
+    uint32_t crc_usda = 0, off_usda = 0;
+    write_zip_entry_aligned(zip, "scene.usda",
+                            reinterpret_cast<const uint8_t*>(usda.data()), usda.size(),
+                            crc_usda, off_usda);
+    uint32_t crc_tex = 0, off_tex = 0;
+    if (has_tex) {
+        write_zip_entry_aligned(zip, "texture.jpg",
+                                mesh.texture_encoded.data(), mesh.texture_encoded.size(),
+                                crc_tex, off_tex);
     }
 
-    // Local file header (offset 0).
-    append_le32(zip, 0x04034B50u);
-    append_le16(zip, 20u);                 // version needed
-    append_le16(zip, 0u);                  // flags
-    append_le16(zip, 0u);                  // method = STORE
-    append_le16(zip, 0u);                  // mod time
-    append_le16(zip, 0u);                  // mod date
-    append_le32(zip, data_crc);
-    append_le32(zip, data_size);
-    append_le32(zip, data_size);
-    append_le16(zip, uint16_t(fname.size()));
-    append_le16(zip, uint16_t(extra_len));
-    append_bytes(zip, fname.data(), fname.size());
-    if (extra_len >= 4) {
-        append_le16(zip, 0x1986u);         // Apple USDZ alignment extra field ID
-        append_le16(zip, uint16_t(extra_len - 4));
-        for (size_t i = 4; i < extra_len; ++i) zip.push_back(0);
+    const uint32_t cd_off = static_cast<uint32_t>(zip.size());
+    write_zip_cd_entry(zip, "scene.usda", crc_usda, static_cast<uint32_t>(usda.size()), off_usda);
+    uint16_t entry_count = 1u;
+    if (has_tex) {
+        write_zip_cd_entry(zip, "texture.jpg", crc_tex,
+                           static_cast<uint32_t>(mesh.texture_encoded.size()), off_tex);
+        entry_count = 2u;
     }
-    // Payload starts on exact 64-byte boundary.
-    append_bytes(zip, usda.data(), usda.size());
+    const uint32_t cd_size = static_cast<uint32_t>(zip.size()) - cd_off;
 
-    // Central directory header.
-    const uint32_t cd_off = uint32_t(zip.size());
-    append_le32(zip, 0x02014B50u);
-    append_le16(zip, 20u);                 // version made by
-    append_le16(zip, 20u);                 // version needed
-    append_le16(zip, 0u);                  // flags
-    append_le16(zip, 0u);                  // method = STORE
-    append_le16(zip, 0u);                  // mod time
-    append_le16(zip, 0u);                  // mod date
-    append_le32(zip, data_crc);
-    append_le32(zip, data_size);
-    append_le32(zip, data_size);
-    append_le16(zip, uint16_t(fname.size()));
-    append_le16(zip, 0u);                  // extra length
-    append_le16(zip, 0u);                  // comment length
-    append_le16(zip, 0u);                  // disk number
-    append_le16(zip, 0u);                  // internal attrs
-    append_le32(zip, 0u);                  // external attrs
-    append_le32(zip, 0u);                  // local header offset
-    append_bytes(zip, fname.data(), fname.size());
-    const uint32_t cd_size = uint32_t(zip.size()) - cd_off;
-
-    // End of central directory.
     append_le32(zip, 0x06054B50u);
     append_le16(zip, 0u);
     append_le16(zip, 0u);
-    append_le16(zip, 1u);
-    append_le16(zip, 1u);
+    append_le16(zip, entry_count);
+    append_le16(zip, entry_count);
     append_le32(zip, cd_size);
     append_le32(zip, cd_off);
     append_le16(zip, 0u);

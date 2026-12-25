@@ -87,6 +87,7 @@ target_link_libraries(instantgs_metal PUBLIC
     "-framework ImageIO"
     "-framework CoreGraphics"
     "-framework UniformTypeIdentifiers"
+    "-framework Accelerate"
     z
 )
 
@@ -186,6 +187,13 @@ if(INSTANTGS_BUILD_TESTS)
     )
     target_compile_options(instantgs-metal-wave8-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(instantgs-metal-wave8-test PRIVATE instantgs_metal)
+
+    # Wave 9 verification executable (zero-atomic bilagrid, AMX SOG k-means, MCMC, over-unity decimation, QEM+UV atlas).
+    add_executable(instantgs-metal-wave9-test
+        metal/tests/test_wave9.mm
+    )
+    target_compile_options(instantgs-metal-wave9-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(instantgs-metal-wave9-test PRIVATE instantgs_metal)
 endif()
 
 if(INSTANTGS_BUILD_CLI)
@@ -256,6 +264,17 @@ if(INSTANTGS_BUILD_VIEWER)
             "${CMAKE_CURRENT_SOURCE_DIR}/viewer/third_party/inter"
             "${CMAKE_CURRENT_BINARY_DIR}/fonts"
         COMMENT "Copying viewer fonts"
+    )
+
+    # Optional native macOS InstantGS.app bundle target (ad-hoc signed, Finder double-click ready).
+    add_custom_target(instantgs-app
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/metal/macos/build_app_bundle.sh"
+            "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+        DEPENDS instantgs-viewer instantgs_metallib
+            "${CMAKE_CURRENT_SOURCE_DIR}/metal/macos/Info.plist"
+            "${CMAKE_CURRENT_SOURCE_DIR}/metal/macos/build_app_bundle.sh"
+        COMMENT "Building InstantGS.app bundle"
+        VERBATIM
     )
 endif()
 

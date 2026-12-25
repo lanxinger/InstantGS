@@ -250,13 +250,15 @@ void MetalTrainer::encode_bilagrid_backward(
     float tv_weight, const MetalBuffer& pred_raw, const MetalBuffer& dL_dout,
     MetalBuffer& dL_draw) {
     dL_draw.resize(ctx_.mtl_device(), size_t(width) * height * 3u * sizeof(float));
-    ctx_.encode_fill_buffer(encoder, bilagrid_grad_.binding(), size_t(IGS_BILAGRID_ELEMS) * sizeof(float), 0u, true);
     BilaGridUniforms u{width, height, view_idx, IGS_BILAGRID_W, IGS_BILAGRID_H, IGS_BILAGRID_L, tv_weight, 0.0f};
-    ctx_.encode_compute(encoder, "bilagrid_backward",
-                        {bilagrid_grids_.binding(), pred_raw.binding(), dL_dout.binding(),
-                         dL_draw.binding(), bilagrid_grad_.binding()},
+    ctx_.encode_compute(encoder, "bilagrid_backward_pixels",
+                        {bilagrid_grids_.binding(), pred_raw.binding(), dL_dout.binding(), dL_draw.binding()},
                         {{&u, sizeof(u)}},
-                        width, height, 1, IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+                        width, height, 1, IGS_BLOCK_X, IGS_BLOCK_Y, 1, true);
+    ctx_.encode_compute(encoder, "bilagrid_backward_grid",
+                        {pred_raw.binding(), dL_dout.binding(), bilagrid_grad_.binding()},
+                        {{&u, sizeof(u)}},
+                        IGS_BILAGRID_W * 16u, IGS_BILAGRID_H * 16u, IGS_BILAGRID_L, 16, 16, 1, false);
     if (tv_weight > 0.0f) {
         ctx_.encode_compute(encoder, "bilagrid_tv_grad",
                             {bilagrid_grids_.binding(), bilagrid_grad_.binding()},

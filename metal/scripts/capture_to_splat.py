@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-command Apple capture (Polycam / ARKit / Record3D / Object Capture / COLMAP) to 3DGS + USDZ pipeline."""
+"""One-command Apple capture (Video / Polycam / ARKit / Record3D / Object Capture / COLMAP) to 3DGS + USDZ pipeline."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Optional
+
+VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".mkv", ".avi"}
 
 
 def find_train_binary(explicit: Optional[str]) -> Path:
@@ -135,8 +137,121 @@ def convert_record3d(src: Path, out_dir: Path) -> Path:
     return conv_dir
 
 
-def detect_capture(src: Path, out_dir: Path) -> tuple[Path, str, Optional[Path], int]:
+def find_ffmpeg() -> str:
+    for cand in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if os.path.isfile(cand):
+            return cand
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    raise FileNotFoundError("ffmpeg not found (install via 'brew install ffmpeg')")
+
+
+def frame_sharpness_laplacian(img_path: Path) -> float:
+    """Computes variance of the discrete 4-neighbor Laplacian on downscaled grayscale image."""
+    import numpy as np
+    from PIL import Image
+
+    with Image.open(img_path) as im:
+        gray = im.convert("L")
+        if max(gray.size) > 640:
+            scale = 640.0 / float(max(gray.size))
+            gray = gray.resize((max(8, int(gray.width * scale)), max(8, int(gray.height * scale))))
+        arr = np.asarray(gray, dtype=np.float32)
+    if arr.shape[0] < 3 or arr.shape[1] < 3:
+        return 0.0
+    lap = (
+        4.0 * arr[1:-1, 1:-1]
+        - arr[:-2, 1:-1]
+        - arr[2:, 1:-1]
+        - arr[1:-1, :-2]
+        - arr[1:-1, 2:]
+    )
+    return float(np.var(lap))
+
+
+def extract_sharp_video_frames(video_path: Path, out_dir: Path, fps: float = 2.0, max_frames: int = 150) -> Path:
+    """Extracts candidate frames with ffmpeg and keeps the sharpest frame per temporal bin."""
+    ffmpeg = find_ffmpeg()
+    raw_dir = out_dir / "_video_raw_frames"
+    work_dir = out_dir / "video_frames"
+    img_dir = work_dir / "images"
+    for d in (raw_dir, img_dir):
+        if d.exists():
+            shutil.rmtree(d)
+        d.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        ffmpeg, "-y", "-loglevel", "error",
+        "-i", str(video_path),
+        "-vf", f"fps={max(0.1, float(fps)):.4f}",
+        "-q:v", "2",
+        str(raw_dir / "frame_%05d.jpg"),
+    ]
+    subprocess.check_call(cmd)
+    raw_frames = sorted(raw_dir.glob("frame_*.jpg"))
+    if not raw_frames:
+        raise RuntimeError(f"ffmpeg extracted zero frames from {video_path}")
+
+    max_f = max(1, int(max_frames))
+    if len(raw_frames) <= max_f:
+        selected = raw_frames
+    else:
+        selected = []
+        n = len(raw_frames)
+        for b in range(max_f):
+            lo = (b * n) // max_f
+            hi = max(lo + 1, ((b + 1) * n) // max_f)
+            best = max(raw_frames[lo:hi], key=frame_sharpness_laplacian)
+            selected.append(best)
+
+    for idx, src_f in enumerate(selected):
+        shutil.move(str(src_f), str(img_dir / f"frame_{idx:05d}.jpg"))
+    shutil.rmtree(raw_dir, ignore_errors=True)
+    print(f"[capture_to_splat] Extracted {len(selected)} sharp frames (from {len(raw_frames)} candidates) -> {img_dir}")
+    return work_dir
+
+
+def run_colmap_sfm(work_dir: Path, n_frames: int) -> Path:
+    """Runs COLMAP feature extraction, matching, and sparse mapping on work_dir/images."""
+    colmap = shutil.which("colmap")
+    img_dir = work_dir / "images"
+    if not colmap:
+        raise RuntimeError(
+            f"Extracted sharp frames are saved in {img_dir}; "
+            "install COLMAP via 'brew install colmap' to run SfM automatically."
+        )
+    db_path = work_dir / "database.db"
+    sparse_dir = work_dir / "sparse"
+    sparse_dir.mkdir(parents=True, exist_ok=True)
+    if db_path.exists():
+        db_path.unlink()
+
+    subprocess.check_call([
+        colmap, "feature_extractor",
+        "--database_path", str(db_path),
+        "--image_path", str(img_dir),
+        "--ImageReader.single_camera", "1",
+    ])
+    matcher = "exhaustive_matcher" if n_frames <= 120 else "sequential_matcher"
+    subprocess.check_call([colmap, matcher, "--database_path", str(db_path)])
+    subprocess.check_call([
+        colmap, "mapper",
+        "--database_path", str(db_path),
+        "--image_path", str(img_dir),
+        "--output_path", str(sparse_dir),
+    ])
+    return work_dir
+
+
+def detect_capture(src: Path, out_dir: Path, video_fps: float = 2.0, max_frames: int = 150) -> tuple[Path, str, Optional[Path], int]:
     """Returns (dataset_dir, capture_kind, depths_dir, image_count)."""
+    if src.is_file() and src.suffix.lower() in VIDEO_EXTENSIONS:
+        work_dir = extract_sharp_video_frames(src, out_dir, fps=video_fps, max_frames=max_frames)
+        n_imgs = sum(1 for p in (work_dir / "images").glob("*.jpg"))
+        run_colmap_sfm(work_dir, n_imgs)
+        return work_dir, "Video+COLMAP", None, n_imgs
+
     if (src / "metadata").is_file() and (src / "rgbd").is_dir():
         conv = convert_record3d(src, out_dir)
         tf = json.loads((conv / "transforms.json").read_text())
@@ -180,7 +295,7 @@ def detect_capture(src: Path, out_dir: Path) -> tuple[Path, str, Optional[Path],
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("input", type=Path, help="Capture folder (Polycam, ARKit, Record3D, Nerfstudio, or COLMAP)")
+    ap.add_argument("input", type=Path, help="Video file or capture folder (Polycam, ARKit, Record3D, Nerfstudio, or COLMAP)")
     ap.add_argument("-o", "--out", type=Path, required=True, help="Output directory for model + exports")
     ap.add_argument("--iterations", type=int, default=3000)
     ap.add_argument("-r", "--resolution", type=int, default=-1)
@@ -190,8 +305,15 @@ def main() -> int:
     ap.add_argument("--no-bilagrid", action="store_true", help="Disable per-view bilateral grid")
     ap.add_argument("--no-depths", action="store_true", help="Disable depth supervision even if present")
     ap.add_argument("--low-vram", action="store_true", help="Force bounded LRU image cache")
+    ap.add_argument("--mcmc", action="store_true", help="Enable 3DGS-MCMC relocation densification")
+    ap.add_argument("--decimate", type=int, default=0, help="Mass-preserving splat decimation target count for exports")
     ap.add_argument("--mesh-res", type=int, default=256, help="TSDF grid max resolution for USDZ export")
     ap.add_argument("--mesh-views", type=int, default=64, help="Views integrated into TSDF")
+    ap.add_argument("--mesh-faces", type=int, default=0, help="QEM mesh decimation target face count")
+    ap.add_argument("--mesh-texture", action="store_true", help="Bake UV atlas JPEG texture onto USDZ/GLB mesh")
+    ap.add_argument("--mesh-atlas-res", type=int, default=2048, help="Mesh UV atlas resolution")
+    ap.add_argument("--video-fps", type=float, default=2.0, help="Candidate frame rate when input is a video file")
+    ap.add_argument("--max-frames", type=int, default=150, help="Max sharp frames kept when input is a video file")
     ap.add_argument("--no-sog", action="store_true", help="Skip PlayCanvas SOG v3 export")
     ap.add_argument("--no-usdz", action="store_true", help="Skip TSDF USDZ mesh export")
     ap.add_argument("--train-bin", default=None, help="Explicit path to instantgs-train binary")
@@ -202,7 +324,9 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     train_bin = find_train_binary(args.train_bin)
-    dataset_dir, kind, dep_dir, n_imgs = detect_capture(src, out_dir)
+    dataset_dir, kind, dep_dir, n_imgs = detect_capture(
+        src, out_dir, video_fps=args.video_fps, max_frames=args.max_frames
+    )
     print(f"[capture_to_splat] Detected {kind} ({n_imgs} views) at {dataset_dir}")
 
     model_dir = out_dir / "model"
@@ -236,6 +360,10 @@ def main() -> int:
             cmd.extend(["--depths", str(dep_dir)])
         else:
             cmd.extend(["--lambda_depth", "0.1"])
+    if args.mcmc:
+        cmd.append("--mcmc")
+    if args.decimate > 0:
+        cmd.extend(["--decimate", str(args.decimate)])
     if args.low_vram or n_imgs > 180:
         cmd.append("--low_vram")
     if not args.no_usdz:
@@ -244,6 +372,10 @@ def main() -> int:
             "--mesh_res", str(args.mesh_res),
             "--mesh_views", str(args.mesh_views),
         ])
+        if args.mesh_faces > 0:
+            cmd.extend(["--mesh_faces", str(args.mesh_faces)])
+        if args.mesh_texture:
+            cmd.extend(["--mesh_texture", "--mesh_atlas_res", str(args.mesh_atlas_res)])
 
     print("[capture_to_splat] Running:", " ".join(cmd))
     subprocess.check_call(cmd)
