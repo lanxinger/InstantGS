@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -584,13 +585,16 @@ PYBIND11_MODULE(_instantgs_metal, m) {
              float filter_2d_var,
              const std::string& depths_dir,
              const std::string& depth_mode,
-             float lambda_depth,
+             std::optional<float> lambda_depth,
              float depth_scale,
              bool async_pipeline) {
+              const float resolved_ld = lambda_depth.has_value()
+                  ? std::max(0.0f, *lambda_depth)
+                  : ((!depths_dir.empty() && depths_dir != "none") ? 0.1f : 0.0f);
               igs_metal::SceneLoadOptions opts{};
               opts.images_dir = images;
               opts.masks_dir = masks_dir;
-              opts.depths_dir = (lambda_depth <= 0.0f && depths_dir.empty()) ? "none" : depths_dir;
+              opts.depths_dir = (resolved_ld <= 0.0f && depths_dir.empty()) ? "none" : depths_dir;
               opts.depth_scale = depth_scale;
               opts.resolution = resolution;
               opts.eval_split = eval_split;
@@ -607,7 +611,7 @@ PYBIND11_MODULE(_instantgs_metal, m) {
               cfg.use_mip_splatting = mip_splatting;
               cfg.mip_3d_filter_size = mip_3d_filter_size;
               cfg.filter_2d_var = filter_2d_var;
-              cfg.lambda_depth = (depths_dir != "" && depths_dir != "none" && lambda_depth <= 0.0f) ? 0.1f : lambda_depth;
+              cfg.lambda_depth = resolved_ld;
               if (depth_mode == "inv") cfg.depth_mode = 0u;
               else if (depth_mode == "metric") cfg.depth_mode = 1u;
               else if (depth_mode == "pearson") cfg.depth_mode = 2u;
@@ -632,7 +636,7 @@ PYBIND11_MODULE(_instantgs_metal, m) {
           py::arg("filter_2d_var") = 0.1f,
           py::arg("depths_dir") = "",
           py::arg("depth_mode") = "inv",
-          py::arg("lambda_depth") = 0.0f,
+          py::arg("lambda_depth") = py::none(),
           py::arg("depth_scale") = 0.0f,
           py::arg("async_pipeline") = true,
           py::keep_alive<0, 1>(), py::keep_alive<0, 2>());
