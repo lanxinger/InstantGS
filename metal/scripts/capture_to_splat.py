@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -307,14 +308,42 @@ def depth_to_disparity(depth_f32):
     return np.ascontiguousarray(disp)
 
 
+def _file_signature(path: Path) -> dict[str, object]:
+    """Computes size + SHA-256 fingerprint for cache validation."""
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+            size += len(chunk)
+    return {"size": size, "sha256": h.hexdigest()}
+
+
+def _coreml_signature(coreml_path: Path) -> dict[str, object]:
+    """Computes lightweight metadata fingerprint for a CoreML model file or .mlpackage dir."""
+    resolved = coreml_path.resolve()
+    if resolved.is_file():
+        st = resolved.stat()
+        return {"path": str(resolved), "entries": [["", st.st_size, st.st_mtime_ns]]}
+    entries: list[list[object]] = []
+    if resolved.is_dir():
+        for p in sorted(resolved.rglob("*")):
+            if p.is_file():
+                st = p.stat()
+                entries.append([p.relative_to(resolved).as_posix(), st.st_size, st.st_mtime_ns])
+    return {"path": str(resolved), "entries": entries}
+
+
 def _discover_dataset_images(dataset_dir: Path) -> list[tuple[str, Path]]:
-    """Returns list of (relative_stem_key, image_path) matching colmap_loader resolve_depth_path."""
+    """Returns list of (relative_stem_key, image_path) preserving unique paths per frame."""
     results: list[tuple[str, Path]] = []
+    dataset_root = dataset_dir.resolve()
     for name in ("transforms.json", "transforms_train.json"):
         tf_path = dataset_dir / name
         if tf_path.is_file():
             tf = json.loads(tf_path.read_text())
-            seen: set[str] = set()
+            seen_paths: set[Path] = set()
+            seen_keys: set[str] = set()
             for f in tf.get("frames", []):
                 fp = f.get("file_path", "")
                 if not fp:
@@ -329,10 +358,20 @@ def _discover_dataset_images(dataset_dir: Path) -> list[tuple[str, Path]]:
                             p = cand
                             break
                 if p.is_file():
-                    stem = p.stem
-                    if stem not in seen:
-                        seen.add(stem)
-                        results.append((stem, p))
+                    canon = p.resolve()
+                    if canon in seen_paths:
+                        continue
+                    seen_paths.add(canon)
+                    try:
+                        rel_stem = canon.relative_to(dataset_root).with_suffix("").as_posix()
+                    except ValueError:
+                        parent_name = canon.parent.name
+                        rel_stem = f"{parent_name}/{canon.stem}" if parent_name else canon.stem
+                    if rel_stem in seen_keys:
+                        digest = hashlib.sha256(str(canon).encode("utf-8")).hexdigest()[:8]
+                        rel_stem = f"{rel_stem}_{digest}"
+                    seen_keys.add(rel_stem)
+                    results.append((rel_stem, p))
             if results:
                 return results
     for cand_name in ("images", "images_2"):
@@ -424,6 +463,12 @@ def run_depth_anything_v3_mps(
                 np.save(dst, depth_to_disparity(d_map))
 
 
+def _write_cache_manifest(manifest_path: Path, data: dict[str, object]) -> None:
+    tmp_path = manifest_path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(data, sort_keys=True))
+    os.replace(tmp_path, manifest_path)
+
+
 def generate_monocular_depths(
     dataset_dir: Path,
     out_dir: Path,
@@ -441,13 +486,68 @@ def generate_monocular_depths(
         return None
     dep_dir = out_dir / "_da3_depths"
     dep_dir.mkdir(parents=True, exist_ok=True)
-    missing = [pair for pair in image_paths if not (dep_dir / f"{pair[0]}.npy").is_file()]
+    manifest_path = dep_dir / ".da3_cache_manifest.json"
+
+    backend_kind = "custom" if backend_fn is not None else ("coreml" if coreml_path is not None else "mps")
+    cfg_key: dict[str, object] = {
+        "backend": backend_kind,
+        "model_id": model_id if backend_kind != "coreml" else "",
+        "coreml": _coreml_signature(coreml_path) if (coreml_path is not None and coreml_path.exists()) else None,
+    }
+
+    prev_frames: dict[str, object] = {}
+    config_matches = False
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text())
+            if loaded.get("version") == 1 and loaded.get("config") == cfg_key and isinstance(loaded.get("frames"), dict):
+                prev_frames = loaded["frames"]
+                config_matches = True
+        except Exception:
+            prev_frames = {}
+            config_matches = False
+
+    if not config_matches:
+        for stale in list(dep_dir.rglob("*.npy")):
+            stale.unlink(missing_ok=True)
+
+    current_sigs: dict[str, dict[str, object]] = {}
+    missing: list[tuple[str, Path]] = []
+    valid_keys: set[str] = set()
+    for rel_stem, img_p in image_paths:
+        valid_keys.add(rel_stem)
+        sig = _file_signature(img_p)
+        current_sigs[rel_stem] = sig
+        dst = dep_dir / f"{rel_stem}.npy"
+        if config_matches and prev_frames.get(rel_stem) == sig and dst.is_file():
+            continue
+        dst.unlink(missing_ok=True)
+        missing.append((rel_stem, img_p))
+
+    removed_orphan = False
+    for existing in list(dep_dir.rglob("*.npy")):
+        rel_key = existing.relative_to(dep_dir).with_suffix("").as_posix()
+        if rel_key not in valid_keys:
+            existing.unlink(missing_ok=True)
+            removed_orphan = True
+
+    def _commit_manifest() -> None:
+        recorded = {
+            rel_stem: current_sigs[rel_stem]
+            for rel_stem, _ in image_paths
+            if (dep_dir / f"{rel_stem}.npy").is_file()
+        }
+        _write_cache_manifest(manifest_path, {"version": 1, "config": cfg_key, "frames": recorded})
+
     if not missing:
+        if removed_orphan:
+            _commit_manifest()
         print(f"[capture_to_splat] Reusing {len(image_paths)} cached DA3 disparity maps in {dep_dir}")
         return dep_dir
 
     if backend_fn is not None:
         backend_fn(missing, dep_dir)
+        _commit_manifest()
         return dep_dir
 
     if coreml_path is not None:
@@ -459,6 +559,7 @@ def generate_monocular_depths(
             return None
         try:
             run_depth_anything_v3_coreml(missing, dep_dir, coreml_path)
+            _commit_manifest()
             print(f"[capture_to_splat] Generated {len(missing)} DA3 CoreML disparity maps -> {dep_dir}")
             return dep_dir
         except Exception as exc:
@@ -481,6 +582,7 @@ def generate_monocular_depths(
 
     try:
         run_depth_anything_v3_mps(missing, dep_dir, model_id=model_id, batch_size=batch_size)
+        _commit_manifest()
         print(f"[capture_to_splat] Generated {len(missing)} DA3 MPS disparity maps -> {dep_dir}")
         return dep_dir
     except Exception as exc:

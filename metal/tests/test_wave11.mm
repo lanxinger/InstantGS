@@ -335,6 +335,37 @@ void test_2_depth_distortion_loss(MetalContext& ctx) {
     for (uint32_t i = 0; i < P; ++i) max_leak = std::max(max_leak, double(std::fabs(go.data_as<float>()[i])));
     check(max_leak == 0.0, "Masked pixels must produce zero depth-distortion gradient");
 
+    // Non-multiple-of-16 masked edge-tile safety check (catches unguarded mask_u8[pix] OOB reads).
+    {
+        const uint32_t Wo = 21u, Ho = 19u;
+        const size_t pxo = size_t(Wo) * Ho;
+        const CameraParams camo = cam;
+        MetalBuffer po_chw, po_d, po_n;
+        MetalBuffer dlo_pix = ctx.make_buffer(pxo * 3u * sizeof(float));
+        MetalBuffer dlo_d   = ctx.make_buffer(pxo * sizeof(float));
+        MetalBuffer dlo_n   = ctx.make_buffer(pxo * 3u * sizeof(float));
+        MetalBuffer mask_o  = ctx.make_buffer(pxo);
+        std::memset(dlo_pix.data(), 0, pxo * 3u * sizeof(float));
+        std::memset(dlo_d.data(), 0, pxo * sizeof(float));
+        std::memset(dlo_n.data(), 0, pxo * 3u * sizeof(float));
+        std::memset(mask_o.data(), 0, pxo);
+        upload(means, scales, rots, ops);
+        rast.forward_training_prepare(camo, Wo, Ho, 1.0f, po_chw, nullptr, false);
+        void* cb = ctx.begin_command_buffer();
+        void* enc = ctx.begin_compute_encoder(cb);
+        rast.encode_compute_projected_normals(enc, camo, Wo, Ho, 1.0f);
+        rast.encode_forward_training_render_depth_normal(enc, Wo, Ho, bg, po_chw, po_d, po_n);
+        rast.encode_backward_render_depth_normal(enc, Wo, Ho, bg, dlo_pix, dlo_d, po_d, dlo_n,
+                                                  proj_g, gd_p, gn_p, false, distort_w, &mask_o);
+        rast.encode_backward_preprocess(enc, camo, Wo, Ho, 1.0f, proj_g, gm, gs_b, gr, go, gdc, grst, &gd_p);
+        MetalContext::end_compute_encoder(enc);
+        MetalContext::commit_and_wait(cb);
+        double odd_leak = 0.0;
+        for (uint32_t i = 0; i < P * 3u; ++i) odd_leak = std::max(odd_leak, double(std::fabs(gm.data_as<float>()[i])));
+        for (uint32_t i = 0; i < P; ++i) odd_leak = std::max(odd_leak, double(std::fabs(go.data_as<float>()[i])));
+        check(odd_leak == 0.0, "Non-multiple-of-16 masked edge tiles must produce zero distortion gradient");
+    }
+
     // 2-layer depth collapse optimization check.
     std::vector<float> m2 = {0.0f, 0.0f, 0.8f, 0.0f, 0.0f, -0.8f};
     std::vector<float> s2 = {std::log(0.6f), std::log(0.6f), -12.0f, std::log(0.6f), std::log(0.6f), -12.0f};
@@ -443,10 +474,12 @@ void test_4_da3_disparity_loader(MetalContext& ctx) {
         "    for stem, p in items:\n"
         "        yy = np.linspace(1.0, 5.0, 32, dtype=np.float32)[:, None]\n"
         "        d = np.broadcast_to(yy, (32, 48)).copy()\n"
-        "        np.save(out_d / f'{stem}.npy', c2s.depth_to_disparity(d))\n"
+        "        dst = out_d / f'{stem}.npy'\n"
+        "        dst.parent.mkdir(parents=True, exist_ok=True)\n"
+        "        np.save(dst, c2s.depth_to_disparity(d))\n"
         "dep_dir = c2s.generate_monocular_depths(root, root, mode='on', backend_fn=mock_da3)\n"
-        "assert dep_dir is not None and len(list(dep_dir.glob('*.npy'))) == 2\n"
-        "arr = np.load(dep_dir / 'f_0.npy')\n"
+        "assert dep_dir is not None and len(list(dep_dir.rglob('*.npy'))) == 2\n"
+        "arr = np.load(dep_dir / 'images' / 'f_0.npy')\n"
         "assert arr.dtype == np.float32 and arr.shape == (32, 48) and arr[0,0] > arr[-1,0] > 0.0\n";
     const std::string cmd = py + " -c \"" + script + "\"";
     check(std::system(cmd.c_str()) == 0, "capture_to_splat DA3 disparity generation failed");
@@ -455,9 +488,69 @@ void test_4_da3_disparity_loader(MetalContext& ctx) {
     opts.depths_dir = dir + "/_da3_depths";
     const auto scene = load_scene(ctx, dir, opts);
     check(scene.depth_view_count == 2u, "colmap_loader must ingest both DA3 .npy disparity maps");
-    std::printf("[Test 4] DA3 mock disparity .npy -> colmap_loader ingested %zu views cleanly\n",
-                scene.depth_view_count);
+
+    // Multi-camera duplicate-basename & cache-invalidation regression check.
+    const std::string mdir = "/tmp/igs_w11_da3_multicam";
+    std::filesystem::remove_all(mdir);
+    std::filesystem::create_directories(mdir + "/cam1");
+    std::filesystem::create_directories(mdir + "/cam2");
+    const std::string mscript =
+        "import json, sys, numpy as np\n"
+        "from pathlib import Path\n"
+        "from PIL import Image\n"
+        "sys.path.insert(0, 'metal/scripts')\n"
+        "import capture_to_splat as c2s\n"
+        "root = Path('" + mdir + "')\n"
+        "Image.fromarray(np.full((32, 48, 3), 50, dtype=np.uint8)).save(root / 'cam1' / '000.png')\n"
+        "Image.fromarray(np.full((32, 48, 3), 200, dtype=np.uint8)).save(root / 'cam2' / '000.png')\n"
+        "frames = [\n"
+        "    {'file_path': 'cam1/000.png', 'transform_matrix': np.eye(4).tolist()},\n"
+        "    {'file_path': 'cam2/000.png', 'transform_matrix': np.eye(4).tolist()},\n"
+        "]\n"
+        "(root / 'transforms.json').write_text(json.dumps({'w':48,'h':32,'fl_x':40.0,'fl_y':40.0,'cx':24.0,'cy':16.0,'frames':frames}))\n"
+        "calls = []\n"
+        "def mock_cam(items, out_d):\n"
+        "    calls.append([k for k, _ in items])\n"
+        "    for stem, p in items:\n"
+        "        val = float(np.asarray(Image.open(p))[0, 0, 0]) / 100.0 + 1.0\n"
+        "        dst = out_d / f'{stem}.npy'\n"
+        "        dst.parent.mkdir(parents=True, exist_ok=True)\n"
+        "        np.save(dst, np.full((32, 48), val, dtype=np.float32))\n"
+        "dep_dir = c2s.generate_monocular_depths(root, root, mode='on', model_id='m1', backend_fn=mock_cam)\n"
+        "assert len(calls) == 1 and sorted(calls[0]) == ['cam1/000', 'cam2/000'], calls\n"
+        "v1 = float(np.load(dep_dir / 'cam1' / '000.npy')[0, 0])\n"
+        "v2 = float(np.load(dep_dir / 'cam2' / '000.npy')[0, 0])\n"
+        "assert abs(v1 - 1.5) < 1e-4 and abs(v2 - 3.0) < 1e-4, (v1, v2)\n"
+        "# Identical source + config must reuse cache.\n"
+        "c2s.generate_monocular_depths(root, root, mode='on', model_id='m1', backend_fn=mock_cam)\n"
+        "assert len(calls) == 1, 'Expected cache reuse on unchanged frames'\n"
+        "# Mutating one image must invalidate only that frame.\n"
+        "Image.fromarray(np.full((32, 48, 3), 120, dtype=np.uint8)).save(root / 'cam1' / '000.png')\n"
+        "c2s.generate_monocular_depths(root, root, mode='on', model_id='m1', backend_fn=mock_cam)\n"
+        "assert len(calls) == 2 and calls[1] == ['cam1/000'], calls\n"
+        "v1b = float(np.load(dep_dir / 'cam1' / '000.npy')[0, 0])\n"
+        "assert abs(v1b - 2.2) < 1e-4, v1b\n"
+        "# Changing model_id must invalidate all cached maps.\n"
+        "c2s.generate_monocular_depths(root, root, mode='on', model_id='m2', backend_fn=mock_cam)\n"
+        "assert len(calls) == 3 and sorted(calls[2]) == ['cam1/000', 'cam2/000'], calls\n";
+    check(std::system((py + " -c \"" + mscript + "\"").c_str()) == 0,
+          "capture_to_splat multi-cam & cache-invalidation check failed");
+
+    SceneLoadOptions mopts{};
+    mopts.depths_dir = mdir + "/_da3_depths";
+    const auto mscene = load_scene(ctx, mdir, mopts);
+    check(mscene.depth_view_count == 2u, "colmap_loader must ingest both multi-camera depth maps");
+    float d0 = 0.0f, d1 = 0.0f;
+    for (const auto& v : mscene.train_views) {
+        if (v.depth_path.find("cam1/000.npy") != std::string::npos) d0 = v.depth_f32.data_as<float>()[0];
+        if (v.depth_path.find("cam2/000.npy") != std::string::npos) d1 = v.depth_f32.data_as<float>()[0];
+    }
+    check(std::fabs(d0 - 2.2f) < 1e-3f && std::fabs(d1 - 3.0f) < 1e-3f,
+          "Multi-camera views must receive their own distinct disparity maps");
+    std::printf("[Test 4] DA3 mock disparity .npy -> colmap_loader ingested %zu views cleanly; multi-cam (%.2f, %.2f) + cache invalidation OK\n",
+                scene.depth_view_count, d0, d1);
     std::filesystem::remove_all(dir);
+    std::filesystem::remove_all(mdir);
 }
 
 }  // namespace

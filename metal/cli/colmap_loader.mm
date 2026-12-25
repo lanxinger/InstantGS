@@ -1956,7 +1956,22 @@ void append_views_from_transforms_json(
                         else if (fs::is_regular_file(pf.depth_path)) depth_full = pf.depth_path;
                         else throw std::runtime_error("Depth file listed in transforms.json not found: " + pf.depth_path);
                     } else {
-                        depth_full = resolve_depth_path(depths_folder, fs::path(pf.file_path).filename().string());
+                        const fs::path fp_path = fs::path(pf.file_path).lexically_normal();
+                        if (!fp_path.is_absolute()) {
+                            const std::string rel_str = fp_path.generic_string();
+                            if (rel_str != fp_path.filename().generic_string()) {
+                                depth_full = resolve_depth_path(depths_folder, rel_str);
+                            }
+                        } else {
+                            std::error_code ec;
+                            const fs::path rel_p = fs::relative(fp_path, root_dir, ec);
+                            if (!ec && !rel_p.empty() && rel_p.generic_string().rfind("..", 0) != 0) {
+                                depth_full = resolve_depth_path(depths_folder, rel_p.generic_string());
+                            }
+                        }
+                        if (depth_full.empty()) {
+                            depth_full = resolve_depth_path(depths_folder, fp_path.filename().string());
+                        }
                     }
                 }
 

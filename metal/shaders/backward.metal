@@ -560,8 +560,8 @@ kernel void backward_render_depth_normal(
         ? float3(dL_dnormal[pix], dL_dnormal[plane + pix], dL_dnormal[2u * plane + pix])
         : float3(0.0f);
 
-    const bool unmasked = (u.has_mask == 0u) || (mask_u8[pix] > 127u);
-    const float w_dist = (inside && unmasked && u.distort_weight > 0.0f) ? u.distort_weight : 0.0f;
+    const bool unmasked = inside && ((u.has_mask == 0u) || (mask_u8[pix] > 127u));
+    const float w_dist = (unmasked && u.distort_weight > 0.0f) ? u.distort_weight : 0.0f;
     const float M_total = (w_dist > 0.0f) ? dist_meta[pix].x : 0.0f;
 
     const bool active_pix = inside && (dL_dpix.x != 0.0f || dL_dpix.y != 0.0f || dL_dpix.z != 0.0f ||
