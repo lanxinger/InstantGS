@@ -2348,8 +2348,8 @@ void init_points_from_depth_or_random(ColmapScene& scene, size_t target_pts = 16
             if (!dptr || !cptr || w == 0 || h == 0) continue;
             const double fx = double(w) / (2.0 * double(v.camera.tan_fovx));
             const double fy = double(h) / (2.0 * double(v.camera.tan_fovy));
-            const double cx = 0.5 * double(w - 1u);
-            const double cy = 0.5 * double(h - 1u);
+            const double cx = static_cast<double>(camera_cx_px(v.camera, w));
+            const double cy = static_cast<double>(camera_cy_px(v.camera, h));
             const size_t plane = size_t(w) * h;
             const uint32_t step = std::max(1u, static_cast<uint32_t>(std::sqrt(double(plane) / double(per_view))));
             // C2W rotation is v.rotation (row-major), camera center is v.position.

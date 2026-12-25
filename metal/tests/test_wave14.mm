@@ -231,8 +231,15 @@ void test_live_session_resume_and_eval(MetalContext& ctx) {
     cfg.iterations = 40;
     cfg.quality_preset = QualityPreset::Fast;
     cfg.use_mip_splatting = true;
+    cfg.opt_poses = true;
+    cfg.pose_from_iter = 0;
+    cfg.pose_lr_init = 1.0e-3f;
+    cfg.pose_lr_final = 1.0e-3f;
     apply_training_schedule(cfg);
 
+    std::vector<float> saved_scales, saved_ops;
+    std::vector<std::array<float, 16>> saved_viewmats;
+    float saved_filter3d_0 = 0.0f;
     {
         auto sc = load_scene(ctx, (tmp / "ds").string(), lo);
         MetalRasterizer rast(ctx);
@@ -240,6 +247,15 @@ void test_live_session_resume_and_eval(MetalContext& ctx) {
         sess.step(40);
         check(sess.iteration() == 40u, "First phase should reach iter 40");
         check(sess.eval_history().size() == 2u, "Expected 2 periodic eval samples (20, 40)");
+        const uint32_t P = rast.gaussian_count();
+        saved_scales.assign(rast.scales_raw_buf().data_as<float>(), rast.scales_raw_buf().data_as<float>() + size_t(P) * 3u);
+        saved_ops.assign(rast.opacities_buf().data_as<float>(), rast.opacities_buf().data_as<float>() + P);
+        saved_filter3d_0 = rast.filter_3d_var_buf().data_as<float>()[0];
+        for (const auto& v : sess.scene().train_views) {
+            std::array<float, 16> vm{};
+            std::memcpy(vm.data(), v.camera.viewmatrix, sizeof(vm));
+            saved_viewmats.push_back(vm);
+        }
         sess.save_checkpoint(out_dir.string());
     }
 
@@ -257,13 +273,47 @@ void test_live_session_resume_and_eval(MetalContext& ctx) {
         LiveTrainSession sess(ctx, rast, std::move(sc), cfg2, true, true, true, false, 0, out_dir.string(), false, 15);
         check(sess.resumed() && sess.start_iteration() == 40u && sess.iteration() == 40u,
               "Resumed session metadata mismatch");
+        // Verify unbaked raw scales/opacities restored bit-exact (zero double-bake from Mip-Splatting).
+        const float* rs = rast.scales_raw_buf().data_as<float>();
+        const float* ro = rast.opacities_buf().data_as<float>();
+        float max_sc_err = 0.0f, max_op_err = 0.0f;
+        for (size_t i = 0; i < saved_scales.size(); ++i) max_sc_err = std::max(max_sc_err, std::fabs(rs[i] - saved_scales[i]));
+        for (size_t i = 0; i < saved_ops.size(); ++i) max_op_err = std::max(max_op_err, std::fabs(ro[i] - saved_ops[i]));
+        check(max_sc_err == 0.0f && max_op_err == 0.0f,
+              "Mip-Splatting resume params drifted (double-bake?): sc=" + std::to_string(max_sc_err) +
+              " op=" + std::to_string(max_op_err));
+        const float resumed_f3d = rast.filter_3d_var_buf().data_as<float>()[0];
+        check(std::isfinite(resumed_f3d) && resumed_f3d > 0.0f,
+              "filter_3d_var invalid after resume");
+        // Verify refined camera poses (opt_poses) restored bit-exact before stepping.
+        check(sess.scene().train_views.size() == saved_viewmats.size(), "Train view count mismatch on resume");
+        float max_pose_err = 0.0f;
+        for (size_t vi = 0; vi < saved_viewmats.size(); ++vi) {
+            for (int k = 0; k < 16; ++k) {
+                max_pose_err = std::max(max_pose_err, std::fabs(sess.scene().train_views[vi].camera.viewmatrix[k] - saved_viewmats[vi][k]));
+            }
+        }
+        check(max_pose_err == 0.0f, "Refined opt_poses viewmatrix not restored on resume: err=" + std::to_string(max_pose_err));
+        // Confirm recomputing 3D filter on resumed raw state + refined poses is idempotent (no double-bake drift).
+        std::vector<CameraParams> rcams;
+        std::vector<uint32_t> rws, rhs;
+        for (const auto& v : sess.scene().train_views) {
+            rcams.push_back(v.camera); rws.push_back(v.width); rhs.push_back(v.height);
+        }
+        rast.compute_3d_filter(rcams, rws, rhs, cfg2.mip_3d_filter_size);
+        const float recomputed_f3d = rast.filter_3d_var_buf().data_as<float>()[0];
+        check(std::fabs(recomputed_f3d - resumed_f3d) < 1e-6f,
+              "filter_3d_var not idempotent after resume: " + std::to_string(resumed_f3d) +
+              " vs " + std::to_string(recomputed_f3d));
+        // Silence unused saved_filter3d_0 while reporting drift from refined poses.
+        (void)saved_filter3d_0;
         sess.step(30);
         check(sess.iteration() == 70u && sess.is_finished(), "Resumed session should finish at iter 70");
         check(sess.eval_history().size() == 3u, "Expected 3 eval samples after resume (45, 60, 70)");
         for (const auto& es : sess.eval_history()) {
             check(std::isfinite(es.test_psnr) && std::isfinite(es.test_ssim), "Non-finite eval metric");
         }
-        std::printf("  OK  resumed %u -> %u iters, final test_PSNR=%.2f dB, test_SSIM=%.4f\n",
+        std::printf("  OK  resumed %u -> %u iters (raw Mip+opt_poses bit-exact), final test_PSNR=%.2f dB, test_SSIM=%.4f\n",
                     sess.start_iteration(), sess.iteration(),
                     sess.eval_history().back().test_psnr, sess.eval_history().back().test_ssim);
     }

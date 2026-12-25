@@ -109,16 +109,6 @@ LiveTrainSession::LiveTrainSession(
         rast_.upload_gaussians(gs);
     }
 
-    all_train_cams_.reserve(scene_.train_views.size());
-    all_train_w_.reserve(scene_.train_views.size());
-    all_train_h_.reserve(scene_.train_views.size());
-    for (const auto& v : scene_.train_views) {
-        all_train_cams_.push_back(v.camera);
-        all_train_w_.push_back(v.width);
-        all_train_h_.push_back(v.height);
-    }
-    recompute_3d_filter();
-
     trainer_ = std::make_unique<MetalTrainer>(ctx_, rast_);
     trainer_->set_fp16_sh_moments(fp16_sh_moments);
     if (cfg_.use_bilagrid) {
@@ -127,8 +117,10 @@ LiveTrainSession::LiveTrainSession(
         trainer_->init_appearance(static_cast<uint32_t>(scene_.train_views.size()));
     }
     if (loaded_resume) {
+        // Restore moments, raw unbaked scales/opacities (IGSR), and refined camera poses (IGSP)
+        // BEFORE building all_train_cams_, calling recompute_3d_filter(), or initializing pose_opt_.
         if (!res_opt.empty()) {
-            if (trainer_->load_optimizer_state(res_opt, &res_cbm, &res_sh)) {
+            if (trainer_->load_optimizer_state(res_opt, &res_cbm, &res_sh, &scene_.train_views)) {
                 rast_.set_compact_box_mult(res_cbm);
                 rast_.set_sh_degree(std::min(res_sh, cfg_.max_sh_degree));
                 if (res_iter == 0u) res_iter = trainer_->step();
@@ -160,6 +152,17 @@ LiveTrainSession::LiveTrainSession(
         }
         rng_.seed(42u + iter_ * 2654435761u);
     }
+
+    all_train_cams_.reserve(scene_.train_views.size());
+    all_train_w_.reserve(scene_.train_views.size());
+    all_train_h_.reserve(scene_.train_views.size());
+    for (const auto& v : scene_.train_views) {
+        all_train_cams_.push_back(v.camera);
+        all_train_w_.push_back(v.width);
+        all_train_h_.push_back(v.height);
+    }
+    recompute_3d_filter();
+
     density_ = std::make_unique<DensityManager>(ctx_, rast_, *trainer_);
     if (cfg_.opt_poses) {
         pose_opt_.init(scene_.train_views);
@@ -468,7 +471,7 @@ void LiveTrainSession::save_checkpoint(const std::string& model_dir) const {
     const std::string ply_out = iter_dir + "/point_cloud.ply";
     trainer_->export_ply(ply_out);
     if (save_resume_) {
-        trainer_->save_optimizer_state(iter_dir + "/optimizer.bin");
+        trainer_->save_optimizer_state(iter_dir + "/optimizer.bin", cfg_.opt_poses ? &scene_.train_views : nullptr);
     }
 }
 

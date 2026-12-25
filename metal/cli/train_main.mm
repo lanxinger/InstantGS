@@ -447,6 +447,30 @@ int main(int argc, char** argv) {
             rast.upload_gaussians(gs);
         }
 
+        igs_metal::MetalTrainer trainer(ctx, rast);
+        trainer.set_fp16_sh_moments(fp16_sh);
+        if (cfg.use_bilagrid) {
+            trainer.init_bilagrid(static_cast<uint32_t>(scene.train_views.size()));
+        } else if (cfg.use_appearance) {
+            trainer.init_appearance(static_cast<uint32_t>(scene.train_views.size()));
+        }
+        bool loaded_opt = false;
+        if (!resume_path.empty()) {
+            // Restore moments, raw unbaked scales/opacities (IGSR), and refined camera poses (IGSP)
+            // BEFORE building all_train_cams, calling recompute_3d_filter(), or initializing pose_opt.
+            if (!res_opt.empty()) {
+                loaded_opt = trainer.load_optimizer_state(res_opt, &res_cbm, &res_sh, &scene.train_views);
+                if (loaded_opt) {
+                    rast.set_compact_box_mult(res_cbm);
+                    rast.set_sh_degree(std::min(res_sh, cfg.max_sh_degree));
+                    if (res_iter == 0u) res_iter = trainer.step();
+                }
+            }
+            std::printf("Resumed from %s at iter %u (gaussians=%u, sh=%u, opt=%s)\n",
+                        res_ply.c_str(), res_iter, rast.gaussian_count(), rast.sh_degree(),
+                        loaded_opt ? "restored" : "reset");
+        }
+
         std::vector<igs_metal::CameraParams> all_train_cams;
         std::vector<uint32_t> all_train_w, all_train_h;
         all_train_cams.reserve(scene.train_views.size());
@@ -464,27 +488,6 @@ int main(int argc, char** argv) {
         };
         recompute_3d_filter();
 
-        igs_metal::MetalTrainer trainer(ctx, rast);
-        trainer.set_fp16_sh_moments(fp16_sh);
-        if (cfg.use_bilagrid) {
-            trainer.init_bilagrid(static_cast<uint32_t>(scene.train_views.size()));
-        } else if (cfg.use_appearance) {
-            trainer.init_appearance(static_cast<uint32_t>(scene.train_views.size()));
-        }
-        bool loaded_opt = false;
-        if (!resume_path.empty()) {
-            if (!res_opt.empty()) {
-                loaded_opt = trainer.load_optimizer_state(res_opt, &res_cbm, &res_sh);
-                if (loaded_opt) {
-                    rast.set_compact_box_mult(res_cbm);
-                    rast.set_sh_degree(std::min(res_sh, cfg.max_sh_degree));
-                    if (res_iter == 0u) res_iter = trainer.step();
-                }
-            }
-            std::printf("Resumed from %s at iter %u (gaussians=%u, sh=%u, opt=%s)\n",
-                        res_ply.c_str(), res_iter, rast.gaussian_count(), rast.sh_degree(),
-                        loaded_opt ? "restored" : "reset");
-        }
         igs_metal::DensityManager density(ctx, rast, trainer);
         igs_metal::CameraPoseOptimizer pose_opt;
         if (cfg.opt_poses) {
@@ -813,7 +816,7 @@ int main(int argc, char** argv) {
         std::printf("Saved checkpoint to %s (%.2f MB)\n", ply_out.c_str(), ply_mb);
         if (save_resume) {
             const std::string opt_out = iter_dir + "/optimizer.bin";
-            trainer.save_optimizer_state(opt_out);
+            trainer.save_optimizer_state(opt_out, cfg.opt_poses ? &scene.train_views : nullptr);
             const double opt_mb = double(std::filesystem::file_size(opt_out)) / (1024.0 * 1024.0);
             std::printf("Saved optimizer state to %s (%.2f MB)\n", opt_out.c_str(), opt_mb);
         }
