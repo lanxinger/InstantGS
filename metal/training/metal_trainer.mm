@@ -58,7 +58,8 @@ uint32_t MetalTrainer::replay_indirect_b1_sync(const PendingIndirectStep& st, do
         void* cb = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb);
         rast_.encode_training_prepare_and_bin_indirect(enc, st.cam, st.width, st.height, st.scale_modifier, pred_chw_);
-        if (st.use_normal) {
+        const bool use_dn = (st.use_normal || st.use_distort);
+        if (use_dn) {
             rast_.encode_compute_projected_normals(enc, st.cam, st.width, st.height, st.scale_modifier);
             rast_.encode_forward_training_render_indirect(enc, st.width, st.height, st.bg, pred_chw_,
                                                           &pred_depth_, &pred_normal_);
@@ -85,19 +86,34 @@ uint32_t MetalTrainer::replay_indirect_b1_sync(const PendingIndirectStep& st, do
             encode_depth_loss(enc, pred_depth_, *st.depth, rast_.final_T_buf(), st.width, st.height,
                               st.depth_cfg, dL_ddepth_, st.mask);
         }
-        if (st.use_normal) {
-            encode_normal_consistency_loss(enc, pred_normal_, pred_depth_, rast_.final_T_buf(), st.cam,
-                                           st.width, st.height, st.lambda_normal, st.use_depth,
-                                           dL_dnormal_, dL_ddepth_, st.mask);
+        if (use_dn) {
+            const uint32_t denom_px = (st.mask && st.valid_pixels > 0u) ? st.valid_pixels : (st.width * st.height);
+            const float distort_w = st.use_distort ? (st.lambda_distort / float(std::max(1u, denom_px))) : 0.0f;
+            if (st.use_normal) {
+                encode_normal_consistency_loss(enc, pred_normal_, pred_depth_, rast_.final_T_buf(), st.cam,
+                                               st.width, st.height, st.lambda_normal, st.use_depth,
+                                               dL_dnormal_, dL_ddepth_, st.mask);
+            } else {
+                const size_t px = size_t(st.width) * size_t(st.height);
+                dL_dnormal_.resize(ctx_.mtl_device(), px * 3u * sizeof(float));
+                ctx_.encode_fill_buffer(enc, dL_dnormal_.binding(), px * 3u * sizeof(float), 0u, false);
+                if (!st.use_depth) {
+                    dL_ddepth_.resize(ctx_.mtl_device(), px * sizeof(float));
+                    ctx_.encode_fill_buffer(enc, dL_ddepth_.binding(), px * sizeof(float), 0u, false);
+                }
+            }
             rast_.encode_backward_render_depth_normal(enc, st.width, st.height, st.bg, dL_dpixels_, dL_ddepth_,
                                                       pred_depth_, dL_dnormal_, projected_grads_,
-                                                      grad_depth_proj_, grad_normal_proj_, true);
+                                                      grad_depth_proj_, grad_normal_proj_, true,
+                                                      distort_w, st.mask);
             rast_.encode_backward_preprocess_indirect(enc, st.cam, st.width, st.height, st.scale_modifier,
                                                       projected_grads_, grad_means3D_, grad_scales_,
                                                       grad_rotations_, grad_opacities_, grad_sh_dc_,
                                                       grad_sh_rest_, &grad_depth_proj_);
-            rast_.encode_backward_add_normal_grad(enc, st.cam, st.width, st.height, st.scale_modifier,
-                                                  grad_normal_proj_, grad_rotations_, true);
+            if (st.use_normal) {
+                rast_.encode_backward_add_normal_grad(enc, st.cam, st.width, st.height, st.scale_modifier,
+                                                      grad_normal_proj_, grad_rotations_, true);
+            }
         } else if (st.use_depth) {
             rast_.encode_backward_render_depth(enc, st.width, st.height, st.bg, dL_dpixels_, dL_ddepth_,
                                                pred_depth_, projected_grads_, grad_depth_proj_, true);
@@ -938,7 +954,11 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         const MetalBuffer* depth_ptr = (opts.depths && opts.depths->size() == 1u) ? (*opts.depths)[0] : nullptr;
         const bool use_depth = (depth_ptr != nullptr && depth_ptr->valid() && opts.depth_cfg.lambda_depth > 0.0f);
         const bool use_normal = (opts.lambda_normal > 0.0f);
+        const bool use_distort = (opts.lambda_distort > 0.0f);
+        const bool use_dn = (use_normal || use_distort);
         const uint32_t vp = (opts.valid_pixels && opts.valid_pixels->size() == 1u) ? (*opts.valid_pixels)[0] : 0u;
+        const uint32_t denom_px = (mask_ptr && vp > 0u) ? vp : (vw * vh);
+        const float distort_w = use_distort ? (opts.lambda_distort / float(std::max(1u, denom_px))) : 0.0f;
         const uint32_t view_id = (use_bg || use_app) ? (*opts.view_ids)[0] : 0u;
         const bool can_fuse_all = opts.fuse_single_view && !opts.post_view_stats;
         const bool use_async = opts.async_pipeline && can_fuse_all;
@@ -954,7 +974,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                 void* cb = ctx_.begin_command_buffer();
                 void* enc = ctx_.begin_compute_encoder(cb);
                 rast_.encode_training_prepare_and_bin_indirect(enc, cams[0], vw, vh, opts.scale_modifier, pred_chw_);
-                if (use_normal) {
+                if (use_dn) {
                     rast_.encode_compute_projected_normals(enc, cams[0], vw, vh, opts.scale_modifier);
                     rast_.encode_forward_training_render_indirect(enc, vw, vh, bg, pred_chw_, &pred_depth_, &pred_normal_);
                 } else {
@@ -975,19 +995,32 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     encode_depth_loss(enc, pred_depth_, *depth_ptr, rast_.final_T_buf(), vw, vh,
                                       opts.depth_cfg, dL_ddepth_, mask_ptr);
                 }
-                if (use_normal) {
-                    encode_normal_consistency_loss(enc, pred_normal_, pred_depth_, rast_.final_T_buf(), cams[0],
-                                                   vw, vh, opts.lambda_normal, use_depth,
-                                                   dL_dnormal_, dL_ddepth_, mask_ptr);
+                if (use_dn) {
+                    if (use_normal) {
+                        encode_normal_consistency_loss(enc, pred_normal_, pred_depth_, rast_.final_T_buf(), cams[0],
+                                                       vw, vh, opts.lambda_normal, use_depth,
+                                                       dL_dnormal_, dL_ddepth_, mask_ptr);
+                    } else {
+                        const size_t px = size_t(vw) * size_t(vh);
+                        dL_dnormal_.resize(ctx_.mtl_device(), px * 3u * sizeof(float));
+                        ctx_.encode_fill_buffer(enc, dL_dnormal_.binding(), px * 3u * sizeof(float), 0u, false);
+                        if (!use_depth) {
+                            dL_ddepth_.resize(ctx_.mtl_device(), px * sizeof(float));
+                            ctx_.encode_fill_buffer(enc, dL_ddepth_.binding(), px * sizeof(float), 0u, false);
+                        }
+                    }
                     rast_.encode_backward_render_depth_normal(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
                                                               pred_depth_, dL_dnormal_, projected_grads_,
-                                                              grad_depth_proj_, grad_normal_proj_, true);
+                                                              grad_depth_proj_, grad_normal_proj_, true,
+                                                              distort_w, mask_ptr);
                     rast_.encode_backward_preprocess_indirect(enc, cams[0], vw, vh, opts.scale_modifier,
                                                               projected_grads_, grad_means3D_, grad_scales_,
                                                               grad_rotations_, grad_opacities_, grad_sh_dc_,
                                                               grad_sh_rest_, &grad_depth_proj_);
-                    rast_.encode_backward_add_normal_grad(enc, cams[0], vw, vh, opts.scale_modifier,
-                                                          grad_normal_proj_, grad_rotations_, true);
+                    if (use_normal) {
+                        rast_.encode_backward_add_normal_grad(enc, cams[0], vw, vh, opts.scale_modifier,
+                                                              grad_normal_proj_, grad_rotations_, true);
+                    }
                 } else if (use_depth) {
                     rast_.encode_backward_render_depth(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
                                                        pred_depth_, projected_grads_, grad_depth_proj_, true);
@@ -1035,7 +1068,9 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     pending_retry_.use_bilagrid = use_bg;
                     pending_retry_.use_depth = use_depth;
                     pending_retry_.use_normal = use_normal;
+                    pending_retry_.use_distort = use_distort;
                     pending_retry_.lambda_normal = opts.lambda_normal;
+                    pending_retry_.lambda_distort = opts.lambda_distort;
                     pending_retry_.view_id = view_id;
                     pending_retry_.encode_step_stats = opts.encode_step_stats;
                     pending_handles_ = std::move(const_cast<BatchOptions&>(opts).pinned_handles);
@@ -1087,7 +1122,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
 
         void* cb = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb);
-        if (use_normal) {
+        if (use_dn) {
             rast_.encode_compute_projected_normals(enc, cams[0], vw, vh, opts.scale_modifier);
             rast_.encode_forward_training_render_depth_normal(enc, vw, vh, bg, pred_chw_, pred_depth_, pred_normal_, &ft);
         } else if (use_depth) {
@@ -1110,18 +1145,31 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
             encode_depth_loss(enc, pred_depth_, *depth_ptr, rast_.final_T_buf(), vw, vh,
                               opts.depth_cfg, dL_ddepth_, mask_ptr);
         }
-        if (use_normal) {
-            encode_normal_consistency_loss(enc, pred_normal_, pred_depth_, rast_.final_T_buf(), cams[0],
-                                           vw, vh, opts.lambda_normal, use_depth,
-                                           dL_dnormal_, dL_ddepth_, mask_ptr);
+        if (use_dn) {
+            if (use_normal) {
+                encode_normal_consistency_loss(enc, pred_normal_, pred_depth_, rast_.final_T_buf(), cams[0],
+                                               vw, vh, opts.lambda_normal, use_depth,
+                                               dL_dnormal_, dL_ddepth_, mask_ptr);
+            } else {
+                const size_t px = size_t(vw) * size_t(vh);
+                dL_dnormal_.resize(ctx_.mtl_device(), px * 3u * sizeof(float));
+                ctx_.encode_fill_buffer(enc, dL_dnormal_.binding(), px * 3u * sizeof(float), 0u, false);
+                if (!use_depth) {
+                    dL_ddepth_.resize(ctx_.mtl_device(), px * sizeof(float));
+                    ctx_.encode_fill_buffer(enc, dL_ddepth_.binding(), px * sizeof(float), 0u, false);
+                }
+            }
             rast_.encode_backward_render_depth_normal(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
                                                       pred_depth_, dL_dnormal_, projected_grads_,
-                                                      grad_depth_proj_, grad_normal_proj_);
+                                                      grad_depth_proj_, grad_normal_proj_, false,
+                                                      distort_w, mask_ptr);
             rast_.encode_backward_preprocess(enc, cams[0], vw, vh, opts.scale_modifier, projected_grads_,
                                              grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
                                              grad_sh_dc_, grad_sh_rest_, &grad_depth_proj_);
-            rast_.encode_backward_add_normal_grad(enc, cams[0], vw, vh, opts.scale_modifier,
-                                                  grad_normal_proj_, grad_rotations_, false);
+            if (use_normal) {
+                rast_.encode_backward_add_normal_grad(enc, cams[0], vw, vh, opts.scale_modifier,
+                                                      grad_normal_proj_, grad_rotations_, false);
+            }
         } else if (use_depth) {
             rast_.encode_backward_render_depth(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
                                                pred_depth_, projected_grads_, grad_depth_proj_);
@@ -1197,7 +1245,11 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         const MetalBuffer* depth_ptr = (opts.depths && opts.depths->size() == B) ? (*opts.depths)[v] : nullptr;
         const bool use_depth = (depth_ptr != nullptr && depth_ptr->valid() && opts.depth_cfg.lambda_depth > 0.0f);
         const bool use_normal = (opts.lambda_normal > 0.0f);
+        const bool use_distort = (opts.lambda_distort > 0.0f);
+        const bool use_dn = (use_normal || use_distort);
         const uint32_t vp = (opts.valid_pixels && opts.valid_pixels->size() == B) ? (*opts.valid_pixels)[v] : 0u;
+        const uint32_t denom_px = (mask_ptr && vp > 0u) ? vp : (vw * vh);
+        const float distort_w = use_distort ? (opts.lambda_distort / float(std::max(1u, denom_px))) : 0.0f;
         const uint32_t view_id = (use_bg || use_app) ? (*opts.view_ids)[v] : 0u;
 
         RenderTimings ft{};
@@ -1206,7 +1258,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
 
         void* cb = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb);
-        if (use_normal) {
+        if (use_dn) {
             rast_.encode_compute_projected_normals(enc, cams[v], vw, vh, opts.scale_modifier);
             rast_.encode_forward_training_render_depth_normal(enc, vw, vh, bg, pred_chw_, pred_depth_, pred_normal_, &ft);
         } else if (use_depth) {
@@ -1229,20 +1281,31 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
             encode_depth_loss(enc, pred_depth_, *depth_ptr, rast_.final_T_buf(), vw, vh,
                               opts.depth_cfg, dL_ddepth_, mask_ptr);
         }
-        if (use_normal) {
-            encode_normal_consistency_loss(enc, pred_normal_, pred_depth_, rast_.final_T_buf(), cams[v],
-                                           vw, vh, opts.lambda_normal, use_depth,
-                                           dL_dnormal_, dL_ddepth_, mask_ptr);
+        if (use_dn) {
+            if (use_normal) {
+                encode_normal_consistency_loss(enc, pred_normal_, pred_depth_, rast_.final_T_buf(), cams[v],
+                                               vw, vh, opts.lambda_normal, use_depth,
+                                               dL_dnormal_, dL_ddepth_, mask_ptr);
+            } else {
+                const size_t px = size_t(vw) * size_t(vh);
+                dL_dnormal_.resize(ctx_.mtl_device(), px * 3u * sizeof(float));
+                ctx_.encode_fill_buffer(enc, dL_dnormal_.binding(), px * 3u * sizeof(float), 0u, false);
+                if (!use_depth) {
+                    dL_ddepth_.resize(ctx_.mtl_device(), px * sizeof(float));
+                    ctx_.encode_fill_buffer(enc, dL_ddepth_.binding(), px * sizeof(float), 0u, false);
+                }
+            }
             rast_.encode_backward_render_depth_normal(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
                                                       pred_depth_, dL_dnormal_, projected_grads_,
-                                                      grad_depth_proj_, grad_normal_proj_);
+                                                      grad_depth_proj_, grad_normal_proj_, false,
+                                                      distort_w, mask_ptr);
         } else if (use_depth) {
             rast_.encode_backward_render_depth(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
                                                pred_depth_, projected_grads_, grad_depth_proj_);
         } else {
             rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_);
         }
-        const MetalBuffer* dg_ptr = (use_depth || use_normal) ? &grad_depth_proj_ : nullptr;
+        const MetalBuffer* dg_ptr = (use_depth || use_dn) ? &grad_depth_proj_ : nullptr;
         if (v == 0u) {
             rast_.encode_backward_preprocess(enc, cams[v], vw, vh, opts.scale_modifier, projected_grads_,
                                              acc_xyz_, acc_sc_, acc_rot_, acc_op_, acc_dc_, acc_rest_, dg_ptr);

@@ -1,6 +1,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#import <Metal/Metal.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include "metal/common/mesh_export.h"
@@ -260,7 +261,8 @@ TriangleMesh extract_tsdf_mesh(
     const std::vector<CameraParams>& cams,
     const std::vector<uint32_t>& widths,
     const std::vector<uint32_t>& heights,
-    const TSDFExtractConfig& cfg) {
+    const TSDFExtractConfig& cfg,
+    const std::vector<PhotoBakeView>* photo_views) {
     const uint32_t P = rast.gaussian_count();
     if (P == 0u || cams.empty()) return TriangleMesh{};
 
@@ -377,10 +379,48 @@ TriangleMesh extract_tsdf_mesh(
         decimate_mesh_qem(mesh, cfg.target_faces);
     }
     if (cfg.bake_texture && !mesh.faces.empty()) {
-        bake_mesh_uv_atlas(
-            mesh, cfg.atlas_res,
-            rgb_buf.data_as<float>(), weight_buf.data_as<float>(),
-            res_x, res_y, res_z, {min_x, min_y, min_z}, voxel_size);
+        if (cfg.photo_project) {
+            std::vector<PhotoBakeView> sel_views;
+            std::vector<std::vector<float>> rendered_imgs;
+            const uint32_t max_pv = std::max(1u, cfg.photo_views);
+            if (photo_views && !photo_views->empty()) {
+                const uint32_t nv = static_cast<uint32_t>(photo_views->size());
+                const uint32_t ns = std::min(nv, max_pv);
+                sel_views.reserve(ns);
+                for (uint32_t s = 0; s < ns; ++s) {
+                    const uint32_t vi = (ns == 1u) ? 0u : static_cast<uint32_t>((uint64_t(s) * (nv - 1u)) / (ns - 1u));
+                    const auto& pv = (*photo_views)[vi];
+                    if (pv.width > 0u && pv.height > 0u && (pv.rgb_chw_u8 || pv.rgb_chw_f32)) {
+                        sel_views.push_back(pv);
+                    }
+                }
+            } else {
+                const uint32_t ns = std::min(n_cams, max_pv);
+                sel_views.reserve(ns);
+                rendered_imgs.reserve(ns);
+                for (uint32_t s = 0; s < ns; ++s) {
+                    const uint32_t vi = (ns == 1u) ? 0u : static_cast<uint32_t>((uint64_t(s) * (n_cams - 1u)) / (ns - 1u));
+                    if (widths[vi] == 0u || heights[vi] == 0u) continue;
+                    rendered_imgs.emplace_back();
+                    rast.render_to_buffer(cams[vi], widths[vi], heights[vi], cfg.bg, cfg.scale_modifier, rendered_imgs.back());
+                    PhotoBakeView pv{};
+                    pv.cam = cams[vi];
+                    pv.width = widths[vi];
+                    pv.height = heights[vi];
+                    pv.rgb_chw_f32 = rendered_imgs.back().data();
+                    sel_views.push_back(pv);
+                }
+            }
+            bake_mesh_uv_atlas_multiview(
+                ctx, mesh, sel_views, cfg.atlas_res,
+                rgb_buf.data_as<float>(), weight_buf.data_as<float>(),
+                res_x, res_y, res_z, {min_x, min_y, min_z}, voxel_size);
+        } else {
+            bake_mesh_uv_atlas(
+                mesh, cfg.atlas_res,
+                rgb_buf.data_as<float>(), weight_buf.data_as<float>(),
+                res_x, res_y, res_z, {min_x, min_y, min_z}, voxel_size);
+        }
     }
     return mesh;
 }
@@ -1029,6 +1069,425 @@ void bake_mesh_uv_atlas(
         rgb_u8[i] = static_cast<uint8_t>(std::clamp(std::lround(img_rgb[i] * 255.0f), 0L, 255L));
     }
     out.texture_encoded = encode_rgb8_jpeg(rgb_u8.data(), res, res, 0.88f);
+    out.texture_mime = "image/jpeg";
+    mesh = std::move(out);
+}
+
+void bake_mesh_uv_atlas_multiview(
+    MetalContext& ctx,
+    TriangleMesh& mesh,
+    const std::vector<PhotoBakeView>& views,
+    uint32_t atlas_res,
+    const float* tsdf_rgb,
+    const float* tsdf_weight,
+    uint32_t res_x, uint32_t res_y, uint32_t res_z,
+    const std::array<float, 3>& origin,
+    float voxel_size) {
+    const size_t nf = mesh.faces.size();
+    if (nf == 0u || mesh.positions.empty()) return;
+    if (views.empty()) {
+        bake_mesh_uv_atlas(mesh, atlas_res, tsdf_rgb, tsdf_weight, res_x, res_y, res_z, origin, voxel_size);
+        return;
+    }
+
+    const bool has_colors = (mesh.colors.size() == mesh.positions.size());
+    const bool has_normals = (mesh.normals.size() == mesh.positions.size());
+    const bool has_tsdf = (tsdf_rgb != nullptr && tsdf_weight != nullptr &&
+                           res_x >= 2u && res_y >= 2u && res_z >= 2u && voxel_size > 0.0f);
+
+    const uint32_t num_cells = static_cast<uint32_t>((nf + 1u) / 2u);
+    const uint32_t grid_n = std::max(1u, static_cast<uint32_t>(std::ceil(std::sqrt(double(num_cells)))));
+    uint32_t res = std::max(64u, atlas_res);
+    if (res < grid_n * 4u && grid_n * 4u <= 4096u) {
+        res = grid_n * 4u;
+    }
+    const float cell_f = float(res) / float(grid_n);
+    const float pad = std::min(1.25f, std::max(0.5f, 0.10f * cell_f));
+    const float diag_pad = pad * 1.41421356f;
+    const size_t atlas_px = size_t(res) * size_t(res);
+
+    TriangleMesh out;
+    out.positions.resize(nf * 3u);
+    out.normals.resize(nf * 3u);
+    out.colors.resize(nf * 3u);
+    out.uvs.resize(nf * 3u);
+    out.faces.resize(nf);
+
+    MetalBuffer atlas_pos_buf = ctx.make_buffer(atlas_px * sizeof(float) * 4u);
+    MetalBuffer atlas_norm_buf = ctx.make_buffer(atlas_px * sizeof(float) * 4u);
+    MetalBuffer atlas_acc_buf = ctx.make_buffer(atlas_px * sizeof(float) * 4u);
+    std::memset(atlas_pos_buf.data(), 0, atlas_px * sizeof(float) * 4u);
+    std::memset(atlas_norm_buf.data(), 0, atlas_px * sizeof(float) * 4u);
+    std::memset(atlas_acc_buf.data(), 0, atlas_px * sizeof(float) * 4u);
+    float* ap_ptr = atlas_pos_buf.data_as<float>();
+    float* an_ptr = atlas_norm_buf.data_as<float>();
+
+    std::vector<float> fallback_rgb(atlas_px * 3u, 0.0f);
+    std::vector<uint8_t> valid(atlas_px, 0u);
+    std::vector<float> tri_verts(nf * 9u);
+
+    auto sample_tsdf_color = [&](const std::array<float, 3>& p, std::array<float, 3>& c_out) -> bool {
+        if (!has_tsdf) return false;
+        const float gx = (p[0] - origin[0]) / voxel_size - 0.5f;
+        const float gy = (p[1] - origin[1]) / voxel_size - 0.5f;
+        const float gz = (p[2] - origin[2]) / voxel_size - 0.5f;
+        const int x0 = std::clamp(int(std::floor(gx)), 0, int(res_x) - 2);
+        const int y0 = std::clamp(int(std::floor(gy)), 0, int(res_y) - 2);
+        const int z0 = std::clamp(int(std::floor(gz)), 0, int(res_z) - 2);
+        const float fx = std::clamp(gx - float(x0), 0.0f, 1.0f);
+        const float fy = std::clamp(gy - float(y0), 0.0f, 1.0f);
+        const float fz = std::clamp(gz - float(z0), 0.0f, 1.0f);
+        float wsum = 0.0f, cr = 0.0f, cg = 0.0f, cb = 0.0f;
+        for (int dz = 0; dz < 2; ++dz) {
+            const float wz = dz ? fz : (1.0f - fz);
+            for (int dy = 0; dy < 2; ++dy) {
+                const float wy = dy ? fy : (1.0f - fy);
+                for (int dx = 0; dx < 2; ++dx) {
+                    const float wx = dx ? fx : (1.0f - fx);
+                    const uint64_t idx = (uint64_t(z0 + dz) * uint64_t(res_y) + uint64_t(y0 + dy)) * uint64_t(res_x) + uint64_t(x0 + dx);
+                    const float vw = tsdf_weight[idx];
+                    if (vw <= 1.0e-5f) continue;
+                    const float wt = wx * wy * wz * vw;
+                    wsum += wt;
+                    cr += wt * tsdf_rgb[idx * 3u + 0u];
+                    cg += wt * tsdf_rgb[idx * 3u + 1u];
+                    cb += wt * tsdf_rgb[idx * 3u + 2u];
+                }
+            }
+        }
+        if (wsum <= 1.0e-5f) return false;
+        c_out = {std::clamp(cr / wsum, 0.0f, 1.0f),
+                 std::clamp(cg / wsum, 0.0f, 1.0f),
+                 std::clamp(cb / wsum, 0.0f, 1.0f)};
+        return true;
+    };
+
+    float bb_min[3] = {mesh.positions[0][0], mesh.positions[0][1], mesh.positions[0][2]};
+    float bb_max[3] = {bb_min[0], bb_min[1], bb_min[2]};
+    for (const auto& p : mesh.positions) {
+        for (int k = 0; k < 3; ++k) {
+            bb_min[k] = std::min(bb_min[k], p[k]);
+            bb_max[k] = std::max(bb_max[k], p[k]);
+        }
+    }
+
+    for (size_t fi = 0; fi < nf; ++fi) {
+        const auto& f = mesh.faces[fi];
+        const size_t base = fi * 3u;
+        out.faces[fi] = {uint32_t(base), uint32_t(base + 1u), uint32_t(base + 2u)};
+        for (int k = 0; k < 3; ++k) {
+            out.positions[base + k] = mesh.positions[f[k]];
+            out.normals[base + k] = has_normals ? mesh.normals[f[k]] : std::array<float, 3>{0.0f, 1.0f, 0.0f};
+            out.colors[base + k] = has_colors ? mesh.colors[f[k]] : std::array<float, 3>{0.8f, 0.8f, 0.8f};
+            tri_verts[fi * 9u + k * 3u + 0u] = out.positions[base + k][0];
+            tri_verts[fi * 9u + k * 3u + 1u] = out.positions[base + k][1];
+            tri_verts[fi * 9u + k * 3u + 2u] = out.positions[base + k][2];
+        }
+
+        double fn[3], fa2 = 0.0;
+        face_normal_vec(out.positions[base], out.positions[base + 1], out.positions[base + 2], fn, fa2);
+        const float fnx = (fa2 > 1e-18) ? float(fn[0]) : out.normals[base][0];
+        const float fny = (fa2 > 1e-18) ? float(fn[1]) : out.normals[base][1];
+        const float fnz = (fa2 > 1e-18) ? float(fn[2]) : out.normals[base][2];
+
+        const uint32_t cell = static_cast<uint32_t>(fi / 2u);
+        const uint32_t cx = cell % grid_n;
+        const uint32_t cy = cell / grid_n;
+        const float x0 = float(cx) * cell_f;
+        const float y0 = float(cy) * cell_f;
+        const float x1 = x0 + cell_f;
+        const float y1 = y0 + cell_f;
+
+        float tx[3], ty[3];
+        if ((fi & 1u) == 0u) {
+            tx[0] = x0 + pad; tx[1] = std::max(x0 + pad + 0.5f, x1 - pad - diag_pad); tx[2] = x0 + pad;
+            ty[0] = y0 + pad; ty[1] = y0 + pad; ty[2] = std::max(y0 + pad + 0.5f, y1 - pad - diag_pad);
+        } else {
+            tx[0] = x1 - pad; tx[1] = std::min(x1 - pad - 0.5f, x0 + pad + diag_pad); tx[2] = x1 - pad;
+            ty[0] = y1 - pad; ty[1] = y1 - pad; ty[2] = std::min(y1 - pad - 0.5f, y0 + pad + diag_pad);
+        }
+        for (int k = 0; k < 3; ++k) {
+            const float u = std::clamp(tx[k] / float(res), 0.0f, 1.0f);
+            const float v_top = std::clamp(ty[k] / float(res), 0.0f, 1.0f);
+            out.uvs[base + k] = {u, 1.0f - v_top};
+        }
+
+        const int min_px = std::clamp(int(std::floor(std::min({tx[0], tx[1], tx[2]}))), 0, int(res) - 1);
+        const int max_px = std::clamp(int(std::ceil(std::max({tx[0], tx[1], tx[2]}))), 0, int(res) - 1);
+        const int min_py = std::clamp(int(std::floor(std::min({ty[0], ty[1], ty[2]}))), 0, int(res) - 1);
+        const int max_py = std::clamp(int(std::ceil(std::max({ty[0], ty[1], ty[2]}))), 0, int(res) - 1);
+        const float denom = (ty[1] - ty[2]) * (tx[0] - tx[2]) + (tx[2] - tx[1]) * (ty[0] - ty[2]);
+        const bool deg_tri = (std::fabs(denom) < 1.0e-6f);
+        bool wrote_any = false;
+
+        auto write_texel = [&](int px, int py, float b0, float b1, float b2) {
+            const std::array<float, 3> wp = {
+                b0 * out.positions[base][0] + b1 * out.positions[base + 1][0] + b2 * out.positions[base + 2][0],
+                b0 * out.positions[base][1] + b1 * out.positions[base + 1][1] + b2 * out.positions[base + 2][1],
+                b0 * out.positions[base][2] + b1 * out.positions[base + 1][2] + b2 * out.positions[base + 2][2],
+            };
+            const size_t pidx = size_t(py) * size_t(res) + size_t(px);
+            ap_ptr[pidx * 4u + 0u] = wp[0];
+            ap_ptr[pidx * 4u + 1u] = wp[1];
+            ap_ptr[pidx * 4u + 2u] = wp[2];
+            ap_ptr[pidx * 4u + 3u] = 1.0f;
+            an_ptr[pidx * 4u + 0u] = fnx;
+            an_ptr[pidx * 4u + 1u] = fny;
+            an_ptr[pidx * 4u + 2u] = fnz;
+            an_ptr[pidx * 4u + 3u] = 0.0f;
+
+            std::array<float, 3> c{};
+            if (!sample_tsdf_color(wp, c)) {
+                c = {
+                    b0 * out.colors[base][0] + b1 * out.colors[base + 1][0] + b2 * out.colors[base + 2][0],
+                    b0 * out.colors[base][1] + b1 * out.colors[base + 1][1] + b2 * out.colors[base + 2][1],
+                    b0 * out.colors[base][2] + b1 * out.colors[base + 1][2] + b2 * out.colors[base + 2][2],
+                };
+            }
+            fallback_rgb[pidx * 3u + 0u] = c[0];
+            fallback_rgb[pidx * 3u + 1u] = c[1];
+            fallback_rgb[pidx * 3u + 2u] = c[2];
+            valid[pidx] = 1u;
+            wrote_any = true;
+        };
+
+        for (int py = min_py; py <= max_py; ++py) {
+            for (int px = min_px; px <= max_px; ++px) {
+                const float cxp = float(px) + 0.5f;
+                const float cyp = float(py) + 0.5f;
+                float b0 = 1.0f / 3.0f, b1 = 1.0f / 3.0f, b2 = 1.0f / 3.0f;
+                if (!deg_tri) {
+                    b0 = ((ty[1] - ty[2]) * (cxp - tx[2]) + (tx[2] - tx[1]) * (cyp - ty[2])) / denom;
+                    b1 = ((ty[2] - ty[0]) * (cxp - tx[2]) + (tx[0] - tx[2]) * (cyp - ty[2])) / denom;
+                    b2 = 1.0f - b0 - b1;
+                    if (b0 < -0.05f || b1 < -0.05f || b2 < -0.05f) continue;
+                    b0 = std::max(0.0f, b0); b1 = std::max(0.0f, b1); b2 = std::max(0.0f, b2);
+                    const float bs = b0 + b1 + b2;
+                    if (bs > 0.0f) { b0 /= bs; b1 /= bs; b2 /= bs; }
+                }
+                write_texel(px, py, b0, b1, b2);
+            }
+        }
+        if (!wrote_any) {
+            const int px = std::clamp(int((tx[0] + tx[1] + tx[2]) / 3.0f), 0, int(res) - 1);
+            const int py = std::clamp(int((ty[0] + ty[1] + ty[2]) / 3.0f), 0, int(res) - 1);
+            write_texel(px, py, 1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f);
+        }
+    }
+
+    // Hardware depth pass pipeline (legacy MTLCommandQueue) for exact triangle visibility testing.
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device();
+        id<MTLCommandQueue> rqueue = (__bridge id<MTLCommandQueue>)ctx.mtl_queue();
+        id<MTLLibrary> lib = (__bridge id<MTLLibrary>)ctx.mtl_library();
+        id<MTLFunction> vs = [lib newFunctionWithName:@"mesh_depth_vs"];
+        id<MTLFunction> fs = [lib newFunctionWithName:@"mesh_depth_fs"];
+        if (!vs || !fs) {
+            throw std::runtime_error("Missing mesh_depth_vs/mesh_depth_fs in metallib");
+        }
+        MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
+        rpd.vertexFunction = vs;
+        rpd.fragmentFunction = fs;
+        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
+        rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        NSError* err = nil;
+        id<MTLRenderPipelineState> rpso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+        if (!rpso) {
+            throw std::runtime_error(std::string("Failed creating mesh depth PSO: ") +
+                                     (err ? [[err localizedDescription] UTF8String] : "unknown"));
+        }
+        MTLDepthStencilDescriptor* dsd = [[MTLDepthStencilDescriptor alloc] init];
+        dsd.depthCompareFunction = MTLCompareFunctionLess;
+        dsd.depthWriteEnabled = YES;
+        id<MTLDepthStencilState> dss = [dev newDepthStencilStateWithDescriptor:dsd];
+
+        id<MTLBuffer> vbuf = [dev newBufferWithBytes:tri_verts.data()
+                                              length:tri_verts.size() * sizeof(float)
+                                             options:MTLResourceStorageModeShared];
+
+        id<MTLTexture> z_tex = nil;
+        id<MTLTexture> d_tex = nil;
+        uint32_t tex_w = 0u, tex_h = 0u;
+        MetalBuffer img_u8_buf = ctx.make_buffer(16u);
+        MetalBuffer img_f32_buf = ctx.make_buffer(16u);
+        MetalBuffer mask_buf = ctx.make_buffer(16u);
+        std::memset(img_u8_buf.data(), 0, 16u);
+        std::memset(img_f32_buf.data(), 0, 16u);
+        std::memset(mask_buf.data(), 0, 16u);
+
+        const float diag = std::sqrt(
+            std::pow(bb_max[0] - bb_min[0], 2.0f) +
+            std::pow(bb_max[1] - bb_min[1], 2.0f) +
+            std::pow(bb_max[2] - bb_min[2], 2.0f));
+        const float depth_eps = std::max(has_tsdf ? (voxel_size * 0.75f) : (diag * 0.005f), 1.0e-3f);
+
+        for (const auto& pv : views) {
+            if (pv.width == 0u || pv.height == 0u || (!pv.rgb_chw_u8 && !pv.rgb_chw_f32)) continue;
+            if (!z_tex || tex_w != pv.width || tex_h != pv.height) {
+                tex_w = pv.width;
+                tex_h = pv.height;
+                MTLTextureDescriptor* cd = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                 width:tex_w height:tex_h mipmapped:NO];
+                cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                cd.storageMode = MTLStorageModePrivate;
+                z_tex = [dev newTextureWithDescriptor:cd];
+
+                MTLTextureDescriptor* dd = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                 width:tex_w height:tex_h mipmapped:NO];
+                dd.usage = MTLTextureUsageRenderTarget;
+                dd.storageMode = MTLStorageModePrivate;
+                d_tex = [dev newTextureWithDescriptor:dd];
+            }
+
+            float max_vz = 1.0f;
+            const float* vm = pv.cam.viewmatrix;
+            for (int ix = 0; ix < 2; ++ix) {
+                const float wx = ix ? bb_max[0] : bb_min[0];
+                for (int iy = 0; iy < 2; ++iy) {
+                    const float wy = iy ? bb_max[1] : bb_min[1];
+                    for (int iz = 0; iz < 2; ++iz) {
+                        const float wz = iz ? bb_max[2] : bb_min[2];
+                        const float pz = vm[2] * wx + vm[6] * wy + vm[10] * wz + vm[14];
+                        max_vz = std::max(max_vz, pz);
+                    }
+                }
+            }
+            const float far_z = std::max(100.0f, max_vz * 2.0f + diag * 2.0f);
+            const float fx = float(pv.width) / (2.0f * pv.cam.tan_fovx);
+            const float fy = float(pv.height) / (2.0f * pv.cam.tan_fovy);
+            const float cx = 0.5f * float(pv.width - 1u);
+            const float cy = 0.5f * float(pv.height - 1u);
+
+            MeshDepthUniforms du{};
+            std::memcpy(du.viewmatrix, pv.cam.viewmatrix, sizeof(du.viewmatrix));
+            du.focal_x = fx; du.focal_y = fy; du.cx = cx; du.cy = cy;
+            du.near_z = IGS_NEAR_PLANE; du.far_z = far_z;
+            du.width = pv.width; du.height = pv.height;
+
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = z_tex;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(1.0e30, 0.0, 0.0, 1.0);
+            rp.depthAttachment.texture = d_tex;
+            rp.depthAttachment.loadAction = MTLLoadActionClear;
+            rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+            rp.depthAttachment.clearDepth = 1.0;
+
+            id<MTLCommandBuffer> rcb = [rqueue commandBuffer];
+            id<MTLRenderCommandEncoder> renc = [rcb renderCommandEncoderWithDescriptor:rp];
+            [renc setRenderPipelineState:rpso];
+            [renc setDepthStencilState:dss];
+            [renc setCullMode:MTLCullModeNone];
+            [renc setVertexBuffer:vbuf offset:0 atIndex:0];
+            [renc setVertexBytes:&du length:sizeof(du) atIndex:1];
+            [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:nf * 3u];
+            [renc endEncoding];
+            [rcb commit];
+            [rcb waitUntilCompleted];
+
+            const size_t pixels = size_t(pv.width) * size_t(pv.height);
+            const bool is_u8 = (pv.rgb_chw_u8 != nullptr);
+            if (is_u8) {
+                img_u8_buf.resize(ctx.mtl_device(), pixels * 3u);
+                std::memcpy(img_u8_buf.data(), pv.rgb_chw_u8, pixels * 3u);
+            } else {
+                img_f32_buf.resize(ctx.mtl_device(), pixels * 3u * sizeof(float));
+                std::memcpy(img_f32_buf.data(), pv.rgb_chw_f32, pixels * 3u * sizeof(float));
+            }
+            const bool has_mask = (pv.mask_u8 != nullptr);
+            if (has_mask) {
+                mask_buf.resize(ctx.mtl_device(), pixels);
+                std::memcpy(mask_buf.data(), pv.mask_u8, pixels);
+            }
+
+            MeshProjectUniforms pu{};
+            std::memcpy(pu.viewmatrix, pv.cam.viewmatrix, sizeof(pu.viewmatrix));
+            pu.cam_pos[0] = pv.cam.campos[0];
+            pu.cam_pos[1] = pv.cam.campos[1];
+            pu.cam_pos[2] = pv.cam.campos[2];
+            pu.cam_pos[3] = 1.0f;
+            pu.focal_x = fx; pu.focal_y = fy; pu.cx = cx; pu.cy = cy;
+            pu.width = pv.width; pu.height = pv.height;
+            pu.atlas_res = res;
+            pu.is_u8 = is_u8 ? 1u : 0u;
+            pu.has_mask = has_mask ? 1u : 0u;
+            pu.depth_eps = depth_eps;
+            pu.min_cos = 0.15f;
+
+            void* cb = ctx.begin_command_buffer();
+            void* enc = ctx.begin_compute_encoder(cb);
+            ctx.encode_compute_texture(
+                enc, "mesh_project_view_atlas",
+                {atlas_pos_buf.binding(), atlas_norm_buf.binding(),
+                 img_u8_buf.binding(), img_f32_buf.binding(),
+                 mask_buf.binding(), atlas_acc_buf.binding()},
+                {(__bridge void*)z_tex},
+                {{&pu, sizeof(pu)}},
+                res, res, 1, 16, 16, 1, false);
+            MetalContext::end_compute_encoder(enc);
+            MetalContext::commit_and_wait(cb);
+        }
+    }
+
+    const float* acc_ptr = atlas_acc_buf.data_as<float>();
+    std::vector<float> img_rgb = std::move(fallback_rgb);
+    for (size_t i = 0; i < atlas_px; ++i) {
+        if (!valid[i]) continue;
+        const float w = acc_ptr[i * 4u + 3u];
+        if (w > 1.0e-6f) {
+            const float inv_w = 1.0f / w;
+            img_rgb[i * 3u + 0u] = std::clamp(acc_ptr[i * 4u + 0u] * inv_w, 0.0f, 1.0f);
+            img_rgb[i * 3u + 1u] = std::clamp(acc_ptr[i * 4u + 1u] * inv_w, 0.0f, 1.0f);
+            img_rgb[i * 3u + 2u] = std::clamp(acc_ptr[i * 4u + 2u] * inv_w, 0.0f, 1.0f);
+        }
+    }
+
+    // 4-pass 8-neighbor gutter dilation so mip/bilinear filtering never samples black seams.
+    std::vector<float> next_rgb(img_rgb.size());
+    std::vector<uint8_t> next_valid(valid.size());
+    for (int pass = 0; pass < 4; ++pass) {
+        next_rgb = img_rgb;
+        next_valid = valid;
+        for (uint32_t y = 0; y < res; ++y) {
+            for (uint32_t x = 0; x < res; ++x) {
+                const size_t idx = size_t(y) * size_t(res) + size_t(x);
+                if (valid[idx]) continue;
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                int cnt = 0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    const int ny = int(y) + dy;
+                    if (ny < 0 || ny >= int(res)) continue;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int nx = int(x) + dx;
+                        if (nx < 0 || nx >= int(res) || (dx == 0 && dy == 0)) continue;
+                        const size_t nidx = size_t(ny) * size_t(res) + size_t(nx);
+                        if (!valid[nidx]) continue;
+                        r += img_rgb[nidx * 3u + 0u];
+                        g += img_rgb[nidx * 3u + 1u];
+                        b += img_rgb[nidx * 3u + 2u];
+                        ++cnt;
+                    }
+                }
+                if (cnt > 0) {
+                    next_rgb[idx * 3u + 0u] = r / float(cnt);
+                    next_rgb[idx * 3u + 1u] = g / float(cnt);
+                    next_rgb[idx * 3u + 2u] = b / float(cnt);
+                    next_valid[idx] = 1u;
+                }
+            }
+        }
+        img_rgb.swap(next_rgb);
+        valid.swap(next_valid);
+    }
+
+    std::vector<uint8_t> rgb_u8(atlas_px * 3u, 0u);
+    for (size_t i = 0; i < img_rgb.size(); ++i) {
+        rgb_u8[i] = static_cast<uint8_t>(std::clamp(std::lround(img_rgb[i] * 255.0f), 0L, 255L));
+    }
+    out.texture_encoded = encode_rgb8_jpeg(rgb_u8.data(), res, res, 0.92f);
     out.texture_mime = "image/jpeg";
     mesh = std::move(out);
 }

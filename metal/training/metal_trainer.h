@@ -59,6 +59,7 @@ struct BatchOptions {
     const std::vector<const MetalBuffer*>* depths = nullptr;
     DepthLossConfig depth_cfg{};
     float lambda_normal = 0.0f;
+    float lambda_distort = 0.0f;
     float scale_modifier = 1.0f;
     std::function<void(void* encoder, uint32_t v_idx, uint32_t vw, uint32_t vh)> encode_step_stats;
     std::function<void(uint32_t v_idx, uint32_t vw, uint32_t vh)> post_view_stats;
@@ -339,7 +340,9 @@ private:
         bool use_bilagrid = false;
         bool use_depth = false;
         bool use_normal = false;
+        bool use_distort = false;
         float lambda_normal = 0.0f;
+        float lambda_distort = 0.0f;
         uint32_t view_id = 0;
         std::function<void(void* encoder, uint32_t v_idx, uint32_t vw, uint32_t vh)> encode_step_stats;
     };

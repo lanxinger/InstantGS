@@ -512,7 +512,9 @@ kernel void backward_render_depth_normal(
     device atomic<float>* grad_depth_proj     [[buffer(12)]],
     device const float* dL_dnormal            [[buffer(13)]],
     device atomic<float>* grad_normal_proj    [[buffer(14)]],
-    constant BackwardRenderUniforms& u        [[buffer(15)]],
+    device const float2* dist_meta            [[buffer(15)]],
+    device const uint8_t* mask_u8             [[buffer(16)]],
+    constant BackwardRenderUniforms& u        [[buffer(17)]],
     uint2 tg_id                               [[threadgroup_position_in_grid]],
     uint2 local_xy                            [[thread_position_in_threadgroup]],
     uint local_rank                           [[thread_index_in_threadgroup]],
@@ -558,9 +560,14 @@ kernel void backward_render_depth_normal(
         ? float3(dL_dnormal[pix], dL_dnormal[plane + pix], dL_dnormal[2u * plane + pix])
         : float3(0.0f);
 
+    const bool unmasked = (u.has_mask == 0u) || (mask_u8[pix] > 127u);
+    const float w_dist = (inside && unmasked && u.distort_weight > 0.0f) ? u.distort_weight : 0.0f;
+    const float M_total = (w_dist > 0.0f) ? dist_meta[pix].x : 0.0f;
+
     const bool active_pix = inside && (dL_dpix.x != 0.0f || dL_dpix.y != 0.0f || dL_dpix.z != 0.0f ||
                                        g_D != 0.0f ||
-                                       dL_dN.x != 0.0f || dL_dN.y != 0.0f || dL_dN.z != 0.0f);
+                                       dL_dN.x != 0.0f || dL_dN.y != 0.0f || dL_dN.z != 0.0f ||
+                                       w_dist > 0.0f);
     const uint32_t last_c = active_pix ? n_contrib[pix] : 0u;
     const uint32_t sg_max_c = simd_max(last_c);
     if (lane == 0u) tg_max_c_arr[sg_id] = sg_max_c;
@@ -572,6 +579,8 @@ kernel void backward_render_depth_normal(
 
     float T = active_pix ? final_T[pix] : 0.0f;
     float accum_rec = dot(float3(u.bg_r, u.bg_g, u.bg_b), dL_dpix);
+    float A_after = 0.0f;
+    float B_after = 0.0f;
     const float inv_conic_scale = 2.0f / IGS_LOG2E;
 
     for (int batch_end = int(num_splats); batch_end > 0; batch_end -= int(IGS_BLOCK_SIZE)) {
@@ -638,7 +647,22 @@ kernel void backward_render_depth_normal(
 
                             const float z_k = shared_depth[j];
                             const float3 n_k = float3(shared_norm[j]);
-                            const float delta = dot(c.xyz, dL_dpix) + (z_k - D_pix) * g_D + dot(n_k, dL_dN) - accum_rec;
+                            float g_w_dist = 0.0f;
+                            if (w_dist > 0.0f) {
+                                const float z_pos = max(z_k, 0.0f);
+                                const float m_k = z_pos / (1.0f + z_pos);
+                                const float A_before = max(0.0f, W_acc - A_after - dch_dc);
+                                const float B_before = M_total - B_after - dch_dc * m_k;
+                                const float dA = A_before - A_after;
+                                g_w_dist = w_dist * 2.0f * (m_k * dA + (B_after - B_before));
+                                if (z_k > 0.0f) {
+                                    const float inv1pz = 1.0f / (1.0f + z_pos);
+                                    g_depth += w_dist * 2.0f * dch_dc * dA * inv1pz * inv1pz;
+                                }
+                                A_after += dch_dc;
+                                B_after += dch_dc * m_k;
+                            }
+                            const float delta = dot(c.xyz, dL_dpix) + (z_k - D_pix) * g_D + dot(n_k, dL_dN) + g_w_dist - accum_rec;
                             accum_rec += alpha * delta;
                             T = T_before;
 

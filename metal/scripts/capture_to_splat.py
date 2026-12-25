@@ -293,6 +293,203 @@ def detect_capture(src: Path, out_dir: Path, video_fps: float = 2.0, max_frames:
     )
 
 
+def depth_to_disparity(depth_f32):
+    """Converts Depth Anything V3 positive relative depth to strictly positive float32 disparity for pearson_disp."""
+    import numpy as np
+
+    arr = np.asarray(depth_f32, dtype=np.float32)
+    arr = np.where(np.isfinite(arr) & (arr > 0.0), arr, 0.0)
+    pos = arr[arr > 0.0]
+    if pos.size == 0:
+        return np.ones_like(arr, dtype=np.float32)
+    floor = max(1.0e-4, float(np.percentile(pos, 1)) * 0.1)
+    disp = np.where(arr > 0.0, 1.0 / np.maximum(arr, floor), 0.0).astype(np.float32)
+    return np.ascontiguousarray(disp)
+
+
+def _discover_dataset_images(dataset_dir: Path) -> list[tuple[str, Path]]:
+    """Returns list of (relative_stem_key, image_path) matching colmap_loader resolve_depth_path."""
+    results: list[tuple[str, Path]] = []
+    for name in ("transforms.json", "transforms_train.json"):
+        tf_path = dataset_dir / name
+        if tf_path.is_file():
+            tf = json.loads(tf_path.read_text())
+            seen: set[str] = set()
+            for f in tf.get("frames", []):
+                fp = f.get("file_path", "")
+                if not fp:
+                    continue
+                p = Path(fp)
+                if not p.is_absolute():
+                    p = dataset_dir / fp
+                if not p.is_file():
+                    for ext in (".jpg", ".jpeg", ".png"):
+                        cand = p.with_suffix(ext)
+                        if cand.is_file():
+                            p = cand
+                            break
+                if p.is_file():
+                    stem = p.stem
+                    if stem not in seen:
+                        seen.add(stem)
+                        results.append((stem, p))
+            if results:
+                return results
+    for cand_name in ("images", "images_2"):
+        img_dir = dataset_dir / cand_name
+        if img_dir.is_dir():
+            for p in sorted(img_dir.rglob("*")):
+                if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".tif", ".tiff"}:
+                    rel = p.relative_to(img_dir).with_suffix("").as_posix()
+                    results.append((rel, p))
+            if results:
+                return results
+    return results
+
+
+def _resize_depth_to(depth_arr, width: int, height: int):
+    import numpy as np
+    from PIL import Image
+
+    if depth_arr.shape[1] == width and depth_arr.shape[0] == height:
+        return np.ascontiguousarray(depth_arr, dtype=np.float32)
+    pil_d = Image.fromarray(np.asarray(depth_arr, dtype=np.float32), mode="F")
+    return np.ascontiguousarray(
+        np.asarray(pil_d.resize((width, height), resample=Image.BILINEAR), dtype=np.float32)
+    )
+
+
+def run_depth_anything_v3_coreml(image_paths: list[tuple[str, Path]], out_dir: Path, coreml_path: Path) -> None:
+    import coremltools as ct  # type: ignore
+    import numpy as np
+    from PIL import Image
+
+    model = ct.models.MLModel(str(coreml_path), compute_units=ct.ComputeUnit.ALL)
+    spec = model.get_spec()
+    in_desc = spec.description.input[0]
+    in_name = in_desc.name
+    in_w, in_h = 504, 504
+    if in_desc.type.HasField("imageType"):
+        in_w = int(in_desc.type.imageType.width)
+        in_h = int(in_desc.type.imageType.height)
+    out_name = spec.description.output[0].name
+
+    for rel_stem, img_p in image_paths:
+        dst = out_dir / f"{rel_stem}.npy"
+        if dst.is_file():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with Image.open(img_p) as im:
+            rgb = im.convert("RGB")
+            orig_w, orig_h = rgb.size
+            inp = rgb.resize((in_w, in_h), resample=Image.BICUBIC)
+        pred = model.predict({in_name: inp})
+        raw = np.asarray(pred[out_name], dtype=np.float32).squeeze()
+        if raw.ndim != 2:
+            raise RuntimeError(f"Unexpected CoreML depth output shape: {raw.shape}")
+        depth = _resize_depth_to(raw, orig_w, orig_h)
+        np.save(dst, depth_to_disparity(depth))
+
+
+def run_depth_anything_v3_mps(
+    image_paths: list[tuple[str, Path]],
+    out_dir: Path,
+    model_id: str,
+    batch_size: int = 4,
+) -> None:
+    import numpy as np
+    import torch
+    from PIL import Image
+    from depth_anything_3.api import DepthAnything3  # type: ignore
+
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    print(f"[capture_to_splat] Loading Depth Anything V3 ({model_id}) on {device}...")
+    model = DepthAnything3.from_pretrained(model_id).to(device=device)
+    model.eval()
+
+    pending = [(rel, p) for rel, p in image_paths if not (out_dir / f"{rel}.npy").is_file()]
+    bs = max(1, int(batch_size))
+    with torch.no_grad():
+        for i in range(0, len(pending), bs):
+            chunk = pending[i : i + bs]
+            paths_str = [str(p) for _, p in chunk]
+            pred = model.inference(paths_str)
+            depths = np.asarray(pred.depth, dtype=np.float32)
+            for j, (rel_stem, img_p) in enumerate(chunk):
+                with Image.open(img_p) as im:
+                    orig_w, orig_h = im.size
+                d_map = _resize_depth_to(depths[j], orig_w, orig_h)
+                dst = out_dir / f"{rel_stem}.npy"
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                np.save(dst, depth_to_disparity(d_map))
+
+
+def generate_monocular_depths(
+    dataset_dir: Path,
+    out_dir: Path,
+    mode: str = "auto",
+    model_id: str = "depth-anything/DA3MONO-LARGE",
+    coreml_path: Optional[Path] = None,
+    batch_size: int = 4,
+    backend_fn=None,
+) -> Optional[Path]:
+    """Generates Depth Anything V3 disparity .npy maps for pearson_disp supervision."""
+    if mode == "off":
+        return None
+    image_paths = _discover_dataset_images(dataset_dir)
+    if not image_paths:
+        return None
+    dep_dir = out_dir / "_da3_depths"
+    dep_dir.mkdir(parents=True, exist_ok=True)
+    missing = [pair for pair in image_paths if not (dep_dir / f"{pair[0]}.npy").is_file()]
+    if not missing:
+        print(f"[capture_to_splat] Reusing {len(image_paths)} cached DA3 disparity maps in {dep_dir}")
+        return dep_dir
+
+    if backend_fn is not None:
+        backend_fn(missing, dep_dir)
+        return dep_dir
+
+    if coreml_path is not None:
+        if not coreml_path.exists():
+            msg = f"Depth Anything V3 CoreML package not found: {coreml_path}"
+            if mode == "on":
+                raise FileNotFoundError(msg)
+            print(f"[capture_to_splat] {msg}; continuing without mono depth.")
+            return None
+        try:
+            run_depth_anything_v3_coreml(missing, dep_dir, coreml_path)
+            print(f"[capture_to_splat] Generated {len(missing)} DA3 CoreML disparity maps -> {dep_dir}")
+            return dep_dir
+        except Exception as exc:
+            if mode == "on":
+                raise
+            print(f"[capture_to_splat] DA3 CoreML unavailable ({exc}); continuing without mono depth.")
+            return None
+
+    try:
+        import depth_anything_3  # type: ignore  # noqa: F401
+    except ImportError:
+        msg = (
+            "Depth Anything V3 not installed "
+            "(install via: pip install git+https://github.com/ByteDance-Seed/Depth-Anything-3)"
+        )
+        if mode == "on":
+            raise RuntimeError(msg)
+        print(f"[capture_to_splat] {msg}; continuing without mono depth.")
+        return None
+
+    try:
+        run_depth_anything_v3_mps(missing, dep_dir, model_id=model_id, batch_size=batch_size)
+        print(f"[capture_to_splat] Generated {len(missing)} DA3 MPS disparity maps -> {dep_dir}")
+        return dep_dir
+    except Exception as exc:
+        if mode == "on":
+            raise
+        print(f"[capture_to_splat] DA3 MPS inference failed ({exc}); continuing without mono depth.")
+        return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("input", type=Path, help="Video file or capture folder (Polycam, ARKit, Record3D, Nerfstudio, or COLMAP)")
@@ -304,6 +501,15 @@ def main() -> int:
     ap.add_argument("--lambda-normal", type=float, default=None)
     ap.add_argument("--no-bilagrid", action="store_true", help="Disable per-view bilateral grid")
     ap.add_argument("--no-depths", action="store_true", help="Disable depth supervision even if present")
+    ap.add_argument("--mono-depth", choices=("auto", "on", "off"), default="auto",
+                    help="Run Depth Anything V3 monocular depth when no LiDAR/sensor depth is present")
+    ap.add_argument("--depth-model", default="depth-anything/DA3MONO-LARGE",
+                    help="Hugging Face model ID for Depth Anything V3 MPS backend")
+    ap.add_argument("--depth-coreml", type=Path, default=None,
+                    help="Optional path to a Depth Anything V3 CoreML .mlpackage")
+    ap.add_argument("--depth-batch", type=int, default=4, help="Batch size for DA3 MPS inference")
+    ap.add_argument("--lambda-depth", type=float, default=0.1, help="Initial depth supervision weight")
+    ap.add_argument("--lambda-distort", type=float, default=None, help="Optional 2DGS depth-distortion weight")
     ap.add_argument("--low-vram", action="store_true", help="Force bounded LRU image cache")
     ap.add_argument("--mcmc", action="store_true", help="Enable 3DGS-MCMC relocation densification")
     ap.add_argument("--decimate", type=int, default=0, help="Mass-preserving splat decimation target count for exports")
@@ -355,11 +561,27 @@ def main() -> int:
         cmd.append("--2dgs")
     if args.lambda_normal is not None:
         cmd.extend(["--lambda_normal", str(args.lambda_normal)])
+    if args.lambda_distort is not None:
+        cmd.extend(["--lambda_distort", str(args.lambda_distort)])
     if not args.no_depths and (dep_dir is not None or "Depth" in kind):
         if dep_dir is not None:
-            cmd.extend(["--depths", str(dep_dir)])
+            cmd.extend(["--depths", str(dep_dir), "--lambda_depth", str(args.lambda_depth)])
         else:
-            cmd.extend(["--lambda_depth", "0.1"])
+            cmd.extend(["--lambda_depth", str(args.lambda_depth)])
+    elif not args.no_depths and args.mono_depth != "off":
+        mono_dir = generate_monocular_depths(
+            dataset_dir, out_dir,
+            mode=args.mono_depth,
+            model_id=args.depth_model,
+            coreml_path=args.depth_coreml,
+            batch_size=args.depth_batch,
+        )
+        if mono_dir is not None:
+            cmd.extend([
+                "--depths", str(mono_dir),
+                "--depth_mode", "pearson_disp",
+                "--lambda_depth", str(args.lambda_depth),
+            ])
     if args.mcmc:
         cmd.append("--mcmc")
     if args.decimate > 0:

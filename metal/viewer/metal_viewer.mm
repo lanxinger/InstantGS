@@ -89,8 +89,8 @@ constexpr const char* kUsage =
     "[--progressive|--no_progressive] [--fp32_sh_moments] "
     "[--masks DIR|none] [--alpha_masks] [--invert_masks] [--no_undistort] "
     "[--appearance] [--bilagrid] [--bilagrid_lr F] [--bilagrid_tv F] "
-    "[--2dgs] [--lambda_normal F] [--normal_from_iter N] "
-    "[--mcmc] [--mcmc_cap N] [--mcmc_noise_lr F] "
+    "[--2dgs] [--lambda_normal F] [--normal_from_iter N] [--lambda_distort F] [--distort_from_iter N] "
+    "[--mcmc] [--mcmc_cap N] [--mcmc_noise_lr F] [--mcmc_grad_weight F] "
     "[--lambda_opacity_reg F] [--low_vram]";
 
 enum class ViewMode { Splats, Depth, Points, Ellipsoids };
@@ -2063,6 +2063,7 @@ int main(int argc, char** argv) {
         float upscale = 1.0f;
         UpscaleMode upscale_mode = UpscaleMode::Spatial;
         bool lambda_normal_explicit = false;
+        bool lambda_distort_explicit = false;
         bool opacity_reg_explicit = false;
         int iteration = -1;
         int resolution = -1;
@@ -2139,6 +2140,13 @@ int main(int argc, char** argv) {
                 tcfg.mcmc_cap = static_cast<uint32_t>(std::max(1, std::stoi(next())));
             } else if (arg == "--mcmc_noise_lr") {
                 tcfg.mcmc_noise_lr = std::max(0.0f, std::stof(next()));
+            } else if (arg == "--mcmc_grad_weight") {
+                tcfg.mcmc_grad_weight = std::max(0.0f, std::stof(next()));
+            } else if (arg == "--lambda_distort") {
+                tcfg.lambda_distort = std::max(0.0f, std::stof(next()));
+                lambda_distort_explicit = true;
+            } else if (arg == "--distort_from_iter") {
+                tcfg.distort_from_iter = static_cast<uint32_t>(std::max(0, std::stoi(next())));
             } else if (arg == "--mip_splatting") {
                 tcfg.use_mip_splatting = true;
             } else if (arg == "--mip_3d_filter_size") {
@@ -2241,6 +2249,7 @@ int main(int argc, char** argv) {
             }
         }
         if (tcfg.use_2dgs && !lambda_normal_explicit) tcfg.lambda_normal = 0.05f;
+        if (tcfg.use_2dgs && !lambda_distort_explicit) tcfg.lambda_distort = 2.0f;
         if (tcfg.use_mcmc) {
             if (!opacity_reg_explicit) tcfg.lambda_opacity_reg = 5.0e-4f;
         }
@@ -3058,8 +3067,35 @@ int main(int argc, char** argv) {
                         mcfg.target_faces = 40000;
                         mcfg.bake_texture = true;
                         mcfg.atlas_res = 2048;
+                        mcfg.photo_project = true;
                         mcfg.bg = model.background;
-                        const auto mesh = igs_metal::extract_tsdf_mesh(ctx, rasterizer, mcams, mw, mh, mcfg);
+                        std::vector<igs_metal::ViewImageCache::Handle> pv_handles;
+                        std::vector<igs_metal::PhotoBakeView> pviews;
+                        if (live_session && !live_session->scene().train_views.empty()) {
+                            const auto& tviews = live_session->scene().train_views;
+                            const uint32_t nv = static_cast<uint32_t>(tviews.size());
+                            const uint32_t ns = std::min(nv, std::max(1u, mcfg.photo_views));
+                            pv_handles.reserve(ns);
+                            pviews.reserve(ns);
+                            for (uint32_t s = 0; s < ns; ++s) {
+                                const uint32_t vi = (ns == 1u) ? 0u : static_cast<uint32_t>((uint64_t(s) * (nv - 1u)) / (ns - 1u));
+                                const auto& tv = tviews[vi];
+                                auto h = live_session->image_cache().acquire_full_res(ctx, tv);
+                                if (!h.img || !h.img->valid()) continue;
+                                igs_metal::PhotoBakeView pv{};
+                                pv.cam = tv.camera;
+                                pv.width = tv.width;
+                                pv.height = tv.height;
+                                pv.rgb_chw_u8 = h.img->data_as<uint8_t>();
+                                pv.mask_u8 = (h.mask && h.mask->valid()) ? h.mask->data_as<uint8_t>() : nullptr;
+                                pv_handles.push_back(std::move(h));
+                                pviews.push_back(pv);
+                            }
+                        }
+                        const auto mesh = igs_metal::extract_tsdf_mesh(
+                            ctx, rasterizer, mcams, mw, mh, mcfg,
+                            pviews.empty() ? nullptr : &pviews);
+                        pv_handles.clear();
                         if (mesh.faces.empty()) {
                             panel.save_status = "Mesh extraction empty";
                             return;

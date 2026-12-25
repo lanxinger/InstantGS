@@ -674,7 +674,8 @@ kernel void render_forward_training_depth_normal(
     device uint32_t* tile_max_contrib        [[buffer(8)]],
     device float* out_depth                  [[buffer(9)]],
     device float* out_normal                 [[buffer(10)]],
-    constant RenderUniforms& u               [[buffer(11)]],
+    device float2* out_dist_meta             [[buffer(11)]],
+    constant RenderUniforms& u               [[buffer(12)]],
     uint2 tg_id                              [[threadgroup_position_in_grid]],
     uint2 local_xy                           [[thread_position_in_threadgroup]],
     uint local_rank                          [[thread_index_in_threadgroup]],
@@ -703,6 +704,8 @@ kernel void render_forward_training_depth_normal(
     float3 C = float3(0.0f);
     float depth_acc = 0.0f;
     float3 norm_acc = float3(0.0f);
+    float m_acc = 0.0f;
+    float dist_acc = 0.0f;
     uint32_t last_contrib = 0u;
 
     if (num_splats > 0u) {
@@ -740,6 +743,10 @@ kernel void render_forward_training_depth_normal(
                     C.z += w * c.z;
                     depth_acc += w * shared_depth[j];
                     norm_acc += w * float3(shared_norm[j]);
+                    const float z_cur = max(shared_depth[j], 0.0f);
+                    const float m_k = z_cur / (1.0f + z_cur);
+                    dist_acc += 2.0f * w * (m_k * (1.0f - T) - m_acc);
+                    m_acc += w * m_k;
                     T *= (1.0f - alpha);
                     last_contrib = base_offset + j + 1u;
                     if (!(T > IGS_STOP_TRANSMITTANCE)) {
@@ -777,5 +784,6 @@ kernel void render_forward_training_depth_normal(
         out_normal[p] = norm_acc.x;
         out_normal[plane + p] = norm_acc.y;
         out_normal[2u * plane + p] = norm_acc.z;
+        out_dist_meta[p] = float2(m_acc, dist_acc);
     }
 }

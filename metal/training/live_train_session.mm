@@ -244,6 +244,7 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         opts.valid_pixels = &batch_vp;
         opts.view_ids = (cfg_.use_bilagrid || cfg_.use_appearance) ? &view_ids_u32 : nullptr;
         opts.lambda_normal = (cfg_.lambda_normal > 0.0f && iter >= cfg_.normal_from_iter) ? cfg_.lambda_normal : 0.0f;
+        opts.lambda_distort = (cfg_.lambda_distort > 0.0f && iter >= cfg_.distort_from_iter) ? cfg_.lambda_distort : 0.0f;
         opts.fuse_single_view = !record_freq;
         opts.async_pipeline = cfg_.async_pipeline && !record_freq;
         if (opts.async_pipeline) opts.pinned_handles = std::move(batch_handles);

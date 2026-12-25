@@ -39,12 +39,12 @@ constexpr const char* kUsage =
     "[--lambda_depth F] [--depth_decay F] [--depth_scale F] "
     "[--async_pipeline | --no_async_pipeline] "
     "[--bilagrid] [--bilagrid_lr F] [--bilagrid_tv F] "
-    "[--2dgs] [--lambda_normal F] [--normal_from_iter N] "
-    "[--mcmc] [--mcmc_cap N] [--mcmc_noise_lr F] "
+    "[--2dgs] [--lambda_normal F] [--normal_from_iter N] [--lambda_distort F] [--distort_from_iter N] "
+    "[--mcmc] [--mcmc_cap N] [--mcmc_noise_lr F] [--mcmc_grad_weight F] "
     "[--low_vram] [--image_cache_mb N] "
     "[--export_splat PATH] [--export_spz PATH] [--export_sog PATH] [--sog_palette N] [--decimate N] "
     "[--export_mesh PATH] [--export_usdz PATH] [--mesh_res N] [--mesh_views N] "
-    "[--mesh_faces N] [--mesh_texture] [--mesh_atlas_res N]";
+    "[--mesh_faces N] [--mesh_texture] [--mesh_atlas_res N] [--no_photo_bake]";
 
 constexpr float kShC0 = 0.28209479177387814f;
 
@@ -105,8 +105,10 @@ int main(int argc, char** argv) {
         uint32_t mesh_views = 64;
         uint32_t mesh_faces = 0;
         bool mesh_texture = false;
+        bool no_photo_bake = false;
         uint32_t mesh_atlas_res = 2048;
         bool lambda_normal_explicit = false;
+        bool lambda_distort_explicit = false;
         bool opacity_reg_explicit = false;
         igs_metal::SceneLoadOptions load_opts{};
         int progressive_override = -1;
@@ -234,12 +236,19 @@ int main(int argc, char** argv) {
                 lambda_normal_explicit = true;
             } else if (a == "--normal_from_iter") {
                 cfg.normal_from_iter = static_cast<uint32_t>(std::max(0, std::stoi(next())));
+            } else if (a == "--lambda_distort") {
+                cfg.lambda_distort = std::max(0.0f, std::stof(next()));
+                lambda_distort_explicit = true;
+            } else if (a == "--distort_from_iter") {
+                cfg.distort_from_iter = static_cast<uint32_t>(std::max(0, std::stoi(next())));
             } else if (a == "--mcmc") {
                 cfg.use_mcmc = true;
             } else if (a == "--mcmc_cap") {
                 cfg.mcmc_cap = static_cast<uint32_t>(std::max(1, std::stoi(next())));
             } else if (a == "--mcmc_noise_lr") {
                 cfg.mcmc_noise_lr = std::max(0.0f, std::stof(next()));
+            } else if (a == "--mcmc_grad_weight") {
+                cfg.mcmc_grad_weight = std::max(0.0f, std::stof(next()));
             } else if (a == "--export_mesh") {
                 export_mesh_path = next();
             } else if (a == "--export_usdz") {
@@ -252,6 +261,8 @@ int main(int argc, char** argv) {
                 mesh_faces = static_cast<uint32_t>(std::max(0, std::stoi(next())));
             } else if (a == "--mesh_texture") {
                 mesh_texture = true;
+            } else if (a == "--no_photo_bake") {
+                no_photo_bake = true;
             } else if (a == "--mesh_atlas_res") {
                 mesh_atlas_res = static_cast<uint32_t>(std::clamp(std::stoi(next()), 256, 4096));
             } else {
@@ -268,6 +279,9 @@ int main(int argc, char** argv) {
         }
         if (cfg.use_2dgs && !lambda_normal_explicit) {
             cfg.lambda_normal = 0.05f;
+        }
+        if (cfg.use_2dgs && !lambda_distort_explicit) {
+            cfg.lambda_distort = 2.0f;
         }
         if (cfg.use_mcmc) {
             if (!opacity_reg_explicit) cfg.lambda_opacity_reg = 5.0e-4f;
@@ -528,6 +542,7 @@ int main(int argc, char** argv) {
             opts.valid_pixels = &batch_vp;
             opts.view_ids = (cfg.use_bilagrid || cfg.use_appearance) ? &view_ids_u32 : nullptr;
             opts.lambda_normal = (cfg.lambda_normal > 0.0f && iter >= cfg.normal_from_iter) ? cfg.lambda_normal : 0.0f;
+            opts.lambda_distort = (cfg.lambda_distort > 0.0f && iter >= cfg.distort_from_iter) ? cfg.lambda_distort : 0.0f;
             opts.fuse_single_view = !record_freq;
             opts.async_pipeline = cfg.async_pipeline && !record_freq;
             if (opts.async_pipeline) opts.pinned_handles = std::move(batch_handles);
@@ -749,10 +764,35 @@ int main(int argc, char** argv) {
             mcfg.target_faces = (mesh_faces > 0u) ? mesh_faces : (mesh_texture ? 50000u : 0u);
             mcfg.bake_texture = mesh_texture;
             mcfg.atlas_res = mesh_atlas_res;
+            mcfg.photo_project = !no_photo_bake;
             mcfg.bg = bg;
+            std::vector<igs_metal::ViewImageCache::Handle> pv_handles;
+            std::vector<igs_metal::PhotoBakeView> pviews;
+            if (mcfg.bake_texture && mcfg.photo_project && !scene.train_views.empty()) {
+                const uint32_t nv = static_cast<uint32_t>(scene.train_views.size());
+                const uint32_t ns = std::min(nv, std::max(1u, mcfg.photo_views));
+                pv_handles.reserve(ns);
+                pviews.reserve(ns);
+                for (uint32_t s = 0; s < ns; ++s) {
+                    const uint32_t vi = (ns == 1u) ? 0u : static_cast<uint32_t>((uint64_t(s) * (nv - 1u)) / (ns - 1u));
+                    const auto& tv = scene.train_views[vi];
+                    auto h = img_cache.acquire_full_res(ctx, tv);
+                    if (!h.img || !h.img->valid()) continue;
+                    igs_metal::PhotoBakeView pv{};
+                    pv.cam = tv.camera;
+                    pv.width = tv.width;
+                    pv.height = tv.height;
+                    pv.rgb_chw_u8 = h.img->data_as<uint8_t>();
+                    pv.mask_u8 = (h.mask && h.mask->valid()) ? h.mask->data_as<uint8_t>() : nullptr;
+                    pv_handles.push_back(std::move(h));
+                    pviews.push_back(pv);
+                }
+            }
             const auto t_m0 = std::chrono::steady_clock::now();
             const auto mesh = igs_metal::extract_tsdf_mesh(
-                ctx, rast, all_train_cams, all_train_w, all_train_h, mcfg);
+                ctx, rast, all_train_cams, all_train_w, all_train_h, mcfg,
+                pviews.empty() ? nullptr : &pviews);
+            pv_handles.clear();
             const double m_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_m0).count();
             std::printf("Extracted TSDF mesh (res=%u, views=%u%s%s): %zu verts, %zu tris in %.2fs\n",
                         mesh_res, std::min<uint32_t>(mesh_views, uint32_t(all_train_cams.size())),
