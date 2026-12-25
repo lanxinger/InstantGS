@@ -52,6 +52,13 @@ void MetalTrainer::flush_async() const {
 }
 
 uint32_t MetalTrainer::replay_indirect_b1_sync(const PendingIndirectStep& st, double& out_ms) {
+    const float prev_cbm = rast_.compact_box_mult();
+    rast_.set_compact_box_mult(st.compact_box_mult);
+    struct CbmGuard {
+        MetalRasterizer& r;
+        float val;
+        ~CbmGuard() { r.set_compact_box_mult(val); }
+    } cbm_guard{rast_, prev_cbm};
     uint32_t last_pairs = 0u;
     out_ms = 0.0;
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -594,7 +601,40 @@ void MetalTrainer::encode_loss(
     u.inv_count = static_cast<float>(1.0 / denom);
 
     const bool is_u8 = (target_chw.size_bytes() == total_elems);
-    if (use_mask) {
+    if (cfg.ssim_11x11 && cfg.lambda_dssim > 0.0f) {
+        ssim_dm_.resize(dev, total_elems * 3u * sizeof(float));
+        u.pad = use_mask ? 1u : 0u;
+        const BufferBinding mask_b = use_mask ? mask_u8->binding() : dummy_mask_buf_.binding();
+        if (use_mask) {
+            ctx_.encode_compute(encoder, is_u8 ? "loss_ssim11_forward_masked_u8" : "loss_ssim11_forward_masked_fp32",
+                                {pred_chw.binding(),
+                                 target_chw.binding(),
+                                 ssim_dm_.binding(),
+                                 loss_accum_.binding(),
+                                 mask_b},
+                                {{&u, sizeof(u)}},
+                                width, height, C,
+                                IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+        } else {
+            ctx_.encode_compute(encoder, is_u8 ? "loss_ssim11_forward_u8" : "loss_ssim11_forward_fp32",
+                                {pred_chw.binding(),
+                                 target_chw.binding(),
+                                 ssim_dm_.binding(),
+                                 loss_accum_.binding()},
+                                {{&u, sizeof(u)}},
+                                width, height, C,
+                                IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+        }
+        ctx_.encode_compute(encoder, is_u8 ? "loss_ssim11_backward_u8" : "loss_ssim11_backward_fp32",
+                            {pred_chw.binding(),
+                             target_chw.binding(),
+                             ssim_dm_.binding(),
+                             dL_dpixels_out.binding(),
+                             mask_b},
+                            {{&u, sizeof(u)}},
+                            width, height, C,
+                            IGS_BLOCK_X, IGS_BLOCK_Y, 1, true);
+    } else if (use_mask) {
         ctx_.encode_compute(encoder, is_u8 ? "loss_fused_l1_ssim_u8_masked" : "loss_fused_l1_ssim_masked",
                             {pred_chw.binding(),
                              target_chw.binding(),
@@ -1082,6 +1122,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     pending_retry_.adam_cfg = adam_cfg;
                     pending_retry_.depth_cfg = opts.depth_cfg;
                     pending_retry_.scale_modifier = opts.scale_modifier;
+                    pending_retry_.compact_box_mult = rast_.compact_box_mult();
                     pending_retry_.use_app = use_app;
                     pending_retry_.use_bilagrid = use_bg;
                     pending_retry_.use_depth = use_depth;

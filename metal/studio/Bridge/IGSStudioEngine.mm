@@ -65,6 +65,10 @@ namespace fs = std::filesystem;
         _lambdaNormal = 0.0f;
         _lambdaDistort = 0.0f;
         _useBilaGrid = YES;
+        _qualityPreset = 0;
+        _useSSIM11x11 = YES;
+        _annealCompactBox = YES;
+        _bgNoise = -1.0f;
         _useAppearance = NO;
         _useMCMC = NO;
         _mcmcCap = 150000;
@@ -1355,6 +1359,17 @@ void populate_transforms_probe(
         tc.pose_from_iter = config.poseFromIter;
         tc.pose_reg = std::max(0.0f, config.poseReg);
         tc.lambda_opacity_reg = std::max(0.0f, config.lambdaOpacityReg);
+        tc.quality_preset = static_cast<igs_metal::QualityPreset>(std::min<uint32_t>(2u, config.qualityPreset));
+        tc.use_ssim_11x11 = config.useSSIM11x11;
+        igs_metal::ScheduleOverrides ov{};
+        ov.mip_explicit = true;
+        ov.no_anneal_cbm = !config.annealCompactBox;
+        ov.opacity_reg_explicit = (config.lambdaOpacityReg > 0.0f);
+        if (config.bgNoise >= 0.0f) {
+            tc.bg_noise = std::clamp(config.bgNoise, 0.0f, 0.5f);
+            ov.bg_noise_explicit = true;
+        }
+        igs_metal::apply_training_schedule(tc, ov);
         const bool batch_explicit = (config.batchSize > 0u);
         if (batch_explicit) tc.batch_size = config.batchSize;
         tc.async_pipeline = true;
@@ -1525,7 +1540,8 @@ void populate_transforms_probe(
         _live->trainer().flush_async();
         _rast->flush_pending_texture();
         const bool is_2d = _rast->is_2dgs();
-        const float cbm = _live->config().compact_box_mult;
+        const float cbm = _rast->compact_box_mult();
+        _model.compact_box_mult = cbm;
         // Propagate any refined camera poses from --opt-poses into _model.train_cameras.
         const auto& tv = _live->scene().train_views;
         if (tv.size() == _model.train_cameras.size()) {

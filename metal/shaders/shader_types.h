@@ -279,7 +279,7 @@ struct DensificationStats {
     float grad_accum;
     float grad_abs_accum;
     uint32_t denom;
-    uint32_t ever_visible;
+    float max_screen_extent;
 };
 IGS_STATIC_ASSERT(sizeof(DensificationStats) == 16, "DensificationStats size");
 
@@ -329,8 +329,12 @@ struct LongAxisSelectUniforms {
     float score_base;
     float score_weight;
     float ratio_eps;
+    float screen_extent_threshold;
+    uint32_t mass_conserving;
+    uint32_t pad0;
+    uint32_t pad1;
 };
-IGS_STATIC_ASSERT(sizeof(LongAxisSelectUniforms) == 32, "LongAxisSelectUniforms size");
+IGS_STATIC_ASSERT(sizeof(LongAxisSelectUniforms) == 48, "LongAxisSelectUniforms size");
 
 struct LongAxisSplitUniforms {
     uint32_t old_count;
@@ -340,7 +344,7 @@ struct LongAxisSplitUniforms {
     float child_opacity_scale;
     float child_offset;
     uint32_t is_2dgs;
-    uint32_t pad1;
+    uint32_t flags;  // bit 0 = mass_conserving opacity
 };
 IGS_STATIC_ASSERT(sizeof(LongAxisSplitUniforms) == 32, "LongAxisSplitUniforms size");
 

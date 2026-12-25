@@ -217,6 +217,13 @@ if(INSTANTGS_BUILD_TESTS)
     )
     target_compile_options(instantgs-metal-wave12-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(instantgs-metal-wave12-test PRIVATE instantgs_metal)
+
+    # Wave 13 verification executable (11x11 Gaussian D-SSIM, scaled quality schedule, cbm annealing, never-upscale loader, Brush-style refinement).
+    add_executable(instantgs-metal-wave13-test
+        metal/tests/test_wave13.mm
+    )
+    target_compile_options(instantgs-metal-wave13-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(instantgs-metal-wave13-test PRIVATE instantgs_metal)
 endif()
 
 if(INSTANTGS_BUILD_CLI)

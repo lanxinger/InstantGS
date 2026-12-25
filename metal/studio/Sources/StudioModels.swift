@@ -54,6 +54,7 @@ enum PipelineStage: String, CaseIterable, Identifiable {
 enum TrainingPreset: String, CaseIterable, Identifiable {
     case fastPreview
     case balanced3DGS
+    case highQuality
     case surface2DGS
     case compactMCMC
 
@@ -63,6 +64,7 @@ enum TrainingPreset: String, CaseIterable, Identifiable {
         switch self {
         case .fastPreview: return "Fast Preview"
         case .balanced3DGS: return "Balanced 3DGS"
+        case .highQuality: return "High Quality"
         case .surface2DGS: return "Surface & Mesh"
         case .compactMCMC: return "Compact MCMC"
         }
@@ -72,6 +74,7 @@ enum TrainingPreset: String, CaseIterable, Identifiable {
         switch self {
         case .fastPreview: return "1k · ~5s"
         case .balanced3DGS: return "3k · BilaGrid"
+        case .highQuality: return "7k · 11×11 SSIM"
         case .surface2DGS: return "2DGS · Distort"
         case .compactMCMC: return "150k cap"
         }
@@ -79,8 +82,9 @@ enum TrainingPreset: String, CaseIterable, Identifiable {
 
     var summary: String {
         switch self {
-        case .fastPreview: return "Quick lookdev run with Mip-Splatting anti-aliasing."
-        case .balanced3DGS: return "Full quality 3DGS with per-view bilateral exposure correction."
+        case .fastPreview: return "Quick lookdev run with fast 3×3 SSIM and Mip-Splatting."
+        case .balanced3DGS: return "Quality 3DGS with 11×11 SSIM, tail annealing, and bilateral exposure correction."
+        case .highQuality: return "Full-resolution 7k Brush-parity schedule with 11×11 SSIM and standard-3DGS tails (cbm→1.0)."
         case .surface2DGS: return "Planar 2DGS + normal consistency + Welford L2 depth distortion for crisp meshes."
         case .compactMCMC: return "Gradient-weighted 3DGS-MCMC capped at 150k splats for tiny exports."
         }
@@ -90,6 +94,7 @@ enum TrainingPreset: String, CaseIterable, Identifiable {
         switch self {
         case .fastPreview: return "hare.fill"
         case .balanced3DGS: return "sparkles"
+        case .highQuality: return "dial.high.fill"
         case .surface2DGS: return "hexagon.fill"
         case .compactMCMC: return "shippingbox.fill"
         }
@@ -251,6 +256,9 @@ struct TrainingParams {
     var depthScale: Double = 0.0
     var lambdaOpacityReg: Double = 0.0
     var batchSize: Int = 0
+    var qualityPreset: Int = 0       // 0=Auto, 1=Fast, 2=Quality
+    var useSSIM11x11: Bool = true
+    var annealCompactBox: Bool = true
     var outputDir: String = ""
 
     mutating func apply(_ preset: TrainingPreset) {
@@ -259,6 +267,9 @@ struct TrainingParams {
         case .fastPreview:
             iterations = 1000
             resolution = 2
+            qualityPreset = 1
+            useSSIM11x11 = false
+            annealCompactBox = false
             useMipSplatting = true
             useBilaGrid = false
             use2DGS = false
@@ -269,8 +280,24 @@ struct TrainingParams {
         case .balanced3DGS:
             iterations = 3000
             resolution = 2
+            qualityPreset = 0
+            useSSIM11x11 = true
+            annealCompactBox = true
             useMipSplatting = true
             useBilaGrid = true
+            use2DGS = false
+            useMCMC = false
+            lambdaNormal = 0.0
+            lambdaDistort = 0.0
+            lambdaOpacityReg = 0.0
+        case .highQuality:
+            iterations = 7000
+            resolution = 1
+            qualityPreset = 2
+            useSSIM11x11 = true
+            annealCompactBox = true
+            useMipSplatting = true
+            useBilaGrid = false
             use2DGS = false
             useMCMC = false
             lambdaNormal = 0.0
@@ -279,6 +306,9 @@ struct TrainingParams {
         case .surface2DGS:
             iterations = 3000
             resolution = 2
+            qualityPreset = 0
+            useSSIM11x11 = true
+            annealCompactBox = true
             useMipSplatting = true
             useBilaGrid = false
             use2DGS = true
@@ -289,6 +319,9 @@ struct TrainingParams {
         case .compactMCMC:
             iterations = 3000
             resolution = 2
+            qualityPreset = 0
+            useSSIM11x11 = true
+            annealCompactBox = true
             useMipSplatting = true
             useBilaGrid = false
             use2DGS = false

@@ -116,9 +116,17 @@ struct ConfigureInspectorView: View {
                                 get: { Double(vm.params.iterations) },
                                 set: { vm.params.iterations = Int($0) }
                             ),
-                            in: 500...10000,
-                            step: 250
+                            in: 500...15000,
+                            step: 500
                         )
+
+                        Picker("Quality Profile", selection: $vm.params.qualityPreset) {
+                            Text("Auto").tag(0)
+                            Text("Fast").tag(1)
+                            Text("Quality").tag(2)
+                        }
+                        .pickerStyle(.segmented)
+                        .font(.caption)
 
                         Picker("Resolution", selection: $vm.params.resolution) {
                             Text("Auto").tag(-1)
@@ -148,6 +156,10 @@ struct ConfigureInspectorView: View {
                     // Quality & Geometry
                     inspectorCard("Quality & Geometry", icon: "cube.transparent") {
                         Toggle("Mip-Splatting Anti-Aliasing", isOn: $vm.params.useMipSplatting)
+                            .font(.caption)
+                        Toggle("11×11 Gaussian D-SSIM Loss", isOn: $vm.params.useSSIM11x11)
+                            .font(.caption)
+                        Toggle("Standard-3DGS Tail Annealing (cbm → 1.0)", isOn: $vm.params.annealCompactBox)
                             .font(.caption)
                         Toggle("Bilateral Grid Exposure Correction", isOn: $vm.params.useBilaGrid)
                             .font(.caption)

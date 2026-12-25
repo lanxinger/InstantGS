@@ -2065,6 +2065,7 @@ int main(int argc, char** argv) {
         bool lambda_normal_explicit = false;
         bool lambda_distort_explicit = false;
         bool opacity_reg_explicit = false;
+        bool mip_explicit = false;
         int iteration = -1;
         int resolution = -1;
         int req_w = 0, req_h = 0;
@@ -2149,6 +2150,16 @@ int main(int argc, char** argv) {
                 tcfg.distort_from_iter = static_cast<uint32_t>(std::max(0, std::stoi(next())));
             } else if (arg == "--mip_splatting") {
                 tcfg.use_mip_splatting = true;
+                mip_explicit = true;
+            } else if (arg == "--no_mip_splatting") {
+                tcfg.use_mip_splatting = false;
+                mip_explicit = true;
+            } else if (arg == "--quality") {
+                tcfg.quality_preset = igs_metal::QualityPreset::Quality;
+            } else if (arg == "--fast_preset") {
+                tcfg.quality_preset = igs_metal::QualityPreset::Fast;
+            } else if (arg == "--fast_ssim") {
+                tcfg.use_ssim_11x11 = false;
             } else if (arg == "--mip_3d_filter_size") {
                 tcfg.mip_3d_filter_size = std::max(0.0f, std::stof(next()));
             } else if (arg == "--filter_2d_var") {
@@ -2295,6 +2306,12 @@ int main(int argc, char** argv) {
             }
             if (tcfg.lambda_depth <= 0.0f && load_opts.depths_dir.empty()) {
                 load_opts.depths_dir = "none";
+            }
+            {
+                igs_metal::ScheduleOverrides ov{};
+                ov.opacity_reg_explicit = opacity_reg_explicit;
+                ov.mip_explicit = mip_explicit;
+                igs_metal::apply_training_schedule(tcfg, ov);
             }
             const bool progressive = (progressive_override == 1) ||
                                      (progressive_override == -1 && tcfg.iterations >= 800u);

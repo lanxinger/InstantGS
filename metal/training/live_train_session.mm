@@ -92,7 +92,7 @@ LiveTrainSession::LiveTrainSession(
     }
 
     bg_ = cfg_.white_background ? std::array<float, 3>{1, 1, 1} : std::array<float, 3>{0, 0, 0};
-    loss_cfg_ = LossConfig{cfg_.lambda_l1, cfg_.lambda_dssim, cfg_.lambda_l2, 1e-4f, 9e-4f};
+    loss_cfg_ = LossConfig{cfg_.lambda_l1, cfg_.lambda_dssim, cfg_.lambda_l2, 1e-4f, 9e-4f, cfg_.use_ssim_11x11};
 }
 
 void LiveTrainSession::recompute_3d_filter() {
@@ -111,12 +111,15 @@ void LiveTrainSession::ensure_st_view(int lvl, size_t vi, const MetalBuffer& img
 bool LiveTrainSession::step(uint32_t num_steps) {
     if (iter_ >= cfg_.iterations) return false;
     const auto t0 = std::chrono::steady_clock::now();
-    const uint32_t quarter_end = cfg_.iterations * 4u / 10u;
-    const uint32_t half_end = cfg_.iterations * 6u / 10u;
+    uint32_t quarter_end = 0u, half_end = 0u;
+    progressive_mip_ends(cfg_.iterations, quarter_end, half_end);
+    const uint32_t mip_freeze_iter = static_cast<uint32_t>(float(cfg_.iterations) * cfg_.mip_freeze_fraction);
+    std::uniform_real_distribution<float> bg_jitter(-1.0f, 1.0f);
 
     for (uint32_t s = 0; s < num_steps && iter_ < cfg_.iterations; ++s) @autoreleasepool {
         const uint32_t iter = ++iter_;
         rast_.set_sh_degree(sh_degree_at_iter(iter, cfg_));
+        rast_.set_compact_box_mult(compact_box_mult_at_iter(iter, cfg_));
 
         int lvl = 0;
         uint32_t B = cfg_.batch_size;
@@ -177,7 +180,14 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         ac.beta2 = cfg_.adam_beta2;
         ac.eps = cfg_.adam_eps;
         ac.scale_reg = (iter <= cfg_.densify_until_iter) ? cfg_.lambda_scale_reg : 0.0f;
-        ac.opacity_reg = cfg_.lambda_opacity_reg;
+        if (cfg_.continuous_opacity_decay && cfg_.lambda_opacity_reg > 0.0f) {
+            const float decay_t = (cfg_.densify_until_iter > 0u)
+                ? std::clamp(float(iter) / float(cfg_.densify_until_iter), 0.0f, 1.0f) : 1.0f;
+            ac.opacity_reg = (iter <= cfg_.densify_until_iter)
+                ? (cfg_.lambda_opacity_reg * (1.0f - decay_t)) : 0.0f;
+        } else {
+            ac.opacity_reg = cfg_.lambda_opacity_reg;
+        }
         ac.appearance_lr = cfg_.appearance_lr;
         ac.appearance_reg = cfg_.appearance_reg;
         ac.bilagrid_lr = cfg_.bilagrid_lr;
@@ -268,8 +278,14 @@ bool LiveTrainSession::step(uint32_t num_steps) {
             };
         }
 
+        std::array<float, 3> bg_iter = bg_;
+        if (cfg_.bg_noise > 0.0f) {
+            for (int k = 0; k < 3; ++k) {
+                bg_iter[k] = std::clamp(bg_[k] + bg_jitter(rng_) * cfg_.bg_noise, 0.0f, 1.0f);
+            }
+        }
         const auto res = trainer_->train_batch_step_ex(
-            batch_cams, batch_targets, batch_w, batch_h, bg_, loss_cfg_, ac, opts);
+            batch_cams, batch_targets, batch_w, batch_h, bg_iter, loss_cfg_, ac, opts);
         last_loss_ = res.loss;
         last_psnr_ = res.psnr;
 
@@ -305,6 +321,9 @@ bool LiveTrainSession::step(uint32_t num_steps) {
                 if (ds.cloned || ds.split_children || ds.pruned) { density_->reorder_morton(); topology_changed = true; }
             } else if (in_density && iter % cfg_.densification_interval == 0) {
                 trainer_->flush_async();
+                if (cfg_.replace_dead_splats) {
+                    density_->replace_dead_splats_step(cfg_, iter * 4099u + 7u);
+                }
                 const auto ds = density_->run_long_axis_split(cfg_, static_cast<float>(scene_.cameras_extent), true, true);
                 if (ds.split_children || ds.pruned) { density_->reorder_morton(); topology_changed = true; }
             }
@@ -322,7 +341,8 @@ bool LiveTrainSession::step(uint32_t num_steps) {
                 topology_changed = true;
             }
         }
-        if (cfg_.use_mip_splatting && (topology_changed || (iter <= cfg_.densify_until_iter && iter % 100 == 0))) {
+        if (cfg_.use_mip_splatting && iter <= mip_freeze_iter &&
+            (topology_changed || (iter <= cfg_.densify_until_iter && iter % 100 == 0))) {
             trainer_->flush_async();
             recompute_3d_filter();
         }
@@ -336,7 +356,7 @@ bool LiveTrainSession::step(uint32_t num_steps) {
 }
 
 void LiveTrainSession::save_checkpoint(const std::string& model_dir) const {
-    save_instantgs_metadata(model_dir, scene_, cfg_.compact_box_mult, cfg_.white_background, eval_split_);
+    save_instantgs_metadata(model_dir, scene_, rast_.compact_box_mult(), cfg_.white_background, eval_split_);
     const std::string ply_out = model_dir + "/point_cloud/iteration_" + std::to_string(iter_) + "/point_cloud.ply";
     trainer_->export_ply(ply_out);
 }

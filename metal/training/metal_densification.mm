@@ -121,7 +121,8 @@ void DensityManager::encode_accumulate_step_stats(
             encoder, "accumulate_densification_stats",
             {{rast_.visible_mask_buf().mtl_buffer(), 0},
              {trainer_.projected_grads_buf().mtl_buffer(), 0},
-             {densification_stats_.mtl_buffer(), 0}},
+             {densification_stats_.mtl_buffer(), 0},
+             {rast_.projected_buf().mtl_buffer(), 0}},
             {{&u, sizeof(u)}},
             indirect_state->binding(offsetof(IndirectPipelineState, args_bwd_prep)),
             128, 1, 1, true);
@@ -129,7 +130,8 @@ void DensityManager::encode_accumulate_step_stats(
         ctx_.encode_compute(encoder, "accumulate_densification_stats",
                             {{rast_.visible_mask_buf().mtl_buffer(), 0},
                              {trainer_.projected_grads_buf().mtl_buffer(), 0},
-                             {densification_stats_.mtl_buffer(), 0}},
+                             {densification_stats_.mtl_buffer(), 0},
+                             {rast_.projected_buf().mtl_buffer(), 0}},
                             {{&u, sizeof(u)}},
                             P, 1, 1, 128, 1, 1);
     }
@@ -146,7 +148,8 @@ void DensityManager::accumulate_step_stats(uint32_t width, uint32_t height, void
     ctx_.dispatch_compute(cb, "accumulate_densification_stats",
                           {{rast_.visible_mask_buf().mtl_buffer(), 0},
                            {trainer_.projected_grads_buf().mtl_buffer(), 0},
-                           {densification_stats_.mtl_buffer(), 0}},
+                           {densification_stats_.mtl_buffer(), 0},
+                           {rast_.projected_buf().mtl_buffer(), 0}},
                           {{&u, sizeof(u)}},
                           P, 1, 1, 128, 1, 1);
     if (!external_cmd_buf) MetalContext::commit_and_wait(cb);
@@ -338,6 +341,10 @@ DensityEventStats DensityManager::run_long_axis_split(
     su.score_base = 0.5f;
     su.score_weight = 0.5f;
     su.ratio_eps = 1.0e-6f;
+    su.screen_extent_threshold = cfg.split_screen_extent_threshold;
+    su.mass_conserving = cfg.mass_conserving_split ? 1u : 0u;
+    su.pad0 = 0u;
+    su.pad1 = 0u;
 
     flags_a_.resize(ctx_.mtl_device(), static_cast<size_t>(P) * sizeof(uint32_t));
     {
@@ -352,8 +359,37 @@ DensityEventStats DensityManager::run_long_axis_split(
     }
 
     uint32_t num_splits = rast_.exclusive_scan(flags_a_, offsets_a_, P);
-    if (P + num_splits > cfg.max_gaussians) {
-        num_splits = (cfg.max_gaussians > P) ? (cfg.max_gaussians - P) : 0u;
+    uint32_t room = (cfg.max_gaussians > P) ? (cfg.max_gaussians - P) : 0u;
+    if (cfg.max_growth_ratio_per_step > 0.0f) {
+        const uint32_t step_cap = std::max<uint32_t>(
+            20000u, static_cast<uint32_t>(float(P) * (0.5f * cfg.max_growth_ratio_per_step)));
+        room = std::min(room, step_cap);
+    }
+    if (num_splits > room) {
+        uint32_t* fa = flags_a_.data_as<uint32_t>();
+        const DensificationStats* ds = densification_stats_.valid()
+            ? densification_stats_.data_as<DensificationStats>()
+            : nullptr;
+        std::vector<std::pair<float, uint32_t>> cands;
+        cands.reserve(num_splits);
+        for (uint32_t i = 0; i < P; ++i) {
+            if (fa[i] != 0u) {
+                float sc = 0.0f;
+                if (ds) {
+                    const float gm = (ds[i].denom > 0u) ? (ds[i].grad_abs_accum / float(ds[i].denom)) : 0.0f;
+                    sc = gm + ds[i].max_screen_extent;
+                }
+                cands.push_back({sc, i});
+                fa[i] = 0u;
+            }
+        }
+        if (room > 0u && !cands.empty()) {
+            const size_t keep_n = std::min<size_t>(room, cands.size());
+            std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(keep_n), cands.end(),
+                              [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (size_t k = 0; k < keep_n; ++k) fa[cands[k].second] = 1u;
+        }
+        num_splits = rast_.exclusive_scan(flags_a_, offsets_a_, P);
     }
     stats.split_children = num_splits;
 
@@ -404,6 +440,7 @@ DensityEventStats DensityManager::run_long_axis_split(
         lu.child_opacity_scale = cfg.densify_child_opacity_scale;
         lu.child_offset = cfg.densify_child_offset;
         lu.is_2dgs = rast_.is_2dgs() ? 1u : 0u;
+        lu.flags = cfg.mass_conserving_split ? 1u : 0u;
 
         void* cb = ctx_.begin_command_buffer();
         ctx_.dispatch_compute(cb, "apply_long_axis_split",
@@ -486,30 +523,61 @@ DensityEventStats DensityManager::run_structure_densify(const TrainConfig& cfg, 
         MetalContext::commit_and_wait(cb);
     }
 
-    // Cap clones and splits against max_gaussians BEFORE marking split parents for removal,
-    // and ensure capped_total is always >= P even when initial P > cfg.max_gaussians.
+    // Cap clones and splits against max_gaussians (and optional per-step growth ratio)
+    // using gradient-ranked priority to avoid Morton-order spatial bias.
     const uint32_t room = (cfg.max_gaussians > P) ? (cfg.max_gaussians - P) : 0u;
+    uint32_t step_room = room;
+    if (cfg.max_growth_ratio_per_step > 0.0f) {
+        const uint32_t step_cap = std::max<uint32_t>(
+            40000u, static_cast<uint32_t>(float(P) * cfg.max_growth_ratio_per_step));
+        step_room = std::min(room, step_cap);
+    }
     uint32_t* cf = flags_a_.data_as<uint32_t>();
     uint32_t* sc = flags_b_.data_as<uint32_t>();
     uint32_t* pf = flags_c_.data_as<uint32_t>();
-    uint32_t used = 0u;
+    uint64_t total_req = 0u;
     for (uint32_t i = 0; i < P; ++i) {
-        if (cf[i] != 0u) {
-            if (used < room) {
-                ++used;
-            } else {
-                cf[i] = 0u;
+        if (cf[i] != 0u) ++total_req;
+        total_req += sc[i];
+    }
+    if (total_req <= uint64_t(step_room)) {
+        for (uint32_t i = 0; i < P; ++i) {
+            if (sc[i] > 0u) pf[i] = 1u;  // parent replaced by analytic grid children
+        }
+    } else {
+        const DensificationStats* ds = densification_stats_.valid()
+            ? densification_stats_.data_as<DensificationStats>()
+            : nullptr;
+        std::vector<std::pair<float, uint32_t>> cands;
+        cands.reserve(P / 4u + 1u);
+        for (uint32_t i = 0; i < P; ++i) {
+            if (cf[i] != 0u || sc[i] > 0u) {
+                const float score = (ds && ds[i].denom > 0u)
+                    ? (ds[i].grad_abs_accum / float(ds[i].denom))
+                    : 0.0f;
+                cands.push_back({score, i});
             }
         }
-    }
-    for (uint32_t i = 0; i < P; ++i) {
-        const uint32_t need = sc[i];
-        if (need > 0u) {
-            if (need <= room - used) {
-                used += need;
-                pf[i] = 1u;  // parent replaced by analytic grid children
-            } else {
-                sc[i] = 0u;  // cannot fit children; keep parent unless intrinsically pruned
+        std::sort(cands.begin(), cands.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        uint32_t used = 0u;
+        for (const auto& [score, i] : cands) {
+            (void)score;
+            if (cf[i] != 0u) {
+                if (used < step_room) {
+                    ++used;
+                } else {
+                    cf[i] = 0u;
+                }
+            }
+            const uint32_t need = sc[i];
+            if (need > 0u) {
+                if (need <= step_room - used) {
+                    used += need;
+                    pf[i] = 1u;  // parent replaced by analytic grid children
+                } else {
+                    sc[i] = 0u;  // cannot fit children; keep parent unless intrinsically pruned
+                }
             }
         }
     }
@@ -1002,6 +1070,150 @@ void DensityManager::inject_mcmc_noise(float lr_xyz, float noise_lr, uint32_t se
                           {{&u, sizeof(u)}},
                           P, 1, 1, 256, 1, 1);
     MetalContext::commit_and_wait(cb);
+}
+
+DensityEventStats DensityManager::replace_dead_splats_step(const TrainConfig& cfg, uint32_t seed) {
+    DensityEventStats stats{};
+    const uint32_t P = rast_.gaussian_count();
+    stats.count_before = P;
+    stats.count_after = P;
+    if (P == 0u) return stats;
+
+    trainer_.flush_async();
+    const bool is_2dgs = rast_.is_2dgs();
+    const float* op_in = rast_.opacities_buf().data_as<float>();
+    DensificationStats* dstats = densification_stats_.valid()
+        ? densification_stats_.data_as<DensificationStats>()
+        : nullptr;
+
+    std::vector<uint32_t> dead_idx, live_idx;
+    std::vector<double> cdf;
+    dead_idx.reserve(P / 16u + 1u);
+    live_idx.reserve(P);
+    cdf.reserve(P);
+
+    double sum_w = 0.0;
+    for (uint32_t i = 0; i < P; ++i) {
+        const float a = mcmc_sigmoid(op_in[i]);
+        if (a < cfg.densify_prune_min_opacity) {
+            dead_idx.push_back(i);
+        } else if (dstats && dstats[i].denom > 0u) {
+            const float g_abs = std::max(0.0f, dstats[i].grad_abs_accum / float(dstats[i].denom));
+            const double w = double(a) * (double(g_abs) + 1.0e-4);
+            if (std::isfinite(w) && w > 0.0) {
+                sum_w += w;
+                live_idx.push_back(i);
+                cdf.push_back(sum_w);
+            }
+        }
+    }
+    if (dead_idx.empty() || live_idx.empty() || sum_w <= 0.0) return stats;
+
+    const size_t max_replace = std::min(dead_idx.size(), live_idx.size() / 20u + 1u);
+    std::mt19937 rng(seed ^ 0xBADC0DEu);
+    std::uniform_real_distribution<double> u01(0.0, sum_w);
+
+    std::vector<uint32_t> mult(P, 1u);
+    std::vector<std::vector<uint32_t>> parent_children;
+    std::vector<uint32_t> active_parents;
+    std::vector<uint32_t> child_slot_of_parent_idx(P, 0xFFFFFFFFu);
+
+    size_t replaced = 0u;
+    for (size_t k = 0; k < max_replace; ++k) {
+        const uint32_t d = dead_idx[k];
+        const double r = u01(rng);
+        auto it = std::lower_bound(cdf.begin(), cdf.end(), r);
+        const size_t pos = std::min<size_t>(static_cast<size_t>(it - cdf.begin()), live_idx.size() - 1u);
+        const uint32_t src = live_idx[pos];
+        if (mult[src] >= 5u) continue;  // cap at 4 children per parent per step
+        ++mult[src];
+        if (child_slot_of_parent_idx[src] == 0xFFFFFFFFu) {
+            child_slot_of_parent_idx[src] = static_cast<uint32_t>(active_parents.size());
+            active_parents.push_back(src);
+            parent_children.emplace_back();
+        }
+        parent_children[child_slot_of_parent_idx[src]].push_back(d);
+        ++replaced;
+    }
+    if (replaced == 0u) return stats;
+
+    float* xyz = rast_.means3D_buf().data_as<float>();
+    float* sc  = rast_.scales_raw_buf().data_as<float>();
+    float* rot = rast_.rotations_buf().data_as<float>();
+    float* op  = rast_.opacities_buf().data_as<float>();
+    float* dc  = rast_.sh_dc_buf().data_as<float>();
+    float* rst = rast_.sh_rest_f_buf().data_as<float>();
+
+    for (size_t pi = 0; pi < active_parents.size(); ++pi) {
+        const uint32_t src = active_parents[pi];
+        const auto& kids = parent_children[pi];
+        const uint32_t N = 1u + static_cast<uint32_t>(kids.size());
+        const float inv_sqrt_n = 1.0f / std::sqrt(float(N));
+
+        const float a_old = std::clamp(mcmc_sigmoid(op[src]), 1.0e-5f, 1.0f - 1.0e-5f);
+        const float a_new = 1.0f - std::pow(1.0f - a_old, inv_sqrt_n);
+        const float new_op_logit = mcmc_logit(a_new);
+
+        float s0 = sc[3u * src + 0u], s1 = sc[3u * src + 1u], s2 = sc[3u * src + 2u];
+        int axis = 0;
+        float max_raw = s0;
+        if (s1 > max_raw) { max_raw = s1; axis = 1; }
+        if (!is_2dgs && s2 > max_raw) { max_raw = s2; axis = 2; }
+        const float max_s = std::exp(max_raw);
+        const float log_shrink = std::log(inv_sqrt_n);
+        if (axis == 0) s0 += log_shrink;
+        else if (axis == 1) s1 += log_shrink;
+        else s2 += log_shrink;
+
+        const float qr = rot[4u * src + 0u], qx = rot[4u * src + 1u];
+        const float qy = rot[4u * src + 2u], qz = rot[4u * src + 3u];
+        const float q_inv_n = 1.0f / std::sqrt(std::max(qr * qr + qx * qx + qy * qy + qz * qz, 1.0e-24f));
+        const float r = qr * q_inv_n, x = qx * q_inv_n, y = qy * q_inv_n, z = qz * q_inv_n;
+        float ax_x = 1.0f - 2.0f * (y * y + z * z), ax_y = 2.0f * (x * y + r * z), ax_z = 2.0f * (x * z - r * y);
+        if (axis == 1) {
+            ax_x = 2.0f * (x * y - r * z); ax_y = 1.0f - 2.0f * (x * x + z * z); ax_z = 2.0f * (y * z + r * x);
+        } else if (axis == 2) {
+            ax_x = 2.0f * (x * z + r * y); ax_y = 2.0f * (y * z - r * x); ax_z = 1.0f - 2.0f * (x * x + y * y);
+        }
+
+        const float px = xyz[3u * src + 0u], py = xyz[3u * src + 1u], pz = xyz[3u * src + 2u];
+        const float step = max_s * 0.5f;
+
+        // Place parent at +step and children evenly across [-step, +step] along major axis.
+        for (size_t ci = 0; ci < kids.size(); ++ci) {
+            const uint32_t dst = kids[ci];
+            const float u_off = (kids.size() == 1u)
+                ? -1.0f
+                : (-1.0f + 2.0f * float(ci) / float(N - 1u));
+            xyz[3u * dst + 0u] = px + ax_x * (step * u_off);
+            xyz[3u * dst + 1u] = py + ax_y * (step * u_off);
+            xyz[3u * dst + 2u] = pz + ax_z * (step * u_off);
+            sc[3u * dst + 0u] = s0; sc[3u * dst + 1u] = s1; sc[3u * dst + 2u] = s2;
+            std::memcpy(rot + 4u * dst, rot + 4u * src, 4u * sizeof(float));
+            op[dst] = new_op_logit;
+            std::memcpy(dc + 3u * dst, dc + 3u * src, 3u * sizeof(float));
+            if (rst) {
+                std::memcpy(rst + size_t(dst) * IGS_SH_REST_VALUES,
+                            rst + size_t(src) * IGS_SH_REST_VALUES,
+                            IGS_SH_REST_VALUES * sizeof(float));
+            }
+            zero_adam_slot(trainer_, dst);
+            if (dstats) dstats[dst] = DensificationStats{};
+        }
+
+        xyz[3u * src + 0u] = px + ax_x * step;
+        xyz[3u * src + 1u] = py + ax_y * step;
+        xyz[3u * src + 2u] = pz + ax_z * step;
+        sc[3u * src + 0u] = s0; sc[3u * src + 1u] = s1; sc[3u * src + 2u] = s2;
+        op[src] = new_op_logit;
+        zero_adam_slot(trainer_, src);
+        if (dstats) dstats[src] = DensificationStats{};
+    }
+
+    stats.split_children = static_cast<uint32_t>(replaced);
+    stats.pruned = static_cast<uint32_t>(replaced);
+    stats.count_after = P;
+    return stats;
 }
 
 }  // namespace igs_metal
