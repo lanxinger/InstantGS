@@ -31,6 +31,58 @@ inline uint32_t active_bits_for_tiles(uint32_t num_tiles) {
     return 32u + tile_bits_for_count(num_tiles);
 }
 
+inline uint16_t f32_to_f16(float x) {
+    __fp16 h = static_cast<__fp16>(x);
+    uint16_t bits = 0;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+inline float f16_to_f32(uint16_t bits) {
+    __fp16 h;
+    std::memcpy(&h, &bits, sizeof(h));
+    return static_cast<float>(h);
+}
+
+inline float sigf_safe(float x) {
+    if (x >= 0.0f) { const float z = std::exp(-x); return 1.0f / (1.0f + z); }
+    const float z = std::exp(x);
+    return z / (1.0f + z);
+}
+
+inline float logitf_safe(float p) {
+    const float c = std::clamp(p, 1.0e-5f, 1.0f - 1.0e-5f);
+    return std::log(c / (1.0f - c));
+}
+
+void pack_compact_half(const float* sc, const float* rot, const float* op_logit,
+                       const float* op_lin, const float* dc, uint32_t P,
+                       CompactGaussianHalf* out) {
+    for (uint32_t i = 0; i < P; ++i) {
+        CompactGaussianHalf cg{};
+        cg.scale_x = f32_to_f16(std::clamp(sc[3u * i + 0u], -15.0f, 15.0f));
+        cg.scale_y = f32_to_f16(std::clamp(sc[3u * i + 1u], -15.0f, 15.0f));
+        cg.scale_z = f32_to_f16(std::clamp(sc[3u * i + 2u], -15.0f, 15.0f));
+        const float a_lin = op_lin ? std::clamp(op_lin[i], 0.0f, 1.5625f)
+                                   : sigf_safe(op_logit[i]);
+        cg.opacity_lin = f32_to_f16(a_lin);
+        float qw = rot[4u * i + 0u], qx = rot[4u * i + 1u],
+              qy = rot[4u * i + 2u], qz = rot[4u * i + 3u];
+        const float n = std::sqrt(qw*qw + qx*qx + qy*qy + qz*qz);
+        if (n > 0.0f) { qw /= n; qx /= n; qy /= n; qz /= n; }
+        else { qw = 1.0f; qx = qy = qz = 0.0f; }
+        cg.rot_w = f32_to_f16(qw);
+        cg.rot_x = f32_to_f16(qx);
+        cg.rot_y = f32_to_f16(qy);
+        cg.rot_z = f32_to_f16(qz);
+        cg.dc_r = f32_to_f16(std::clamp(dc[3u * i + 0u], -64.0f, 64.0f));
+        cg.dc_g = f32_to_f16(std::clamp(dc[3u * i + 1u], -64.0f, 64.0f));
+        cg.dc_b = f32_to_f16(std::clamp(dc[3u * i + 2u], -64.0f, 64.0f));
+        cg.pad = 0u;
+        out[i] = cg;
+    }
+}
+
 inline PreprocessUniforms make_preprocess_uniforms(
     const CameraParams& cam,
     uint32_t width, uint32_t height,
@@ -169,6 +221,10 @@ void MetalRasterizer::upload_gaussians(const GaussianScene& scene) {
     compact_box_mult_ = scene.compact_box_mult;
     has_filter_3d_ = false;
     if (count_ == 0u) {
+        compact_fp16_ = false;
+        compact_geom_ = MetalBuffer{};
+        has_opacity_linear_ = false;
+        opacity_linear_ = MetalBuffer{};
         sh_rest_f_ = MetalBuffer{};
         sh_rest_q_ = MetalBuffer{};
         sh_rest_is_float_ = false;
@@ -179,16 +235,31 @@ void MetalRasterizer::upload_gaussians(const GaussianScene& scene) {
     void* dev = ctx_.mtl_device();
     const size_t P = static_cast<size_t>(count_);
     means3D_.upload(dev, scene.means3D, P * 3 * sizeof(float));
-    scales_raw_.upload(dev, scene.scales_raw, P * 3 * sizeof(float));
-    rotations_.upload(dev, scene.rotations, P * 4 * sizeof(float));
-    opacities_.upload(dev, scene.opacities, P * sizeof(float));
-    if (scene.opacity_linear != nullptr && P > 0u) {
-        opacity_linear_.upload(dev, scene.opacity_linear, P * sizeof(float));
-        has_opacity_linear_ = true;
+    has_opacity_linear_ = (scene.opacity_linear != nullptr && P > 0u);
+    if (scene.compact_fp16) {
+        compact_geom_.resize(dev, P * sizeof(CompactGaussianHalf));
+        pack_compact_half(scene.scales_raw, scene.rotations, scene.opacities,
+                          scene.opacity_linear, scene.sh_dc, count_,
+                          compact_geom_.data_as<CompactGaussianHalf>());
+        scales_raw_ = MetalBuffer{};
+        rotations_ = MetalBuffer{};
+        opacities_ = MetalBuffer{};
+        opacity_linear_ = MetalBuffer{};
+        sh_dc_ = MetalBuffer{};
+        compact_fp16_ = true;
     } else {
-        has_opacity_linear_ = false;
+        compact_geom_ = MetalBuffer{};
+        compact_fp16_ = false;
+        scales_raw_.upload(dev, scene.scales_raw, P * 3 * sizeof(float));
+        rotations_.upload(dev, scene.rotations, P * 4 * sizeof(float));
+        opacities_.upload(dev, scene.opacities, P * sizeof(float));
+        if (has_opacity_linear_) {
+            opacity_linear_.upload(dev, scene.opacity_linear, P * sizeof(float));
+        } else {
+            opacity_linear_ = MetalBuffer{};
+        }
+        sh_dc_.upload(dev, scene.sh_dc, P * 3 * sizeof(float));
     }
-    sh_dc_.upload(dev, scene.sh_dc, P * 3 * sizeof(float));
 
     if (scene.sh_rest_f != nullptr) {
         sh_rest_is_float_ = true;
@@ -226,6 +297,10 @@ void MetalRasterizer::bind_external_gaussians(
     const ExternalBufferRef& opacities,
     const ExternalBufferRef& sh_dc,
     const ExternalBufferRef& sh_rest_f) {
+    compact_fp16_ = false;
+    compact_geom_ = MetalBuffer{};
+    has_opacity_linear_ = false;
+    opacity_linear_ = MetalBuffer{};
     sh_degree_ = sh_degree;
     compact_box_mult_ = compact_box_mult;
     if (count == 0u) {
@@ -288,6 +363,91 @@ void MetalRasterizer::bind_external_gaussians(
     } else {
         set_gaussian_count(count);
     }
+}
+
+void MetalRasterizer::encode_preprocess_inference(
+    void* encoder, const PreprocessUniforms& pu, bool barrier_before) {
+    if (compact_fp16_) {
+        BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : compact_geom_.binding();
+        BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : compact_geom_.binding();
+        BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : compact_geom_.binding();
+        ctx_.encode_compute(encoder, "preprocess_gaussians_compact",
+                            {means3D_.binding(), compact_geom_.binding(), sh_q, sh_f,
+                             projected_.binding(), rgb_opacity_.binding(), tiles_touched_.binding(), f3d},
+                            {{&pu, sizeof(pu)}},
+                            count_, 1, 1, 128, 1, 1, barrier_before);
+    } else {
+        BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
+        BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
+        BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
+        BufferBinding op_lin = (has_opacity_linear_ && opacity_linear_.valid()) ? opacity_linear_.binding() : opacities_.binding();
+        ctx_.encode_compute(encoder, "preprocess_gaussians",
+                            {means3D_.binding(), scales_raw_.binding(), rotations_.binding(),
+                             opacities_.binding(), sh_dc_.binding(), sh_q, sh_f,
+                             projected_.binding(), rgb_opacity_.binding(), tiles_touched_.binding(), f3d, op_lin},
+                            {{&pu, sizeof(pu)}},
+                            count_, 1, 1, 128, 1, 1, barrier_before);
+    }
+}
+
+void MetalRasterizer::dispatch_preprocess_inference(void* cmd_buf, const PreprocessUniforms& pu) {
+    void* enc = ctx_.begin_compute_encoder(cmd_buf);
+    encode_preprocess_inference(enc, pu, false);
+    MetalContext::end_compute_encoder(enc);
+}
+
+void MetalRasterizer::enable_compact_fp16() {
+    if (compact_fp16_ || count_ == 0u) return;
+    flush_pending_texture();
+    void* dev = ctx_.mtl_device();
+    compact_geom_.resize(dev, size_t(count_) * sizeof(CompactGaussianHalf));
+    pack_compact_half(scales_raw_.data_as<float>(), rotations_.data_as<float>(),
+                      opacities_.data_as<float>(),
+                      (has_opacity_linear_ && opacity_linear_.valid()) ? opacity_linear_.data_as<float>() : nullptr,
+                      sh_dc_.data_as<float>(), count_,
+                      compact_geom_.data_as<CompactGaussianHalf>());
+    scales_raw_ = MetalBuffer{};
+    rotations_ = MetalBuffer{};
+    opacities_ = MetalBuffer{};
+    opacity_linear_ = MetalBuffer{};
+    sh_dc_ = MetalBuffer{};
+    compact_fp16_ = true;
+}
+
+void MetalRasterizer::disable_compact_fp16() {
+    if (!compact_fp16_ || count_ == 0u) return;
+    flush_pending_texture();
+    void* dev = ctx_.mtl_device();
+    const size_t P = static_cast<size_t>(count_);
+    scales_raw_.resize(dev, P * 3u * sizeof(float));
+    rotations_.resize(dev, P * 4u * sizeof(float));
+    opacities_.resize(dev, P * sizeof(float));
+    sh_dc_.resize(dev, P * 3u * sizeof(float));
+    if (has_opacity_linear_) opacity_linear_.resize(dev, P * sizeof(float));
+
+    const CompactGaussianHalf* src = compact_geom_.data_as<CompactGaussianHalf>();
+    float* sc = scales_raw_.data_as<float>();
+    float* rot = rotations_.data_as<float>();
+    float* op = opacities_.data_as<float>();
+    float* op_lin = has_opacity_linear_ ? opacity_linear_.data_as<float>() : nullptr;
+    float* dc = sh_dc_.data_as<float>();
+    for (uint32_t i = 0; i < count_; ++i) {
+        sc[3u * i + 0u] = f16_to_f32(src[i].scale_x);
+        sc[3u * i + 1u] = f16_to_f32(src[i].scale_y);
+        sc[3u * i + 2u] = f16_to_f32(src[i].scale_z);
+        const float a = f16_to_f32(src[i].opacity_lin);
+        if (op_lin) op_lin[i] = a;
+        op[i] = logitf_safe(std::min(a, 1.0f));
+        rot[4u * i + 0u] = f16_to_f32(src[i].rot_w);
+        rot[4u * i + 1u] = f16_to_f32(src[i].rot_x);
+        rot[4u * i + 2u] = f16_to_f32(src[i].rot_y);
+        rot[4u * i + 3u] = f16_to_f32(src[i].rot_z);
+        dc[3u * i + 0u] = f16_to_f32(src[i].dc_r);
+        dc[3u * i + 1u] = f16_to_f32(src[i].dc_g);
+        dc[3u * i + 2u] = f16_to_f32(src[i].dc_b);
+    }
+    compact_geom_ = MetalBuffer{};
+    compact_fp16_ = false;
 }
 
 void MetalRasterizer::encode_exclusive_scan_on_encoder(
@@ -698,6 +858,9 @@ void MetalRasterizer::encode_training_prepare_and_bin_indirect(
     uint32_t width, uint32_t height,
     float scale_modifier,
     MetalBuffer& out_chw_buf) {
+    if (compact_fp16_) {
+        throw std::runtime_error("MetalRasterizer: training requires FP32 layout; call disable_compact_fp16() first");
+    }
     void* dev = ctx_.mtl_device();
     const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
     const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
@@ -978,29 +1141,7 @@ void MetalRasterizer::prepare_and_count(
     pu.min_opacity_cutoff = min_opacity_cutoff_;
     pu.max_scale_cutoff = max_scale_cutoff_;
 
-    BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
-    BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
-    BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
-    BufferBinding op_lin = (has_opacity_linear_ && opacity_linear_.valid()) ? opacity_linear_.binding() : opacities_.binding();
-
-    ctx_.dispatch_compute(
-        cmd_buf,
-        "preprocess_gaussians",
-        {means3D_.binding(),
-         scales_raw_.binding(),
-         rotations_.binding(),
-         opacities_.binding(),
-         sh_dc_.binding(),
-         sh_q,
-         sh_f,
-         projected_.binding(),
-         rgb_opacity_.binding(),
-         tiles_touched_.binding(),
-         f3d,
-         op_lin},
-        {{&pu, sizeof(pu)}},
-        count_, 1, 1,
-        128, 1, 1);
+    dispatch_preprocess_inference(cmd_buf, pu);
 }
 
 RenderTimings MetalRasterizer::render_to_buffer(
@@ -1058,20 +1199,10 @@ RenderTimings MetalRasterizer::render_to_buffer(
                 sh_rest_is_float_, grid_x_ind, grid_y_ind, has_filter_3d_, filter_2d_var_, is_2dgs_);
             pu.min_opacity_cutoff = min_opacity_cutoff_;
             pu.max_scale_cutoff = max_scale_cutoff_;
-            BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
-            BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
-            BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
-
             if (has_opacity_linear_) pu.is_2dgs |= 2u;
             void* cb = ctx_.begin_command_buffer();
             void* enc = ctx_.begin_compute_encoder(cb);
-            BufferBinding op_lin = (has_opacity_linear_ && opacity_linear_.valid()) ? opacity_linear_.binding() : opacities_.binding();
-            ctx_.encode_compute(enc, "preprocess_gaussians",
-                                {means3D_.binding(), scales_raw_.binding(), rotations_.binding(),
-                                 opacities_.binding(), sh_dc_.binding(), sh_q, sh_f,
-                                 projected_.binding(), rgb_opacity_.binding(), tiles_touched_.binding(), f3d, op_lin},
-                                {{&pu, sizeof(pu)}},
-                                count_, 1, 1, 128, 1, 1, true);
+            encode_preprocess_inference(enc, pu, true);
             encode_exclusive_scan_on_encoder(enc, tiles_touched_, point_offsets_, count_, 0u, true);
             encode_binning_and_sort_indirect_on_encoder(enc, width, height, false);
             ctx_.encode_compute(enc, "render_forward_buffer",
@@ -1311,20 +1442,11 @@ RenderTimings MetalRasterizer::render_to_texture(
             sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
         pu.min_opacity_cutoff = min_opacity_cutoff_;
         pu.max_scale_cutoff = max_scale_cutoff_;
-        BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
-        BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
-        BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
-        BufferBinding op_lin = (has_opacity_linear_ && opacity_linear_.valid()) ? opacity_linear_.binding() : opacities_.binding();
         if (has_opacity_linear_) pu.is_2dgs |= 2u;
 
         void* cb = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb);
-        ctx_.encode_compute(enc, "preprocess_gaussians",
-                            {means3D_.binding(), scales_raw_.binding(), rotations_.binding(),
-                             opacities_.binding(), sh_dc_.binding(), sh_q, sh_f,
-                             projected_.binding(), rgb_opacity_.binding(), tiles_touched_.binding(), f3d, op_lin},
-                            {{&pu, sizeof(pu)}},
-                            count_, 1, 1, 128, 1, 1, true);
+        encode_preprocess_inference(enc, pu, true);
         encode_exclusive_scan_on_encoder(enc, tiles_touched_, point_offsets_, count_, 0u, true);
         encode_binning_and_sort_indirect_on_encoder(enc, width, height, false);
         ctx_.encode_compute_texture(enc, "render_forward_texture",
@@ -1456,20 +1578,11 @@ RenderTimings MetalRasterizer::render_depth_to_texture(
             sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
         pu.min_opacity_cutoff = min_opacity_cutoff_;
         pu.max_scale_cutoff = max_scale_cutoff_;
-        BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
-        BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
-        BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
-        BufferBinding op_lin = (has_opacity_linear_ && opacity_linear_.valid()) ? opacity_linear_.binding() : opacities_.binding();
         if (has_opacity_linear_) pu.is_2dgs |= 2u;
 
         void* cb = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb);
-        ctx_.encode_compute(enc, "preprocess_gaussians",
-                            {means3D_.binding(), scales_raw_.binding(), rotations_.binding(),
-                             opacities_.binding(), sh_dc_.binding(), sh_q, sh_f,
-                             projected_.binding(), rgb_opacity_.binding(), tiles_touched_.binding(), f3d, op_lin},
-                            {{&pu, sizeof(pu)}},
-                            count_, 1, 1, 128, 1, 1, true);
+        encode_preprocess_inference(enc, pu, true);
         encode_exclusive_scan_on_encoder(enc, tiles_touched_, point_offsets_, count_, 0u, true);
         encode_binning_and_sort_indirect_on_encoder(enc, width, height, false);
         ctx_.encode_compute_texture(enc, "render_forward_depth_texture",
@@ -1523,6 +1636,9 @@ void* MetalRasterizer::forward_training_prepare_submit_async(
     const CameraParams& cam,
     uint32_t width, uint32_t height,
     float scale_modifier) {
+    if (compact_fp16_) {
+        throw std::runtime_error("MetalRasterizer: training requires FP32 layout; call disable_compact_fp16() first");
+    }
     if (count_ == 0u) return nullptr;
     const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
     const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
@@ -1562,6 +1678,9 @@ uint32_t MetalRasterizer::forward_training_prepare_finish_async(
     uint32_t width, uint32_t height,
     MetalBuffer& out_chw_buf,
     RenderTimings* timings) {
+    if (compact_fp16_) {
+        throw std::runtime_error("MetalRasterizer: training requires FP32 layout; call disable_compact_fp16() first");
+    }
     void* dev = ctx_.mtl_device();
     const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
     const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
@@ -1601,6 +1720,9 @@ uint32_t MetalRasterizer::forward_training_prepare(
     MetalBuffer& out_chw_buf,
     RenderTimings* timings,
     bool profile_stages) {
+    if (compact_fp16_) {
+        throw std::runtime_error("MetalRasterizer: training requires FP32 layout; call disable_compact_fp16() first");
+    }
     if (!profile_stages) {
         void* cb1 = forward_training_prepare_submit_async(cam, width, height, scale_modifier);
         return forward_training_prepare_finish_async(cb1, width, height, out_chw_buf, timings);
@@ -2062,20 +2184,11 @@ RenderTimings MetalRasterizer::render_temporal_to_textures(
         pu.jitter_y = jitter_y;
         pu.min_opacity_cutoff = min_opacity_cutoff_;
         pu.max_scale_cutoff = max_scale_cutoff_;
-        BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
-        BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
-        BufferBinding f3d = (has_filter_3d_ && filter_3d_var_.valid()) ? filter_3d_var_.binding() : opacities_.binding();
-        BufferBinding op_lin = (has_opacity_linear_ && opacity_linear_.valid()) ? opacity_linear_.binding() : opacities_.binding();
         if (has_opacity_linear_) pu.is_2dgs |= 2u;
 
         void* cb = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb);
-        ctx_.encode_compute(enc, "preprocess_gaussians",
-                            {means3D_.binding(), scales_raw_.binding(), rotations_.binding(),
-                             opacities_.binding(), sh_dc_.binding(), sh_q, sh_f,
-                             projected_.binding(), rgb_opacity_.binding(), tiles_touched_.binding(), f3d, op_lin},
-                            {{&pu, sizeof(pu)}},
-                            count_, 1, 1, 128, 1, 1, true);
+        encode_preprocess_inference(enc, pu, true);
         encode_exclusive_scan_on_encoder(enc, tiles_touched_, point_offsets_, count_, 0u, true);
         encode_binning_and_sort_indirect_on_encoder(enc, width, height, false);
         ctx_.encode_compute_texture(enc, "render_forward_temporal_gbuffer",
@@ -2114,6 +2227,9 @@ RenderTimings MetalRasterizer::forward_training(
     float scale_modifier,
     MetalBuffer& out_chw_buf,
     bool profile_stages) {
+    if (compact_fp16_) {
+        throw std::runtime_error("MetalRasterizer: training requires FP32 layout; call disable_compact_fp16() first");
+    }
     RenderTimings timings{};
     forward_training_prepare(cam, width, height, scale_modifier, out_chw_buf, &timings, profile_stages);
 
@@ -2229,6 +2345,9 @@ double MetalRasterizer::backward_render(
     const MetalBuffer& dL_dpixels_buf,
     MetalBuffer& projected_grads_buf,
     void* external_cmd_buf) {
+    if (compact_fp16_) {
+        throw std::runtime_error("MetalRasterizer: training requires FP32 layout; call disable_compact_fp16() first");
+    }
     if (count_ == 0u) return 0.0;
     void* cb = external_cmd_buf ? external_cmd_buf : ctx_.begin_command_buffer();
     void* enc = ctx_.begin_compute_encoder(cb);
@@ -2322,6 +2441,9 @@ double MetalRasterizer::backward_preprocess(
     MetalBuffer& grad_sh_rest,
     void* external_cmd_buf,
     const MetalBuffer* grad_depth_proj) {
+    if (compact_fp16_) {
+        throw std::runtime_error("MetalRasterizer: training requires FP32 layout; call disable_compact_fp16() first");
+    }
     if (count_ == 0u) return 0.0;
     void* cb = external_cmd_buf ? external_cmd_buf : ctx_.begin_command_buffer();
     void* enc = ctx_.begin_compute_encoder(cb);
@@ -2366,11 +2488,16 @@ void MetalRasterizer::switch_to_float_sh_rest() {
 
 size_t MetalRasterizer::gaussian_vram_bytes() const {
     if (count_ == 0u) return 0u;
-    size_t total = means3D_.size_bytes()
-                 + scales_raw_.size_bytes()
-                 + rotations_.size_bytes()
-                 + opacities_.size_bytes()
-                 + sh_dc_.size_bytes();
+    size_t total = means3D_.size_bytes();
+    if (compact_fp16_) {
+        total += compact_geom_.size_bytes();
+    } else {
+        total += scales_raw_.size_bytes()
+               + rotations_.size_bytes()
+               + opacities_.size_bytes()
+               + opacity_linear_.size_bytes()
+               + sh_dc_.size_bytes();
+    }
     if (sh_degree_ > 0u) {
         total += sh_rest_is_float_ ? sh_rest_f_.size_bytes() : sh_rest_q_.size_bytes();
     }

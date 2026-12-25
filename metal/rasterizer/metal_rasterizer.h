@@ -7,6 +7,7 @@
 #include "metal/runtime/metal_context.h"
 
 struct BinningUniforms;
+struct PreprocessUniforms;
 
 namespace igs_metal {
 
@@ -32,6 +33,7 @@ struct GaussianScene {
     size_t sh_rest_q_bytes = 0;
     const float* sh_rest_f = nullptr;   // [count * 45]
     const float* opacity_linear = nullptr;  // optional SOG v3 linear opacity (supports A > 1)
+    bool compact_fp16 = false;          // Wave 10: inference-only 24B half-precision geom+DC layout
 };
 
 struct RenderTimings {
@@ -289,6 +291,12 @@ public:
         const std::vector<uint32_t>& heights,
         float filter_size = 0.2f);
 
+    // Wave 10: FP16 compact inference layout (FP32 means3D + 24 B CompactGaussianHalf).
+    bool is_compact_fp16() const { return compact_fp16_; }
+    void enable_compact_fp16();
+    void disable_compact_fp16();
+    bool has_opacity_linear() const { return has_opacity_linear_; }
+
     // Packs FP32 sh_rest_f_ on GPU into InstantGS quantized int8 blocks.
     void quantize_sh_rest_gpu(MetalBuffer& out_q);
     void switch_to_quantized_sh_rest();
@@ -339,6 +347,7 @@ public:
     MetalBuffer& sh_rest_f_buf() { return sh_rest_f_; }
     MetalBuffer& projected_buf() { return projected_; }
     MetalBuffer& visible_mask_buf() { return visible_mask_; }
+    const MetalBuffer& compact_geom_buf() const { return compact_geom_; }
     const MetalBuffer& final_T_buf() const { return final_T_; }
 
     // Low-level GPU primitives exposed for unit testing.
@@ -359,6 +368,9 @@ public:
     uint32_t last_pair_count() const { return last_pairs_; }
 
 private:
+    void encode_preprocess_inference(void* encoder, const PreprocessUniforms& pu, bool barrier_before = true);
+    void dispatch_preprocess_inference(void* cmd_buf, const PreprocessUniforms& pu);
+
     void encode_exclusive_scan_on_encoder(
         void* encoder,
         const MetalBuffer& input,
@@ -428,7 +440,9 @@ private:
     bool has_filter_3d_ = false;
     bool is_2dgs_ = false;
     bool has_opacity_linear_ = false;
+    bool compact_fp16_ = false;
     MetalBuffer opacity_linear_;
+    MetalBuffer compact_geom_;
     bool sh_rest_is_float_ = false;
     MetalBuffer projected_normals_;
     MetalBuffer normal_meta_;

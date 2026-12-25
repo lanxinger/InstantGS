@@ -17,7 +17,7 @@ All Metal port code lives under `metal/` (plus `CMakeLists.txt` and ImGui's Meta
 | `metal/cli/` | Unified COLMAP (`.bin`/`.txt`/`points3D.ply`) + Nerfstudio/Instant-NGP `transforms.json` loader (lens undistortion, binary/alpha masks, conservative mask mips, `ViewImageCache` LRU) and standalone `instantgs-train` CLI |
 | `metal/viewer/` | Native `instantgs-viewer` (Splats / Depth / Initial Points / Ellipsoids, double-buffered texture ring, **MetalFX Spatial & Temporal** upscaling `--upscale` / `--upscale_mode spatial\|temporal`, `MTLSharedEvent` GPU-to-GPU sync, direct `.spz`/`.splat`/`.ply` opening, drag-and-drop hot-reload, exposure/gamma controls, `[B]` keyframe path editor + `--keyframes`, camera frustums, headless PNG & MP4 export, zero-copy live training with masks/appearance/bilagrid/2DGS/low-VRAM, live loss/PSNR sparkline, split-screen GT comparison, `[M]` Quant8/FP32 toggle, VRAM readout, opacity/scale filters) |
 | `metal/homebrew/` | Homebrew formula (`instantgs-metal.rb`) for macOS arm64 |
-| `metal/tests/` | Nine native verification & benchmark suites (Phases 1–4 + Waves 5–9) and Python/PyTorch MPS tests |
+| `metal/tests/` | Ten native verification & benchmark suites (Phases 1–4 + Waves 5–10) and Python/PyTorch MPS tests |
 | `metal/macos/` | Native macOS `InstantGS.app` bundle (`Info.plist`, `build_app_bundle.sh` icon generator + ad-hoc signing) |
 | `metal/common/` | Pure-C++ InstantGS block-quantized `sh_rest` encoder/decoder, `.splat` / Niantic `.spz` v2 exporters & loaders, and GPU TSDF + Marching Tetrahedra `.obj` / `.glb` / `.usdz` mesh exporter |
 | `metal/python/` | Installable package (`pyproject.toml` + `setup.py` + `README.md`) with pybind11 bindings (`_instantgs_metal`) and zero-copy PyTorch MPS `MetalGaussianRasterizer` autograd wrapper |
@@ -60,6 +60,10 @@ Key optimizations for Apple Silicon:
   - **Interactive viewer cleanup & editing (`Edit Scene`)**: collapsible view-mode editor with lightweight `alive + similarity transform` undo/redo (`Cmd+Z` / `Cmd+Shift+Z`, max 10), AABB/sphere crop overlay (`Crop Inside` / `Crop Outside`), `Shift+LMB` brush delete with HiDPI reticle, PCA `Auto-Level`, `Recenter`, `Scale 0.5x`/`2x`, and edited `.sog`/`.spz`/`.splat`/`.ply` re-export.
   - **Video-to-splat (`capture_to_splat.py <video.mov>`)**: extracts sharp frames via `ffmpeg` + NumPy Laplacian variance temporal binning (`--video-fps`, `--max-frames`), invokes COLMAP SfM when installed (with clear `brew install colmap` message preserving extracted frames if absent), and forwards `--mcmc`, `--decimate`, and `--mesh-texture`.
   - **Native macOS `InstantGS.app` bundle**: `cmake --build build --target instantgs-app` packages `instantgs-viewer`, metallib, fonts, generated `AppIcon.icns`, `Info.plist` (`.sog`/`.spz`/`.splat`/`.ply` document types, `LSMinimumSystemVersion 27.0`), `kAEOpenDocuments` handler, zero-arg welcome screen with `NSOpenPanel`, and ad-hoc `codesign`.
+- **Wave 10 Apple Silicon speed, compact FP16 viewer & interactive handoff**:
+  - **FP16 compact inference layout (`CompactGaussianHalf`, 24 B)**: keeps FP32 `means3D` while packing `scales_raw`, `opacity_lin`, `rotations`, and `sh_dc` into half-precision (`preprocess_gaussians_compact`, `--fp16` default in view mode / `--no-fp16` opt-out, live `[F]` toggle button, training guard throwing in compact mode). Cuts 1M SH0 VRAM from **`53.4 → 34.3 MB` (`-35.7%`, `-40.0%` with `opacity_linear`)**, maintains **`62.4–69.3 dB` color / `76.4–80.0 dB` depth parity** across 3DGS/2DGS/over-unity scenes, and speeds up real-scene `playroom` (`329,717` G, SH3) viewer frame time by **`18%`** (`1.009 → 0.855 ms`).
+  - **Metal GPU SOG v3 SH k-means & GPU Morton decimation (`sog_gpu.metal`)**: tiled zero-distance-matrix `sog_kmeans_assign_tiled` (2-level coarse+batched fine assignment with 16-slice `dispatch_apply` Level-1 centroid accumulation), `sog_compute_morton_63` (shared `morton_order_gpu` helper used by both `export_sog` and `decimate_gaussians`), and `sog_decimate_merge` (Jacobi 3×3 covariance merge, 2DGS axis-2 flattening, over-unity `A > 1` propagation). Runs **`1M → 250k` SH3 decimation in `0.033s`**, `playroom` `327k → 100k` in **`0.02s`** (`2×` faster than Wave 9 CPU) + **`0.25s`** `.sog` (`1.51 MB`, **`48.74×` vs PLY**), `playroom` `330k` SH3 `.sog` in **`0.92s`**, and `1M` SH3 GPU `.sog` (`K=4096, webp=0`) in **`0.957s`**.
+  - **Live Training → Edit handoff & one-click textured TSDF mesh export**: Live Training panel gains a 3rd row (`Edit`, `USDZ`, `GLB`); `Edit` flushes async training, switches to FP32 `sh_rest`, bakes 3D Mip filter + 2DGS flattening into host `EditState`, and opens `Edit Scene` directly. Both Live Training and `Edit Scene` panels trigger textured TSDF `.usdz`/`.glb` export (`res=192, views=48, faces=40k, atlas=2048`) with RAII `compact_fp16` disable/restore.
 - **4× smaller training image footprint**: `ColmapView` targets and progressive mips are stored as `uint8_t` CHW and decoded on the fly in `loss_fused_l1_ssim_u8`, `eval_ssim_11x11_u8`, and `st_u8_to_f32`, unlocking full-resolution (`-r 1`, `1957×1091`) training on 24 GB unified memory.
 - **Compressed export formats**: `.splat` (32 B/Gaussian web-viewer format, importance-sorted) and Niantic Scaniverse `.spz` v2 (gzip-compressed fixed-point + bucket-quantized SH via system `libz`), both directly viewable in `instantgs-viewer`.
 
@@ -94,6 +98,7 @@ Built targets under `build/`:
 - `instantgs-metal-wave7-test` — Wave 7 Metal 4.1 runtime & inline blit, single-CB indirect inference (+ forced overflow & `P=0`), single-CB indirect `B=1` training (sync/async + overflow replay), and throughput benchmarks
 - `instantgs-metal-wave8-test` — Wave 8 BilaGrid FD/TV/vignetting, 2DGS/normals, TSDF+OBJ/GLB/USDZ + `usdchecker`, MetalFX Temporal G-buffer, and SOG v3 round-trips
 - `instantgs-metal-wave9-test` — Wave 9 zero-atomic BilaGrid FD + 1080p timing, AMX SOG v3 SH3 round-trip, 3DGS-MCMC relocation/noise/cap, over-unity `A=1.5` opaque-core + `decimate_gaussians`, and QEM + UV atlas + textured GLB/USDZ (`usdchecker`)
+- `instantgs-metal-wave10-test` — Wave 10 FP16 compact inference parity/VRAM/training guard + 1M bench, GPU SOG v3 k-means parity & 1M timing, GPU Morton decimation parity & `1M→250k` bench, and FP16→FP32 textured TSDF `.usdz`/`.glb` (`usdchecker`) + headless `--fp16`/`--no-fp16` viewer checks
 - `instantgs-app` — builds and ad-hoc signs `build/InstantGS.app` (`cmake --build build --target instantgs-app`)
 
 ## Training CLI (`instantgs-train`)
@@ -192,10 +197,10 @@ Headless split-screen Ground Truth comparison PNG:
 
 Controls:
 - **Camera**: `W A S D` move, `Q / E` down/up, `RMB + drag` look, `RMB + wheel` speed, `Shift` faster, `U / O` roll
-- **Modes & inspection**: `V` Free/Follow camera, `Space` pause follow, `Left / Right` step camera, `P` snap nearest, `C` toggle camera frustums, `Mode` dropdown (`Splats` / `Depth` / `Initial Points` / `Ellipsoids`), `2D Filter` selector (`Mip 0.1` / `EWA 0.3` / `Off`), `FX Spat` / `FX Temp` selectors (`Off` / `0.67x` / `0.5x`, CLI `--upscale FLOAT --upscale_mode spatial|temporal`), `M` toggle Quant8/FP32 SH precision (with live VRAM readout), `Min α` / `Max scale` filters (`--min-opacity`, `--max-scale`), `Exposure` / `Gamma` sliders (`--exposure`, `--gamma`)
+- **Modes & inspection**: `V` Free/Follow camera, `Space` pause follow, `Left / Right` step camera, `P` snap nearest, `C` toggle camera frustums, `Mode` dropdown (`Splats` / `Depth` / `Initial Points` / `Ellipsoids`), `2D Filter` selector (`Mip 0.1` / `EWA 0.3` / `Off`), `FX Spat` / `FX Temp` selectors (`Off` / `0.67x` / `0.5x`, CLI `--upscale FLOAT --upscale_mode spatial|temporal`), `F` toggle FP16 compact / FP32 full inference layout (`--fp16` default in view mode, `--no-fp16` opt-out), `M` toggle Quant8/FP32 SH precision (with live VRAM readout), `Min α` / `Max scale` filters (`--min-opacity`, `--max-scale`), `Exposure` / `Gamma` sliders (`--exposure`, `--gamma`)
 - **Keyframes & drag-and-drop**: `B` add camera keyframe (`Play`, `Save JSON`, `Clear`, `Export MP4` in panel; load via `--keyframes PATH.json`), drag-and-drop `.sog` / `meta.json` / `.spz` / `.splat` / `.ply` / model folder onto the window to hot-reload
-- **Scene editing (`Edit Scene` in view mode)**: AABB/sphere crop overlay (`Crop Inside` / `Crop Outside`), `Brush Delete` (`Shift + LMB` drag with HiDPI reticle), `Auto-Level` (PCA ground alignment), `Recenter`, `Scale 0.5x`/`2x`, Undo/Redo (`Cmd+Z` / `Cmd+Shift+Z`, up to 10 steps), and `<stem>_edited.{sog,spz,splat,ply}` export
-- **Live training**: `T` pause/resume training, `G` toggle split-screen Ground Truth comparison (drag divider with LMB), `K` save checkpoint PLY (`+1` step, `steps/frame` cycle `1/2/4/8`, `SPZ`, `SOG`, and `Splat` export buttons in UI panel)
+- **Scene editing (`Edit Scene` in view mode)**: AABB/sphere crop overlay (`Crop Inside` / `Crop Outside`), `Brush Delete` (`Shift + LMB` drag with HiDPI reticle), `Auto-Level` (PCA ground alignment), `Recenter`, `Scale 0.5x`/`2x`, Undo/Redo (`Cmd+Z` / `Cmd+Shift+Z`, up to 10 steps), `<stem>_edited.{sog,spz,splat,ply}` export, and one-click textured TSDF `Mesh USDZ` / `Mesh GLB` export
+- **Live training**: `T` pause/resume training, `G` toggle split-screen Ground Truth comparison (drag divider with LMB), `K` save checkpoint PLY (`+1` step, `steps/frame` cycle `1/2/4/8`, `SPZ`, `SOG`, `Splat` export buttons, plus `Edit` handoff to `Edit Scene` and one-click textured TSDF `USDZ` / `GLB` mesh export buttons in UI panel)
 - **General**: `H` hide UI, `F11` fullscreen, `Esc` quit; launching `InstantGS.app` or `instantgs-viewer` with no arguments opens a drag-and-drop welcome screen with an **Open File...** button
 
 ## Verified Apple M4 Pro Benchmarks
@@ -333,6 +338,20 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (`1,000` iterations, macOS 2
 
 *\*`playroom --mip_splatting` SOG/decimate runs executed concurrently with `truck`.*
 
+### Wave 10 Benchmarks (FP16 Compact Viewer, GPU SOG v3 K-Means & GPU Decimation)
+Measured on **Apple M4 Pro (24 GB unified memory)** (macOS 27.4 / Metal 4.1):
+
+| Benchmark / Scene | Result | Notes |
+| --- | --- | --- |
+| FP16 compact parity (`SH3-3DGS` / `2DGS` / `OverUnity`) | **`63.95` / `69.29` / `62.43 dB`** color | Depth PSNR **`80.03` / `76.38` / `79.69 dB`** |
+| 1M SH0 VRAM (`FP32 → FP16`) | **`53.4 → 34.3 MB` (`-35.7%`)** | `-40.0%` vs FP32 + `opacity_linear` |
+| Viewer `playroom` (`329,717` G, SH3, `640×480`) | **`0.855 ms` (`--fp16`)** vs `1.009 ms` (`--no-fp16`) | **`18.0%` faster** frame time |
+| GPU SOG v3 k-means `50k` SH3 (`K=2048`) | GPU **`0.11s`** (`27.15 dB`) vs CPU `0.10s` (`26.69 dB`) | `+0.46 dB` reconstruction vs original |
+| GPU SOG v3 `1M` SH3 (`K=4096, webp=0`) | **`0.957s`** (`15.94 MB`) | Full end-to-end incl. Morton, WebP & ZIP |
+| GPU Morton decimation `1M → 250k` SH3 | **`0.033s`** | 3DGS `99.3%` exact (`120 dB`), 2DGS/OverUnity `100%` exact |
+| `playroom -r 2 1k --mip_splatting --export_sog` | **`0.92s`** (`4.92 MB`, `15.07×` vs PLY) | `329,717` G (vs Wave 9 AMX `0.95s`) |
+| `playroom -r 2 1k --mip_splatting --decimate 100000 --export_sog` | **`0.02s`** decimate + **`0.25s`** `.sog` | `327,309 → 100,000` (`21,788` `A>1`), **`1.51 MB` (`48.74×`)** |
+
 *Note: `Test LPIPS` uses real AlexNet LPIPS (`lpips 0.1.4` on PyTorch MPS) evaluated over held-out `i % 8 == 0` views. On `playroom`, held-out test quality peaks around 3k–7k iterations before mildly overfitting at 30k (`35.66 dB` train vs `28.53 dB` test).*
 
 ### Releases & Continuous Integration
@@ -350,6 +369,7 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (`1,000` iterations, macOS 2
 ./build/instantgs-metal-wave7-test
 ./build/instantgs-metal-wave8-test
 ./build/instantgs-metal-wave9-test
+./build/instantgs-metal-wave10-test
 ```
 
 ## Python & PyTorch MPS Bindings

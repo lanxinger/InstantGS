@@ -31,6 +31,7 @@ set(METAL_SHADER_SOURCES
     "${METAL_SHADER_DIR}/viewer_overlays.metal"
     "${METAL_SHADER_DIR}/bilagrid.metal"
     "${METAL_SHADER_DIR}/tsdf.metal"
+    "${METAL_SHADER_DIR}/sog_gpu.metal"
 )
 
 set(METAL_AIR_FILES "")
@@ -194,6 +195,13 @@ if(INSTANTGS_BUILD_TESTS)
     )
     target_compile_options(instantgs-metal-wave9-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(instantgs-metal-wave9-test PRIVATE instantgs_metal)
+
+    # Wave 10 verification executable (FP16 compact inference, GPU SOG v3 k-means & decimation, FP16->FP32 TSDF).
+    add_executable(instantgs-metal-wave10-test
+        metal/tests/test_wave10.mm
+    )
+    target_compile_options(instantgs-metal-wave10-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(instantgs-metal-wave10-test PRIVATE instantgs_metal)
 endif()
 
 if(INSTANTGS_BUILD_CLI)

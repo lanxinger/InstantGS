@@ -1459,6 +1459,7 @@ void MetalTrainer::export_sog(const std::string& path, uint32_t sh_palette_size)
     d.model = rast_.is_2dgs() ? "2dgs" : (rast_.filter_2d_var() > 0.0f ? "antialiased" : "");
     SogExportOptions opts{};
     opts.sh_palette_size = sh_palette_size;
+    opts.gpu_ctx = &ctx_;
     igs_metal::export_sog(path, d, opts);
 }
 

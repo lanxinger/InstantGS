@@ -13,6 +13,8 @@
 #endif
 
 #include "metal/common/exporters.h"
+#include "metal/rasterizer/metal_rasterizer.h"
+#include "metal/runtime/metal_context.h"
 #include "metal/shaders/shader_types.h"
 
 #include <algorithm>
@@ -884,6 +886,300 @@ void cluster_sh_palette(const float* sh_interleaved,
     }
 }
 
+std::vector<uint32_t> morton_order_gpu(MetalContext& ctx, const float* xyz, uint32_t P,
+                                       const MetalBuffer* pre_means = nullptr) {
+    std::vector<uint32_t> order(P);
+    if (P <= 1u) {
+        if (P == 1u) order[0] = 0u;
+        return order;
+    }
+    float mn[3] = {xyz[0], xyz[1], xyz[2]};
+    float mx[3] = {mn[0], mn[1], mn[2]};
+    for (uint32_t i = 1; i < P; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            mn[c] = std::min(mn[c], xyz[3u * i + c]);
+            mx[c] = std::max(mx[c], xyz[3u * i + c]);
+        }
+    }
+    MetalBuffer local_means;
+    if (!pre_means) {
+        local_means = ctx.make_buffer(size_t(P) * 3u * sizeof(float));
+        std::memcpy(local_means.data(), xyz, size_t(P) * 3u * sizeof(float));
+    }
+    const MetalBuffer& means_ref = pre_means ? *pre_means : local_means;
+    MetalBuffer codes = ctx.make_buffer(size_t(P) * sizeof(uint64_t));
+    MetalBuffer indices = ctx.make_buffer(size_t(P) * sizeof(uint32_t));
+    MortonUniforms mu{mn[0], mn[1], mn[2], P, mx[0], mx[1], mx[2], 0u};
+    void* cb = ctx.begin_command_buffer();
+    ctx.dispatch_compute(cb, "sog_compute_morton_63",
+                         {means_ref.binding(), codes.binding(), indices.binding()},
+                         {{&mu, sizeof(mu)}},
+                         P, 1, 1, 256, 1, 1);
+    MetalContext::commit_and_wait(cb);
+
+    MetalRasterizer sorter(ctx);
+    MetalBuffer* sorted_keys = nullptr;
+    MetalBuffer* sorted_vals = nullptr;
+    sorter.radix_sort_pairs(codes, indices, P, 63u, &sorted_keys, &sorted_vals);
+    std::memcpy(order.data(), sorted_vals->data(), size_t(P) * sizeof(uint32_t));
+    return order;
+}
+
+void cluster_sh_palette_gpu(MetalContext& ctx,
+                            const float* sh_interleaved,
+                            const float* weights,
+                            uint32_t P,
+                            int dim,
+                            uint32_t K,
+                            std::vector<float>& out_centroids,
+                            std::vector<uint32_t>& out_labels) {
+    K = std::max(1u, std::min(K, P));
+    out_labels.assign(P, 0u);
+    if (K == P || dim > 45 || P < 4096u) {
+        cluster_sh_palette(sh_interleaved, weights, P, dim, K, out_centroids, out_labels);
+        return;
+    }
+
+    // Level 1: Coarse B-bucket k-means on GPU (single tiled dispatch per Lloyd iteration).
+    const uint32_t B = std::min<uint32_t>(64u, std::max<uint32_t>(1u, K / 32u));
+    MetalBuffer x_buf = ctx.make_buffer(size_t(P) * size_t(dim) * sizeof(float));
+    std::memcpy(x_buf.data(), sh_interleaved, size_t(P) * size_t(dim) * sizeof(float));
+
+    MetalBuffer c1_buf = ctx.make_buffer(size_t(B) * size_t(dim) * sizeof(float));
+    MetalBuffer l1_buf = ctx.make_buffer(size_t(P) * sizeof(uint32_t));
+    MetalBuffer dummy_meta = ctx.make_buffer(16u);
+    std::memset(dummy_meta.data(), 0, 16u);
+
+    std::mt19937 rng(0xC0A25Eu);
+    std::uniform_int_distribution<uint32_t> ud(0, P - 1u);
+    float* c1p = c1_buf.data_as<float>();
+    for (uint32_t b = 0; b < B; ++b) {
+        const uint32_t pick = (b == 0u) ? 0u : static_cast<uint32_t>(((uint64_t(b) * P) / B + ud(rng) % std::max<uint32_t>(1u, P / B)) % P);
+        std::memcpy(c1p + size_t(b) * size_t(dim), sh_interleaved + size_t(pick) * size_t(dim), size_t(dim) * sizeof(float));
+    }
+
+    SogKmeansUniforms u1{};
+    u1.num_points = P;
+    u1.dim = static_cast<uint32_t>(dim);
+    u1.k_total = B;
+    u1.num_buckets = B;
+    u1.is_batched = 0u;
+    const uint32_t num_tgs_1 = (P + 63u) / 64u;
+
+    const uint32_t num_slices = std::min<uint32_t>(16u, std::max<uint32_t>(1u, P / 4096u));
+    const size_t bd = size_t(B) * size_t(dim);
+    std::vector<double> slice_acc(size_t(num_slices) * bd);
+    std::vector<double> slice_wsum(size_t(num_slices) * size_t(B));
+    std::vector<double> acc1(bd), wsum1(B);
+    double* s_acc_p = slice_acc.data();
+    double* s_ws_p = slice_wsum.data();
+    for (int it = 0; it < 6; ++it) {
+        void* cb = ctx.begin_command_buffer();
+        ctx.dispatch_compute(cb, "sog_kmeans_assign_tiled",
+                             {x_buf.binding(), c1_buf.binding(), dummy_meta.binding(),
+                              dummy_meta.binding(), l1_buf.binding()},
+                             {{&u1, sizeof(u1)}},
+                             num_tgs_1 * 64u, 1, 1, 64, 1, 1);
+        MetalContext::commit_and_wait(cb);
+
+        const uint32_t* lp = l1_buf.data_as<uint32_t>();
+        dispatch_apply(num_slices, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t s_idx) {
+            const uint32_t s = static_cast<uint32_t>(s_idx);
+            const uint32_t i0 = static_cast<uint32_t>((uint64_t(s) * P) / num_slices);
+            const uint32_t i1 = static_cast<uint32_t>((uint64_t(s + 1u) * P) / num_slices);
+            double* la = s_acc_p + size_t(s) * bd;
+            double* lw = s_ws_p + size_t(s) * size_t(B);
+            std::fill(la, la + bd, 0.0);
+            std::fill(lw, lw + B, 0.0);
+            for (uint32_t i = i0; i < i1; ++i) {
+                const uint32_t b = std::min(lp[i], B - 1u);
+                const double w = weights ? std::max(double(weights[i]), 1.0e-8) : 1.0;
+                lw[b] += w;
+                const float* xp = sh_interleaved + size_t(i) * size_t(dim);
+                double* ab = la + size_t(b) * size_t(dim);
+                for (int d = 0; d < dim; ++d) ab[d] += w * double(xp[d]);
+            }
+        });
+        std::fill(acc1.begin(), acc1.end(), 0.0);
+        std::fill(wsum1.begin(), wsum1.end(), 0.0);
+        for (uint32_t s = 0; s < num_slices; ++s) {
+            const double* la = s_acc_p + size_t(s) * bd;
+            const double* lw = s_ws_p + size_t(s) * size_t(B);
+            for (size_t j = 0; j < bd; ++j) acc1[j] += la[j];
+            for (uint32_t b = 0; b < B; ++b) wsum1[b] += lw[b];
+        }
+        for (uint32_t b = 0; b < B; ++b) {
+            if (wsum1[b] > 0.0) {
+                const double inv = 1.0 / wsum1[b];
+                for (int d = 0; d < dim; ++d) c1p[size_t(b) * size_t(dim) + d] = static_cast<float>(acc1[size_t(b) * size_t(dim) + d] * inv);
+            } else {
+                std::memcpy(c1p + size_t(b) * size_t(dim), sh_interleaved + size_t(ud(rng)) * size_t(dim), size_t(dim) * sizeof(float));
+            }
+        }
+    }
+
+    // Group points by coarse bucket into contiguous X_sorted so each 64-pt GPU TG shares one bucket!
+    std::vector<uint32_t> bucket_count(B, 0u);
+    const uint32_t* l1p = l1_buf.data_as<uint32_t>();
+    for (uint32_t i = 0; i < P; ++i) ++bucket_count[std::min(l1p[i], B - 1u)];
+
+    std::vector<uint32_t> bucket_start(B, 0u);
+    uint32_t run = 0u;
+    for (uint32_t b = 0; b < B; ++b) { bucket_start[b] = run; run += bucket_count[b]; }
+
+    // Allocate sub-cluster counts k_alloc[b] proportional to bucket size.
+    std::vector<uint32_t> k_alloc(B, 0u);
+    uint32_t total_assigned = 0u;
+    for (uint32_t b = 0; b < B; ++b) {
+        if (bucket_count[b] > 0u) { k_alloc[b] = 1u; ++total_assigned; }
+    }
+    const uint32_t remaining = (K > total_assigned) ? (K - total_assigned) : 0u;
+    if (remaining > 0u) {
+        std::vector<std::pair<double, uint32_t>> fracs;
+        for (uint32_t b = 0; b < B; ++b) {
+            if (bucket_count[b] == 0u) continue;
+            const double exact = double(remaining) * (double(bucket_count[b]) / double(P));
+            const uint32_t add = std::min<uint32_t>(
+                static_cast<uint32_t>(std::floor(exact)),
+                bucket_count[b] - k_alloc[b]);
+            k_alloc[b] += add;
+            total_assigned += add;
+            fracs.push_back({exact - std::floor(exact), b});
+        }
+        std::sort(fracs.begin(), fracs.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        while (total_assigned < K) {
+            bool progress = false;
+            for (const auto& [_, b] : fracs) {
+                if (total_assigned >= K) break;
+                if (k_alloc[b] < bucket_count[b]) { ++k_alloc[b]; ++total_assigned; progress = true; }
+            }
+            if (!progress) break;
+        }
+    }
+
+    std::vector<uint32_t> k_start(B, 0u);
+    uint32_t final_K = 0u;
+    for (uint32_t b = 0; b < B; ++b) { k_start[b] = final_K; final_K += k_alloc[b]; }
+
+    // Pack X_sorted, orig_idx, w_sorted, chunk_meta, bucket_meta.
+    MetalBuffer x_sorted = ctx.make_buffer(size_t(P) * size_t(dim) * sizeof(float));
+    std::vector<uint32_t> orig_idx(P);
+    std::vector<double> w_sorted(P);
+    std::vector<uint32_t> cursor = bucket_start;
+    float* xsp = x_sorted.data_as<float>();
+    for (uint32_t i = 0; i < P; ++i) {
+        const uint32_t b = std::min(l1p[i], B - 1u);
+        const uint32_t pos = cursor[b]++;
+        orig_idx[pos] = i;
+        w_sorted[pos] = weights ? std::max(double(weights[i]), 1.0e-8) : 1.0;
+        std::memcpy(xsp + size_t(pos) * size_t(dim), sh_interleaved + size_t(i) * size_t(dim), size_t(dim) * sizeof(float));
+    }
+
+    std::vector<uint32_t> chunk_meta;
+    for (uint32_t b = 0; b < B; ++b) {
+        const uint32_t n = bucket_count[b];
+        if (n == 0u || k_alloc[b] == 0u) continue;
+        for (uint32_t off = 0u; off < n; off += 64u) {
+            chunk_meta.push_back(bucket_start[b] + off);
+            chunk_meta.push_back(std::min<uint32_t>(64u, n - off));
+            chunk_meta.push_back(b);
+        }
+    }
+    const uint32_t num_chunks = static_cast<uint32_t>(chunk_meta.size() / 3u);
+    MetalBuffer chunk_buf = ctx.make_buffer(chunk_meta.size() * sizeof(uint32_t));
+    std::memcpy(chunk_buf.data(), chunk_meta.data(), chunk_meta.size() * sizeof(uint32_t));
+
+    MetalBuffer bmeta_buf = ctx.make_buffer(size_t(B) * 2u * sizeof(uint32_t));
+    uint32_t* bmp = bmeta_buf.data_as<uint32_t>();
+    for (uint32_t b = 0; b < B; ++b) {
+        bmp[b * 2u + 0u] = k_start[b];
+        bmp[b * 2u + 1u] = k_alloc[b];
+    }
+
+    MetalBuffer c2_buf = ctx.make_buffer(size_t(final_K) * size_t(dim) * sizeof(float));
+    MetalBuffer l2_buf = ctx.make_buffer(size_t(P) * sizeof(uint32_t));
+    float* c2p = c2_buf.data_as<float>();
+    for (uint32_t b = 0; b < B; ++b) {
+        const uint32_t n = bucket_count[b];
+        const uint32_t kb = k_alloc[b];
+        if (n == 0u || kb == 0u) continue;
+        const uint32_t s0 = bucket_start[b];
+        for (uint32_t k = 0; k < kb; ++k) {
+            const uint32_t pick = s0 + static_cast<uint32_t>((uint64_t(k) * n) / kb);
+            std::memcpy(c2p + size_t(k_start[b] + k) * size_t(dim),
+                        xsp + size_t(pick) * size_t(dim), size_t(dim) * sizeof(float));
+        }
+    }
+
+    SogKmeansUniforms u2{};
+    u2.num_points = P;
+    u2.dim = static_cast<uint32_t>(dim);
+    u2.k_total = final_K;
+    u2.num_buckets = B;
+    u2.is_batched = 1u;
+
+    const uint32_t* bstart_p = bucket_start.data();
+    const uint32_t* bcount_p = bucket_count.data();
+    const uint32_t* kstart_p = k_start.data();
+    const uint32_t* kalloc_p = k_alloc.data();
+    const double* ws_p = w_sorted.data();
+
+    for (int it = 0; it < 10; ++it) {
+        void* cb = ctx.begin_command_buffer();
+        ctx.dispatch_compute(cb, "sog_kmeans_assign_tiled",
+                             {x_sorted.binding(), c2_buf.binding(), chunk_buf.binding(),
+                              bmeta_buf.binding(), l2_buf.binding()},
+                             {{&u2, sizeof(u2)}},
+                             num_chunks * 64u, 1, 1, 64, 1, 1);
+        MetalContext::commit_and_wait(cb);
+        if (it == 9) break;  // Keep final labels consistent with final centroids.
+
+        const uint32_t* l2p = l2_buf.data_as<uint32_t>();
+        dispatch_apply(B, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t b_idx) {
+            const uint32_t b = static_cast<uint32_t>(b_idx);
+            const uint32_t n = bcount_p[b];
+            const uint32_t kb = kalloc_p[b];
+            if (n == 0u || kb == 0u) return;
+            const uint32_t s0 = bstart_p[b];
+            const uint32_t k0 = kstart_p[b];
+            std::vector<double> acc(size_t(kb) * size_t(dim), 0.0);
+            std::vector<double> wsum(kb, 0.0);
+            for (uint32_t r = 0; r < n; ++r) {
+                const uint32_t pos = s0 + r;
+                const uint32_t lk = std::min(l2p[pos], kb - 1u);
+                const double w = ws_p[pos];
+                wsum[lk] += w;
+                const float* xp = xsp + size_t(pos) * size_t(dim);
+                double* ak = acc.data() + size_t(lk) * size_t(dim);
+                for (int d = 0; d < dim; ++d) ak[d] += w * double(xp[d]);
+            }
+            for (uint32_t k = 0; k < kb; ++k) {
+                float* dst = c2p + size_t(k0 + k) * size_t(dim);
+                if (wsum[k] > 0.0) {
+                    const double inv = 1.0 / wsum[k];
+                    const double* ak = acc.data() + size_t(k) * size_t(dim);
+                    for (int d = 0; d < dim; ++d) dst[d] = static_cast<float>(ak[d] * inv);
+                } else {
+                    const uint32_t pick = s0 + ((k * 2654435761u) % n);
+                    std::memcpy(dst, xsp + size_t(pick) * size_t(dim), size_t(dim) * sizeof(float));
+                }
+            }
+        });
+    }
+
+    out_centroids.assign(c2p, c2p + size_t(final_K) * size_t(dim));
+    const uint32_t* l2p = l2_buf.data_as<uint32_t>();
+    for (uint32_t b = 0; b < B; ++b) {
+        const uint32_t s0 = bucket_start[b];
+        const uint32_t n = bucket_count[b];
+        const uint32_t k0 = k_start[b];
+        for (uint32_t r = 0; r < n; ++r) {
+            const uint32_t pos = s0 + r;
+            out_labels[orig_idx[pos]] = k0 + std::min(l2p[pos], k_alloc[b] - 1u);
+        }
+    }
+}
+
 // --- SOG v3 quaternion 24-bit exp-map & v2 smallest-three ---
 
 inline void encode_quat_expmap(float w, float x, float y, float z, uint8_t out_rgb[3]) {
@@ -979,7 +1275,11 @@ void export_sog(const std::string& path, const ExportGaussianData& data, const S
     const std::string fn_shn_l = "shN_labels" + img_ext;
 
     // 1. Morton order.
-    const std::vector<uint32_t> order = (P > 0u) ? morton_order(data.means3D, P) : std::vector<uint32_t>{};
+    const std::vector<uint32_t> order = (P > 0u)
+        ? ((opts.gpu_ctx != nullptr && P >= 4096u)
+            ? morton_order_gpu(*opts.gpu_ctx, data.means3D, P)
+            : morton_order(data.means3D, P))
+        : std::vector<uint32_t>{};
 
     // 2. Positions (means_l, means_u).
     double lmins[3] = {0.0, 0.0, 0.0};
@@ -1136,7 +1436,11 @@ void export_sog(const std::string& path, const ExportGaussianData& data, const S
 
         std::vector<float> centroids;
         std::vector<uint32_t> labels;
-        cluster_sh_palette(sh_inter.data(), w_sh.data(), P, dim, target_k, centroids, labels);
+        if (opts.gpu_ctx != nullptr && P >= 4096u) {
+            cluster_sh_palette_gpu(*opts.gpu_ctx, sh_inter.data(), w_sh.data(), P, dim, target_k, centroids, labels);
+        } else {
+            cluster_sh_palette(sh_inter.data(), w_sh.data(), P, dim, target_k, centroids, labels);
+        }
         sh_k = static_cast<uint32_t>(centroids.size() / size_t(dim));
 
         const Codebook1D shn_cb = quantize_1d_lloyd(centroids, nullptr);
@@ -1639,7 +1943,8 @@ void rot3_to_quat_wxyz(const double R[3][3], float q[4]) {
 
 }  // namespace
 
-void decimate_gaussians(const ExportGaussianData& in, uint32_t target_count, OwnedGaussianData& out) {
+void decimate_gaussians(const ExportGaussianData& in, uint32_t target_count, OwnedGaussianData& out,
+                        MetalContext* gpu_ctx) {
     out = OwnedGaussianData{};
     const uint32_t P = in.count;
     if (P == 0u || target_count == 0u) return;
@@ -1665,6 +1970,70 @@ void decimate_gaussians(const ExportGaussianData& in, uint32_t target_count, Own
         std::memcpy(out.sh_dc.data(), in.sh_dc, size_t(P) * 3u * sizeof(float));
         if (has_rest) std::memcpy(out.sh_rest_f.data(), in.sh_rest_f, size_t(P) * IGS_SH_REST_VALUES * sizeof(float));
         if (in.opacity_linear) out.opacity_linear.assign(in.opacity_linear, in.opacity_linear + P);
+        return;
+    }
+
+    if (gpu_ctx != nullptr && P >= 4096u) {
+        MetalContext& ctx = *gpu_ctx;
+        void* dev = ctx.mtl_device();
+        MetalBuffer in_means = ctx.make_buffer(size_t(P) * 3u * sizeof(float));
+        MetalBuffer in_sc = ctx.make_buffer(size_t(P) * 3u * sizeof(float));
+        MetalBuffer in_rot = ctx.make_buffer(size_t(P) * 4u * sizeof(float));
+        MetalBuffer in_op = ctx.make_buffer(size_t(P) * sizeof(float));
+        MetalBuffer in_opl = ctx.make_buffer(in.opacity_linear ? size_t(P) * sizeof(float) : 16u);
+        MetalBuffer in_dc = ctx.make_buffer(size_t(P) * 3u * sizeof(float));
+        MetalBuffer in_rst = ctx.make_buffer(has_rest ? size_t(P) * IGS_SH_REST_VALUES * sizeof(float) : 16u);
+
+        std::memcpy(in_means.data(), in.means3D, size_t(P) * 3u * sizeof(float));
+        std::memcpy(in_sc.data(), in.scales_raw, size_t(P) * 3u * sizeof(float));
+        std::memcpy(in_rot.data(), in.rotations, size_t(P) * 4u * sizeof(float));
+        std::memcpy(in_op.data(), in.opacities, size_t(P) * sizeof(float));
+        if (in.opacity_linear) std::memcpy(in_opl.data(), in.opacity_linear, size_t(P) * sizeof(float));
+        std::memcpy(in_dc.data(), in.sh_dc, size_t(P) * 3u * sizeof(float));
+        if (has_rest) std::memcpy(in_rst.data(), in.sh_rest_f, size_t(P) * IGS_SH_REST_VALUES * sizeof(float));
+
+        const std::vector<uint32_t> order = morton_order_gpu(ctx, in.means3D, P, &in_means);
+        MetalBuffer order_buf = ctx.make_buffer(size_t(P) * sizeof(uint32_t));
+        std::memcpy(order_buf.data(), order.data(), size_t(P) * sizeof(uint32_t));
+
+        MetalBuffer o_means = ctx.make_buffer(size_t(T) * 3u * sizeof(float));
+        MetalBuffer o_sc = ctx.make_buffer(size_t(T) * 3u * sizeof(float));
+        MetalBuffer o_rot = ctx.make_buffer(size_t(T) * 4u * sizeof(float));
+        MetalBuffer o_op = ctx.make_buffer(size_t(T) * sizeof(float));
+        MetalBuffer o_opl = ctx.make_buffer(size_t(T) * sizeof(float));
+        MetalBuffer o_dc = ctx.make_buffer(size_t(T) * 3u * sizeof(float));
+        MetalBuffer o_rst = ctx.make_buffer(has_rest ? size_t(T) * IGS_SH_REST_VALUES * sizeof(float) : 16u);
+        MetalBuffer any_ov = ctx.make_buffer(sizeof(uint32_t));
+        any_ov.data_as<uint32_t>()[0] = 0u;
+        (void)dev;
+
+        SogDecimateUniforms du{};
+        du.num_in = P;
+        du.num_out = T;
+        du.has_rest = has_rest ? 1u : 0u;
+        du.is_2dgs = is_2dgs ? 1u : 0u;
+        du.has_op_lin = in.opacity_linear ? 1u : 0u;
+
+        void* cb2 = ctx.begin_command_buffer();
+        ctx.dispatch_compute(cb2, "sog_decimate_merge",
+                             {order_buf.binding(), in_means.binding(), in_sc.binding(), in_rot.binding(),
+                              in_op.binding(), in_opl.binding(), in_dc.binding(), in_rst.binding(),
+                              o_means.binding(), o_sc.binding(), o_rot.binding(),
+                              o_op.binding(), o_opl.binding(), o_dc.binding(), o_rst.binding(),
+                              any_ov.binding()},
+                             {{&du, sizeof(du)}},
+                             T, 1, 1, 128, 1, 1);
+        MetalContext::commit_and_wait(cb2);
+
+        std::memcpy(out.means3D.data(), o_means.data(), size_t(T) * 3u * sizeof(float));
+        std::memcpy(out.scales_raw.data(), o_sc.data(), size_t(T) * 3u * sizeof(float));
+        std::memcpy(out.rotations.data(), o_rot.data(), size_t(T) * 4u * sizeof(float));
+        std::memcpy(out.opacities.data(), o_op.data(), size_t(T) * sizeof(float));
+        std::memcpy(out.sh_dc.data(), o_dc.data(), size_t(T) * 3u * sizeof(float));
+        if (has_rest) std::memcpy(out.sh_rest_f.data(), o_rst.data(), size_t(T) * IGS_SH_REST_VALUES * sizeof(float));
+        if (any_ov.data_as<uint32_t>()[0] != 0u) {
+            out.opacity_linear.assign(o_opl.data_as<float>(), o_opl.data_as<float>() + T);
+        }
         return;
     }
 

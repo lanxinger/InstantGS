@@ -685,7 +685,7 @@ int main(int argc, char** argv) {
             src.sh_dc = rast.sh_dc_buf().data_as<float>();
             src.sh_rest_f = (rast.sh_rest_is_float() && rast.sh_degree() > 0u) ? rast.sh_rest_f_buf().data_as<float>() : nullptr;
             src.model = cfg.use_2dgs ? "2dgs" : (cfg.use_mip_splatting ? "antialiased" : "");
-            igs_metal::decimate_gaussians(src, decimate_count, decimated_data);
+            igs_metal::decimate_gaussians(src, decimate_count, decimated_data, &ctx);
             size_t over_unity = 0;
             for (float a : decimated_data.opacity_linear) {
                 if (a > 1.0f) ++over_unity;
@@ -724,6 +724,7 @@ int main(int argc, char** argv) {
             if (use_decimated) {
                 igs_metal::SogExportOptions sopts{};
                 sopts.sh_palette_size = sog_palette;
+                sopts.gpu_ctx = &ctx;
                 igs_metal::export_sog(export_sog_path, decimated_view, sopts);
             } else {
                 trainer.export_sog(export_sog_path, sog_palette);
