@@ -444,6 +444,14 @@ void test_quantized_sh_switch(igs_metal::MetalContext& ctx) {
     std::printf("  [PASS] Test 6 (Quantized SH switch, P=%u)  PSNR=%.2f dB  ratio=%.2fx  restore_err=%.2e\n",
                 P, psnr, ratio, max_restore);
     require(psnr > 48.0 && max_restore == 0.0f, "Quantized SH switch verification failed");
+
+    // Verify uploading a quantized-only scene releases stale sh_rest_f_ buffer.
+    const std::vector<int8_t> q_only = igs_metal::quantize_sh_rest(rest.data(), P);
+    igs_metal::GaussianScene gs_q{P, 3u, 0.5f, xyz.data(), sc.data(), rot.data(),
+                                  op.data(), dc.data(), q_only.data(), q_only.size(), nullptr};
+    rast.upload_gaussians(gs_q);
+    require(!rast.sh_rest_has_float() && !rast.sh_rest_is_float(),
+            "Stale float sh_rest not released on quantized upload");
 }
 
 void test_eval_ssim_11x11(igs_metal::MetalContext& ctx, igs_metal::MetalRasterizer& rast) {
@@ -692,6 +700,43 @@ void bench_all(igs_metal::MetalContext& ctx) {
     }
 }
 
+void test_radix_sort_u32(igs_metal::MetalContext& ctx, igs_metal::MetalRasterizer& rast) {
+    constexpr uint32_t N = 500000;
+    std::mt19937 rng(98765);
+    std::uniform_int_distribution<uint32_t> full_dist(0u, 0xFFFFFFFFu);
+    std::uniform_int_distribution<uint32_t> clust_dist(0u, 63u);
+
+    std::vector<uint32_t> keys(N), vals(N);
+    std::vector<std::pair<uint32_t, uint32_t>> ref(N);
+    for (uint32_t i = 0; i < N; ++i) {
+        // Mix clustered low-entropy keys (stress stability) with full 32-bit random keys.
+        const uint32_t k = (i & 3u) == 0u ? (clust_dist(rng) << 16u) | (clust_dist(rng) & 0xFFFFu) : full_dist(rng);
+        keys[i] = k;
+        vals[i] = i;
+        ref[i] = {k, i};
+    }
+    std::stable_sort(ref.begin(), ref.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    auto kb = ctx.make_buffer(size_t(N) * sizeof(uint32_t));
+    auto vb = ctx.make_buffer(size_t(N) * sizeof(uint32_t));
+    kb.upload(ctx.mtl_device(), keys.data(), size_t(N) * sizeof(uint32_t));
+    vb.upload(ctx.mtl_device(), vals.data(), size_t(N) * sizeof(uint32_t));
+
+    igs_metal::MetalBuffer* out_k = nullptr;
+    igs_metal::MetalBuffer* out_v = nullptr;
+    rast.radix_sort_pairs_u32(kb, vb, N, &out_k, &out_v);
+    const uint32_t* gk = out_k->data_as<uint32_t>();
+    const uint32_t* gv = out_v->data_as<uint32_t>();
+    for (uint32_t i = 0; i < N; ++i) {
+        if (gk[i] != ref[i].first || gv[i] != ref[i].second) {
+            std::fprintf(stderr, "Mismatch at %u: gpu=(%u,%u) ref=(%u,%u)\n",
+                         i, gk[i], gv[i], ref[i].first, ref[i].second);
+            require(false, "32-bit packed radix sort mismatch");
+        }
+    }
+    std::printf("  [PASS] Test 10 (32-bit packed radix sort, N=%u) exact match\n", N);
+}
+
 }  // namespace
 
 int main() {
@@ -706,6 +751,7 @@ int main() {
     test_quantized_sh_switch(ctx);
     test_eval_ssim_11x11(ctx, rast);
     test_spz_splat_exporters(ctx);
+    test_radix_sort_u32(ctx, rast);
     bench_all(ctx);
 
     std::printf("\nALL PHASE 4 TESTS PASSED.\n");

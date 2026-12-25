@@ -9,19 +9,20 @@ All Metal port code lives under `metal/` (plus `CMakeLists.txt` and ImGui's Meta
 | Directory | Contents |
 | --- | --- |
 | `metal/runtime/` | `MetalContext`, shared unified-memory `MetalBuffer`, pipeline cache, compute-encoder fusion helpers |
-| `metal/shaders/` | Metal 3.1 kernels: prefix scan, 64-bit WLMS radix sort, preprocess, compact tile binning, forward/backward rasterizer, single-pass tiled L1+D-SSIM+L2 loss, fused Adam + FP16 `sh_rest` + GPU SH packer, GPU 3-NN KNN, multi-scale structure tensor, densification/pruning/Morton reorder, viewer overlays |
+| `metal/shaders/` | Metal 3.1 kernels: prefix scan, 32-bit/64-bit WLMS radix sort, preprocess, compact tile binning, forward/depth/backward rasterizer, single-pass tiled L1+D-SSIM+L2 loss, fused Adam + FP16 `sh_rest` + GPU SH packer, GPU 3-NN KNN, multi-scale structure tensor, densification/pruning/Morton reorder, viewer overlays |
 | `metal/rasterizer/` | `MetalRasterizer` (inference & training forward/backward, scan, radix sort, GPU quantized `sh_rest` packer) |
 | `metal/training/` | `MetalTrainer`, `DensityManager`, `LiveTrainSession`, GPU KNN, multi-scale structure tensor, training schedules, GPU 11×11 SSIM evaluator |
 | `metal/cli/` | Hardened COLMAP loader (`.bin`/`.txt`/`points3D.ply`, mixed resolutions, progressive mips) and standalone `instantgs-train` CLI |
-| `metal/viewer/` | Native `instantgs-viewer` (Splats / Initial Points / Ellipsoids, direct `.spz`/`.splat`/`.ply` opening, camera frustums, headless PNG & MP4 turntable export, zero-copy live training, live loss/PSNR sparkline, split-screen GT comparison, `[M]` Quant8/FP32 toggle, VRAM readout, opacity/scale filters) |
+| `metal/viewer/` | Native `instantgs-viewer` (Splats / Depth / Initial Points / Ellipsoids, direct `.spz`/`.splat`/`.ply` opening, drag-and-drop hot-reload, exposure/gamma controls, `[B]` keyframe path editor + `--keyframes`, camera frustums, headless PNG & MP4 export, zero-copy live training, live loss/PSNR sparkline, split-screen GT comparison, `[M]` Quant8/FP32 toggle, VRAM readout, opacity/scale filters) |
+| `metal/homebrew/` | Homebrew formula (`instantgs-metal.rb`) for macOS arm64 |
 | `metal/tests/` | Four native verification & benchmark suites (Phases 1–4 + COLMAP + SSIM + `u8` parity + SPZ/SPLAT round-trip) and Python/PyTorch MPS tests |
 | `metal/common/` | Pure-C++ InstantGS block-quantized `sh_rest` encoder/decoder and `.splat` / Niantic `.spz` v2 exporters & loaders |
 | `metal/python/` | Installable package (`pyproject.toml` + `setup.py`) with pybind11 bindings (`_instantgs_metal`) and zero-copy PyTorch MPS `MetalGaussianRasterizer` autograd wrapper |
 | `metal/scripts/` | Selective HTTP Range dataset downloader (`fetch_tandt_db.py`), multi-scene benchmark runner (`benchmark_scenes.py`), and PyTorch MPS trainer (`train_mps.py`) |
 
 Key optimizations for Apple Silicon:
-- **No decoupled lookback**: hierarchical threadgroup-safe exclusive prefix scan and double-buffered 64-bit stable WLMS radix sort (`uchar` counts + `simd_ballot` histogram pre-aggregation).
-- **Sub-batch SIMD backward rasterizer**: `kSubBatch = 32` with `simd_any` early-skip, pipelined `simd_sum` butterfly reductions, bank-parallel SoA `[11, P]` gradient atomics, and 128-way parallel flush.
+- **No decoupled lookback + 32-bit packed tile-depth sort**: hierarchical threadgroup-safe exclusive prefix scan and double-buffered 4-pass **32-bit packed `(tile_id, fp32_prefix_depth)`** stable WLMS radix sort (`num_tiles <= 65,535`, ~4K resolution) with automatic fallback to 64-bit (`uchar` counts + `simd_ballot` histogram pre-aggregation).
+- **Cache-localized AoS SIMD backward rasterizer**: `kSubBatch = 16` (`6.9 KB` TG mem), `sg_max_c` sub-batch skip, geometry `simd_any(geom_hit)` skip, division-free `(w * 5958) >> 16` flush indexing, and AoS `[P, 11]` `projected_grads` atomics.
 - **Single-pass tiled fused loss**: threadgroup-tiled L1 + 3×3 D-SSIM + L2 loss with cached `s_ssim[8][16]`, emitting scalar loss and MSE in one pass without intermediate global buffers.
 - **Single-encoder command-buffer fusion**: encodes `forward_render -> loss -> backward_render -> backward_preprocess -> adam` onto one `MTLComputeCommandEncoder`.
 - **FP16 scaled `sh_rest` Adam moments**: cuts `sh_rest` optimizer state memory by 50% with matching quality (toggleable via `--fp32_sh_moments`).
@@ -35,9 +36,12 @@ Key optimizations for Apple Silicon:
 
 - **Hardware / OS**: Apple Silicon Mac (M1/M2/M3/M4), macOS with Metal 3.1
 - **Toolchain**: Xcode Command Line Tools + Metal compiler (`xcrun metal`)
-- **Dependencies**:
+- **Dependencies** (or install directly from the included Homebrew formula):
   ```bash
   brew install cmake ninja glfw
+  # Or install via the formula in metal/homebrew/:
+  brew install --formula metal/homebrew/instantgs-metal.rb
+  brew install --HEAD --formula metal/homebrew/instantgs-metal.rb
   ```
 
 Configure and build with CMake + Ninja:
@@ -95,10 +99,13 @@ View a trained checkpoint, or open a standalone `.spz`, `.splat`, or `.ply` dire
 ./build/instantgs-viewer ./out/truck.splat
 ```
 
-Headless PNG export & camera-path MP4 turntable export (via `ffmpeg`):
+Headless PNG export, Turbo depth view, tone controls, & camera-path MP4 export (via `ffmpeg`):
 ```bash
 ./build/instantgs-viewer -m ./out/truck_1k --headless-png render.png --width 979 --height 546 --cameras
+./build/instantgs-viewer ./out/truck.spz --mode depth --headless-png depth.png --width 960 --height 540
+./build/instantgs-viewer ./out/truck.spz --exposure 0.8 --gamma 1.1 --headless-png bright.png --width 960 --height 540
 ./build/instantgs-viewer ./out/truck.spz --export-frames ./frames --export-video turntable.mp4 --num-frames 120 --video-fps 30 --width 1280 --height 720
+./build/instantgs-viewer ./out/truck.spz --keyframes keyframes.json --export-video custom_path.mp4 --num-frames 120 --video-fps 30
 ```
 
 Zero-copy live training (orbit and inspect in real time while training runs on unified memory, with live loss/PSNR sparkline, one-click `.ply`/`.spz`/`.splat` export, and split-screen Ground Truth comparison):
@@ -113,7 +120,8 @@ Headless split-screen Ground Truth comparison PNG:
 
 Controls:
 - **Camera**: `W A S D` move, `Q / E` down/up, `RMB + drag` look, `RMB + wheel` speed, `Shift` faster, `U / O` roll
-- **Modes & inspection**: `V` Free/Follow camera, `Space` pause follow, `Left / Right` step camera, `P` snap nearest, `C` toggle camera frustums, `M` toggle Quant8/FP32 SH precision (with live VRAM readout), `Min α` / `Max scale` sliders (`--min-opacity`, `--max-scale`)
+- **Modes & inspection**: `V` Free/Follow camera, `Space` pause follow, `Left / Right` step camera, `P` snap nearest, `C` toggle camera frustums, `Mode` dropdown (`Splats` / `Depth` / `Initial Points` / `Ellipsoids`), `M` toggle Quant8/FP32 SH precision (with live VRAM readout), `Min α` / `Max scale` filters (`--min-opacity`, `--max-scale`), `Exposure` / `Gamma` sliders (`--exposure`, `--gamma`)
+- **Keyframes & drag-and-drop**: `B` add camera keyframe (`Play`, `Save JSON`, `Clear`, `Export MP4` in panel; load via `--keyframes PATH.json`), drag-and-drop `.spz` / `.splat` / `.ply` / model folder onto the window to hot-reload
 - **Live training**: `T` pause/resume training, `G` toggle split-screen Ground Truth comparison (drag divider with LMB), `K` save checkpoint PLY (`+1` step, `steps/frame` cycle `1/2/4/8`, `Save SPZ`, and `Save Splat` in UI panel)
 - **General**: `H` hide UI, `F11` fullscreen, `Esc` quit
 
@@ -160,14 +168,27 @@ Real-scene compressed export sizes on `truck` (`1,000` iters, `584,025` Gaussian
 - **`.spz` (Niantic Scaniverse v2 gzip)**: **`10.09 MB`** (**`13.03x`** vs PLY)
 
 ### Full-Resolution (`-r 1`, `uint8_t` Targets) Benchmarks on Apple M4 Pro (24 GB)
-Storing training images as `uint8_t` CHW (`4×` smaller) with persistent batch accumulators and automatic release of stale mips / structure-tensor maps cuts `truck -r 2` peak RSS to `5,311 MB` (`64.3 it/s`) and unlocks full-resolution `-r 1` training:
+Storing training images as `uint8_t` CHW (`4×` smaller) with persistent batch accumulators and automatic release of stale mips / structure-tensor maps cuts `truck -r 2` peak RSS to `5,311 MB` (`64.3 it/s`) and unlocks full-resolution `-r 1` training up to `30,000` iterations.
 
-| Scene | Res | Iters | Final P | Train (s) | it/s | Peak RSS | Train PSNR / SSIM | Test PSNR / SSIM | Quant SH PSNR / SSIM (ratio) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `truck` | 978×545 | 1000 | 583,741 | 15.55 | 64.3 | 5,311 MB | 24.20 / 0.8587 | 23.66 / 0.8502 | 23.66 / 0.8502 (3.83×) |
-| `truck` (`-r 1`) | 1957×1091 | 1000 | 1,181,822 | 30.15 | 33.2 | 6,471 MB | 24.39 / 0.8675 | 23.71 / 0.8561 | 23.71 / 0.8561 (3.83×) |
-| `truck` (`-r 1`) | 1957×1091 | 3000 | 877,140 | 87.34 | 34.3 | 10,833 MB | 26.08 / 0.8922 | 24.79 / 0.8727 | 24.79 / 0.8727 (3.83×) |
-| `playroom` (`-r 1`) | 1264×832 | 3000 | 597,123 | 40.62 | 73.9 | 6,184 MB | 34.06 / 0.9340 | 29.74 / 0.8924 | 29.74 / 0.8924 (3.83×) |
+**Wave 4 M4 Pro GPU Optimization Speedup** (32-bit packed radix sort + AoS `backward_render` vs. Wave 3 baseline):
+- `Inference P=1M @ 1280×720` (`1,914,471` pairs): radix sort **`1.659 ms → 0.721 ms`** (**`2.30×` faster**), batched **`3.972 ms (251.8 FPS) → 2.813 ms (355.5 FPS)`** (**`+41.2%`**).
+- `Inference P=1M @ 1280×720` (`instantgs-metal-test`, `2,896,920` pairs): **`4.692 ms (213.1 FPS) → 3.003 ms (333.0 FPS)`** (**`+56%`**).
+- `Train P=100k` forward pass: `800×600` **`0.862 → 0.649 ms`** (`-25%`), `1280×720` **`1.024 → 0.883 ms`** (`-14%`); `800×600` `bwd_r` **`1.942 → 1.829 ms`** (`-6%`).
+
+| Scene | Res | Iters | Final P | Train (s) | it/s | Peak RSS | Train PSNR / SSIM | Test PSNR / SSIM | Test LPIPS | Quant SH PSNR / SSIM (ratio) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `truck` (`-r 2`) | 978×545 | 1,000 | 583,741 | 15.55 | 64.3 | 5,311 MB | 24.20 / 0.8587 | 23.66 / 0.8502 | — | 23.66 / 0.8502 (3.83×) |
+| `truck` (`-r 1`) | 1957×1091 | 1,000 | 1,181,822 | 30.15 | 33.2 | 6,471 MB | 24.39 / 0.8675 | 23.71 / 0.8561 | — | 23.71 / 0.8561 (3.83×) |
+| `truck` (`-r 1`) | 1957×1091 | 3,000 | 877,140 | 87.34 | 34.3 | 10,833 MB | 26.08 / 0.8922 | 24.79 / 0.8727 | — | 24.79 / 0.8727 (3.83×) |
+| `playroom` (`-r 1`) | 1264×832 | 3,000 | 597,123 | 40.62 | 73.9 | 6,184 MB | 34.06 / 0.9340 | 29.74 / 0.8924 | — | 29.74 / 0.8924 (3.83×) |
+| `truck` (`-r 1`) | 1957×1091 | 7,000 | 826,324 | 206.54 | 33.9 | 8,497 MB | 27.04 / 0.9027 | 25.46 / 0.8809 | **0.1317** | 25.46 / 0.8809 (3.83×) |
+| `train` (`-r 1`) | 1959×1090 | 7,000 | 870,623 | 224.45 | 31.2 | 10,104 MB | 24.16 / 0.8477 | 21.25 / 0.8023 | **0.2095** | 21.25 / 0.8023 (3.83×) |
+| `playroom` (`-r 1`) | 1264×832 | 7,000 | 550,717 | 98.54 | 71.0 | 5,833 MB | 34.92 / 0.9390 | 29.62 / 0.8924 | **0.1717** | 29.62 / 0.8924 (3.83×) |
+| `drjohnson` (`-r 1`) | 1332×876 | 7,000 | 794,947 | 129.51 | 54.1 | 7,738 MB | 33.78 / 0.9329 | 29.05 / 0.8909 | **0.2001** | 29.05 / 0.8909 (3.83×) |
+| `truck` (`-r 1`) | 1957×1091 | 30,000 | 829,384 | 917.50 | 32.7 | 9,560 MB | 27.78 / 0.9105 | 25.72 / 0.8818 | **0.1223** | 25.72 / 0.8818 (3.83×) |
+| `playroom` (`-r 1`) | 1264×832 | 30,000 | 556,838 | 447.65 | 67.0 | 5,889 MB | 35.66 / 0.9446 | 28.53 / 0.8818 | **0.1902** | 28.53 / 0.8818 (3.83×) |
+
+*Note: `Test LPIPS` uses real AlexNet LPIPS (`lpips 0.1.4` on PyTorch MPS) evaluated over held-out `i % 8 == 0` views. On `playroom`, held-out test quality peaks around 3k–7k iterations before mildly overfitting at 30k (`35.66 dB` train vs `28.53 dB` test).*
 
 ### Releases & Continuous Integration
 - Prebuilt Apple Silicon binaries & Python wheel: [v0.2.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.2.0-metal) (`instantgs-metal-v0.2.0-macos-arm64.tar.gz`, `instantgs_metal-0.2.0-*.whl`, and self-contained source tarball).

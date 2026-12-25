@@ -108,7 +108,7 @@ struct Mean2DConicOpacity {
 };
 IGS_STATIC_ASSERT(sizeof(Mean2DConicOpacity) == 32, "Mean2DConicOpacity size");
 
-// SoA projected gradient buffer fields (total floats = IGS_PROJ_GRAD_FIELDS * P).
+// AoS projected gradient buffer layout [P, 11] (total floats = P * IGS_PROJ_GRAD_FIELDS).
 IGS_CONST uint32_t IGS_PROJ_GRAD_FIELDS = 11;
 IGS_CONST uint32_t IGS_GRAD_MEAN_X = 0;
 IGS_CONST uint32_t IGS_GRAD_MEAN_Y = 1;
@@ -205,8 +205,12 @@ struct BinningUniforms {
     float compact_box_mult;
     float last_pixel_x;
     float last_pixel_y;
+    uint32_t tile_bits;
+    uint32_t depth_bits;
+    uint32_t pad0;
+    uint32_t pad1;
 };
-IGS_STATIC_ASSERT(sizeof(BinningUniforms) == 32, "BinningUniforms size");
+IGS_STATIC_ASSERT(sizeof(BinningUniforms) == 48, "BinningUniforms size");
 
 struct RenderUniforms {
     uint32_t width;
@@ -390,6 +394,10 @@ struct SplitBlitUniforms {
     float split_x;
     uint32_t enabled;
     float divider_width_uv;
-    uint32_t pad;
+    float exposure_mult;
+    float gamma_inv;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
 };
-IGS_STATIC_ASSERT(sizeof(SplitBlitUniforms) == 16, "SplitBlitUniforms size");
+IGS_STATIC_ASSERT(sizeof(SplitBlitUniforms) == 32, "SplitBlitUniforms size");

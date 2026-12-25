@@ -80,14 +80,14 @@ kernel void accumulate_densification_stats(
     if (idx >= u.count) return;
     if (visible_mask[idx] == 0u) return;
 
-    const uint64_t P = uint64_t(u.count);
+    const uint64_t gbase = uint64_t(idx) * uint64_t(IGS_PROJ_GRAD_FIELDS);
     // Scale pixel gradients into NDC units so upstream InstantGS thresholds match directly.
     const float sx = 0.5f * float(u.width);
     const float sy = 0.5f * float(u.height);
-    const float gx = projected_grads[uint64_t(IGS_GRAD_MEAN_X) * P + idx] * sx;
-    const float gy = projected_grads[uint64_t(IGS_GRAD_MEAN_Y) * P + idx] * sy;
-    const float ax = projected_grads[uint64_t(IGS_GRAD_ABS_MEAN_X) * P + idx] * sx;
-    const float ay = projected_grads[uint64_t(IGS_GRAD_ABS_MEAN_Y) * P + idx] * sy;
+    const float gx = projected_grads[gbase + IGS_GRAD_MEAN_X] * sx;
+    const float gy = projected_grads[gbase + IGS_GRAD_MEAN_Y] * sy;
+    const float ax = projected_grads[gbase + IGS_GRAD_ABS_MEAN_X] * sx;
+    const float ay = projected_grads[gbase + IGS_GRAD_ABS_MEAN_Y] * sy;
 
     DensificationStats s = stats[idx];
     s.grad_accum += sqrt(gx * gx + gy * gy);
@@ -133,9 +133,9 @@ kernel void accumulate_freq_stats(
     const Mean2DConicOpacity g = proj[idx];
     if (!(g.opacity > u.opacity_threshold)) return;
 
-    const uint64_t P = uint64_t(u.count);
-    const float gx = projected_grads[uint64_t(IGS_GRAD_MEAN_X) * P + idx] * (0.5f * float(u.width));
-    const float gy = projected_grads[uint64_t(IGS_GRAD_MEAN_Y) * P + idx] * (0.5f * float(u.height));
+    const uint64_t gbase = uint64_t(idx) * uint64_t(IGS_PROJ_GRAD_FIELDS);
+    const float gx = projected_grads[gbase + IGS_GRAD_MEAN_X] * (0.5f * float(u.width));
+    const float gy = projected_grads[gbase + IGS_GRAD_MEAN_Y] * (0.5f * float(u.height));
     if (!(gx * gx + gy * gy > u.grad_threshold * u.grad_threshold)) return;
 
     // Recover 2D covariance from positive scaled conic (a, b, c) for ellipse jitter sampling.

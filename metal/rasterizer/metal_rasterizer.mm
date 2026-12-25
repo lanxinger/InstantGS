@@ -15,15 +15,20 @@ inline uint32_t div_up(uint32_t a, uint32_t b) {
     return (a + b - 1u) / b;
 }
 
-inline uint32_t active_bits_for_tiles(uint32_t num_tiles) {
-    if (num_tiles <= 1u) return 32u;
+inline uint32_t tile_bits_for_count(uint32_t num_tiles) {
+    if (num_tiles <= 1u) return 1u;
     uint32_t t = num_tiles - 1u;
-    uint32_t tile_bits = 0u;
+    uint32_t bits = 0u;
     while (t > 0u) {
-        ++tile_bits;
+        ++bits;
         t >>= 1u;
     }
-    return 32u + tile_bits;
+    return bits;
+}
+
+inline uint32_t active_bits_for_tiles(uint32_t num_tiles) {
+    if (num_tiles <= 1u) return 32u;
+    return 32u + tile_bits_for_count(num_tiles);
 }
 
 inline PreprocessUniforms make_preprocess_uniforms(
@@ -82,7 +87,13 @@ void MetalRasterizer::upload_gaussians(const GaussianScene& scene) {
     count_ = scene.count;
     sh_degree_ = scene.sh_degree;
     compact_box_mult_ = scene.compact_box_mult;
-    if (count_ == 0u) return;
+    if (count_ == 0u) {
+        sh_rest_f_ = MetalBuffer{};
+        sh_rest_q_ = MetalBuffer{};
+        sh_rest_is_float_ = false;
+        last_sorted_vals_ = nullptr;
+        return;
+    }
 
     void* dev = ctx_.mtl_device();
     const size_t P = static_cast<size_t>(count_);
@@ -95,11 +106,14 @@ void MetalRasterizer::upload_gaussians(const GaussianScene& scene) {
     if (scene.sh_rest_f != nullptr) {
         sh_rest_is_float_ = true;
         sh_rest_f_.upload(dev, scene.sh_rest_f, P * IGS_SH_REST_VALUES * sizeof(float));
+        sh_rest_q_ = MetalBuffer{};
     } else if (scene.sh_rest_q != nullptr && scene.sh_rest_q_bytes > 0) {
         sh_rest_is_float_ = false;
         sh_rest_q_.upload(dev, scene.sh_rest_q, scene.sh_rest_q_bytes);
+        sh_rest_f_ = MetalBuffer{};
     } else {
         sh_rest_is_float_ = false;
+        sh_rest_f_ = MetalBuffer{};
         // Allocate dummy zero buffer so shader bindings are always valid.
         const size_t min_bytes = ((P + 31u) / 32u) * 32u * IGS_SH_REST_ROWS;
         sh_rest_q_.resize(dev, min_bytes);
@@ -129,6 +143,9 @@ void MetalRasterizer::bind_external_gaussians(
     compact_box_mult_ = compact_box_mult;
     if (count == 0u) {
         count_ = 0u;
+        sh_rest_f_ = MetalBuffer{};
+        sh_rest_q_ = MetalBuffer{};
+        sh_rest_is_float_ = false;
         last_sorted_vals_ = nullptr;
         return;
     }
@@ -156,8 +173,10 @@ void MetalRasterizer::bind_external_gaussians(
         check_size("sh_rest_f", sh_rest_f.size_bytes, P * IGS_SH_REST_VALUES * sizeof(float));
         sh_rest_is_float_ = true;
         sh_rest_f_.wrap_external(reinterpret_cast<void*>(sh_rest_f.mtl_buffer_ptr), sh_rest_f.byte_offset, sh_rest_f.size_bytes, dev);
+        sh_rest_q_ = MetalBuffer{};
     } else {
         sh_rest_is_float_ = false;
+        sh_rest_f_ = MetalBuffer{};
         const size_t min_bytes = ((P + 31u) / 32u) * 32u * IGS_SH_REST_ROWS;
         sh_rest_q_.resize(dev, min_bytes);
         if (sh_rest_q_.data()) std::memset(sh_rest_q_.data(), 0, min_bytes);
@@ -307,6 +326,111 @@ uint32_t MetalRasterizer::encode_radix_sort_on_encoder(
     return num_passes;
 }
 
+uint32_t MetalRasterizer::encode_radix_sort_u32_on_encoder(
+    void* encoder,
+    uint32_t count,
+    MetalBuffer*& sorted_keys,
+    MetalBuffer*& sorted_vals) {
+    if (count <= 1u) {
+        sorted_keys = &keys_a_;
+        sorted_vals = &vals_a_;
+        return 0u;
+    }
+
+    constexpr uint32_t num_passes = 4u;
+    const uint32_t num_blocks = div_up(count, IGS_RADIX_BLOCK_ITEMS);
+    const uint32_t hist_count = IGS_RADIX_BINS * num_blocks;
+
+    void* dev = ctx_.mtl_device();
+    histograms_.reserve(dev, static_cast<size_t>(hist_count) * sizeof(uint32_t));
+    histograms_scanned_.reserve(dev, static_cast<size_t>(hist_count) * sizeof(uint32_t));
+
+    MetalBuffer* src_k = &keys_a_;
+    MetalBuffer* src_v = &vals_a_;
+    MetalBuffer* dst_k = &keys_b_;
+    MetalBuffer* dst_v = &vals_b_;
+
+    for (uint32_t pass = 0; pass < num_passes; ++pass) {
+        RadixUniforms ru{count, num_blocks, pass * IGS_RADIX_BITS, 0u};
+        ctx_.encode_compute(
+            encoder,
+            "radix_histogram_u32",
+            {{src_k->mtl_buffer(), 0}, {histograms_.mtl_buffer(), 0}},
+            {{&ru, sizeof(ru)}},
+            num_blocks * IGS_RADIX_THREADS, 1, 1,
+            IGS_RADIX_THREADS, 1, 1);
+
+        encode_exclusive_scan_on_encoder(encoder, histograms_, histograms_scanned_, hist_count, 0u, false);
+
+        ctx_.encode_compute(
+            encoder,
+            "radix_scatter_u32",
+            {{src_k->mtl_buffer(), 0}, {src_v->mtl_buffer(), 0},
+             {dst_k->mtl_buffer(), 0}, {dst_v->mtl_buffer(), 0},
+             {histograms_scanned_.mtl_buffer(), 0}},
+            {{&ru, sizeof(ru)}},
+            num_blocks * IGS_RADIX_THREADS, 1, 1,
+            IGS_RADIX_THREADS, 1, 1);
+
+        std::swap(src_k, dst_k);
+        std::swap(src_v, dst_v);
+    }
+
+    sorted_keys = src_k;
+    sorted_vals = src_v;
+    return num_passes;
+}
+
+void MetalRasterizer::encode_binning_and_sort_on_encoder(
+    void* encoder,
+    const BinningUniforms& bu_in,
+    MetalBuffer*& sorted_keys,
+    MetalBuffer*& sorted_vals,
+    uint32_t& sort_passes) {
+    BinningUniforms bu = bu_in;
+    const bool use_u32 = (bu.num_tiles <= 65535u);
+    if (use_u32) {
+        bu.tile_bits = tile_bits_for_count(bu.num_tiles);
+        bu.depth_bits = 32u - bu.tile_bits;
+        ctx_.encode_compute(encoder, "duplicate_with_keys_u32",
+                            {{projected_.mtl_buffer(), 0},
+                             {tiles_touched_.mtl_buffer(), 0},
+                             {point_offsets_.mtl_buffer(), 0},
+                             {keys_a_.mtl_buffer(), 0},
+                             {vals_a_.mtl_buffer(), 0}},
+                            {{&bu, sizeof(bu)}},
+                            bu.num_gaussians, 1, 1, 128, 1, 1);
+        sort_passes = encode_radix_sort_u32_on_encoder(encoder, bu.num_pairs, sorted_keys, sorted_vals);
+        ctx_.encode_compute(encoder, "clear_tile_ranges",
+                            {{tile_ranges_.mtl_buffer(), 0}},
+                            {{&bu.num_tiles, sizeof(bu.num_tiles)}},
+                            bu.num_tiles, 1, 1, 256, 1, 1);
+        ctx_.encode_compute(encoder, "identify_tile_ranges_u32",
+                            {{sorted_keys->mtl_buffer(), 0}, {tile_ranges_.mtl_buffer(), 0}},
+                            {{&bu, sizeof(bu)}},
+                            bu.num_pairs, 1, 1, 256, 1, 1);
+    } else {
+        const uint32_t active_bits = active_bits_for_tiles(bu.num_tiles);
+        ctx_.encode_compute(encoder, "duplicate_with_keys",
+                            {{projected_.mtl_buffer(), 0},
+                             {tiles_touched_.mtl_buffer(), 0},
+                             {point_offsets_.mtl_buffer(), 0},
+                             {keys_a_.mtl_buffer(), 0},
+                             {vals_a_.mtl_buffer(), 0}},
+                            {{&bu, sizeof(bu)}},
+                            bu.num_gaussians, 1, 1, 128, 1, 1);
+        sort_passes = encode_radix_sort_on_encoder(encoder, bu.num_pairs, active_bits, sorted_keys, sorted_vals);
+        ctx_.encode_compute(encoder, "clear_tile_ranges",
+                            {{tile_ranges_.mtl_buffer(), 0}},
+                            {{&bu.num_tiles, sizeof(bu.num_tiles)}},
+                            bu.num_tiles, 1, 1, 256, 1, 1);
+        ctx_.encode_compute(encoder, "identify_tile_ranges",
+                            {{sorted_keys->mtl_buffer(), 0}, {tile_ranges_.mtl_buffer(), 0}},
+                            {{&bu, sizeof(bu)}},
+                            bu.num_pairs, 1, 1, 256, 1, 1);
+    }
+}
+
 uint32_t MetalRasterizer::encode_radix_sort(
     void* cmd_buf,
     uint32_t count,
@@ -350,6 +474,36 @@ void MetalRasterizer::radix_sort_pairs(
     *out_keys = sk;
     *out_vals = sv;
     (void)dev;
+}
+
+void MetalRasterizer::radix_sort_pairs_u32(
+    MetalBuffer& keys_in, MetalBuffer& vals_in,
+    uint32_t count,
+    MetalBuffer** out_keys, MetalBuffer** out_vals,
+    void* cmd_buf) {
+    if (count == 0u) {
+        *out_keys = &keys_in;
+        *out_vals = &vals_in;
+        return;
+    }
+    ensure_pair_capacity(count);
+    std::memcpy(keys_a_.data(), keys_in.data(), static_cast<size_t>(count) * sizeof(uint32_t));
+    std::memcpy(vals_a_.data(), vals_in.data(), static_cast<size_t>(count) * sizeof(uint32_t));
+    MetalBuffer* sk = nullptr;
+    MetalBuffer* sv = nullptr;
+    if (cmd_buf) {
+        void* enc = ctx_.begin_compute_encoder(cmd_buf);
+        encode_radix_sort_u32_on_encoder(enc, count, sk, sv);
+        MetalContext::end_compute_encoder(enc);
+    } else {
+        void* cb = ctx_.begin_command_buffer();
+        void* enc = ctx_.begin_compute_encoder(cb);
+        encode_radix_sort_u32_on_encoder(enc, count, sk, sv);
+        MetalContext::end_compute_encoder(enc);
+        MetalContext::commit_and_wait(cb);
+    }
+    *out_keys = sk;
+    *out_vals = sv;
 }
 
 void MetalRasterizer::ensure_pair_capacity(uint32_t pairs) {
@@ -483,13 +637,18 @@ RenderTimings MetalRasterizer::render_to_buffer(
     bu.last_pixel_x = static_cast<float>(width - 1u);
     bu.last_pixel_y = static_cast<float>(height - 1u);
 
+    const bool use_u32 = (num_tiles <= 65535u);
+    if (use_u32) {
+        bu.tile_bits = tile_bits_for_count(num_tiles);
+        bu.depth_bits = 32u - bu.tile_bits;
+    }
     const uint32_t active_bits = active_bits_for_tiles(num_tiles);
     MetalBuffer* sorted_keys = &keys_a_;
     MetalBuffer* sorted_vals = &vals_a_;
 
     if (profile_stages) {
         void* cb_dup = ctx_.begin_command_buffer();
-        ctx_.dispatch_compute(cb_dup, "duplicate_with_keys",
+        ctx_.dispatch_compute(cb_dup, use_u32 ? "duplicate_with_keys_u32" : "duplicate_with_keys",
                               {{projected_.mtl_buffer(), 0},
                                {tiles_touched_.mtl_buffer(), 0},
                                {point_offsets_.mtl_buffer(), 0},
@@ -500,7 +659,13 @@ RenderTimings MetalRasterizer::render_to_buffer(
         timings.duplicate_ms = MetalContext::commit_and_wait(cb_dup);
 
         void* cb_sort = ctx_.begin_command_buffer();
-        timings.sort_passes = encode_radix_sort(cb_sort, total_pairs, active_bits, sorted_keys, sorted_vals);
+        if (use_u32) {
+            void* enc_s = ctx_.begin_compute_encoder(cb_sort);
+            timings.sort_passes = encode_radix_sort_u32_on_encoder(enc_s, total_pairs, sorted_keys, sorted_vals);
+            MetalContext::end_compute_encoder(enc_s);
+        } else {
+            timings.sort_passes = encode_radix_sort(cb_sort, total_pairs, active_bits, sorted_keys, sorted_vals);
+        }
         timings.sort_ms = MetalContext::commit_and_wait(cb_sort);
 
         void* cb_rng = ctx_.begin_command_buffer();
@@ -508,7 +673,7 @@ RenderTimings MetalRasterizer::render_to_buffer(
                               {{tile_ranges_.mtl_buffer(), 0}},
                               {{&num_tiles, sizeof(num_tiles)}},
                               num_tiles, 1, 1, 256, 1, 1);
-        ctx_.dispatch_compute(cb_rng, "identify_tile_ranges",
+        ctx_.dispatch_compute(cb_rng, use_u32 ? "identify_tile_ranges_u32" : "identify_tile_ranges",
                               {{sorted_keys->mtl_buffer(), 0}, {tile_ranges_.mtl_buffer(), 0}},
                               {{&bu, sizeof(bu)}},
                               total_pairs, 1, 1, 256, 1, 1);
@@ -528,23 +693,7 @@ RenderTimings MetalRasterizer::render_to_buffer(
     } else {
         void* cb2 = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb2);
-        ctx_.encode_compute(enc, "duplicate_with_keys",
-                            {{projected_.mtl_buffer(), 0},
-                             {tiles_touched_.mtl_buffer(), 0},
-                             {point_offsets_.mtl_buffer(), 0},
-                             {keys_a_.mtl_buffer(), 0},
-                             {vals_a_.mtl_buffer(), 0}},
-                            {{&bu, sizeof(bu)}},
-                            count_, 1, 1, 128, 1, 1);
-        timings.sort_passes = encode_radix_sort_on_encoder(enc, total_pairs, active_bits, sorted_keys, sorted_vals);
-        ctx_.encode_compute(enc, "clear_tile_ranges",
-                            {{tile_ranges_.mtl_buffer(), 0}},
-                            {{&num_tiles, sizeof(num_tiles)}},
-                            num_tiles, 1, 1, 256, 1, 1);
-        ctx_.encode_compute(enc, "identify_tile_ranges",
-                            {{sorted_keys->mtl_buffer(), 0}, {tile_ranges_.mtl_buffer(), 0}},
-                            {{&bu, sizeof(bu)}},
-                            total_pairs, 1, 1, 256, 1, 1);
+        encode_binning_and_sort_on_encoder(enc, bu, sorted_keys, sorted_vals, timings.sort_passes);
         ctx_.encode_compute(enc, "render_forward_buffer",
                             {{tile_ranges_.mtl_buffer(), 0},
                              {sorted_vals->mtl_buffer(), 0},
@@ -643,29 +792,12 @@ RenderTimings MetalRasterizer::render_to_texture(
     bu.last_pixel_x = static_cast<float>(width - 1u);
     bu.last_pixel_y = static_cast<float>(height - 1u);
 
-    const uint32_t active_bits = active_bits_for_tiles(num_tiles);
     void* target_cb = external_cmd_buf ? external_cmd_buf : ctx_.begin_command_buffer();
     MetalBuffer* sorted_keys = &keys_a_;
     MetalBuffer* sorted_vals = &vals_a_;
 
     void* enc_ptr = ctx_.begin_compute_encoder(target_cb);
-    ctx_.encode_compute(enc_ptr, "duplicate_with_keys",
-                        {{projected_.mtl_buffer(), 0},
-                         {tiles_touched_.mtl_buffer(), 0},
-                         {point_offsets_.mtl_buffer(), 0},
-                         {keys_a_.mtl_buffer(), 0},
-                         {vals_a_.mtl_buffer(), 0}},
-                        {{&bu, sizeof(bu)}},
-                        count_, 1, 1, 128, 1, 1);
-    timings.sort_passes = encode_radix_sort_on_encoder(enc_ptr, total_pairs, active_bits, sorted_keys, sorted_vals);
-    ctx_.encode_compute(enc_ptr, "clear_tile_ranges",
-                        {{tile_ranges_.mtl_buffer(), 0}},
-                        {{&num_tiles, sizeof(num_tiles)}},
-                        num_tiles, 1, 1, 256, 1, 1);
-    ctx_.encode_compute(enc_ptr, "identify_tile_ranges",
-                        {{sorted_keys->mtl_buffer(), 0}, {tile_ranges_.mtl_buffer(), 0}},
-                        {{&bu, sizeof(bu)}},
-                        total_pairs, 1, 1, 256, 1, 1);
+    encode_binning_and_sort_on_encoder(enc_ptr, bu, sorted_keys, sorted_vals, timings.sort_passes);
 
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)enc_ptr;
     id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)
@@ -680,6 +812,116 @@ RenderTimings MetalRasterizer::render_to_texture(
     MTLSize tg = MTLSizeMake(IGS_BLOCK_X, IGS_BLOCK_Y, 1);
     MTLSize groups = MTLSizeMake(grid_x, grid_y, 1);
     [enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
+    MetalContext::end_compute_encoder(enc_ptr);
+
+    if (!external_cmd_buf) {
+        timings.forward_ms = MetalContext::commit_and_wait(target_cb);
+        timings.total_ms = timings.preprocess_ms + timings.forward_ms;
+    } else {
+        timings.total_ms = timings.preprocess_ms;
+    }
+    return timings;
+}
+
+RenderTimings MetalRasterizer::render_depth_to_texture(
+    const CameraParams& cam,
+    uint32_t width, uint32_t height,
+    float near_depth, float far_depth,
+    float scale_modifier,
+    void* mtl_texture,
+    void* external_cmd_buf) {
+    RenderTimings timings{};
+    id<MTLTexture> tex = (__bridge id<MTLTexture>)mtl_texture;
+
+    RenderUniforms ru{};
+    ru.width = width;
+    ru.height = height;
+    ru.grid_x = div_up(width, IGS_BLOCK_X);
+    ru.grid_y = div_up(height, IGS_BLOCK_Y);
+    ru.bg_r = 1.0f / std::max(near_depth, 1.0e-3f);
+    ru.bg_g = 1.0f / std::max(far_depth, near_depth + 1.0e-3f);
+    ru.bg_b = 0.0f;
+
+    auto encode_clear_depth = [&](id<MTLCommandBuffer> cb) {
+        RenderUniforms bg_ru = ru;
+        bg_ru.bg_r = 0.05f;
+        bg_ru.bg_g = 0.06f;
+        bg_ru.bg_b = 0.08f;
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)
+            ctx_.compute_pipeline("fill_background_texture");
+        [enc setComputePipelineState:pso];
+        [enc setTexture:tex atIndex:0];
+        [enc setBytes:&bg_ru length:sizeof(bg_ru) atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(div_up(width, 16u), div_up(height, 8u), 1)
+            threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+        [enc endEncoding];
+    };
+
+    if (count_ == 0u) {
+        last_pairs_ = 0u;
+        if (external_cmd_buf) {
+            encode_clear_depth((__bridge id<MTLCommandBuffer>)external_cmd_buf);
+        } else {
+            void* cb = ctx_.begin_command_buffer();
+            encode_clear_depth((__bridge id<MTLCommandBuffer>)cb);
+            timings.total_ms = MetalContext::commit_and_wait(cb);
+        }
+        return timings;
+    }
+
+    uint32_t grid_x = 0, grid_y = 0, num_tiles = 0;
+    void* cb1 = ctx_.begin_command_buffer();
+    prepare_and_count(cb1, cam, width, height, scale_modifier, grid_x, grid_y, num_tiles);
+    encode_exclusive_scan(cb1, tiles_touched_, point_offsets_, count_, 0u, true);
+    timings.preprocess_ms = MetalContext::commit_and_wait(cb1);
+
+    const uint32_t total_pairs = total_pairs_buf_.data_as<uint32_t>()[0];
+    timings.total_pairs = total_pairs;
+    last_pairs_ = total_pairs;
+
+    if (total_pairs == 0u) {
+        if (external_cmd_buf) {
+            encode_clear_depth((__bridge id<MTLCommandBuffer>)external_cmd_buf);
+            timings.total_ms = timings.preprocess_ms;
+        } else {
+            void* cb = ctx_.begin_command_buffer();
+            encode_clear_depth((__bridge id<MTLCommandBuffer>)cb);
+            timings.forward_ms = MetalContext::commit_and_wait(cb);
+            timings.total_ms = timings.preprocess_ms + timings.forward_ms;
+        }
+        return timings;
+    }
+
+    ensure_pair_capacity(total_pairs);
+    BinningUniforms bu{};
+    bu.num_gaussians = count_;
+    bu.num_tiles = num_tiles;
+    bu.num_pairs = total_pairs;
+    bu.grid_x = grid_x;
+    bu.grid_y = grid_y;
+    bu.compact_box_mult = compact_box_mult_;
+    bu.last_pixel_x = static_cast<float>(width - 1u);
+    bu.last_pixel_y = static_cast<float>(height - 1u);
+
+    void* target_cb = external_cmd_buf ? external_cmd_buf : ctx_.begin_command_buffer();
+    MetalBuffer* sorted_keys = &keys_a_;
+    MetalBuffer* sorted_vals = &vals_a_;
+    void* enc_ptr = ctx_.begin_compute_encoder(target_cb);
+    encode_binning_and_sort_on_encoder(enc_ptr, bu, sorted_keys, sorted_vals, timings.sort_passes);
+
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)enc_ptr;
+    id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)
+        ctx_.compute_pipeline("render_forward_depth_texture");
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:(__bridge id<MTLBuffer>)tile_ranges_.mtl_buffer() offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)sorted_vals->mtl_buffer() offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)projected_.mtl_buffer() offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)rgb_opacity_.mtl_buffer() offset:0 atIndex:3];
+    [enc setTexture:tex atIndex:0];
+    [enc setBytes:&ru length:sizeof(ru) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, 1)
+        threadsPerThreadgroup:MTLSizeMake(IGS_BLOCK_X, IGS_BLOCK_Y, 1)];
     MetalContext::end_compute_encoder(enc_ptr);
 
     if (!external_cmd_buf) {
@@ -837,28 +1079,11 @@ void MetalRasterizer::encode_forward_training_render(
     bu.last_pixel_x = static_cast<float>(width - 1u);
     bu.last_pixel_y = static_cast<float>(height - 1u);
 
-    const uint32_t active_bits = active_bits_for_tiles(num_tiles);
     MetalBuffer* sorted_keys = &keys_a_;
     MetalBuffer* sorted_vals = &vals_a_;
-
-    ctx_.encode_compute(encoder, "duplicate_with_keys",
-                        {{projected_.mtl_buffer(), 0},
-                         {tiles_touched_.mtl_buffer(), 0},
-                         {point_offsets_.mtl_buffer(), 0},
-                         {keys_a_.mtl_buffer(), 0},
-                         {vals_a_.mtl_buffer(), 0}},
-                        {{&bu, sizeof(bu)}},
-                        count_, 1, 1, 128, 1, 1);
-    const uint32_t passes = encode_radix_sort_on_encoder(encoder, last_pairs_, active_bits, sorted_keys, sorted_vals);
+    uint32_t passes = 0u;
+    encode_binning_and_sort_on_encoder(encoder, bu, sorted_keys, sorted_vals, passes);
     if (timings) timings->sort_passes = passes;
-    ctx_.encode_compute(encoder, "clear_tile_ranges",
-                        {{tile_ranges_.mtl_buffer(), 0}},
-                        {{&num_tiles, sizeof(num_tiles)}},
-                        num_tiles, 1, 1, 256, 1, 1);
-    ctx_.encode_compute(encoder, "identify_tile_ranges",
-                        {{sorted_keys->mtl_buffer(), 0}, {tile_ranges_.mtl_buffer(), 0}},
-                        {{&bu, sizeof(bu)}},
-                        last_pairs_, 1, 1, 256, 1, 1);
     ctx_.encode_compute(encoder, "render_forward_training",
                         {tile_ranges_.binding(),
                          sorted_vals->binding(),

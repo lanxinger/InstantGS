@@ -179,7 +179,16 @@ def compute_lpips_on_model(model_dir: str, dataset_dir: str, resolution: int, it
     rast.upload_gaussians(xyz, scales, rots, ops, sh_dc, sh_rest, sh_degree=sh_degree, compact_box_mult=compact_box_mult)
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-    loss_fn = lpips.LPIPS(net="alex").to(device).eval()
+    try:
+        loss_fn = lpips.LPIPS(net="alex")
+    except Exception as exc:
+        if "weights_only" not in str(exc):
+            raise
+        # PyTorch 2.6+ defaults torch.load(weights_only=True), rejecting lpips 0.1.4's bundled legacy alex.pth.
+        wpath = os.path.join(os.path.dirname(lpips.__file__), "weights", "v0.1", "alex.pth")
+        loss_fn = lpips.LPIPS(net="alex", pretrained=False)
+        loss_fn.load_state_dict(torch.load(wpath, map_location="cpu", weights_only=False), strict=False)
+    loss_fn = loss_fn.to(device).eval()
 
     scores = []
     with torch.no_grad():
