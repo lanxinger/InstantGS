@@ -745,6 +745,20 @@ bool test_raw_polycam_and_record3d_loaders(MetalContext& ctx) {
             return false;
         }
     }
+    // Also verify explicit depths_dir pointing to native LZFSE .depth files preserves metadata dimensions
+    {
+        SceneLoadOptions lo{};
+        lo.resolution = 1;
+        lo.depths_dir = "rgbd";
+        auto sc = load_scene(ctx, r3d.string(), lo);
+        const float d_ov = sc.train_views[0].depth_f32.data_as<float>()[size_t(H / 2) * W + W / 2];
+        if (sc.depth_view_count != 3u || std::fabs(d_ov - 2.25f) > 1e-3f) {
+            std::fprintf(stderr, "FAIL: Record3D explicit LZFSE depths_dir override failed (count=%zu, d=%.4f)\n",
+                         sc.depth_view_count, d_ov);
+            fs::remove_all(base);
+            return false;
+        }
+    }
 
     fs::remove_all(base);
     return true;

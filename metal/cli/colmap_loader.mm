@@ -2589,7 +2589,16 @@ ColmapScene load_record3d_impl(
                 v.mask_path = resolve_mask_path(masks_folder, v.name);
                 if (opts.depths_dir != "none") {
                     if (!explicit_depths.empty()) {
-                        v.depth_path = resolve_depth_path(explicit_depths, v.name);
+                        fs::path dep_cand = explicit_depths / (idx_str + ".depth");
+                        if (fs::is_regular_file(dep_cand)) {
+                            v.depth_path = dep_cand.string();
+                        } else {
+                            v.depth_path = resolve_depth_path(explicit_depths, v.name);
+                        }
+                        if (to_lower(fs::path(v.depth_path).extension().string()) == ".depth") {
+                            v.raw_depth_w = dw;
+                            v.raw_depth_h = dh;
+                        }
                     } else {
                         fs::path dep_cand = rgbd_dir / (idx_str + ".depth");
                         if (fs::is_regular_file(dep_cand)) {
