@@ -640,13 +640,48 @@ int main(int argc, char** argv) {
         const bool use_decimated = (decimate_count > 0u && decimate_count < rast.gaussian_count());
         if (use_decimated && (!export_splat_path.empty() || !export_spz_path.empty() || !export_sog_path.empty())) {
             const auto t_d0 = std::chrono::steady_clock::now();
+            const uint32_t P = rast.gaussian_count();
+            const bool has_f3d = rast.has_filter_3d();
+            const bool is_2dgs = rast.is_2dgs();
+            std::vector<float> sc_baked, op_baked;
+            if (has_f3d || is_2dgs) {
+                const float* sc_raw = rast.scales_raw_buf().data_as<float>();
+                const float* op_raw = rast.opacities_buf().data_as<float>();
+                const float* f3d = has_f3d ? rast.filter_3d_var_buf().data_as<float>() : nullptr;
+                sc_baked.resize(size_t(P) * 3u);
+                if (has_f3d) op_baked.resize(P);
+                for (uint32_t i = 0; i < P; ++i) {
+                    const float s3d_sq = has_f3d ? std::max(f3d[i], 0.0f) : 0.0f;
+                    float c3d = 1.0f;
+                    const uint32_t n_axes = is_2dgs ? 2u : 3u;
+                    for (uint32_t k = 0; k < n_axes; ++k) {
+                        const float sr = std::exp(sc_raw[3u * i + k]);
+                        if (has_f3d && s3d_sq > 0.0f) {
+                            const float se = std::sqrt(sr * sr + s3d_sq);
+                            sc_baked[3u * i + k] = std::log(std::max(se, 1.0e-12f));
+                            c3d *= (sr / se);
+                        } else {
+                            sc_baked[3u * i + k] = sc_raw[3u * i + k];
+                        }
+                    }
+                    if (is_2dgs) {
+                        sc_baked[3u * i + 2u] = std::min(
+                            -12.0f, std::min(sc_baked[3u * i + 0u], sc_baked[3u * i + 1u]) - 6.0f);
+                    }
+                    if (has_f3d) {
+                        const float sig = 1.0f / (1.0f + std::exp(-op_raw[i]));
+                        const float sig_b = std::clamp(sig * c3d, 1.0e-6f, 1.0f - 1.0e-6f);
+                        op_baked[i] = std::log(sig_b / (1.0f - sig_b));
+                    }
+                }
+            }
             igs_metal::ExportGaussianData src{};
-            src.count = rast.gaussian_count();
+            src.count = P;
             src.sh_degree = rast.sh_degree();
             src.means3D = rast.means3D_buf().data_as<float>();
-            src.scales_raw = rast.scales_raw_buf().data_as<float>();
+            src.scales_raw = sc_baked.empty() ? rast.scales_raw_buf().data_as<float>() : sc_baked.data();
             src.rotations = rast.rotations_buf().data_as<float>();
-            src.opacities = rast.opacities_buf().data_as<float>();
+            src.opacities = op_baked.empty() ? rast.opacities_buf().data_as<float>() : op_baked.data();
             src.sh_dc = rast.sh_dc_buf().data_as<float>();
             src.sh_rest_f = (rast.sh_rest_is_float() && rast.sh_degree() > 0u) ? rast.sh_rest_f_buf().data_as<float>() : nullptr;
             src.model = cfg.use_2dgs ? "2dgs" : (cfg.use_mip_splatting ? "antialiased" : "");

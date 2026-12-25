@@ -579,7 +579,8 @@ std::array<float, 4> quat_mul_wxyz(const std::array<float, 4>& a, const float b[
 
 void write_binary_ply(const std::string& path, const igs_metal::OwnedGaussianData& d) {
     const uint32_t P = d.count;
-    const uint32_t n_rest = (d.sh_degree > 0u && !d.sh_rest_f.empty()) ? 45u : 0u;
+    const bool has_rest = (d.sh_degree > 0u && !d.sh_rest_f.empty());
+    const float zeros[45] = {};
     const auto parent = std::filesystem::path(path).parent_path();
     if (!parent.empty()) std::filesystem::create_directories(parent);
     std::ofstream out(path, std::ios::binary);
@@ -587,7 +588,8 @@ void write_binary_ply(const std::string& path, const igs_metal::OwnedGaussianDat
     out << "ply\nformat binary_little_endian 1.0\nelement vertex " << P << "\n"
         << "property float x\nproperty float y\nproperty float z\n"
         << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n";
-    for (uint32_t k = 0; k < n_rest; ++k) out << "property float f_rest_" << k << "\n";
+    // Always emit 45 f_rest_* properties so viewer/model.cpp (load_ply) can reopen degree-0 exports.
+    for (uint32_t k = 0; k < 45u; ++k) out << "property float f_rest_" << k << "\n";
     out << "property float opacity\n"
         << "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
         << "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
@@ -595,11 +597,87 @@ void write_binary_ply(const std::string& path, const igs_metal::OwnedGaussianDat
     for (uint32_t i = 0; i < P; ++i) {
         out.write(reinterpret_cast<const char*>(d.means3D.data() + 3u * i), 12);
         out.write(reinterpret_cast<const char*>(d.sh_dc.data() + 3u * i), 12);
-        if (n_rest > 0u) out.write(reinterpret_cast<const char*>(d.sh_rest_f.data() + 45u * i), 45 * 4);
+        out.write(reinterpret_cast<const char*>(has_rest ? (d.sh_rest_f.data() + 45u * i) : zeros), 45 * 4);
         out.write(reinterpret_cast<const char*>(d.opacities.data() + i), 4);
         out.write(reinterpret_cast<const char*>(d.scales_raw.data() + 3u * i), 12);
         out.write(reinterpret_cast<const char*>(d.rotations.data() + 4u * i), 16);
     }
+}
+
+// Builds exact real SH band-rotation matrices M_l (D x D, row-major) matching preprocess.metal's basis:
+// rotated_c_l = M_l * orig_c_l such that dot(rotated_c_l, B_l(d')) == dot(orig_c_l, B_l(R^T * d')).
+void compute_sh_band_rotations(const double R[9], double M1[3][3], double M2[5][5], double M3[7][7]) {
+    constexpr int kSamples = 48;
+    constexpr double kGolden = 2.39996322972865332;
+    auto eval_basis = [](int deg, double x, double y, double z, double* out) {
+        const double xx = x * x, yy = y * y, zz = z * z;
+        const double xy = x * y, yz = y * z, xz = x * z;
+        if (deg == 1) {
+            out[0] = -y; out[1] = z; out[2] = -x;
+        } else if (deg == 2) {
+            out[0] = xy; out[1] = yz; out[2] = 2.0 * zz - xx - yy; out[3] = xz; out[4] = xx - yy;
+        } else {
+            out[0] = y * (3.0 * xx - yy);
+            out[1] = xy * z;
+            out[2] = y * (4.0 * zz - xx - yy);
+            out[3] = z * (2.0 * zz - 3.0 * xx - 3.0 * yy);
+            out[4] = x * (4.0 * zz - xx - yy);
+            out[5] = z * (xx - yy);
+            out[6] = x * (xx - 3.0 * yy);
+        }
+    };
+    auto solve_band = [&](int deg, int D, double* M_out) {
+        double A[kSamples][7] = {};
+        double C[kSamples][7] = {};
+        for (int s = 0; s < kSamples; ++s) {
+            const double z = 1.0 - 2.0 * (double(s) + 0.5) / double(kSamples);
+            const double r = std::sqrt(std::max(0.0, 1.0 - z * z));
+            const double th = kGolden * double(s);
+            const double x = r * std::cos(th), y = r * std::sin(th);
+            // d = R^T * d'
+            const double ox = R[0]*x + R[3]*y + R[6]*z;
+            const double oy = R[1]*x + R[4]*y + R[7]*z;
+            const double oz = R[2]*x + R[5]*y + R[8]*z;
+            eval_basis(deg, x, y, z, A[s]);
+            eval_basis(deg, ox, oy, oz, C[s]);
+        }
+        // Normal equations (A^T A) M = A^T C, solved via Gauss-Jordan elimination.
+        double aug[7][14] = {};
+        for (int i = 0; i < D; ++i) {
+            for (int j = 0; j < D; ++j) {
+                double s1 = 0.0, s2 = 0.0;
+                for (int k = 0; k < kSamples; ++k) {
+                    s1 += A[k][i] * A[k][j];
+                    s2 += A[k][i] * C[k][j];
+                }
+                aug[i][j] = s1;
+                aug[i][D + j] = s2;
+            }
+        }
+        for (int col = 0; col < D; ++col) {
+            int piv = col;
+            for (int row = col + 1; row < D; ++row) {
+                if (std::fabs(aug[row][col]) > std::fabs(aug[piv][col])) piv = row;
+            }
+            if (piv != col) {
+                for (int c = 0; c < 2 * D; ++c) std::swap(aug[col][c], aug[piv][c]);
+            }
+            const double div = aug[col][col];
+            if (std::fabs(div) < 1.0e-15) continue;
+            for (int c = 0; c < 2 * D; ++c) aug[col][c] /= div;
+            for (int row = 0; row < D; ++row) {
+                if (row == col) continue;
+                const double f = aug[row][col];
+                for (int c = 0; c < 2 * D; ++c) aug[row][c] -= f * aug[col][c];
+            }
+        }
+        for (int i = 0; i < D; ++i)
+            for (int j = 0; j < D; ++j)
+                M_out[i * D + j] = aug[i][D + j];
+    };
+    solve_band(1, 3, &M1[0][0]);
+    solve_band(2, 5, &M2[0][0]);
+    solve_band(3, 7, &M3[0][0]);
 }
 
 struct EditSnapshot {
@@ -750,6 +828,10 @@ struct EditState {
         // requires R_std(q') = R_world * R_std(q) -> q' = mat3_to_quat_std(R_world) * q.
         const auto qR = mat3_to_quat_std(Rd);
         const bool is_rot = (std::fabs(R[0] - 1.0f) > 1e-5f || std::fabs(R[4] - 1.0f) > 1e-5f || std::fabs(R[8] - 1.0f) > 1e-5f);
+        double M1[3][3] = {}, M2[5][5] = {}, M3[7][7] = {};
+        if (is_rot && has_rest) {
+            compute_sh_band_rotations(Rd, M1, M2, M3);
+        }
 
         size_t dst = 0;
         for (uint32_t i = 0; i < base_count; ++i) {
@@ -772,7 +854,41 @@ struct EditState {
             out.opacities[dst] = base_op[i];
             if (has_lin) out.opacity_linear[dst] = base_op_lin[i];
             std::memcpy(out.sh_dc.data() + 3u * dst, base_dc.data() + 3u * i, 12);
-            if (has_rest) std::memcpy(out.sh_rest_f.data() + 45u * dst, base_rest_f.data() + 45u * i, 45 * 4);
+            if (has_rest) {
+                const float* src_r = base_rest_f.data() + 45u * i;
+                float* dst_r = out.sh_rest_f.data() + 45u * dst;
+                if (!is_rot) {
+                    std::memcpy(dst_r, src_r, 45 * 4);
+                } else {
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const float* sc = src_r + ch * 15;
+                        float* dc = dst_r + ch * 15;
+                        for (int r = 0; r < 3; ++r) {
+                            double sum = 0.0;
+                            for (int c = 0; c < 3; ++c) sum += M1[r][c] * double(sc[c]);
+                            dc[r] = static_cast<float>(sum);
+                        }
+                        if (out.sh_degree >= 2u) {
+                            for (int r = 0; r < 5; ++r) {
+                                double sum = 0.0;
+                                for (int c = 0; c < 5; ++c) sum += M2[r][c] * double(sc[3 + c]);
+                                dc[3 + r] = static_cast<float>(sum);
+                            }
+                        } else {
+                            std::memset(dc + 3, 0, 5 * 4);
+                        }
+                        if (out.sh_degree >= 3u) {
+                            for (int r = 0; r < 7; ++r) {
+                                double sum = 0.0;
+                                for (int c = 0; c < 7; ++c) sum += M3[r][c] * double(sc[8 + c]);
+                                dc[8 + r] = static_cast<float>(sum);
+                            }
+                        } else {
+                            std::memset(dc + 8, 0, 7 * 4);
+                        }
+                    }
+                }
+            }
             ++dst;
         }
         return out;
@@ -2634,7 +2750,9 @@ int main(int argc, char** argv) {
         free_cam.reset(model.train_cameras.front(), model.cameras_extent);
         free_cam.level_up(model.train_cameras);
         igs::FollowCamera follow_cam;
-        follow_cam.build(model.train_cameras, model.cameras_extent);
+        if (model.train_cameras.size() >= 2) {
+            follow_cam.build(model.train_cameras, model.cameras_extent);
+        }
 
         panel.mode = initial_mode;
         panel.welcome_mode = welcome_mode;
@@ -2665,6 +2783,7 @@ int main(int argc, char** argv) {
             follow_cam.paused = true;
         }
         uint32_t last_ell_iter = 0xFFFFFFFFu;
+        bool edit_ellipsoids_dirty = false;
 
         id<MTLTexture> splat_tex[2] = {nil, nil};
         id<MTLTexture> splat_low_tex[2] = {nil, nil};
@@ -2801,6 +2920,7 @@ int main(int argc, char** argv) {
 
                 // Keyboard actions.
                 auto apply_action = [&](UiAction a) {
+                    if (panel.welcome_mode && a != UiAction::OpenFileDialog) return;
                     const bool fol = panel.camera == CameraMode::Follow;
                     switch (a) {
                         case UiAction::ToggleCamera:
@@ -3017,6 +3137,7 @@ int main(int argc, char** argv) {
                                 edit.recompute_bounds(panel);
                                 edit.upload_to_rasterizer(rasterizer, panel);
                                 overlays.invalidate_buffers();
+                                edit_ellipsoids_dirty = true;
                                 fx_temp_reset = true;
                                 panel.save_status = "Undo";
                             }
@@ -3029,6 +3150,7 @@ int main(int argc, char** argv) {
                                 edit.recompute_bounds(panel);
                                 edit.upload_to_rasterizer(rasterizer, panel);
                                 overlays.invalidate_buffers();
+                                edit_ellipsoids_dirty = true;
                                 fx_temp_reset = true;
                                 panel.save_status = "Redo";
                             }
@@ -3072,6 +3194,7 @@ int main(int argc, char** argv) {
                                 } else {
                                     edit.upload_to_rasterizer(rasterizer, panel);
                                     overlays.invalidate_buffers();
+                                    edit_ellipsoids_dirty = true;
                                     fx_temp_reset = true;
                                 }
                                 panel.save_status = "Cropped " + std::to_string(removed) + " splats";
@@ -3111,6 +3234,7 @@ int main(int argc, char** argv) {
                                     edit.recompute_bounds(panel);
                                     edit.upload_to_rasterizer(rasterizer, panel);
                                     overlays.invalidate_buffers();
+                                    edit_ellipsoids_dirty = true;
                                     fx_temp_reset = true;
                                     panel.save_status = "Auto-leveled scene";
                                 } else {
@@ -3137,6 +3261,7 @@ int main(int argc, char** argv) {
                                     edit.recompute_bounds(panel);
                                     edit.upload_to_rasterizer(rasterizer, panel);
                                     overlays.invalidate_buffers();
+                                    edit_ellipsoids_dirty = true;
                                     fx_temp_reset = true;
                                     panel.save_status = "Recentered at origin";
                                 } else {
@@ -3168,6 +3293,7 @@ int main(int argc, char** argv) {
                                 edit.recompute_bounds(panel);
                                 edit.upload_to_rasterizer(rasterizer, panel);
                                 overlays.invalidate_buffers();
+                                edit_ellipsoids_dirty = true;
                                 fx_temp_reset = true;
                                 panel.save_status = (k < 1.0f) ? "Scaled 0.5x" : "Scaled 2x";
                             }
@@ -3241,6 +3367,7 @@ int main(int argc, char** argv) {
                         edit.init_from_staged(ply, init_rest, init_oplin, init_deg, init_cbm, init_2dgs, init_mtag, drop_path, panel);
                         if (drop_f2d >= 0.0f) panel.filter_2d_var = drop_f2d;
                         overlays.invalidate_buffers();
+                        edit_ellipsoids_dirty = false;
                         free_cam = new_free;
                         follow_cam = std::move(new_follow);
                         welcome_mode = false;
@@ -3411,10 +3538,17 @@ int main(int argc, char** argv) {
                     if (any_deleted) {
                         edit.upload_to_rasterizer(rasterizer, panel);
                         overlays.invalidate_buffers();
+                        edit_ellipsoids_dirty = true;
                         fx_temp_reset = true;
                     }
                 }
                 (void)brushing;
+
+                if (!panel.live_training && !panel.welcome_mode &&
+                    panel.mode == ViewMode::Ellipsoids && edit_ellipsoids_dirty) {
+                    overlays.rebuild_ellipsoids_from_rasterizer(rasterizer);
+                    edit_ellipsoids_dirty = false;
+                }
 
                 overlays.update_crop_wireframe(panel);
 

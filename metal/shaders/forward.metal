@@ -366,12 +366,20 @@ kernel void render_forward_depth_texture(
                     const float2 oz = shared_op_invz[j];
                     const float dx = pixf.x - xy.x;
                     const float dy = pixf.y - xy.y;
-                    const float power = oz.x
-                        - (con.x * dx * dx + con.z * dy * dy + 2.0f * con.y * dx * dy);
-                    if (power < IGS_MIN_ALPHA_LOG2) {
-                        continue;
+                    const float mahal = con.x * dx * dx + con.z * dy * dy + 2.0f * con.y * dx * dy;
+                    float alpha;
+                    if (oz.x > 0.0f) {
+                        // Match SOG v3 §3.6 opaque-core profile used in color & temporal kernels.
+                        const float r2 = mahal * (2.0f / IGS_LOG2E);
+                        if (r2 > 9.0f) continue;
+                        const float s = max(0.0f, sqrt(max(r2, 0.0f)) - oz.x * 3.0f) / max(1.0f - oz.x, 1.0e-4f);
+                        alpha = min(IGS_MAX_ALPHA, max(0.0f, (exp(-0.5f * s * s) - 0.0111089965f) / 0.9888910035f));
+                        if (alpha < (1.0f / IGS_INV_MIN_ALPHA)) continue;
+                    } else {
+                        const float power = oz.x - mahal;
+                        if (power < IGS_MIN_ALPHA_LOG2) continue;
+                        alpha = min(IGS_MAX_ALPHA, exp2(power));
                     }
-                    const float alpha = min(IGS_MAX_ALPHA, exp2(power));
                     const float w = T * alpha;
                     inv_z_acc += w * oz.y;
                     weight_acc += w;

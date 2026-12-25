@@ -721,7 +721,9 @@ void kmeans_subset(const float* data,
                     X_sub.data() + pick * size_t(dim), size_t(dim) * sizeof(float));
     }
 
-    std::vector<float> dists(M * size_t(K));
+    constexpr size_t kMaxDistElems = 4u << 20;  // 16 MB cap on GEMM distance tile
+    const size_t batch_rows = std::max<size_t>(1u, std::min<size_t>(M, kMaxDistElems / std::max<size_t>(K, 1u)));
+    std::vector<float> dists(batch_rows * size_t(K));
     std::vector<float> c_norm2(K);
     std::vector<double> acc(size_t(K) * size_t(dim), 0.0);
     std::vector<double> wsum(K, 0.0);
@@ -732,33 +734,37 @@ void kmeans_subset(const float* data,
             for (int d = 0; d < dim; ++d) n2 += ck[d] * ck[d];
             c_norm2[k] = n2;
         }
-        // dists[m, k] = -2 * dot(X_sub[m], C[k])  (x_norm2 cancels in argmin over k).
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                    static_cast<int>(M), static_cast<int>(K), dim,
-                    -2.0f, X_sub.data(), dim,
-                    out_centroids.data(), dim,
-                    0.0f, dists.data(), static_cast<int>(K));
-
         std::fill(acc.begin(), acc.end(), 0.0);
         std::fill(wsum.begin(), wsum.end(), 0.0);
 
-        for (size_t m = 0; m < M; ++m) {
-            const float* row = dists.data() + m * size_t(K);
-            float best_d = std::numeric_limits<float>::infinity();
-            uint32_t best_k = 0u;
-            for (uint32_t k = 0; k < K; ++k) {
-                const float d2 = row[k] + c_norm2[k];
-                if (d2 < best_d) {
-                    best_d = d2;
-                    best_k = k;
+        for (size_t m0 = 0; m0 < M; m0 += batch_rows) {
+            const size_t bm = std::min(batch_rows, M - m0);
+            // dists[r, k] = -2 * dot(X_sub[m0+r], C[k])  (x_norm2 cancels in argmin over k).
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                        static_cast<int>(bm), static_cast<int>(K), dim,
+                        -2.0f, X_sub.data() + m0 * size_t(dim), dim,
+                        out_centroids.data(), dim,
+                        0.0f, dists.data(), static_cast<int>(K));
+
+            for (size_t r = 0; r < bm; ++r) {
+                const size_t m = m0 + r;
+                const float* row = dists.data() + r * size_t(K);
+                float best_d = std::numeric_limits<float>::infinity();
+                uint32_t best_k = 0u;
+                for (uint32_t k = 0; k < K; ++k) {
+                    const float d2 = row[k] + c_norm2[k];
+                    if (d2 < best_d) {
+                        best_d = d2;
+                        best_k = k;
+                    }
                 }
+                out_local_labels[m] = best_k;
+                const double w = w_sub[m];
+                wsum[best_k] += w;
+                const float* x = X_sub.data() + m * size_t(dim);
+                double* ak = acc.data() + size_t(best_k) * dim;
+                for (int d = 0; d < dim; ++d) ak[d] += w * double(x[d]);
             }
-            out_local_labels[m] = best_k;
-            const double w = w_sub[m];
-            wsum[best_k] += w;
-            const float* x = X_sub.data() + m * size_t(dim);
-            double* ak = acc.data() + size_t(best_k) * dim;
-            for (int d = 0; d < dim; ++d) ak[d] += w * double(x[d]);
         }
 
         for (uint32_t k = 0; k < K; ++k) {
@@ -1573,6 +1579,17 @@ void jacobi_eigen_3x3(const double A_in[3][3], double evals[3], double evecs[3][
         }
     }
     for (int i = 0; i < 3; ++i) evals[i] = std::max(A[i][i], 1.0e-12);
+    // Sort eigenvalues descending so index 2 is always the smallest (flattened axis for 2DGS).
+    for (int i = 0; i < 2; ++i) {
+        int best = i;
+        for (int j = i + 1; j < 3; ++j) {
+            if (evals[j] > evals[best]) best = j;
+        }
+        if (best != i) {
+            std::swap(evals[i], evals[best]);
+            for (int k = 0; k < 3; ++k) std::swap(evecs[k][i], evecs[k][best]);
+        }
+    }
     // Ensure right-handed basis (det == +1).
     const double det = evecs[0][0] * (evecs[1][1] * evecs[2][2] - evecs[1][2] * evecs[2][1])
                      - evecs[0][1] * (evecs[1][0] * evecs[2][2] - evecs[1][2] * evecs[2][0])

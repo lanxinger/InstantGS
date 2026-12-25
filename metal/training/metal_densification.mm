@@ -834,10 +834,9 @@ DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t
     if (live_idx.empty() || sum_w <= 0.0) return stats;
 
     // Budget-controlled grow: up to ~16.7% per step, hard-capped at cfg.mcmc_cap.
-    const uint32_t add_n = (P < cfg.mcmc_cap)
+    const uint32_t max_add_n = (P < cfg.mcmc_cap)
         ? std::min<uint32_t>(std::max<uint32_t>(1u, P / 6u), cfg.mcmc_cap - P)
         : 0u;
-    const uint32_t new_P = P + add_n;
 
     std::mt19937 rng(seed ^ 0x4D434D43u);
     std::uniform_real_distribution<double> u01(0.0, sum_w);
@@ -848,10 +847,11 @@ DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t
         return live_idx[pos];
     };
 
-    // Map each dead slot + each new growth slot to a sampled live parent.
+    // Map each dead slot + each accepted growth slot to a sampled live parent.
+    // Only allocate and expose growth slots that actually found an eligible parent (< 51 copies).
     std::vector<uint32_t> mult(P, 1u);
     std::vector<std::pair<uint32_t, uint32_t>> spawns;  // (dst_slot, src_parent)
-    spawns.reserve(dead_idx.size() + add_n);
+    spawns.reserve(dead_idx.size() + max_add_n);
     for (uint32_t d : dead_idx) {
         const uint32_t src = sample_live();
         if (mult[src] < 51u) {
@@ -859,13 +859,16 @@ DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t
             spawns.push_back({d, src});
         }
     }
-    for (uint32_t k = 0; k < add_n; ++k) {
+    uint32_t actual_add = 0u;
+    for (uint32_t k = 0; k < max_add_n; ++k) {
         const uint32_t src = sample_live();
         if (mult[src] < 51u) {
             ++mult[src];
-            spawns.push_back({P + k, src});
+            spawns.push_back({P + actual_add, src});
+            ++actual_add;
         }
     }
+    const uint32_t new_P = P + actual_add;
 
     if (spawns.empty()) return stats;
 

@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 
 #include "metal/common/exporters.h"
 #include "metal/common/mesh_export.h"
@@ -285,7 +286,37 @@ void test_3_mcmc_densification(MetalContext& ctx) {
     const float d_transp = disp(1);
     check(std::isfinite(d_opaque) && std::isfinite(d_transp), "MCMC noise produced NaN/Inf");
     check(d_transp > d_opaque && d_transp < 2.0f, "MCMC noise should perturb low-opacity Gaussian more than opaque Gaussian (bounded)");
-    std::printf("  [PASS] Test 3 (3DGS-MCMC): final_P=%u<=%u  alive=%u  noise_opaque=%.6f < noise_transp=%.6f\n",
+
+    // Codex regression: 1 live parent + 399 dead slots must never expose zero-filled growth slots.
+    {
+        const uint32_t P2 = 400u;
+        std::vector<float> xyz2(P2 * 3u, 0.0f), sc2(P2 * 3u, -2.0f), rot2(P2 * 4u, 0.0f),
+                           op2(P2, -10.0f), dc2(P2 * 3u, 0.5f), rest2(P2 * 45u, 0.0f);
+        for (uint32_t i = 0; i < P2; ++i) {
+            xyz2[3*i+0] = 1.5f;
+            rot2[4*i+0] = 1.0f;
+        }
+        op2[0] = 2.0f;  // single live parent
+        MetalRasterizer rast2(ctx);
+        GaussianScene gs2{};
+        gs2.count = P2; gs2.sh_degree = 0u;
+        gs2.means3D = xyz2.data(); gs2.scales_raw = sc2.data(); gs2.rotations = rot2.data();
+        gs2.opacities = op2.data(); gs2.sh_dc = dc2.data(); gs2.sh_rest_f = rest2.data();
+        rast2.upload_gaussians(gs2);
+        MetalTrainer tr2(ctx, rast2);
+        DensityManager dm2(ctx, rast2, tr2);
+        TrainConfig c2{};
+        c2.use_mcmc = true; c2.mcmc_cap = 500u; c2.mcmc_min_opacity = 0.005f;
+        const auto s2 = dm2.run_mcmc_step(c2, 777u);
+        check(s2.count_after == rast2.gaussian_count(), "MCMC count_after mismatch");
+        check(rast2.gaussian_count() == P2, "MCMC should not grow when single parent hits 51-copy cap");
+        const float* rr = rast2.rotations_buf().data_as<float>();
+        for (uint32_t i = 0; i < rast2.gaussian_count(); ++i) {
+            const float qn = std::sqrt(rr[4*i]*rr[4*i] + rr[4*i+1]*rr[4*i+1] + rr[4*i+2]*rr[4*i+2] + rr[4*i+3]*rr[4*i+3]);
+            check(qn > 0.5f, "MCMC exposed zero-quaternion uninitialized slot");
+        }
+    }
+    std::printf("  [PASS] Test 3 (3DGS-MCMC + cap-guard): final_P=%u<=%u  alive=%u  noise_opaque=%.6f < noise_transp=%.6f\n",
                 rast.gaussian_count(), cfg.mcmc_cap, alive, d_opaque, d_transp);
 }
 
@@ -362,7 +393,69 @@ void test_4_over_unity_and_decimate(MetalContext& ctx) {
     for (float a : dout.opacity_linear) if (a > 1.0f) ++n_over;
     for (float v : dout.means3D) check(std::isfinite(v), "decimate_gaussians non-finite position");
     for (float v : dout.scales_raw) check(std::isfinite(v), "decimate_gaussians non-finite scale");
-    std::printf("  [PASS] Test 4 (Over-unity + Decimate): E_099=%.1f  E_150=%.1f  rt_A=%.3f  decim=1000->%u (A>1:%zu)\n",
+    // Codex regression: 2DGS decimation of YZ-plane surfels (cov ~ diag(0, 1, 4)) must flatten X, NOT Z.
+    {
+        float yz_xyz[6] = {0, 0, 0, 0, 0, 0};
+        // Rotate canonical XY disk to YZ plane (90 deg about Y): q = (cos45, 0, sin45, 0).
+        // With scale_0 = log(2), scale_1 = log(1), scale_2 = -12 -> covariance ~ diag(0, 1, 4).
+        const float sq = 0.70710678f;
+        float yz_sc[6] = {std::log(2.0f), 0.0f, -12.0f, std::log(2.0f), 0.0f, -12.0f};
+        float yz_rot[8] = {sq, 0.0f, sq, 0.0f, sq, 0.0f, sq, 0.0f};
+        float yz_op[2] = {1.5f, 1.5f};
+        float yz_dc[6] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+        ExportGaussianData yin{};
+        yin.count = 2u; yin.sh_degree = 0u; yin.model = "2dgs";
+        yin.means3D = yz_xyz; yin.scales_raw = yz_sc; yin.rotations = yz_rot;
+        yin.opacities = yz_op; yin.sh_dc = yz_dc;
+        OwnedGaussianData yout;
+        decimate_gaussians(yin, 1u, yout);
+        check(yout.count == 1u, "2DGS YZ decimation count");
+        const float s0 = std::exp(yout.scales_raw[0]);
+        const float s1 = std::exp(yout.scales_raw[1]);
+        check(s0 > 1.8f && s1 > 0.9f, "2DGS YZ decimation must retain both 2.0 and 1.0 in-plane axes");
+    }
+
+    // Codex regression: render_depth_to_texture must decode over-unity opaque-core opacity (A=1.5).
+    {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device();
+        MTLTextureDescriptor* td = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                         width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tex_099 = [dev newTextureWithDescriptor:td];
+        id<MTLTexture> tex_150 = [dev newTextureWithDescriptor:td];
+
+        auto render_depth_center = [&](float a_lin, bool pass_lin, id<MTLTexture> tex) -> uint8_t {
+            // Front splat at z=0 (dist=3.0), larger background splat at z=2 (dist=5.0).
+            float pxyz[6] = {0, 0, 0, 0, 0, 2.0f};
+            float psc[6] = {-0.7f, -0.7f, -0.7f, 0.2f, 0.2f, 0.2f};
+            float prot[8] = {1,0,0,0, 1,0,0,0};
+            float pop[2] = {std::log(std::min(a_lin, 0.99f) / (1.0f - std::min(a_lin, 0.99f))), 4.6f};
+            float poplin[2] = {a_lin, 1.0f};
+            float pdc[6] = {0.5f,0.5f,0.5f, 0.5f,0.5f,0.5f};
+            float prest[90] = {};
+            MetalRasterizer rr(ctx);
+            GaussianScene gs{};
+            gs.count = 2u; gs.sh_degree = 0u;
+            gs.means3D = pxyz; gs.scales_raw = psc; gs.rotations = prot;
+            gs.opacities = pop; gs.opacity_linear = pass_lin ? poplin : nullptr;
+            gs.sh_dc = pdc; gs.sh_rest_f = prest;
+            rr.upload_gaussians(gs);
+            rr.render_depth_to_texture(cam, W, H, 2.5f, 5.5f, 1.0f, (__bridge void*)tex, nullptr);
+            uint8_t px[4] = {};
+            // Sample off-center inside opaque core (mahal > 0) where wrong exp2(oz.x - mahal) diverges.
+            [tex getBytes:px bytesPerRow:W * 4u fromRegion:MTLRegionMake2D(W/2 + 8, H/2, 1, 1) mipmapLevel:0];
+            return px[0];
+        };
+        const uint8_t r099 = render_depth_center(0.99f, false, tex_099);
+        const uint8_t r150 = render_depth_center(1.50f, true, tex_150);
+        check(r150 != r099 || r150 > 0u, "Over-unity depth render produced valid opaque-core output");
+        // Verify off-center pixel at A=1.5 is NOT mistakenly treated as invalid/transparent.
+        check(r150 > 100u, "Over-unity A=1.5 depth render should match near opaque-core surface");
+    }
+
+    std::printf("  [PASS] Test 4 (Over-unity + Decimate + 2DGS-sort + Depth): E_099=%.1f  E_150=%.1f  rt_A=%.3f  decim=1000->%u (A>1:%zu)\n",
                 sum_099, sum_150, loaded1.opacity_linear[0], dout.count, n_over);
 }
 
