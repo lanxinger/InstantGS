@@ -733,16 +733,18 @@ RenderTimings MetalRasterizer::render_to_texture(
     ru.bg_b = bg[2];
 
     auto encode_fill_bg = [&](id<MTLCommandBuffer> cb) {
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)
-            ctx_.compute_pipeline("fill_background_texture");
-        [enc setComputePipelineState:pso];
-        [enc setTexture:tex atIndex:0];
-        [enc setBytes:&ru length:sizeof(ru) atIndex:0];
-        MTLSize tg = MTLSizeMake(16, 8, 1);
-        MTLSize groups = MTLSizeMake(div_up(width, 16u), div_up(height, 8u), 1);
-        [enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
-        [enc endEncoding];
+        @autoreleasepool {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)
+                ctx_.compute_pipeline("fill_background_texture");
+            [enc setComputePipelineState:pso];
+            [enc setTexture:tex atIndex:0];
+            [enc setBytes:&ru length:sizeof(ru) atIndex:0];
+            MTLSize tg = MTLSizeMake(16, 8, 1);
+            MTLSize groups = MTLSizeMake(div_up(width, 16u), div_up(height, 8u), 1);
+            [enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
+            [enc endEncoding];
+        }
     };
 
     if (count_ == 0u) {
@@ -843,19 +845,21 @@ RenderTimings MetalRasterizer::render_depth_to_texture(
     ru.bg_b = 0.0f;
 
     auto encode_clear_depth = [&](id<MTLCommandBuffer> cb) {
-        RenderUniforms bg_ru = ru;
-        bg_ru.bg_r = 0.05f;
-        bg_ru.bg_g = 0.06f;
-        bg_ru.bg_b = 0.08f;
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)
-            ctx_.compute_pipeline("fill_background_texture");
-        [enc setComputePipelineState:pso];
-        [enc setTexture:tex atIndex:0];
-        [enc setBytes:&bg_ru length:sizeof(bg_ru) atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(div_up(width, 16u), div_up(height, 8u), 1)
-            threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
-        [enc endEncoding];
+        @autoreleasepool {
+            RenderUniforms bg_ru = ru;
+            bg_ru.bg_r = 0.05f;
+            bg_ru.bg_g = 0.06f;
+            bg_ru.bg_b = 0.08f;
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)
+                ctx_.compute_pipeline("fill_background_texture");
+            [enc setComputePipelineState:pso];
+            [enc setTexture:tex atIndex:0];
+            [enc setBytes:&bg_ru length:sizeof(bg_ru) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(div_up(width, 16u), div_up(height, 8u), 1)
+                threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+            [enc endEncoding];
+        }
     };
 
     if (count_ == 0u) {

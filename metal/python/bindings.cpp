@@ -264,14 +264,47 @@ struct PyRasterizer {
 struct PyTrainer {
     igs_metal::MetalContext& ctx;
     igs_metal::MetalTrainer trainer;
-    igs_metal::MetalBuffer pred_buf, targ_buf, grad_buf;
+    igs_metal::MetalBuffer pred_buf, targ_buf, mask_buf, grad_buf;
 
     PyTrainer(igs_metal::MetalContext& c, PyRasterizer& r, bool fp16_sh_moments)
         : ctx(c), trainer(c, r.rast) {
         trainer.set_fp16_sh_moments(fp16_sh_moments);
     }
 
-    py::tuple compute_loss(FArray pred, FArray target, float lambda_l1, float lambda_dssim, float lambda_l2) {
+    const igs_metal::MetalBuffer* upload_optional_mask(const py::object& mask_obj, uint32_t W, uint32_t H,
+                                                       uint32_t& out_valid_pixels) {
+        out_valid_pixels = W * H;
+        if (mask_obj.is_none()) return nullptr;
+        py::array_t<uint8_t, py::array::c_style> u8_arr;
+        std::vector<uint8_t> tmp(size_t(W) * H);
+        py::array raw = mask_obj.cast<py::array>();
+        if (raw.ndim() != 2 || raw.shape(0) != ssize_t(H) || raw.shape(1) != ssize_t(W))
+            throw std::invalid_argument("mask must have shape [H, W]");
+        if (py::isinstance<py::array_t<uint8_t>>(mask_obj) || py::isinstance<py::array_t<bool>>(mask_obj)) {
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> ma = mask_obj.cast<py::array_t<uint8_t, py::array::c_style | py::array::forcecast>>();
+            const uint8_t* src = ma.data();
+            uint32_t valid = 0u;
+            for (size_t i = 0; i < tmp.size(); ++i) {
+                tmp[i] = (src[i] != 0u) ? 255u : 0u;
+                if (tmp[i]) ++valid;
+            }
+            out_valid_pixels = valid;
+        } else {
+            FArray mf = mask_obj.cast<FArray>();
+            const float* src = mf.data();
+            uint32_t valid = 0u;
+            for (size_t i = 0; i < tmp.size(); ++i) {
+                tmp[i] = (src[i] > 0.5f) ? 255u : 0u;
+                if (tmp[i]) ++valid;
+            }
+            out_valid_pixels = valid;
+        }
+        mask_buf.upload(ctx.mtl_device(), tmp.data(), tmp.size());
+        return &mask_buf;
+    }
+
+    py::tuple compute_loss(FArray pred, FArray target, float lambda_l1, float lambda_dssim, float lambda_l2,
+                           const py::object& mask_obj) {
         if (pred.ndim() != 3 || pred.shape(0) != 3)
             throw std::invalid_argument("pred must have shape [3, H, W]");
         const uint32_t H = static_cast<uint32_t>(pred.shape(1));
@@ -282,8 +315,10 @@ struct PyTrainer {
 
         pred_buf.upload(ctx.mtl_device(), pred.data(), n * sizeof(float));
         targ_buf.upload(ctx.mtl_device(), target.data(), n * sizeof(float));
+        uint32_t vp = 0u;
+        const auto* mp = upload_optional_mask(mask_obj, W, H, vp);
         igs_metal::LossConfig lc{lambda_l1, lambda_dssim, lambda_l2, 1e-4f, 9e-4f};
-        const float loss = trainer.compute_loss(pred_buf, targ_buf, W, H, lc, grad_buf);
+        const float loss = trainer.compute_loss(pred_buf, targ_buf, W, H, lc, grad_buf, nullptr, mp, vp);
         const float mse = trainer.last_mse();
 
         py::array_t<float> g({ssize_t(3), ssize_t(H), ssize_t(W)});
@@ -291,7 +326,7 @@ struct PyTrainer {
         return py::make_tuple(loss, mse, std::move(g));
     }
 
-    py::tuple eval_psnr_ssim(FArray pred, FArray target) {
+    py::tuple eval_psnr_ssim(FArray pred, FArray target, const py::object& mask_obj) {
         if (pred.ndim() != 3 || pred.shape(0) != 3)
             throw std::invalid_argument("pred must have shape [3, H, W]");
         const uint32_t H = static_cast<uint32_t>(pred.shape(1));
@@ -302,8 +337,10 @@ struct PyTrainer {
 
         pred_buf.upload(ctx.mtl_device(), pred.data(), n * sizeof(float));
         targ_buf.upload(ctx.mtl_device(), target.data(), n * sizeof(float));
+        uint32_t vp = 0u;
+        const auto* mp = upload_optional_mask(mask_obj, W, H, vp);
         float psnr = 0.0f, ssim = 0.0f;
-        trainer.eval_psnr_ssim(pred_buf, targ_buf, W, H, psnr, ssim);
+        trainer.eval_psnr_ssim(pred_buf, targ_buf, W, H, psnr, ssim, mp, vp);
         return py::make_tuple(psnr, ssim);
     }
 
@@ -314,21 +351,25 @@ struct PyTrainer {
         float lambda_l1, float lambda_dssim, float lambda_l2,
         float lr_xyz, float lr_scales, float lr_rotations,
         float lr_opacities, float lr_sh_dc, float lr_sh_rest,
-        float beta1, float beta2, float eps, float scale_reg) {
+        float beta1, float beta2, float eps, float scale_reg,
+        float opacity_reg, const py::object& mask_obj) {
         if (target.ndim() != 3 || target.shape(0) != 3)
             throw std::invalid_argument("target must have shape [3, H, W]");
         const uint32_t H = static_cast<uint32_t>(target.shape(1));
         const uint32_t W = static_cast<uint32_t>(target.shape(2));
         const size_t n = size_t(3) * H * W;
         targ_buf.upload(ctx.mtl_device(), target.data(), n * sizeof(float));
+        uint32_t vp = 0u;
+        const auto* mp = upload_optional_mask(mask_obj, W, H, vp);
 
         igs_metal::LossConfig lc{lambda_l1, lambda_dssim, lambda_l2, 1e-4f, 9e-4f};
         igs_metal::AdamConfig ac{};
         ac.lr_xyz = lr_xyz; ac.lr_scales = lr_scales; ac.lr_rotations = lr_rotations;
         ac.lr_opacities = lr_opacities; ac.lr_sh_dc = lr_sh_dc; ac.lr_sh_rest = lr_sh_rest;
-        ac.beta1 = beta1; ac.beta2 = beta2; ac.eps = eps; ac.scale_reg = scale_reg;
+        ac.beta1 = beta1; ac.beta2 = beta2; ac.eps = eps;
+        ac.scale_reg = scale_reg; ac.opacity_reg = opacity_reg;
 
-        const auto res = trainer.train_step(cam, W, H, to_bg(bg), targ_buf, lc, ac);
+        const auto res = trainer.train_step(cam, W, H, to_bg(bg), targ_buf, lc, ac, 1.0f, false, mp, vp);
         py::dict out;
         out["loss"] = res.loss;
         out["psnr"] = res.psnr;
@@ -423,16 +464,18 @@ PYBIND11_MODULE(_instantgs_metal, m) {
              py::keep_alive<1, 2>(), py::keep_alive<1, 3>())
         .def("compute_loss", &PyTrainer::compute_loss,
              py::arg("pred_chw"), py::arg("target_chw"),
-             py::arg("lambda_l1") = 0.8f, py::arg("lambda_dssim") = 0.2f, py::arg("lambda_l2") = 0.0f)
+             py::arg("lambda_l1") = 0.8f, py::arg("lambda_dssim") = 0.2f, py::arg("lambda_l2") = 0.0f,
+             py::arg("mask") = py::none())
         .def("eval_psnr_ssim", &PyTrainer::eval_psnr_ssim,
-             py::arg("pred_chw"), py::arg("target_chw"))
+             py::arg("pred_chw"), py::arg("target_chw"), py::arg("mask") = py::none())
         .def("train_step", &PyTrainer::train_step,
              py::arg("camera"), py::arg("target_chw"),
              py::arg("bg") = py::make_tuple(0.0f, 0.0f, 0.0f),
              py::arg("lambda_l1") = 0.8f, py::arg("lambda_dssim") = 0.2f, py::arg("lambda_l2") = 0.0f,
              py::arg("lr_xyz") = 1.6e-3f, py::arg("lr_scales") = 5.0e-3f, py::arg("lr_rotations") = 1.0e-3f,
              py::arg("lr_opacities") = 5.0e-2f, py::arg("lr_sh_dc") = 2.5e-3f, py::arg("lr_sh_rest") = 1.25e-4f,
-             py::arg("beta1") = 0.9f, py::arg("beta2") = 0.999f, py::arg("eps") = 1.0e-8f, py::arg("scale_reg") = 0.0f)
+             py::arg("beta1") = 0.9f, py::arg("beta2") = 0.999f, py::arg("eps") = 1.0e-8f,
+             py::arg("scale_reg") = 0.0f, py::arg("opacity_reg") = 0.0f, py::arg("mask") = py::none())
         .def("export_ply", [](const PyTrainer& t, const std::string& p) { t.trainer.export_ply(p); })
         .def("export_splat", [](const PyTrainer& t, const std::string& p) { t.trainer.export_splat(p); })
         .def("export_spz", [](const PyTrainer& t, const std::string& p, uint8_t fb) { t.trainer.export_spz(p, fb); },
@@ -465,18 +508,41 @@ PYBIND11_MODULE(_instantgs_metal, m) {
              bool eval_split,
              bool progressive,
              bool fp16_sh_moments,
-             bool white_background) {
-              auto scene = igs_metal::load_colmap_scene(ctx, source_path, images, resolution, eval_split);
+             bool white_background,
+             const std::string& masks_dir,
+             bool alpha_masks,
+             bool invert_masks,
+             bool undistort,
+             bool appearance,
+             float lambda_opacity_reg,
+             size_t image_cache_mb) {
+              igs_metal::SceneLoadOptions opts{};
+              opts.images_dir = images;
+              opts.masks_dir = masks_dir;
+              opts.resolution = resolution;
+              opts.eval_split = eval_split;
+              opts.undistort = undistort;
+              opts.alpha_masks = alpha_masks;
+              opts.invert_masks = invert_masks;
+              opts.image_cache_mb = image_cache_mb;
+              auto scene = igs_metal::load_scene(ctx, source_path, opts);
               igs_metal::TrainConfig cfg{};
               cfg.iterations = iterations;
               cfg.white_background = white_background;
+              cfg.use_appearance = appearance;
+              cfg.lambda_opacity_reg = lambda_opacity_reg;
               return std::make_unique<igs_metal::LiveTrainSession>(
-                  ctx, rast.rast, std::move(scene), cfg, progressive, fp16_sh_moments, eval_split);
+                  ctx, rast.rast, std::move(scene), cfg, progressive, fp16_sh_moments, eval_split,
+                  false, image_cache_mb);
           },
           py::arg("ctx"), py::arg("rasterizer"), py::arg("source_path"),
           py::arg("images") = "images", py::arg("resolution") = -1,
           py::arg("iterations") = 1000u, py::arg("eval_split") = false,
           py::arg("progressive") = true, py::arg("fp16_sh_moments") = true,
           py::arg("white_background") = false,
+          py::arg("masks_dir") = "", py::arg("alpha_masks") = false,
+          py::arg("invert_masks") = false, py::arg("undistort") = true,
+          py::arg("appearance") = false, py::arg("lambda_opacity_reg") = 0.0f,
+          py::arg("image_cache_mb") = size_t(0),
           py::keep_alive<0, 1>(), py::keep_alive<0, 2>());
 }

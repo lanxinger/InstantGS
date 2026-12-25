@@ -99,6 +99,10 @@ kernel void adam_step_geometry_dc(
     }
     adam_update_elem(opacities[idx], grad_opacities[idx], m_opacities[idx], v_opacities[idx],
                      u.lr_opacities, u.beta1, u.beta2, u.eps, u.inv_bc1, u.inv_bc2_sqrt, 0.0f);
+    if (u.opacity_reg != 0.0f && u.lr_opacities != 0.0f) {
+        const float sig = 1.0f / (1.0f + exp(-opacities[idx]));
+        opacities[idx] -= u.lr_opacities * u.opacity_reg * sig * (1.0f - sig);
+    }
 }
 
 // Phase 4: FP16 scaled sh_rest Adam moments (stores m and sqrt(v) scaled by 1024).

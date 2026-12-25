@@ -19,9 +19,9 @@ void compact_one_pair(
     MetalContext& ctx, void* cb,
     MetalBuffer& param, MetalBuffer& tmp,
     const MetalBuffer& keep_flags, const MetalBuffer& keep_offs, const MetalBuffer& zero_mask,
-    uint32_t count, uint32_t stride, bool apply_zero, bool is_u16 = false) {
+    uint32_t src_count, uint32_t dst_count, uint32_t stride, bool apply_zero, bool is_u16 = false) {
     const size_t elem_sz = is_u16 ? sizeof(uint16_t) : sizeof(float);
-    tmp.resize(ctx.mtl_device(), static_cast<size_t>(count) * stride * elem_sz);
+    tmp.resize(ctx.mtl_device(), static_cast<size_t>(dst_count) * stride * elem_sz);
     const uint32_t az_u32 = apply_zero ? 1u : 0u;
     ctx.dispatch_compute(cb, is_u16 ? "compact_group_u16" : "compact_group_floats",
                          {{param.mtl_buffer(), 0},
@@ -29,10 +29,10 @@ void compact_one_pair(
                           {keep_flags.mtl_buffer(), 0},
                           {keep_offs.mtl_buffer(), 0},
                           {zero_mask.mtl_buffer(), 0}},
-                         {{&count, sizeof(count)},
+                         {{&src_count, sizeof(src_count)},
                           {&stride, sizeof(stride)},
                           {&az_u32, sizeof(az_u32)}},
-                         count, 1, 1, 128, 1, 1);
+                         src_count, 1, 1, 128, 1, 1);
 }
 
 void gather_one(
@@ -51,6 +51,8 @@ void gather_one(
 
 DensityManager::DensityManager(MetalContext& ctx, MetalRasterizer& rast, MetalTrainer& trainer)
     : ctx_(ctx), rast_(rast), trainer_(trainer) {
+    dummy_mask_ = ctx_.make_buffer(4u);
+    std::memset(dummy_mask_.data(), 255, 4u);
     reset_stats();
     reset_freq_stats();
 }
@@ -85,6 +87,20 @@ void DensityManager::reset_freq_stats() {
     zero_buf(ctx_.mtl_device(), freq_stats_, static_cast<size_t>(P) * sizeof(FreqStats));
 }
 
+void DensityManager::encode_accumulate_step_stats(void* encoder, uint32_t width, uint32_t height) {
+    const uint32_t P = rast_.gaussian_count();
+    if (P == 0u) return;
+    ensure_capacity(P);
+    densification_stats_.resize(ctx_.mtl_device(), static_cast<size_t>(P) * sizeof(DensificationStats));
+    DensityStatsUniforms u{P, width, height, 0u};
+    ctx_.encode_compute(encoder, "accumulate_densification_stats",
+                        {{rast_.visible_mask_buf().mtl_buffer(), 0},
+                         {trainer_.projected_grads_buf().mtl_buffer(), 0},
+                         {densification_stats_.mtl_buffer(), 0}},
+                        {{&u, sizeof(u)}},
+                        P, 1, 1, 128, 1, 1);
+}
+
 void DensityManager::accumulate_step_stats(uint32_t width, uint32_t height, void* external_cmd_buf) {
     const uint32_t P = rast_.gaussian_count();
     if (P == 0u) return;
@@ -108,12 +124,14 @@ void DensityManager::accumulate_freq_stats(
     const MetalBuffer& st_map,
     const TrainConfig& cfg,
     uint32_t seed,
-    float scale_modifier) {
+    float scale_modifier,
+    const MetalBuffer* mask_u8) {
     const uint32_t P = rast_.gaussian_count();
     if (P == 0u) return;
     ensure_capacity(P);
     freq_stats_.resize(ctx_.mtl_device(), static_cast<size_t>(P) * sizeof(FreqStats));
 
+    const bool use_mask = (mask_u8 != nullptr && mask_u8->valid());
     FreqStatsUniforms u{};
     std::memcpy(u.viewmatrix, cam.viewmatrix, sizeof(u.viewmatrix));
     u.focal_x = static_cast<float>(width) / (2.0f * cam.tan_fovx);
@@ -131,6 +149,7 @@ void DensityManager::accumulate_freq_stats(
     u.eta_high_threshold = cfg.eta_high_threshold;
     u.eta_low_threshold = cfg.eta_low_threshold;
     u.scale_modifier = scale_modifier;
+    u.has_mask = use_mask ? 1u : 0u;
 
     void* cb = ctx_.begin_command_buffer();
     ctx_.dispatch_compute(cb, "accumulate_freq_stats",
@@ -140,7 +159,8 @@ void DensityManager::accumulate_freq_stats(
                            {rast_.rotations_buf().mtl_buffer(), 0},
                            {trainer_.projected_grads_buf().mtl_buffer(), 0},
                            {st_map.mtl_buffer(), 0},
-                           {freq_stats_.mtl_buffer(), 0}},
+                           {freq_stats_.mtl_buffer(), 0},
+                           use_mask ? mask_u8->binding() : dummy_mask_.binding()},
                           {{&u, sizeof(u)}},
                           P, 1, 1, 128, 1, 1);
     MetalContext::commit_and_wait(cb);
@@ -173,85 +193,87 @@ uint32_t DensityManager::compact_all(
         return 0u;
     }
 
-    MetalBuffer n_xyz, n_sc, n_rot, n_op, n_dc, n_rest;
-    MetalBuffer nm_xyz, nv_xyz, nm_sc, nv_sc, nm_rot, nv_rot, nm_op, nv_op, nm_dc, nv_dc, nm_rest, nv_rest;
-    MetalBuffer n_stats, n_freq;
+    // Stage 1: compact geometry, DC, their Adam moments, and stats/freq in 1 CB.
+    {
+        MetalBuffer n_xyz, n_sc, n_rot, n_op, n_dc;
+        MetalBuffer nm_xyz, nv_xyz, nm_sc, nv_sc, nm_rot, nv_rot, nm_op, nv_op, nm_dc, nv_dc;
+        MetalBuffer n_stats, n_freq;
 
-    void* cb = ctx_.begin_command_buffer();
-    auto cp = [&](MetalBuffer& src, MetalBuffer& dst, uint32_t stride, bool az) {
-        compact_one_pair(ctx_, cb, src, dst, keep_flags, offsets_a_, reset_moment_mask, total_count, stride, az);
-    };
+        void* cb = ctx_.begin_command_buffer();
+        auto cp = [&](MetalBuffer& src, MetalBuffer& dst, uint32_t stride, bool az) {
+            compact_one_pair(ctx_, cb, src, dst, keep_flags, offsets_a_, reset_moment_mask,
+                             total_count, survivors, stride, az);
+        };
+        cp(rast_.means3D_buf(),    n_xyz, 3u, false);
+        cp(rast_.scales_raw_buf(), n_sc,  3u, false);
+        cp(rast_.rotations_buf(),  n_rot, 4u, false);
+        cp(rast_.opacities_buf(),  n_op,  1u, false);
+        cp(rast_.sh_dc_buf(),      n_dc,  3u, false);
 
-    cp(rast_.means3D_buf(),    n_xyz,  3u, false);
-    cp(rast_.scales_raw_buf(), n_sc,   3u, false);
-    cp(rast_.rotations_buf(),  n_rot,  4u, false);
-    cp(rast_.opacities_buf(),  n_op,   1u, false);
-    cp(rast_.sh_dc_buf(),      n_dc,   3u, false);
-    cp(rast_.sh_rest_f_buf(),  n_rest, IGS_SH_REST_VALUES, false);
+        cp(trainer_.m_means3D_buf(),   nm_xyz, 3u, apply_zero_mask);
+        cp(trainer_.v_means3D_buf(),   nv_xyz, 3u, apply_zero_mask);
+        cp(trainer_.m_scales_buf(),    nm_sc,  3u, apply_zero_mask);
+        cp(trainer_.v_scales_buf(),    nv_sc,  3u, apply_zero_mask);
+        cp(trainer_.m_rotations_buf(), nm_rot, 4u, apply_zero_mask);
+        cp(trainer_.v_rotations_buf(), nv_rot, 4u, apply_zero_mask);
+        cp(trainer_.m_opacities_buf(), nm_op,  1u, apply_zero_mask);
+        cp(trainer_.v_opacities_buf(), nv_op,  1u, apply_zero_mask);
+        cp(trainer_.m_sh_dc_buf(),     nm_dc,  3u, apply_zero_mask);
+        cp(trainer_.v_sh_dc_buf(),     nv_dc,  3u, apply_zero_mask);
 
-    cp(trainer_.m_means3D_buf(),   nm_xyz,  3u, apply_zero_mask);
-    cp(trainer_.v_means3D_buf(),   nv_xyz,  3u, apply_zero_mask);
-    cp(trainer_.m_scales_buf(),    nm_sc,   3u, apply_zero_mask);
-    cp(trainer_.v_scales_buf(),    nv_sc,   3u, apply_zero_mask);
-    cp(trainer_.m_rotations_buf(), nm_rot,  4u, apply_zero_mask);
-    cp(trainer_.v_rotations_buf(), nv_rot,  4u, apply_zero_mask);
-    cp(trainer_.m_opacities_buf(), nm_op,   1u, apply_zero_mask);
-    cp(trainer_.v_opacities_buf(), nv_op,   1u, apply_zero_mask);
-    cp(trainer_.m_sh_dc_buf(),     nm_dc,   3u, apply_zero_mask);
-    cp(trainer_.v_sh_dc_buf(),     nv_dc,   3u, apply_zero_mask);
+        n_stats.resize(ctx_.mtl_device(), static_cast<size_t>(survivors) * sizeof(DensificationStats));
+        n_freq.resize(ctx_.mtl_device(), static_cast<size_t>(survivors) * sizeof(FreqStats));
+        ctx_.dispatch_compute(cb, "compact_densification_stats",
+                              {{densification_stats_.mtl_buffer(), 0},
+                               {n_stats.mtl_buffer(), 0},
+                               {keep_flags.mtl_buffer(), 0},
+                               {offsets_a_.mtl_buffer(), 0}},
+                              {{&total_count, sizeof(total_count)}},
+                              total_count, 1, 1, 128, 1, 1);
+        ctx_.dispatch_compute(cb, "compact_densification_stats",
+                              {{freq_stats_.mtl_buffer(), 0},
+                               {n_freq.mtl_buffer(), 0},
+                               {keep_flags.mtl_buffer(), 0},
+                               {offsets_a_.mtl_buffer(), 0}},
+                              {{&total_count, sizeof(total_count)}},
+                              total_count, 1, 1, 128, 1, 1);
+        MetalContext::commit_and_wait(cb);
+
+        rast_.means3D_buf() = std::move(n_xyz);
+        rast_.scales_raw_buf() = std::move(n_sc);
+        rast_.rotations_buf() = std::move(n_rot);
+        rast_.opacities_buf() = std::move(n_op);
+        rast_.sh_dc_buf() = std::move(n_dc);
+        trainer_.m_means3D_buf() = std::move(nm_xyz);
+        trainer_.v_means3D_buf() = std::move(nv_xyz);
+        trainer_.m_scales_buf() = std::move(nm_sc);
+        trainer_.v_scales_buf() = std::move(nv_sc);
+        trainer_.m_rotations_buf() = std::move(nm_rot);
+        trainer_.v_rotations_buf() = std::move(nv_rot);
+        trainer_.m_opacities_buf() = std::move(nm_op);
+        trainer_.v_opacities_buf() = std::move(nv_op);
+        trainer_.m_sh_dc_buf() = std::move(nm_dc);
+        trainer_.v_sh_dc_buf() = std::move(nv_dc);
+        densification_stats_ = std::move(n_stats);
+        freq_stats_ = std::move(n_freq);
+    }
+
+    // Stage 2: compact large SH buffers sequentially to minimize peak unified memory.
     const bool sh_u16 = trainer_.fp16_sh_moments();
-    const size_t sh_m_elem = sh_u16 ? sizeof(uint16_t) : sizeof(float);
-    compact_one_pair(ctx_, cb, trainer_.m_sh_rest_buf(), nm_rest, keep_flags, offsets_a_,
-                     reset_moment_mask, total_count, IGS_SH_REST_VALUES, apply_zero_mask, sh_u16);
-    compact_one_pair(ctx_, cb, trainer_.v_sh_rest_buf(), nv_rest, keep_flags, offsets_a_,
-                     reset_moment_mask, total_count, IGS_SH_REST_VALUES, apply_zero_mask, sh_u16);
-
-    n_stats.resize(ctx_.mtl_device(), static_cast<size_t>(survivors) * sizeof(DensificationStats));
-    n_freq.resize(ctx_.mtl_device(), static_cast<size_t>(survivors) * sizeof(FreqStats));
-    ctx_.dispatch_compute(cb, "compact_densification_stats",
-                          {{densification_stats_.mtl_buffer(), 0},
-                           {n_stats.mtl_buffer(), 0},
-                           {keep_flags.mtl_buffer(), 0},
-                           {offsets_a_.mtl_buffer(), 0}},
-                          {{&total_count, sizeof(total_count)}},
-                          total_count, 1, 1, 128, 1, 1);
-    ctx_.dispatch_compute(cb, "compact_densification_stats",
-                          {{freq_stats_.mtl_buffer(), 0},
-                           {n_freq.mtl_buffer(), 0},
-                           {keep_flags.mtl_buffer(), 0},
-                           {offsets_a_.mtl_buffer(), 0}},
-                          {{&total_count, sizeof(total_count)}},
-                          total_count, 1, 1, 128, 1, 1);
-    MetalContext::commit_and_wait(cb);
-
-    auto shrink_and_swap = [&](MetalBuffer& target, MetalBuffer& fresh, size_t elem_bytes) {
-        fresh.resize(ctx_.mtl_device(), static_cast<size_t>(survivors) * elem_bytes);
+    auto compact_swap_one = [&](MetalBuffer& target, bool az, bool is_u16) {
+        if (!target.valid() || target.size_bytes() == 0u) return;
+        MetalBuffer fresh;
+        void* cb = ctx_.begin_command_buffer();
+        compact_one_pair(ctx_, cb, target, fresh, keep_flags, offsets_a_, reset_moment_mask,
+                         total_count, survivors, IGS_SH_REST_VALUES, az, is_u16);
+        MetalContext::commit_and_wait(cb);
         target = std::move(fresh);
     };
+    compact_swap_one(rast_.sh_rest_f_buf(), false, false);
+    compact_swap_one(trainer_.m_sh_rest_buf(), apply_zero_mask, sh_u16);
+    compact_swap_one(trainer_.v_sh_rest_buf(), apply_zero_mask, sh_u16);
 
-    shrink_and_swap(rast_.means3D_buf(),    n_xyz,  3u * sizeof(float));
-    shrink_and_swap(rast_.scales_raw_buf(), n_sc,   3u * sizeof(float));
-    shrink_and_swap(rast_.rotations_buf(),  n_rot,  4u * sizeof(float));
-    shrink_and_swap(rast_.opacities_buf(),  n_op,   1u * sizeof(float));
-    shrink_and_swap(rast_.sh_dc_buf(),      n_dc,   3u * sizeof(float));
-    shrink_and_swap(rast_.sh_rest_f_buf(),  n_rest, IGS_SH_REST_VALUES * sizeof(float));
     rast_.set_gaussian_count(survivors);
-
-    shrink_and_swap(trainer_.m_means3D_buf(),   nm_xyz,  3u * sizeof(float));
-    shrink_and_swap(trainer_.v_means3D_buf(),   nv_xyz,  3u * sizeof(float));
-    shrink_and_swap(trainer_.m_scales_buf(),    nm_sc,   3u * sizeof(float));
-    shrink_and_swap(trainer_.v_scales_buf(),    nv_sc,   3u * sizeof(float));
-    shrink_and_swap(trainer_.m_rotations_buf(), nm_rot,  4u * sizeof(float));
-    shrink_and_swap(trainer_.v_rotations_buf(), nv_rot,  4u * sizeof(float));
-    shrink_and_swap(trainer_.m_opacities_buf(), nm_op,   1u * sizeof(float));
-    shrink_and_swap(trainer_.v_opacities_buf(), nv_op,   1u * sizeof(float));
-    shrink_and_swap(trainer_.m_sh_dc_buf(),     nm_dc,   3u * sizeof(float));
-    shrink_and_swap(trainer_.v_sh_dc_buf(),     nv_dc,   3u * sizeof(float));
-    shrink_and_swap(trainer_.m_sh_rest_buf(),   nm_rest, IGS_SH_REST_VALUES * sh_m_elem);
-    shrink_and_swap(trainer_.v_sh_rest_buf(),   nv_rest, IGS_SH_REST_VALUES * sh_m_elem);
-
-    densification_stats_ = std::move(n_stats);
-    freq_stats_ = std::move(n_freq);
     trainer_.resize_grad_buffers(survivors);
     stats_capacity_ = std::min(stats_capacity_, survivors);
     ensure_capacity(survivors);
@@ -609,64 +631,72 @@ void DensityManager::reorder_morton() {
     MetalBuffer* sorted_vals = nullptr;
     rast_.radix_sort_pairs(morton_codes_, morton_indices_, P, 63u, &sorted_keys, &sorted_vals);
 
-    MetalBuffer n_xyz, n_sc, n_rot, n_op, n_dc, n_rest;
-    MetalBuffer nm_xyz, nv_xyz, nm_sc, nv_sc, nm_rot, nv_rot, nm_op, nv_op, nm_dc, nv_dc, nm_rest, nv_rest;
-    MetalBuffer n_stats, n_freq;
-    void* cb2 = ctx_.begin_command_buffer();
-    auto g = [&](MetalBuffer& src, MetalBuffer& dst, uint32_t stride) {
-        gather_one(ctx_, cb2, src, dst, *sorted_vals, P, stride);
-    };
-    g(rast_.means3D_buf(),    n_xyz,  3u);
-    g(rast_.scales_raw_buf(), n_sc,   3u);
-    g(rast_.rotations_buf(),  n_rot,  4u);
-    g(rast_.opacities_buf(),  n_op,   1u);
-    g(rast_.sh_dc_buf(),      n_dc,   3u);
-    g(rast_.sh_rest_f_buf(),  n_rest, IGS_SH_REST_VALUES);
+    // Stage 1: reorder geometry, DC, their Adam moments, and stats/freq in 1 CB.
+    {
+        MetalBuffer n_xyz, n_sc, n_rot, n_op, n_dc;
+        MetalBuffer nm_xyz, nv_xyz, nm_sc, nv_sc, nm_rot, nv_rot, nm_op, nv_op, nm_dc, nv_dc;
+        MetalBuffer n_stats, n_freq;
+        void* cb2 = ctx_.begin_command_buffer();
+        auto g = [&](MetalBuffer& src, MetalBuffer& dst, uint32_t stride) {
+            gather_one(ctx_, cb2, src, dst, *sorted_vals, P, stride);
+        };
+        g(rast_.means3D_buf(),    n_xyz, 3u);
+        g(rast_.scales_raw_buf(), n_sc,  3u);
+        g(rast_.rotations_buf(),  n_rot, 4u);
+        g(rast_.opacities_buf(),  n_op,  1u);
+        g(rast_.sh_dc_buf(),      n_dc,  3u);
 
-    g(trainer_.m_means3D_buf(),   nm_xyz,  3u);
-    g(trainer_.v_means3D_buf(),   nv_xyz,  3u);
-    g(trainer_.m_scales_buf(),    nm_sc,   3u);
-    g(trainer_.v_scales_buf(),    nv_sc,   3u);
-    g(trainer_.m_rotations_buf(), nm_rot,  4u);
-    g(trainer_.v_rotations_buf(), nv_rot,  4u);
-    g(trainer_.m_opacities_buf(), nm_op,   1u);
-    g(trainer_.v_opacities_buf(), nv_op,   1u);
+        g(trainer_.m_means3D_buf(),   nm_xyz, 3u);
+        g(trainer_.v_means3D_buf(),   nv_xyz, 3u);
+        g(trainer_.m_scales_buf(),    nm_sc,  3u);
+        g(trainer_.v_scales_buf(),    nv_sc,  3u);
+        g(trainer_.m_rotations_buf(), nm_rot, 4u);
+        g(trainer_.v_rotations_buf(), nv_rot, 4u);
+        g(trainer_.m_opacities_buf(), nm_op,  1u);
+        g(trainer_.v_opacities_buf(), nv_op,  1u);
+        g(trainer_.m_sh_dc_buf(),     nm_dc,  3u);
+        g(trainer_.v_sh_dc_buf(),     nv_dc,  3u);
+
+        if (densification_stats_.size_bytes() >= size_t(P) * sizeof(DensificationStats)) {
+            gather_one(ctx_, cb2, densification_stats_, n_stats, *sorted_vals, P, sizeof(DensificationStats) / sizeof(float));
+        }
+        if (freq_stats_.size_bytes() >= size_t(P) * sizeof(FreqStats)) {
+            gather_one(ctx_, cb2, freq_stats_, n_freq, *sorted_vals, P, sizeof(FreqStats) / sizeof(float));
+        }
+        MetalContext::commit_and_wait(cb2);
+
+        rast_.means3D_buf() = std::move(n_xyz);
+        rast_.scales_raw_buf() = std::move(n_sc);
+        rast_.rotations_buf() = std::move(n_rot);
+        rast_.opacities_buf() = std::move(n_op);
+        rast_.sh_dc_buf() = std::move(n_dc);
+        trainer_.m_means3D_buf() = std::move(nm_xyz);
+        trainer_.v_means3D_buf() = std::move(nv_xyz);
+        trainer_.m_scales_buf() = std::move(nm_sc);
+        trainer_.v_scales_buf() = std::move(nv_sc);
+        trainer_.m_rotations_buf() = std::move(nm_rot);
+        trainer_.v_rotations_buf() = std::move(nv_rot);
+        trainer_.m_opacities_buf() = std::move(nm_op);
+        trainer_.v_opacities_buf() = std::move(nv_op);
+        trainer_.m_sh_dc_buf() = std::move(nm_dc);
+        trainer_.v_sh_dc_buf() = std::move(nv_dc);
+        if (n_stats.size_bytes() > 0) densification_stats_ = std::move(n_stats);
+        if (n_freq.size_bytes() > 0) freq_stats_ = std::move(n_freq);
+    }
+
+    // Stage 2: reorder large SH buffers sequentially to minimize peak unified memory.
     const bool sh_u16 = trainer_.fp16_sh_moments();
-    g(trainer_.m_sh_dc_buf(),     nm_dc,   3u);
-    g(trainer_.v_sh_dc_buf(),     nv_dc,   3u);
-    gather_one(ctx_, cb2, trainer_.m_sh_rest_buf(), nm_rest, *sorted_vals, P, IGS_SH_REST_VALUES, sh_u16);
-    gather_one(ctx_, cb2, trainer_.v_sh_rest_buf(), nv_rest, *sorted_vals, P, IGS_SH_REST_VALUES, sh_u16);
-
-    // Keep densification & frequency stats aligned with reordered Gaussians.
-    if (densification_stats_.size_bytes() >= size_t(P) * sizeof(DensificationStats)) {
-        gather_one(ctx_, cb2, densification_stats_, n_stats, *sorted_vals, P, sizeof(DensificationStats) / sizeof(float));
-    }
-    if (freq_stats_.size_bytes() >= size_t(P) * sizeof(FreqStats)) {
-        gather_one(ctx_, cb2, freq_stats_, n_freq, *sorted_vals, P, sizeof(FreqStats) / sizeof(float));
-    }
-    MetalContext::commit_and_wait(cb2);
-
-    rast_.means3D_buf() = std::move(n_xyz);
-    rast_.scales_raw_buf() = std::move(n_sc);
-    rast_.rotations_buf() = std::move(n_rot);
-    rast_.opacities_buf() = std::move(n_op);
-    rast_.sh_dc_buf() = std::move(n_dc);
-    rast_.sh_rest_f_buf() = std::move(n_rest);
-
-    trainer_.m_means3D_buf() = std::move(nm_xyz);
-    trainer_.v_means3D_buf() = std::move(nv_xyz);
-    trainer_.m_scales_buf() = std::move(nm_sc);
-    trainer_.v_scales_buf() = std::move(nv_sc);
-    trainer_.m_rotations_buf() = std::move(nm_rot);
-    trainer_.v_rotations_buf() = std::move(nv_rot);
-    trainer_.m_opacities_buf() = std::move(nm_op);
-    trainer_.v_opacities_buf() = std::move(nv_op);
-    trainer_.m_sh_dc_buf() = std::move(nm_dc);
-    trainer_.v_sh_dc_buf() = std::move(nv_dc);
-    trainer_.m_sh_rest_buf() = std::move(nm_rest);
-    trainer_.v_sh_rest_buf() = std::move(nv_rest);
-    if (n_stats.size_bytes() > 0) densification_stats_ = std::move(n_stats);
-    if (n_freq.size_bytes() > 0) freq_stats_ = std::move(n_freq);
+    auto gather_swap_one = [&](MetalBuffer& target, bool is_u16) {
+        if (!target.valid() || target.size_bytes() == 0u) return;
+        MetalBuffer fresh;
+        void* cb = ctx_.begin_command_buffer();
+        gather_one(ctx_, cb, target, fresh, *sorted_vals, P, IGS_SH_REST_VALUES, is_u16);
+        MetalContext::commit_and_wait(cb);
+        target = std::move(fresh);
+    };
+    gather_swap_one(rast_.sh_rest_f_buf(), false);
+    gather_swap_one(trainer_.m_sh_rest_buf(), sh_u16);
+    gather_swap_one(trainer_.v_sh_rest_buf(), sh_u16);
 }
 
 }  // namespace igs_metal

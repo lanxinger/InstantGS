@@ -12,22 +12,27 @@ All Metal port code lives under `metal/` (plus `CMakeLists.txt` and ImGui's Meta
 | `metal/shaders/` | Metal 3.1 kernels: prefix scan, 32-bit/64-bit WLMS radix sort, preprocess, compact tile binning, forward/depth/backward rasterizer, single-pass tiled L1+D-SSIM+L2 loss, fused Adam + FP16 `sh_rest` + GPU SH packer, GPU 3-NN KNN, multi-scale structure tensor, densification/pruning/Morton reorder, viewer overlays |
 | `metal/rasterizer/` | `MetalRasterizer` (inference & training forward/backward, scan, radix sort, GPU quantized `sh_rest` packer) |
 | `metal/training/` | `MetalTrainer`, `DensityManager`, `LiveTrainSession`, GPU KNN, multi-scale structure tensor, training schedules, GPU 11×11 SSIM evaluator |
-| `metal/cli/` | Hardened COLMAP loader (`.bin`/`.txt`/`points3D.ply`, mixed resolutions, progressive mips) and standalone `instantgs-train` CLI |
-| `metal/viewer/` | Native `instantgs-viewer` (Splats / Depth / Initial Points / Ellipsoids, direct `.spz`/`.splat`/`.ply` opening, drag-and-drop hot-reload, exposure/gamma controls, `[B]` keyframe path editor + `--keyframes`, camera frustums, headless PNG & MP4 export, zero-copy live training, live loss/PSNR sparkline, split-screen GT comparison, `[M]` Quant8/FP32 toggle, VRAM readout, opacity/scale filters) |
+| `metal/cli/` | Unified COLMAP (`.bin`/`.txt`/`points3D.ply`) + Nerfstudio/Instant-NGP `transforms.json` loader (lens undistortion, binary/alpha masks, conservative mask mips, `ViewImageCache` LRU) and standalone `instantgs-train` CLI |
+| `metal/viewer/` | Native `instantgs-viewer` (Splats / Depth / Initial Points / Ellipsoids, direct `.spz`/`.splat`/`.ply` opening, drag-and-drop hot-reload, exposure/gamma controls, `[B]` keyframe path editor + `--keyframes`, camera frustums, headless PNG & MP4 export, zero-copy live training with masks/appearance/low-VRAM, live loss/PSNR sparkline, split-screen GT comparison, `[M]` Quant8/FP32 toggle, VRAM readout, opacity/scale filters) |
 | `metal/homebrew/` | Homebrew formula (`instantgs-metal.rb`) for macOS arm64 |
-| `metal/tests/` | Four native verification & benchmark suites (Phases 1–4 + COLMAP + SSIM + `u8` parity + SPZ/SPLAT round-trip) and Python/PyTorch MPS tests |
+| `metal/tests/` | Five native verification & benchmark suites (Phases 1–4 + Wave 5 masks/undistortion/`transforms.json`/appearance/opacity-reg/LRU) and Python/PyTorch MPS tests |
 | `metal/common/` | Pure-C++ InstantGS block-quantized `sh_rest` encoder/decoder and `.splat` / Niantic `.spz` v2 exporters & loaders |
 | `metal/python/` | Installable package (`pyproject.toml` + `setup.py`) with pybind11 bindings (`_instantgs_metal`) and zero-copy PyTorch MPS `MetalGaussianRasterizer` autograd wrapper |
 | `metal/scripts/` | Selective HTTP Range dataset downloader (`fetch_tandt_db.py`), multi-scene benchmark runner (`benchmark_scenes.py`), and PyTorch MPS trainer (`train_mps.py`) |
 
 Key optimizations for Apple Silicon:
 - **No decoupled lookback + 32-bit packed tile-depth sort**: hierarchical threadgroup-safe exclusive prefix scan and double-buffered 4-pass **32-bit packed `(tile_id, fp32_prefix_depth)`** stable WLMS radix sort (`num_tiles <= 65,535`, ~4K resolution) with automatic fallback to 64-bit (`uchar` counts + `simd_ballot` histogram pre-aggregation).
-- **Cache-localized AoS SIMD backward rasterizer**: `kSubBatch = 16` (`6.9 KB` TG mem), `sg_max_c` sub-batch skip, geometry `simd_any(geom_hit)` skip, division-free `(w * 5958) >> 16` flush indexing, and AoS `[P, 11]` `projected_grads` atomics.
+- **Cache-localized AoS SIMD backward rasterizer**: `kSubBatch = 32`, `sg_max_c` sub-batch skip, geometry `simd_any(geom_hit)` skip, division-free `(w * 5958) >> 16` flush indexing, and AoS `[P, 11]` `projected_grads` atomics.
 - **Single-pass tiled fused loss**: threadgroup-tiled L1 + 3×3 D-SSIM + L2 loss with cached `s_ssim[8][16]`, emitting scalar loss and MSE in one pass without intermediate global buffers.
 - **Single-encoder command-buffer fusion**: encodes `forward_render -> loss -> backward_render -> backward_preprocess -> adam` onto one `MTLComputeCommandEncoder`.
 - **FP16 scaled `sh_rest` Adam moments**: cuts `sh_rest` optimizer state memory by 50% with matching quality (toggleable via `--fp32_sh_moments`).
 - **GPU block-quantized `sh_rest` packer**: `pack_sh_rest_quantized` matches the CPU `quantize_sh_rest()` encoder byte-for-byte.
 - **Zero-copy live training**: `LiveTrainSession` trains directly on the same unified-memory buffers rendered by `instantgs-viewer` at interactive frame rates.
+- **Wave 5 capture, masked training & low-memory runtime**:
+  - **Unified dataset & undistortion loader**: auto-detects COLMAP or `transforms.json` (single or paired `transforms_train.json`/`transforms_test.json`, OpenGL→OpenCV pose conversion, dynamic ASCII/binary PLY reader, deterministic 10k fallback init) and undistorts `SIMPLE_RADIAL`, `RADIAL`, `OPENCV`, and `OPENCV_FISHEYE` frames with automatic border validity masking.
+  - **Masked training & evaluation**: external binary masks (`--masks DIR|none`), RGBA alpha masks (`--alpha_masks` with un-premultiply), and `--invert_masks`, backed by exact 3-state zero-leakage fused L1 + 3×3 D-SSIM + L2 loss, masked 11×11 SSIM/PSNR, masked `accumulate_freq_stats`, conservative 2×2 erosion mask mips, and zero-grad tile/pixel early-exit in `backward_render` (`kSubBatch = 32` + `sg_geom_mask`).
+  - **Per-camera affine appearance & decoupled opacity regularization**: optional per-view 3×4 affine color compensation (`--appearance`) and AdamW-style decoupled opacity regularization (`--lambda_opacity_reg`).
+  - **`@autoreleasepool` draining & low-VRAM mode**: drains autoreleased `MTLCommandBuffer`/`MTLComputeCommandEncoder` objects per dispatch/iteration, compacts/reorders large SH buffers sequentially in 2 stages, computes structure-tensor maps lazily per view, fuses `B = 1` steps into one encoder, and adds `--low_vram` / `--image_cache_mb` LRU streaming — cutting `truck -r 1 3000` peak RSS by **72–74%** (`10,833 MB → 2,824–3,016 MB`) and `playroom -r 2 3000` to **`578 MB`**.
 - **Zero-copy PyTorch MPS interop**: `MetalGaussianRasterizer` extracts `untyped_storage().data_ptr()` + `storage_offset() * element_size()` directly into `MetalBuffer::wrap_external` (2.12× faster fwd+bwd than CPU NumPy staging, with zero `libtorch` C++ linkage).
 - **4× smaller training image footprint**: `ColmapView` targets and progressive mips are stored as `uint8_t` CHW and decoded on the fly in `loss_fused_l1_ssim_u8`, `eval_ssim_11x11_u8`, and `st_u8_to_f32`, unlocking full-resolution (`-r 1`, `1957×1091`) training on 24 GB unified memory.
 - **Compressed export formats**: `.splat` (32 B/Gaussian web-viewer format, importance-sorted) and Niantic Scaniverse `.spz` v2 (gzip-compressed fixed-point + bucket-quantized SH via system `libz`), both directly viewable in `instantgs-viewer`.
@@ -57,13 +62,15 @@ Built targets under `build/`:
 - `instantgs-metal-train-test` — Phase 2 loss parity, end-to-end backward FD, multi-view convergence & training benchmarks
 - `instantgs-metal-phase3-test` — Phase 3 GPU 3-NN KNN, structure tensor, prune/Morton/split invariants & dynamic training
 - `instantgs-metal-phase4-test` — Phase 4 GPU SH packer, fused loss, FP16 SH3 Adam, hardened COLMAP `.txt` mixed-res test & benchmarks
+- `instantgs-metal-wave5-test` — Wave 5 masked loss/SSIM/training, `OPENCV` undistortion + border mask, `transforms.json` + mask mips, affine appearance FD, decoupled opacity reg & low-VRAM LRU parity
 
 ## Training CLI (`instantgs-train`)
 
-Supported COLMAP inputs:
-- Binary (`sparse/0/{cameras,images,points3D}.bin`) and text (`sparse/0/{cameras,images,points3D}.txt`), plus `sparse/` and `points3D.ply` fallback
-- Camera models: `SIMPLE_PINHOLE`, `PINHOLE`, `SIMPLE_RADIAL`, `RADIAL`, `OPENCV` (logs a one-time pinhole-approximation notice when distortion coefficients are non-zero)
-- Pre-downscaled folders (`images_2`, `images_4`, `images_8`), case-insensitive extension lookup, mixed portrait/landscape resolutions across views, and automatic progressive training (`quarter -> half -> full`)
+Supported dataset inputs:
+- **COLMAP**: binary (`sparse/0/{cameras,images,points3D}.bin`) and text (`sparse/0/{cameras,images,points3D}.txt`), plus `sparse/` and `points3D.ply` fallback
+- **Nerfstudio / Instant-NGP / Polycam**: `transforms.json` or paired `transforms_train.json` + `transforms_test.json` (OpenGL→OpenCV `c2w`, dynamic ASCII/binary `ply_file_path` or `points3D.ply`, or deterministic 10k-point fallback)
+- Camera models: `SIMPLE_PINHOLE`, `PINHOLE`, `SIMPLE_RADIAL`, `RADIAL`, `OPENCV`, `OPENCV_FISHEYE` (automatically undistorted with border masking unless `--no_undistort` is set)
+- Pre-downscaled folders (`images_2`, `images_4`, `images_8`), case-insensitive extension lookup, mixed portrait/landscape resolutions across views, binary/alpha masks (`masks/` auto-detected or `--masks DIR`), and automatic progressive training (`quarter -> half -> full`)
 
 Example:
 ```bash
@@ -82,6 +89,16 @@ Example:
 | `-w`, `--white_background` | off | Use white background instead of black |
 | `--compact_box_mult` | `0.25` | Compact tile-culling box multiplier |
 | `--lambda_dssim` | `0.2` | D-SSIM loss weight (`lambda_l1 = 1 - lambda_dssim`) |
+| `--lambda_opacity_reg` | `0.0` | Decoupled AdamW-style opacity regularization (try `0.01–0.03` to trim floaters) |
+| `--lambda_scale_reg` | `1e-7` | Scale regularization during densification |
+| `--masks DIR\|none` | auto (`masks/`) | Binary mask directory (`0` = ignore, `255` = valid); `none` disables auto-detection |
+| `--alpha_masks` | off | Extract validity mask from RGBA alpha channel (un-premultiplies RGB) |
+| `--invert_masks` | off | Invert binary/alpha masks (`0` = valid, `255` = ignore) |
+| `--no_undistort` | off | Disable automatic lens undistortion and use pinhole approximation |
+| `--appearance` | off | Enable per-camera 3×4 affine color compensation (`--appearance_lr`, `--appearance_reg`) |
+| `--low_vram` / `--image_cache_mb N` | off (`0`) | Stream full-res images via bounded LRU cache (`--low_vram` = `384 MB`) |
+| `--densify_until_iter` | `700` | Stop densification after iteration `N` |
+| `--prune_max_scale` | `0.0` | Prune Gaussians larger than `F * cameras_extent` (`0` = disabled) |
 | `--max_gaussians` | `2000000` | Hard cap on Gaussian count during densification |
 | `--batch_size` | auto | Fixed mini-batch size (`1..8`); overrides progressive batch schedule |
 | `--progressive` / `--no_progressive` | auto (`>= 800`) | Enable/disable `quarter -> half -> full` resolution training |
@@ -108,7 +125,7 @@ Headless PNG export, Turbo depth view, tone controls, & camera-path MP4 export (
 ./build/instantgs-viewer ./out/truck.spz --keyframes keyframes.json --export-video custom_path.mp4 --num-frames 120 --video-fps 30
 ```
 
-Zero-copy live training (orbit and inspect in real time while training runs on unified memory, with live loss/PSNR sparkline, one-click `.ply`/`.spz`/`.splat` export, and split-screen Ground Truth comparison):
+Zero-copy live training (orbit and inspect in real time while training runs on unified memory, with live loss/PSNR sparkline, one-click `.ply`/`.spz`/`.splat` export, split-screen Ground Truth comparison, and Wave 5 `--masks`/`--alpha_masks`/`--invert_masks`/`--no_undistort`/`--appearance`/`--lambda_opacity_reg`/`--low_vram` flags):
 ```bash
 ./build/instantgs-viewer --train -s /path/to/truck -m ./out/truck_live -r 2 --iterations 1000 --steps-per-frame 2 --eval
 ```
@@ -132,15 +149,16 @@ Measured on **Apple M4 Pro (24 GB unified memory)**, macOS arm64:
 ### Synthetic Kernel & Throughput Benchmarks
 | Benchmark | Result |
 | --- | ---: |
-| Inference `P=100k @ 1280×720` (`477,623` pairs) | **`0.973 ms`** (**`1,027.5 FPS`**) |
-| Inference `P=1M @ 1280×720` (`1,914,471` pairs) | **`4.047 ms`** (**`247.1 FPS`**) |
-| Training `P=100k @ 800×600` (`279,591` pairs) | **`2.849 ms/iter`** (**`351.0 it/s`**) — fwd `0.730`, loss `0.194`, bwd_r `1.633`, bwd_p `0.094`, adam `0.161` ms |
-| Training `P=100k @ 1280×720` (`362,309` pairs) | **`3.704 ms/iter`** (**`270.0 it/s`**) — fwd `0.905`, loss `0.364`, bwd_r `2.156`, bwd_p `0.087`, adam `0.159` ms |
-| GPU `sh_rest` packer (`P=10,013`) | `0 / 470,752` byte mismatches, `0.391 ms` |
+| Inference `P=100k @ 1280×720` (`477,623` pairs) | **`0.988–1.875 ms`** (**`533–1,012 FPS`**) |
+| Inference `P=1M @ 1280×720` (`1,914,471` pairs, 32-bit sort) | **`2.870–3.096 ms`** (**`323.0–348.5 FPS`**) |
+| Inference `P=1M @ 1280×720` (`2,896,920` pairs, `instantgs-metal-test`) | **`2.570–3.365 ms`** (**`297.1–389.2 FPS`**) |
+| Training `P=100k @ 800×600` (`279,593` pairs, `train-test`) | **`3.037 ms/iter`** (**`329.3 it/s`**) — fwd `0.627`, loss `0.194`, bwd_r `1.854`, bwd_p `0.094`, adam `0.156` ms |
+| Training `P=100k @ 1280×720` (`362,320` pairs, `train-test`) | **`3.879 ms/iter`** (**`257.8 it/s`**) — fwd `0.790`, loss `0.365`, bwd_r `2.462`, bwd_p `0.089`, adam `0.156` ms |
+| GPU `sh_rest` packer (`P=10,013`) | `0 / 470,752` byte mismatches, `0.181–0.439 ms` |
 | Quantized SH inference switch (`P=2,048`) | `70.78 dB`, **`3.83x`** smaller, bit-exact FP32 restore (`0.00e+00`) |
-| FP16 `sh_rest` Adam (SH deg 3) | `43.62 dB` (`16 KB`) vs FP32 `43.73 dB` (`33 KB`) — **50% memory savings** |
-| Zero-copy PyTorch MPS fwd+bwd (`P=100k @ 800×600`) | **`4.15 ms`** vs **`8.80 ms`** CPU-staged (**`2.12x`** speedup, `0.00e+00` img diff) |
-| GPU 11×11 SSIM evaluator (`137×99`) | `0.99284` (`3.38e-08` err vs FP64 CPU reference) |
+| FP16 `sh_rest` Adam (SH deg 3) | `43.69 dB` (`16 KB`) vs FP32 `43.64 dB` (`33 KB`) — **50% memory savings** |
+| Zero-copy PyTorch MPS fwd+bwd (`P=100k @ 800×600`) | **`4.17 ms`** vs **`8.65 ms`** CPU-staged (**`2.07x`** speedup, `0.00e+00` img diff) |
+| GPU 11×11 SSIM evaluator (`137×99`) | `0.99284` (`9.34e-08` err vs FP64 CPU reference) |
 | `.spz` v2 round-trip (`P=4,096` SH3) | `945 KB` PLY → `117 KB` SPZ (**`8.08x`**), `34.49 dB` round-trip PSNR |
 
 ### Multi-Scene Real-World Benchmarks (Tanks & Temples + Deep Blending, `-r 2 --eval`)
@@ -188,10 +206,23 @@ Storing training images as `uint8_t` CHW (`4×` smaller) with persistent batch a
 | `truck` (`-r 1`) | 1957×1091 | 30,000 | 829,384 | 917.50 | 32.7 | 9,560 MB | 27.78 / 0.9105 | 25.72 / 0.8818 | **0.1223** | 25.72 / 0.8818 (3.83×) |
 | `playroom` (`-r 1`) | 1264×832 | 30,000 | 556,838 | 447.65 | 67.0 | 5,889 MB | 35.66 / 0.9446 | 28.53 / 0.8818 | **0.1902** | 28.53 / 0.8818 (3.83×) |
 
+### Wave 5 Memory & Quality Benchmarks (`@autoreleasepool`, Fusion, Appearance & Opacity Reg)
+Measured on **Apple M4 Pro (24 GB unified memory)** after draining autoreleased Metal command buffers/encoders, sequential 2-stage SH compaction/Morton gather, lazy per-view structure tensors, and single-encoder `B=1` fusion:
+
+| Scene / Flags | Final P | Train (s) | it/s | Peak RSS (vs Wave 4) | Train PSNR / SSIM | Test PSNR / SSIM (vs Wave 4) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `truck -r 1 1k` (default) | 1,103,403 | **22.15** | **45.2** | **3,336 MB** (`-48%` vs `6,471`) | 24.81 / 0.8758 | **24.09 / 0.8648** (`+0.38 dB`) |
+| `truck -r 1 1k --low_vram` (`384 MB`) | 1,112,375 | 26.69 | 37.5 | 3,530 MB | 24.80 / 0.8758 | 24.07 / 0.8646 |
+| `truck -r 1 1k --image_cache_mb 64` | 1,101,558 | 27.65 | 36.2 | **3,200 MB** (`-51%`) | 24.81 / 0.8757 | 24.06 / 0.8646 |
+| `truck -r 1 3k` (default) | 816,407 | **81.02** | **37.0** | **3,016 MB** (`-72%` vs `10,833`) | 26.30 / 0.8941 | **25.00 / 0.8755** (`+0.21 dB`) |
+| `truck -r 1 3k --low_vram` (`384 MB`) | 819,796 | 94.37 | 31.8 | **2,824 MB** (`-74%` vs `10,833`) | 26.30 / 0.8942 | **25.00 / 0.8756** |
+| `train -r 2 3k --appearance` | 420,004 | **54.45** | **55.1** | **1,238 MB** (`-84%` vs `7,924`) | 22.68 / 0.8217 | **21.10 / 0.7934** (`+0.10 dB`) |
+| `playroom -r 2 3k --lambda_opacity_reg 0.02` | **234,337** | **19.09** | **157.2** | **578 MB** (`-84%` vs `3,545`) | 34.17 / 0.9499 | **30.15 / 0.9091** (`+0.39 dB`, `-9.6%` G) |
+
 *Note: `Test LPIPS` uses real AlexNet LPIPS (`lpips 0.1.4` on PyTorch MPS) evaluated over held-out `i % 8 == 0` views. On `playroom`, held-out test quality peaks around 3k–7k iterations before mildly overfitting at 30k (`35.66 dB` train vs `28.53 dB` test).*
 
 ### Releases & Continuous Integration
-- Prebuilt Apple Silicon binaries & Python wheel: [v0.2.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.2.0-metal) (`instantgs-metal-v0.2.0-macos-arm64.tar.gz`, `instantgs_metal-0.2.0-*.whl`, and self-contained source tarball).
+- Prebuilt Apple Silicon binaries & Python wheel: [v0.3.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.3.0-metal) (`instantgs-metal-v0.3.0-macos-arm64.tar.gz`, `instantgs_metal-0.3.0-*.whl`, and self-contained source tarball).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
 
 ### Running Verification Suites
@@ -200,6 +231,7 @@ Storing training images as `uint8_t` CHW (`4×` smaller) with persistent batch a
 ./build/instantgs-metal-train-test
 ./build/instantgs-metal-phase3-test
 ./build/instantgs-metal-phase4-test
+./build/instantgs-metal-wave5-test
 ```
 
 ## Python & PyTorch MPS Bindings

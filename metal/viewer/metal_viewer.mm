@@ -56,7 +56,10 @@ constexpr const char* kUsage =
     "  FILE may be a model directory, .spz, .splat, or standalone .ply\n"
     "  Export: [--export-frames DIR] [--export-video PATH.mp4] [--num-frames N] [--video-fps F] [--keyframes PATH.json]\n"
     "Live training: instantgs-viewer --train -s SOURCE_PATH [-m OUT_MODEL] [-i images] [-r RES] "
-    "[--iterations N] [--steps-per-frame K] [--split-gt RATIO] [--eval] [--white_background] [--progressive|--no_progressive] [--fp32_sh_moments]";
+    "[--iterations N] [--steps-per-frame K] [--split-gt RATIO] [--eval] [--white_background] "
+    "[--progressive|--no_progressive] [--fp32_sh_moments] "
+    "[--masks DIR|none] [--alpha_masks] [--invert_masks] [--no_undistort] "
+    "[--appearance] [--lambda_opacity_reg F] [--low_vram]";
 
 enum class ViewMode { Splats, Depth, Points, Ellipsoids };
 enum class CameraMode { Free, Follow };
@@ -175,14 +178,32 @@ void write_png_rgba8(const std::string& path, int width, int height, const uint8
     if (!ok) throw std::runtime_error("Failed to write PNG: " + path);
 }
 
-id<MTLTexture> upload_gt_texture(id<MTLDevice> dev, const igs_metal::ColmapView& view) {
+id<MTLTexture> upload_gt_texture(
+    id<MTLDevice> dev,
+    igs_metal::MetalContext& ctx,
+    igs_metal::ViewImageCache* cache,
+    const igs_metal::ColmapView& view) {
     const uint32_t W = view.width;
     const uint32_t H = view.height;
-    if (W == 0u || H == 0u || !view.image_chw.data()) return nil;
+    if (W == 0u || H == 0u) return nil;
+    const igs_metal::MetalBuffer* img_p = view.image_chw.valid() ? &view.image_chw : nullptr;
+    igs_metal::MetalBuffer tmp_img, tmp_mask;
+    if (!img_p) {
+        if (cache) {
+            const igs_metal::MetalBuffer* mp = nullptr;
+            uint32_t vp = 0u;
+            cache->get_full_res(ctx, view, img_p, mp, vp);
+        } else {
+            uint32_t vp = 0u;
+            igs_metal::decode_view_full_res(ctx, view, tmp_img, tmp_mask, vp);
+            img_p = &tmp_img;
+        }
+    }
+    if (!img_p || !img_p->data()) return nil;
     const size_t plane = static_cast<size_t>(W) * static_cast<size_t>(H);
     std::vector<uint8_t> rgba(plane * 4u);
-    if (view.image_chw.size_bytes() == plane * 3u) {
-        const uint8_t* chw = view.image_chw.data_as<uint8_t>();
+    if (img_p->size_bytes() == plane * 3u) {
+        const uint8_t* chw = img_p->data_as<uint8_t>();
         for (size_t i = 0; i < plane; ++i) {
             rgba[4u * i + 0u] = chw[0u * plane + i];
             rgba[4u * i + 1u] = chw[1u * plane + i];
@@ -190,7 +211,7 @@ id<MTLTexture> upload_gt_texture(id<MTLDevice> dev, const igs_metal::ColmapView&
             rgba[4u * i + 3u] = 255u;
         }
     } else {
-        const float* chw = view.image_chw.data_as<float>();
+        const float* chw = img_p->data_as<float>();
         for (size_t i = 0; i < plane; ++i) {
             rgba[4u * i + 0u] = static_cast<uint8_t>(std::clamp(std::lround(chw[0u * plane + i] * 255.0f), 0L, 255L));
             rgba[4u * i + 1u] = static_cast<uint8_t>(std::clamp(std::lround(chw[1u * plane + i] * 255.0f), 0L, 255L));
@@ -1174,6 +1195,7 @@ int main(int argc, char** argv) {
         uint32_t steps_per_frame = 2;
         bool initial_split_gt = false;
         float initial_split_x = 0.5f;
+        igs_metal::SceneLoadOptions load_opts{};
         igs_metal::TrainConfig tcfg{};
         ViewMode initial_mode = ViewMode::Splats;
         bool initial_cameras = false;
@@ -1195,8 +1217,24 @@ int main(int argc, char** argv) {
                 live_train = true;
             } else if (arg == "-i" || arg == "--images") {
                 images_dir = next();
+                load_opts.images_dir = images_dir;
             } else if (arg == "-r" || arg == "--resolution") {
                 resolution = std::stoi(next());
+                load_opts.resolution = resolution;
+            } else if (arg == "--masks") {
+                load_opts.masks_dir = next();
+            } else if (arg == "--alpha_masks") {
+                load_opts.alpha_masks = true;
+            } else if (arg == "--invert_masks") {
+                load_opts.invert_masks = true;
+            } else if (arg == "--no_undistort") {
+                load_opts.undistort = false;
+            } else if (arg == "--low_vram") {
+                load_opts.image_cache_mb = 384;
+            } else if (arg == "--appearance") {
+                tcfg.use_appearance = true;
+            } else if (arg == "--lambda_opacity_reg") {
+                tcfg.lambda_opacity_reg = std::max(0.0f, std::stof(next()));
             } else if (arg == "--iterations") {
                 tcfg.iterations = static_cast<uint32_t>(std::max(1, std::stoi(next())));
             } else if (arg == "--steps-per-frame") {
@@ -1206,6 +1244,7 @@ int main(int argc, char** argv) {
                 initial_split_x = std::clamp(std::stof(next()), 0.02f, 0.98f);
             } else if (arg == "--eval") {
                 eval_split = true;
+                load_opts.eval_split = true;
             } else if (arg == "--white_background" || arg == "-w") {
                 tcfg.white_background = true;
             } else if (arg == "--progressive") {
@@ -1284,9 +1323,10 @@ int main(int argc, char** argv) {
         if (live_train) {
             const bool progressive = (progressive_override == 1) ||
                                      (progressive_override == -1 && tcfg.iterations >= 800u);
-            auto colmap = igs_metal::load_colmap_scene(ctx, source_path, images_dir, resolution, eval_split);
+            auto colmap = igs_metal::load_scene(ctx, source_path, load_opts);
             live_session = std::make_unique<igs_metal::LiveTrainSession>(
-                ctx, rasterizer, std::move(colmap), tcfg, progressive, fp16_sh, eval_split);
+                ctx, rasterizer, std::move(colmap), tcfg, progressive, fp16_sh, eval_split,
+                false, load_opts.image_cache_mb);
 
             const auto& cs = live_session->scene();
             model.model_path = model_path.empty() ? "./live_checkpoint" : model_path;
@@ -1523,7 +1563,8 @@ int main(int argc, char** argv) {
                 const bool do_split = initial_split_gt && !camera_gt_views.empty() && initial_mode == ViewMode::Splats;
                 if (do_split) {
                     apply_gt_view_fov(cam, *camera_gt_views[0]);
-                    gt_tex = upload_gt_texture(dev, *camera_gt_views[0]);
+                    gt_tex = upload_gt_texture(dev, ctx, live_session ? &live_session->image_cache() : nullptr,
+                                               *camera_gt_views[0]);
                 }
 
                 igs_metal::RenderTimings t{};
@@ -2021,7 +2062,8 @@ int main(int argc, char** argv) {
                 if (active_split_gt && panel.camera_index < camera_gt_views.size()) {
                     apply_gt_view_fov(cur_cam, *camera_gt_views[panel.camera_index]);
                     if (gt_tex_cam != panel.camera_index || !gt_tex) {
-                        gt_tex = upload_gt_texture(dev, *camera_gt_views[panel.camera_index]);
+                        gt_tex = upload_gt_texture(dev, ctx, live_session ? &live_session->image_cache() : nullptr,
+                                                   *camera_gt_views[panel.camera_index]);
                         gt_tex_cam = panel.camera_index;
                     }
                 }

@@ -26,19 +26,21 @@ kernel void backward_render(
     uint sg_id                                [[simdgroup_index_in_threadgroup]],
     uint lane                                 [[thread_index_in_simdgroup]])
 {
-    constexpr uint32_t kSubBatch = 16u;
+    constexpr uint32_t kSubBatch = 32u;
 
     threadgroup float2 shared_xy[IGS_BLOCK_SIZE];
     threadgroup packed_float3 shared_conic[IGS_BLOCK_SIZE];
     threadgroup half4 shared_rgb[IGS_BLOCK_SIZE];
     threadgroup uint32_t shared_gid[IGS_BLOCK_SIZE];
-    threadgroup float red[kSubBatch][4][IGS_PROJ_GRAD_FIELDS];  // 16 * 4 * 11 * 4B = 2,816 B
+    threadgroup float red[kSubBatch][4][IGS_PROJ_GRAD_FIELDS];  // 32 * 4 * 11 * 4B = 5,632 B
     threadgroup uint32_t sg_touch_mask[4];
+    threadgroup uint32_t sg_geom_mask[4];
+    threadgroup uint32_t tg_max_c_arr[4];
 
     const uint32_t tile_id = tg_id.y * u.grid_x + tg_id.x;
     const TileRange range = ranges[tile_id];
     const uint32_t range_len = (range.end > range.start) ? (range.end - range.start) : 0u;
-    const uint32_t num_splats = min(range_len, tile_max_contrib[tile_id]);
+    uint32_t num_splats = min(range_len, tile_max_contrib[tile_id]);
     if (num_splats == 0u) return;
 
     const uint32_t pix_x = tg_id.x * IGS_BLOCK_X + local_xy.x;
@@ -48,12 +50,20 @@ kernel void backward_render(
     const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
     const uint64_t pix = uint64_t(pix_y) * uint64_t(u.width) + uint64_t(pix_x);
 
-    const uint32_t last_c = inside ? n_contrib[pix] : 0u;
-    const uint32_t sg_max_c = simd_max(last_c);
-    float T = inside ? final_T[pix] : 0.0f;
     const float3 dL_dpix = inside
         ? float3(dL_dpixels[pix], dL_dpixels[plane + pix], dL_dpixels[2u * plane + pix])
         : float3(0.0f);
+    const bool active_pix = inside && (dL_dpix.x != 0.0f || dL_dpix.y != 0.0f || dL_dpix.z != 0.0f);
+    const uint32_t last_c = active_pix ? n_contrib[pix] : 0u;
+    const uint32_t sg_max_c = simd_max(last_c);
+    if (lane == 0u) tg_max_c_arr[sg_id] = sg_max_c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint32_t tile_active_max = max(max(tg_max_c_arr[0], tg_max_c_arr[1]),
+                                         max(tg_max_c_arr[2], tg_max_c_arr[3]));
+    if (tile_active_max == 0u) return;
+    num_splats = min(num_splats, tile_active_max);
+
+    float T = active_pix ? final_T[pix] : 0.0f;
     float accum_rec = dot(float3(u.bg_r, u.bg_g, u.bg_b), dL_dpix);
 
     const float inv_conic_scale = 2.0f / IGS_LOG2E;  // 2 * ln(2)
@@ -78,6 +88,7 @@ kernel void backward_render(
             const uint32_t sub_count = min(kSubBatch, batch_count - sub_base);
             const uint32_t sub_lo_rank = uint32_t(batch_end - int(sub_base + sub_count));
             uint32_t my_mask = 0u;
+            uint32_t my_geom = 0u;
 
             if (sub_lo_rank < sg_max_c) {
                 for (uint32_t k = 0; k < sub_count; ++k) {
@@ -93,7 +104,7 @@ kernel void backward_render(
                     float g_opw = 0.0f;
                     float g_amx = 0.0f, g_amy = 0.0f;
 
-                    if (inside && splat_rank < last_c) {
+                    if (active_pix && splat_rank < last_c) {
                         const float2 xy = shared_xy[j];
                         const float3 con = float3(shared_conic[j]);
                         const float4 c = float4(shared_rgb[j]);
@@ -119,7 +130,6 @@ kernel void backward_render(
                             if (raw_alpha < IGS_MAX_ALPHA) {
                                 geom_hit = true;
                                 const float d_G = dch_dc * delta;
-                                // Factor constant scalars (inv_conic_scale, -0.5, -1.0) to flush time.
                                 g_mx = d_G * (con.x * dx + con.y * dy);
                                 g_my = d_G * (con.y * dx + con.z * dy);
                                 g_amx = fabs(g_mx);
@@ -132,44 +142,45 @@ kernel void backward_render(
                         }
                     }
 
-                    if (!simd_any(hit)) {
-                        continue;
-                    }
+                    if (!simd_any(hit)) continue;
 
                     const float s5 = simd_sum(g_cr);
                     const float s6 = simd_sum(g_cg);
                     const float s7 = simd_sum(g_cb_col);
-                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-                    float s4 = 0.0f, s8 = 0.0f, s9 = 0.0f, s10 = 0.0f;
-                    if (simd_any(geom_hit)) {
-                        s0 = simd_sum(g_mx);
-                        s1 = simd_sum(g_my);
-                        s2 = simd_sum(g_ca);
-                        s3 = simd_sum(g_cb);
-                        s4 = simd_sum(g_cc);
-                        s8 = simd_sum(g_opw);
-                        s9 = simd_sum(g_amx);
-                        s10 = simd_sum(g_amy);
-                    }
+                    const bool any_g = simd_any(geom_hit);
                     if (lane == 0u) {
-                        red[k][sg_id][0] = s0;
-                        red[k][sg_id][1] = s1;
-                        red[k][sg_id][2] = s2;
-                        red[k][sg_id][3] = s3;
-                        red[k][sg_id][4] = s4;
                         red[k][sg_id][5] = s5;
                         red[k][sg_id][6] = s6;
                         red[k][sg_id][7] = s7;
-                        red[k][sg_id][8] = s8;
-                        red[k][sg_id][9] = s9;
-                        red[k][sg_id][10] = s10;
                         my_mask |= (1u << k);
+                    }
+                    if (any_g) {
+                        const float s0 = simd_sum(g_mx);
+                        const float s1 = simd_sum(g_my);
+                        const float s2 = simd_sum(g_ca);
+                        const float s3 = simd_sum(g_cb);
+                        const float s4 = simd_sum(g_cc);
+                        const float s8 = simd_sum(g_opw);
+                        const float s9 = simd_sum(g_amx);
+                        const float s10 = simd_sum(g_amy);
+                        if (lane == 0u) {
+                            red[k][sg_id][0] = s0;
+                            red[k][sg_id][1] = s1;
+                            red[k][sg_id][2] = s2;
+                            red[k][sg_id][3] = s3;
+                            red[k][sg_id][4] = s4;
+                            red[k][sg_id][8] = s8;
+                            red[k][sg_id][9] = s9;
+                            red[k][sg_id][10] = s10;
+                            my_geom |= (1u << k);
+                        }
                     }
                 }
             }
 
             if (lane == 0u) {
                 sg_touch_mask[sg_id] = my_mask;
+                sg_geom_mask[sg_id] = my_geom;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -180,19 +191,30 @@ kernel void backward_render(
             const uint32_t any_m = (m0 | m1) | (m2 | m3);
 
             if (any_m != 0u) {
+                const uint32_t gm0 = sg_geom_mask[0];
+                const uint32_t gm1 = sg_geom_mask[1];
+                const uint32_t gm2 = sg_geom_mask[2];
+                const uint32_t gm3 = sg_geom_mask[3];
+                const uint32_t any_gm = (gm0 | gm1) | (gm2 | gm3);
                 const uint32_t total_work = sub_count * IGS_PROJ_GRAD_FIELDS;
                 for (uint32_t w = local_rank; w < total_work; w += IGS_BLOCK_SIZE) {
-                    // Exact integer division by 11 for w <= 176 (16 * 11).
+                    // Exact integer division by 11 for w <= 352 (32 * 11).
                     const uint32_t k = (w * 5958u) >> 16u;
                     const uint32_t f = w - k * IGS_PROJ_GRAD_FIELDS;
                     const uint32_t bit = 1u << k;
                     if ((any_m & bit) == 0u) continue;
+                    const bool is_color = (f == 5u || f == 6u || f == 7u);
+                    if (!is_color && (any_gm & bit) == 0u) continue;
 
+                    const uint32_t a0 = is_color ? m0 : gm0;
+                    const uint32_t a1 = is_color ? m1 : gm1;
+                    const uint32_t a2 = is_color ? m2 : gm2;
+                    const uint32_t a3 = is_color ? m3 : gm3;
                     float total = 0.0f;
-                    if ((m0 & bit) != 0u) total += red[k][0][f];
-                    if ((m1 & bit) != 0u) total += red[k][1][f];
-                    if ((m2 & bit) != 0u) total += red[k][2][f];
-                    if ((m3 & bit) != 0u) total += red[k][3][f];
+                    if ((a0 & bit) != 0u) total += red[k][0][f];
+                    if ((a1 & bit) != 0u) total += red[k][1][f];
+                    if ((a2 & bit) != 0u) total += red[k][2][f];
+                    if ((a3 & bit) != 0u) total += red[k][3][f];
 
                     if (total != 0.0f) {
                         if (f == 0u || f == 1u || f == 9u || f == 10u) {

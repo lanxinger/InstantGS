@@ -31,10 +31,16 @@ struct TrainConfig {
     float adam_eps = 1.0e-8f;
     float lambda_scale_reg = 1.0e-7f;
 
-    // Loss.
+    // Loss & regularization.
     float lambda_l1 = 0.8f;
     float lambda_dssim = 0.2f;
     float lambda_l2 = 0.0f;
+    float lambda_opacity_reg = 0.0f;
+
+    // Optional per-camera affine appearance compensation.
+    bool use_appearance = false;
+    float appearance_lr = 1.0e-3f;
+    float appearance_reg = 1.0e-2f;
 
     // Densification & pruning.
     uint32_t densify_from_iter = 60;

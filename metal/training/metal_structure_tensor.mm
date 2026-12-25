@@ -93,7 +93,8 @@ void compute_structure_tensor_map(
     MetalContext& ctx,
     const MetalBuffer& img_chw,
     uint32_t width, uint32_t height,
-    MetalBuffer& out_st_map) {
+    MetalBuffer& out_st_map,
+    const MetalBuffer* mask_u8) {
     void* dev = ctx.mtl_device();
     const size_t plane_bytes = static_cast<size_t>(width) * height * sizeof(float);
     const size_t rgb_bytes = plane_bytes * 3u;
@@ -112,30 +113,69 @@ void compute_structure_tensor_map(
     std::array<MetalBuffer, 3> band_levels;
     std::array<uint32_t, 3> band_w{}, band_h{};
 
-    // Hold temporary buffers alive until command buffer completes (max 12 + 3*7 = 33 pushes).
     std::vector<MetalBuffer> keep_alive;
-    keep_alive.reserve(40);
+    keep_alive.reserve(80);
+
+    const bool use_mask = (mask_u8 != nullptr && mask_u8->valid());
+    const bool is_u8 = (img_chw.size_bytes() == static_cast<size_t>(width) * height * 3u);
 
     void* cb = ctx.begin_command_buffer();
-    // Auto-expand uint8_t CHW images to temporary FP32 on GPU.
-    MetalBuffer f32_input;
+    MetalBuffer f32_input, base_w, tensor_w;
     const MetalBuffer* img_src = &img_chw;
-    if (img_chw.size_bytes() == static_cast<size_t>(width) * height * 3u) {
-        const uint32_t n_elems = width * height * 3u;
-        f32_input.resize(dev, static_cast<size_t>(n_elems) * sizeof(float));
-        ctx.dispatch_compute(cb, "st_u8_to_f32",
-                             {img_chw.binding(), f32_input.binding()},
-                             {{&n_elems, sizeof(n_elems)}},
-                             n_elems, 1, 1, 256, 1, 1);
+    if (use_mask) {
+        f32_input.resize(dev, rgb_bytes);
+        base_w.resize(dev, plane_bytes);
+        tensor_w.resize(dev, plane_bytes);
+        StBlurUniforms iu{width, height, 3u, 0};
+        ctx.dispatch_compute(cb, is_u8 ? "st_init_masked_u8" : "st_init_masked_f32",
+                             {img_chw.binding(), mask_u8->binding(), f32_input.binding(), base_w.binding()},
+                             {{&iu, sizeof(iu)}},
+                             width, height, 1, 16, 8, 1);
         img_src = &f32_input;
+
+        // Normalized-convolution presmooth (sigma = 1.0) excluding masked RGB completely.
+        encode_blur(ctx, cb, *img_src, tmp_rgb, presmooth, width, height, 3u, 1.0);
+        const int r0 = blur_radius_for(width, height, 1.0);
+        MetalBuffer w0 = make_gaussian_weights(ctx, r0, 1.0);
+        MetalBuffer tmp_w = ctx.make_buffer(plane_bytes);
+        MetalBuffer blur_w = ctx.make_buffer(plane_bytes);
+        StBlurUniforms wu{width, height, 1u, r0};
+        ctx.dispatch_compute(cb, "st_gaussian_blur_h",
+                             {{base_w.mtl_buffer(), 0}, {w0.mtl_buffer(), 0}, {tmp_w.mtl_buffer(), 0}},
+                             {{&wu, sizeof(wu)}}, width, height, 1, 16, 8, 1);
+        ctx.dispatch_compute(cb, "st_gaussian_blur_v",
+                             {{tmp_w.mtl_buffer(), 0}, {w0.mtl_buffer(), 0}, {blur_w.mtl_buffer(), 0}},
+                             {{&wu, sizeof(wu)}}, width, height, 1, 16, 8, 1);
+        ctx.dispatch_compute(cb, "st_normalize_masked",
+                             {{presmooth.mtl_buffer(), 0}, {blur_w.mtl_buffer(), 0}, {base_w.mtl_buffer(), 0}},
+                             {{&iu, sizeof(iu)}}, width, height, 1, 16, 8, 1);
+        keep_alive.push_back(std::move(w0));
+        keep_alive.push_back(std::move(tmp_w));
+        keep_alive.push_back(std::move(blur_w));
+
+        StBlurUniforms sb{width, height, 3u, 1};
+        ctx.dispatch_compute(cb, "st_sobel_tensor_masked",
+                             {{presmooth.mtl_buffer(), 0}, {base_w.mtl_buffer(), 0},
+                              {base_tensor.mtl_buffer(), 0}, {tensor_w.mtl_buffer(), 0},
+                              {max_trace.mtl_buffer(), 0}},
+                             {{&sb, sizeof(sb)}}, width, height, 1, 16, 8, 1);
+    } else {
+        if (is_u8) {
+            const uint32_t n_elems = width * height * 3u;
+            f32_input.resize(dev, static_cast<size_t>(n_elems) * sizeof(float));
+            ctx.dispatch_compute(cb, "st_u8_to_f32",
+                                 {img_chw.binding(), f32_input.binding()},
+                                 {{&n_elems, sizeof(n_elems)}},
+                                 n_elems, 1, 1, 256, 1, 1);
+            img_src = &f32_input;
+        }
+        encode_blur(ctx, cb, *img_src, tmp_rgb, presmooth, width, height, 3u, 1.0);
+        StBlurUniforms sb{width, height, 3u, 1};
+        ctx.dispatch_compute(cb, "st_sobel_tensor",
+                             {{presmooth.mtl_buffer(), 0}, {base_tensor.mtl_buffer(), 0}, {max_trace.mtl_buffer(), 0}},
+                             {{&sb, sizeof(sb)}},
+                             width, height, 1, 16, 8, 1);
     }
-    // Pre-smooth with sigma=1.0 and compute base Sobel structure tensor.
-    encode_blur(ctx, cb, *img_src, tmp_rgb, presmooth, width, height, 3u, 1.0);
-    StBlurUniforms sb{width, height, 3u, 1};
-    ctx.dispatch_compute(cb, "st_sobel_tensor",
-                         {{presmooth.mtl_buffer(), 0}, {base_tensor.mtl_buffer(), 0}, {max_trace.mtl_buffer(), 0}},
-                         {{&sb, sizeof(sb)}},
-                         width, height, 1, 16, 8, 1);
 
     // Build 4 downsampled normalized integration structure tensors.
     for (size_t i = 0; i < 4; ++i) {
@@ -166,6 +206,29 @@ void compute_structure_tensor_map(
                              {{t2.mtl_buffer(), 0}, {wbuf.mtl_buffer(), 0}, {st_levels[i].mtl_buffer(), 0}},
                              {{&bu, sizeof(bu)}},
                              ow, oh, 3, 16, 8, 1);
+        if (use_mask) {
+            const size_t mp_bytes = static_cast<size_t>(ow) * oh * sizeof(float);
+            MetalBuffer dsw = ctx.make_buffer(mp_bytes);
+            MetalBuffer tw2 = ctx.make_buffer(mp_bytes);
+            MetalBuffer bw2 = ctx.make_buffer(mp_bytes);
+            StResampleUniforms ruw{width, height, ow, oh, 1u, 0u, 0u, 0u};
+            StBlurUniforms buw{ow, oh, 1u, r};
+            ctx.dispatch_compute(cb, "st_downsample_bilinear",
+                                 {{tensor_w.mtl_buffer(), 0}, {dsw.mtl_buffer(), 0}, {max_trace.mtl_buffer(), 0}},
+                                 {{&ruw, sizeof(ruw)}}, ow, oh, 1, 16, 8, 1);
+            ctx.dispatch_compute(cb, "st_gaussian_blur_h",
+                                 {{dsw.mtl_buffer(), 0}, {wbuf.mtl_buffer(), 0}, {tw2.mtl_buffer(), 0}},
+                                 {{&buw, sizeof(buw)}}, ow, oh, 1, 16, 8, 1);
+            ctx.dispatch_compute(cb, "st_gaussian_blur_v",
+                                 {{tw2.mtl_buffer(), 0}, {wbuf.mtl_buffer(), 0}, {bw2.mtl_buffer(), 0}},
+                                 {{&buw, sizeof(buw)}}, ow, oh, 1, 16, 8, 1);
+            ctx.dispatch_compute(cb, "st_normalize_masked",
+                                 {{st_levels[i].mtl_buffer(), 0}, {bw2.mtl_buffer(), 0}, {bw2.mtl_buffer(), 0}},
+                                 {{&bu, sizeof(bu)}}, ow, oh, 1, 16, 8, 1);
+            keep_alive.push_back(std::move(dsw));
+            keep_alive.push_back(std::move(tw2));
+            keep_alive.push_back(std::move(bw2));
+        }
         keep_alive.push_back(std::move(ds));
         keep_alive.push_back(std::move(t2));
         keep_alive.push_back(std::move(wbuf));
@@ -191,6 +254,22 @@ void compute_structure_tensor_map(
                              {{t_s.mtl_buffer(), 0}, {w_s.mtl_buffer(), 0}, {next_img.mtl_buffer(), 0}},
                              {{&bus, sizeof(bus)}},
                              width, height, 3, 16, 8, 1);
+        if (use_mask) {
+            MetalBuffer tw_s = ctx.make_buffer(plane_bytes);
+            MetalBuffer bw_s = ctx.make_buffer(plane_bytes);
+            StBlurUniforms wus{width, height, 1u, r_s};
+            ctx.dispatch_compute(cb, "st_gaussian_blur_h",
+                                 {{base_w.mtl_buffer(), 0}, {w_s.mtl_buffer(), 0}, {tw_s.mtl_buffer(), 0}},
+                                 {{&wus, sizeof(wus)}}, width, height, 1, 16, 8, 1);
+            ctx.dispatch_compute(cb, "st_gaussian_blur_v",
+                                 {{tw_s.mtl_buffer(), 0}, {w_s.mtl_buffer(), 0}, {bw_s.mtl_buffer(), 0}},
+                                 {{&wus, sizeof(wus)}}, width, height, 1, 16, 8, 1);
+            ctx.dispatch_compute(cb, "st_normalize_masked",
+                                 {{next_img.mtl_buffer(), 0}, {bw_s.mtl_buffer(), 0}, {base_w.mtl_buffer(), 0}},
+                                 {{&bus, sizeof(bus)}}, width, height, 1, 16, 8, 1);
+            keep_alive.push_back(std::move(tw_s));
+            keep_alive.push_back(std::move(bw_s));
+        }
 
         MetalBuffer raw_band = ctx.make_buffer(plane_bytes);
         StResampleUniforms br{width, height, width, height, 3u, 0u, 0u, 0u};
@@ -226,6 +305,27 @@ void compute_structure_tensor_map(
                              {{t_b.mtl_buffer(), 0}, {w_b.mtl_buffer(), 0}, {band_levels[i - 1].mtl_buffer(), 0}},
                              {{&bub, sizeof(bub)}},
                              bw, bh, 1, 16, 8, 1);
+        if (use_mask) {
+            const size_t bp_bytes = static_cast<size_t>(bw) * bh * sizeof(float);
+            MetalBuffer dsbw = ctx.make_buffer(bp_bytes);
+            MetalBuffer tbw = ctx.make_buffer(bp_bytes);
+            MetalBuffer bbw = ctx.make_buffer(bp_bytes);
+            ctx.dispatch_compute(cb, "st_downsample_bilinear",
+                                 {{base_w.mtl_buffer(), 0}, {dsbw.mtl_buffer(), 0}, {max_trace.mtl_buffer(), 0}},
+                                 {{&bds, sizeof(bds)}}, bw, bh, 1, 16, 8, 1);
+            ctx.dispatch_compute(cb, "st_gaussian_blur_h",
+                                 {{dsbw.mtl_buffer(), 0}, {w_b.mtl_buffer(), 0}, {tbw.mtl_buffer(), 0}},
+                                 {{&bub, sizeof(bub)}}, bw, bh, 1, 16, 8, 1);
+            ctx.dispatch_compute(cb, "st_gaussian_blur_v",
+                                 {{tbw.mtl_buffer(), 0}, {w_b.mtl_buffer(), 0}, {bbw.mtl_buffer(), 0}},
+                                 {{&bub, sizeof(bub)}}, bw, bh, 1, 16, 8, 1);
+            ctx.dispatch_compute(cb, "st_normalize_masked",
+                                 {{band_levels[i - 1].mtl_buffer(), 0}, {bbw.mtl_buffer(), 0}, {bbw.mtl_buffer(), 0}},
+                                 {{&bub, sizeof(bub)}}, bw, bh, 1, 16, 8, 1);
+            keep_alive.push_back(std::move(dsbw));
+            keep_alive.push_back(std::move(tbw));
+            keep_alive.push_back(std::move(bbw));
+        }
 
         keep_alive.push_back(std::move(w_s));
         keep_alive.push_back(std::move(t_s));

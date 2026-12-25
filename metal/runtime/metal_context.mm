@@ -249,30 +249,38 @@ void* MetalContext::compute_pipeline(const std::string& kernel_name) {
 }
 
 void* MetalContext::begin_command_buffer() const {
-    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queue_;
-    id<MTLCommandBuffer> cb = [queue commandBuffer];
-    if (!cb) throw std::runtime_error("Failed to create Metal command buffer");
-    return (void*)CFBridgingRetain(cb);
+    @autoreleasepool {
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queue_;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (!cb) throw std::runtime_error("Failed to create Metal command buffer");
+        return (void*)CFBridgingRetain(cb);
+    }
 }
 
 double MetalContext::commit_and_wait(void* cmd_buf) {
-    id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)cmd_buf;
-    [cb commit];
-    [cb waitUntilCompleted];
-    check_cmd_error(cb);
-    return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)cmd_buf;
+        [cb commit];
+        [cb waitUntilCompleted];
+        check_cmd_error(cb);
+        return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    }
 }
 
 void* MetalContext::begin_compute_encoder(void* cmd_buf) const {
-    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd_buf;
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    if (!enc) throw std::runtime_error("Failed to create Metal compute command encoder");
-    return (void*)CFBridgingRetain(enc);
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd_buf;
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) throw std::runtime_error("Failed to create Metal compute command encoder");
+        return (void*)CFBridgingRetain(enc);
+    }
 }
 
 void MetalContext::end_compute_encoder(void* encoder) {
-    id<MTLComputeCommandEncoder> enc = (__bridge_transfer id<MTLComputeCommandEncoder>)encoder;
-    [enc endEncoding];
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> enc = (__bridge_transfer id<MTLComputeCommandEncoder>)encoder;
+        [enc endEncoding];
+    }
 }
 
 void MetalContext::encode_compute(
@@ -312,11 +320,13 @@ void MetalContext::dispatch_compute(
     const std::vector<std::pair<const void*, size_t>>& bytes_args,
     uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
     uint32_t tg_x, uint32_t tg_y, uint32_t tg_z) {
-    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd_buf;
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    encode_compute((__bridge void*)enc, kernel_name, buffers, bytes_args,
-                   grid_x, grid_y, grid_z, tg_x, tg_y, tg_z);
-    [enc endEncoding];
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd_buf;
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        encode_compute((__bridge void*)enc, kernel_name, buffers, bytes_args,
+                       grid_x, grid_y, grid_z, tg_x, tg_y, tg_z);
+        [enc endEncoding];
+    }
 }
 
 }  // namespace igs_metal
