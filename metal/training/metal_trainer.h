@@ -105,6 +105,18 @@ public:
     void set_fp16_sh_moments(bool enabled);
     bool fp16_sh_moments() const { return fp16_sh_moments_; }
 
+    // Wave 14: Optimizer state checkpointing for seamless --resume continuity.
+    // Persists Adam moments, step, raw unbaked scales/opacities (avoids 3D Mip double-bake),
+    // optional BilaGrid/appearance state, and optional refined camera poses.
+    void save_optimizer_state(
+        const std::string& path,
+        const std::vector<ColmapView>* opt_poses_views = nullptr) const;
+    bool load_optimizer_state(
+        const std::string& path,
+        float* out_compact_box_mult = nullptr,
+        uint32_t* out_sh_degree = nullptr,
+        std::vector<ColmapView>* out_opt_poses_views = nullptr);
+
     // Wave 5: Per-camera 3x4 affine color compensation.
     void init_appearance(uint32_t num_views);
     bool appearance_enabled() const { return appearance_views_ > 0u; }

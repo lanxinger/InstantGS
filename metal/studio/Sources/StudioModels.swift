@@ -259,6 +259,10 @@ struct TrainingParams {
     var qualityPreset: Int = 0       // 0=Auto, 1=Fast, 2=Quality
     var useSSIM11x11: Bool = true
     var annealCompactBox: Bool = true
+    var nativePrincipalPoint: Bool = false
+    var evalEvery: Int = 0
+    var resumePath: String = ""
+    var saveResume: Bool = false
     var outputDir: String = ""
 
     mutating func apply(_ preset: TrainingPreset) {
@@ -342,6 +346,13 @@ struct MetricSample: Identifiable {
     let psnr: Double
     let gaussians: Int
     let elapsed: Double
+}
+
+struct EvalCurveSample: Identifiable {
+    let id: Int
+    let iteration: Int
+    let testPSNR: Double
+    let testSSIM: Double
 }
 
 struct ExportJobSelection {

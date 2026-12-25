@@ -1,3 +1,4 @@
+#include "metal/common/exporters.h"
 #include "metal/training/live_train_session.h"
 #include "metal/training/metal_knn.h"
 #include "metal/training/metal_structure_tensor.h"
@@ -21,7 +22,10 @@ LiveTrainSession::LiveTrainSession(
     bool fp16_sh_moments,
     bool eval_split,
     bool batch_size_explicit,
-    size_t image_cache_mb)
+    size_t image_cache_mb,
+    const std::string& resume_path,
+    bool save_resume,
+    uint32_t eval_every)
     : ctx_(ctx),
       rast_(rast),
       scene_(std::move(scene)),
@@ -29,45 +33,125 @@ LiveTrainSession::LiveTrainSession(
       progressive_(progressive),
       eval_split_(eval_split),
       batch_size_explicit_(batch_size_explicit),
+      save_resume_(save_resume),
+      eval_every_(eval_every),
       img_cache_(image_cache_mb > 0 ? (image_cache_mb * 1024ull * 1024ull) : (384ull * 1024ull * 1024ull)),
       rng_(42),
       view_dist_(0, scene_.train_views.empty() ? 0 : scene_.train_views.size() - 1) {
-    const uint32_t init_P = static_cast<uint32_t>(scene_.points_xyz.size() / 3u);
-    if (init_P == 0u || scene_.train_views.empty()) {
-        throw std::runtime_error("Scene must have at least 1 init point and 1 training view");
+    if (scene_.train_views.empty()) {
+        throw std::runtime_error("Scene must have at least 1 training view");
     }
 
-    std::vector<float> dist2;
-    compute_knn3_mean_dist2(ctx_, rast_, scene_.points_xyz.data(), init_P, dist2);
-
-    std::vector<float> scales(3u * init_P), rots(4u * init_P, 0.0f), ops(init_P),
-                       dc(3u * init_P), rest(45u * init_P, 0.0f);
-    const float init_logit = std::log(cfg_.pcd_init_opacity / (1.0f - cfg_.pcd_init_opacity));
-    for (uint32_t i = 0; i < init_P; ++i) {
-        const float log_s = std::log(std::sqrt(std::max(dist2[i], 1.0e-7f)));
-        scales[3u * i + 0u] = log_s;
-        scales[3u * i + 1u] = log_s;
-        scales[3u * i + 2u] = log_s;
-        rots[4u * i + 0u] = 1.0f;
-        ops[i] = init_logit;
-        dc[3u * i + 0u] = (scene_.points_rgb[3u * i + 0u] - 0.5f) / kShC0;
-        dc[3u * i + 1u] = (scene_.points_rgb[3u * i + 1u] - 0.5f) / kShC0;
-        dc[3u * i + 2u] = (scene_.points_rgb[3u * i + 2u] - 0.5f) / kShC0;
-    }
-
-    GaussianScene gs{};
-    gs.count = init_P;
-    gs.sh_degree = 0u;
-    gs.compact_box_mult = cfg_.compact_box_mult;
-    gs.means3D = scene_.points_xyz.data();
-    gs.scales_raw = scales.data();
-    gs.rotations = rots.data();
-    gs.opacities = ops.data();
-    gs.sh_dc = dc.data();
-    gs.sh_rest_f = rest.data();
     rast_.set_filter_2d_var(cfg_.filter_2d_var);
     rast_.set_2dgs(cfg_.use_2dgs);
-    rast_.upload_gaussians(gs);
+
+    std::string res_ply, res_opt;
+    uint32_t res_iter = 0u;
+    bool loaded_resume = false;
+    float res_cbm = cfg_.compact_box_mult;
+    uint32_t res_sh = 0u;
+    if (!resume_path.empty()) {
+        if (!resolve_resume_checkpoint(resume_path, res_ply, res_opt, res_iter)) {
+            throw std::runtime_error("Could not locate point_cloud.ply in resume path: " + resume_path);
+        }
+        OwnedGaussianData loaded;
+        load_ply_gaussians(res_ply, loaded);
+        if (loaded.count == 0u) {
+            throw std::runtime_error("Resume PLY contains 0 Gaussians: " + res_ply);
+        }
+        GaussianScene gs{};
+        gs.count = loaded.count;
+        gs.sh_degree = loaded.sh_degree;
+        gs.compact_box_mult = cfg_.compact_box_mult;
+        gs.means3D = loaded.means3D.data();
+        gs.scales_raw = loaded.scales_raw.data();
+        gs.rotations = loaded.rotations.data();
+        gs.opacities = loaded.opacities.data();
+        gs.sh_dc = loaded.sh_dc.data();
+        gs.sh_rest_f = loaded.sh_rest_f.empty() ? nullptr : loaded.sh_rest_f.data();
+        rast_.upload_gaussians(gs);
+        loaded_resume = true;
+        resumed_ = true;
+        res_sh = loaded.sh_degree;
+    } else {
+        const uint32_t init_P = static_cast<uint32_t>(scene_.points_xyz.size() / 3u);
+        if (init_P == 0u) {
+            throw std::runtime_error("Scene must have at least 1 init point and 1 training view");
+        }
+        std::vector<float> dist2;
+        compute_knn3_mean_dist2(ctx_, rast_, scene_.points_xyz.data(), init_P, dist2);
+
+        std::vector<float> scales(3u * init_P), rots(4u * init_P, 0.0f), ops(init_P),
+                           dc(3u * init_P), rest(45u * init_P, 0.0f);
+        const float init_logit = std::log(cfg_.pcd_init_opacity / (1.0f - cfg_.pcd_init_opacity));
+        for (uint32_t i = 0; i < init_P; ++i) {
+            const float log_s = std::log(std::sqrt(std::max(dist2[i], 1.0e-7f)));
+            scales[3u * i + 0u] = log_s;
+            scales[3u * i + 1u] = log_s;
+            scales[3u * i + 2u] = log_s;
+            rots[4u * i + 0u] = 1.0f;
+            ops[i] = init_logit;
+            dc[3u * i + 0u] = (scene_.points_rgb[3u * i + 0u] - 0.5f) / kShC0;
+            dc[3u * i + 1u] = (scene_.points_rgb[3u * i + 1u] - 0.5f) / kShC0;
+            dc[3u * i + 2u] = (scene_.points_rgb[3u * i + 2u] - 0.5f) / kShC0;
+        }
+
+        GaussianScene gs{};
+        gs.count = init_P;
+        gs.sh_degree = 0u;
+        gs.compact_box_mult = cfg_.compact_box_mult;
+        gs.means3D = scene_.points_xyz.data();
+        gs.scales_raw = scales.data();
+        gs.rotations = rots.data();
+        gs.opacities = ops.data();
+        gs.sh_dc = dc.data();
+        gs.sh_rest_f = rest.data();
+        rast_.upload_gaussians(gs);
+    }
+
+    trainer_ = std::make_unique<MetalTrainer>(ctx_, rast_);
+    trainer_->set_fp16_sh_moments(fp16_sh_moments);
+    if (cfg_.use_bilagrid) {
+        trainer_->init_bilagrid(static_cast<uint32_t>(scene_.train_views.size()));
+    } else if (cfg_.use_appearance) {
+        trainer_->init_appearance(static_cast<uint32_t>(scene_.train_views.size()));
+    }
+    if (loaded_resume) {
+        // Restore moments, raw unbaked scales/opacities (IGSR), and refined camera poses (IGSP)
+        // BEFORE building all_train_cams_, calling recompute_3d_filter(), or initializing pose_opt_.
+        if (!res_opt.empty()) {
+            if (trainer_->load_optimizer_state(res_opt, &res_cbm, &res_sh, &scene_.train_views)) {
+                rast_.set_compact_box_mult(res_cbm);
+                rast_.set_sh_degree(std::min(res_sh, cfg_.max_sh_degree));
+                if (res_iter == 0u) res_iter = trainer_->step();
+            }
+        }
+        iter_ = res_iter;
+        start_iter_ = res_iter;
+        // Skip stale progressive mips and advance RNG deterministically past resumed steps.
+        uint32_t quarter_end = 0u, half_end = 0u;
+        progressive_mip_ends(cfg_.iterations, quarter_end, half_end);
+        if (progressive_ && iter_ >= quarter_end) {
+            for (auto& v : scene_.train_views) {
+                v.image_chw_quarter = MetalBuffer{};
+                v.mask_chw_quarter = MetalBuffer{};
+                v.depth_f32_quarter = MetalBuffer{};
+            }
+            released_q_ = true;
+        }
+        if (progressive_ && iter_ >= half_end) {
+            for (auto& v : scene_.train_views) {
+                v.image_chw_half = MetalBuffer{};
+                v.mask_chw_half = MetalBuffer{};
+                v.depth_f32_half = MetalBuffer{};
+            }
+            released_h_ = true;
+        }
+        if (iter_ >= cfg_.densify_until_iter) {
+            released_st_ = true;
+        }
+        rng_.seed(42u + iter_ * 2654435761u);
+    }
 
     all_train_cams_.reserve(scene_.train_views.size());
     all_train_w_.reserve(scene_.train_views.size());
@@ -79,13 +163,6 @@ LiveTrainSession::LiveTrainSession(
     }
     recompute_3d_filter();
 
-    trainer_ = std::make_unique<MetalTrainer>(ctx_, rast_);
-    trainer_->set_fp16_sh_moments(fp16_sh_moments);
-    if (cfg_.use_bilagrid) {
-        trainer_->init_bilagrid(static_cast<uint32_t>(scene_.train_views.size()));
-    } else if (cfg_.use_appearance) {
-        trainer_->init_appearance(static_cast<uint32_t>(scene_.train_views.size()));
-    }
     density_ = std::make_unique<DensityManager>(ctx_, rast_, *trainer_);
     if (cfg_.opt_poses) {
         pose_opt_.init(scene_.train_views);
@@ -346,6 +423,10 @@ bool LiveTrainSession::step(uint32_t num_steps) {
             trainer_->flush_async();
             recompute_3d_filter();
         }
+        if (eval_every_ > 0u && !scene_.test_views.empty() &&
+            (iter % eval_every_ == 0u || iter == cfg_.iterations)) {
+            run_periodic_eval();
+        }
     }
 
     trainer_->flush_async();
@@ -355,10 +436,43 @@ bool LiveTrainSession::step(uint32_t num_steps) {
     return iter_ < cfg_.iterations;
 }
 
+void LiveTrainSession::run_periodic_eval() {
+    trainer_->flush_async();
+    rast_.flush_pending_texture();
+    double sum_psnr = 0.0, sum_ssim = 0.0;
+    size_t count = 0;
+    for (const auto& v : scene_.test_views) {
+        @autoreleasepool {
+            auto h = img_cache_.acquire_full_res(ctx_, v);
+            if (!h.img || !h.img->valid()) continue;
+            const MetalBuffer* mask_p = (h.mask && h.mask->valid()) ? h.mask : nullptr;
+            if (mask_p && h.valid_pixels == 0u) continue;
+            rast_.forward_training(v.camera, v.width, v.height, bg_, 1.0f, trainer_->pred_buf());
+            float p = 0.0f, s = 0.0f;
+            trainer_->eval_psnr_ssim(trainer_->pred_buf(), *h.img, v.width, v.height, p, s, mask_p, h.valid_pixels);
+            sum_psnr += double(p);
+            sum_ssim += double(s);
+            ++count;
+        }
+    }
+    if (count > 0u) {
+        eval_history_.push_back({
+            iter_,
+            static_cast<float>(sum_psnr / double(count)),
+            static_cast<float>(sum_ssim / double(count)),
+            count,
+        });
+    }
+}
+
 void LiveTrainSession::save_checkpoint(const std::string& model_dir) const {
     save_instantgs_metadata(model_dir, scene_, rast_.compact_box_mult(), cfg_.white_background, eval_split_);
-    const std::string ply_out = model_dir + "/point_cloud/iteration_" + std::to_string(iter_) + "/point_cloud.ply";
+    const std::string iter_dir = model_dir + "/point_cloud/iteration_" + std::to_string(iter_);
+    const std::string ply_out = iter_dir + "/point_cloud.ply";
     trainer_->export_ply(ply_out);
+    if (save_resume_) {
+        trainer_->save_optimizer_state(iter_dir + "/optimizer.bin", cfg_.opt_poses ? &scene_.train_views : nullptr);
+    }
 }
 
 void LiveTrainSession::export_splat(const std::string& path) const {

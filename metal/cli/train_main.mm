@@ -34,7 +34,8 @@ constexpr const char* kUsage =
     "[--lambda_dssim D] [--lambda_opacity_reg F] [--lambda_scale_reg F] "
     "[--max_gaussians K] [--prune_max_scale F] [--densify_until_iter N] "
     "[--batch_size B] [--progressive | --no_progressive] [--fp32_sh_moments] [--sh_degree D] "
-    "[--masks DIR|none] [--alpha_masks] [--invert_masks] [--no_undistort] "
+    "[--masks DIR|none] [--alpha_masks] [--invert_masks] [--no_undistort] [--native_pp] "
+    "[--eval_every N] [--resume DIR|PLY] [--save_resume] "
     "[--appearance] [--appearance_lr F] [--appearance_reg F] "
     "[--mip_splatting | --no_mip_splatting] [--mip_3d_filter_size F] [--filter_2d_var F] "
     "[--depths DIR|none] [--depth_mode inv|metric|pearson|pearson_disp] "
@@ -100,8 +101,10 @@ EvalMetrics eval_views_metrics(
 
 int main(int argc, char** argv) {
     try {
-        std::string source_path, model_path;
+        std::string source_path, model_path, resume_path;
         std::string export_splat_path, export_spz_path, export_sog_path, export_mesh_path, export_usdz_path;
+        uint32_t eval_every = 0u;
+        bool save_resume = false;
         uint32_t sog_palette = 0;
         uint32_t decimate_count = 0;
         uint32_t mesh_res = 256;
@@ -146,6 +149,14 @@ int main(int argc, char** argv) {
                 load_opts.invert_masks = true;
             } else if (a == "--no_undistort") {
                 load_opts.undistort = false;
+            } else if (a == "--native_pp") {
+                load_opts.native_principal_point = true;
+            } else if (a == "--eval_every") {
+                eval_every = static_cast<uint32_t>(std::max(0, std::stoi(next())));
+            } else if (a == "--resume") {
+                resume_path = next();
+            } else if (a == "--save_resume") {
+                save_resume = true;
             } else if (a == "--low_vram") {
                 load_opts.image_cache_mb = 384;
             } else if (a == "--image_cache_mb") {
@@ -362,7 +373,7 @@ int main(int argc, char** argv) {
                         scene.train_views[0].width_quarter, scene.train_views[0].height_quarter);
         }
 
-        if (init_P == 0u || scene.train_views.empty()) {
+        if (scene.train_views.empty() || (resume_path.empty() && init_P == 0u)) {
             throw std::runtime_error("Scene must have at least 1 init point and 1 training view");
         }
 
@@ -379,35 +390,86 @@ int main(int argc, char** argv) {
             igs_metal::compute_structure_tensor_map(ctx, img_buf, vw, vh, st_maps[lvl][vi], mask_buf);
         };
 
-        std::vector<float> dist2;
-        igs_metal::compute_knn3_mean_dist2(ctx, rast, scene.points_xyz.data(), init_P, dist2);
+        std::string res_ply, res_opt;
+        uint32_t res_iter = 0u;
+        float res_cbm = cfg.compact_box_mult;
+        uint32_t res_sh = 0u;
+        if (!resume_path.empty()) {
+            if (!igs_metal::resolve_resume_checkpoint(resume_path, res_ply, res_opt, res_iter)) {
+                throw std::runtime_error("Could not locate point_cloud.ply in --resume path: " + resume_path);
+            }
+            igs_metal::OwnedGaussianData loaded;
+            igs_metal::load_ply_gaussians(res_ply, loaded);
+            if (loaded.count == 0u) {
+                throw std::runtime_error("Resume PLY contains 0 Gaussians: " + res_ply);
+            }
+            igs_metal::GaussianScene gs{};
+            gs.count = loaded.count;
+            gs.sh_degree = loaded.sh_degree;
+            gs.compact_box_mult = cfg.compact_box_mult;
+            gs.means3D = loaded.means3D.data();
+            gs.scales_raw = loaded.scales_raw.data();
+            gs.rotations = loaded.rotations.data();
+            gs.opacities = loaded.opacities.data();
+            gs.sh_dc = loaded.sh_dc.data();
+            gs.sh_rest_f = loaded.sh_rest_f.empty() ? nullptr : loaded.sh_rest_f.data();
+            rast.upload_gaussians(gs);
+            res_sh = loaded.sh_degree;
+        } else {
+            std::vector<float> dist2;
+            igs_metal::compute_knn3_mean_dist2(ctx, rast, scene.points_xyz.data(), init_P, dist2);
 
-        std::vector<float> scales(3u * init_P), rots(4u * init_P), ops(init_P),
-                           dc(3u * init_P), rest(45u * init_P, 0.0f);
-        const float init_logit = std::log(cfg.pcd_init_opacity / (1.0f - cfg.pcd_init_opacity));
-        for (uint32_t i = 0; i < init_P; ++i) {
-            const float log_s = std::log(std::sqrt(std::max(dist2[i], 1.0e-7f)));
-            scales[3u * i + 0u] = log_s;
-            scales[3u * i + 1u] = log_s;
-            scales[3u * i + 2u] = log_s;
-            rots[4u * i + 0u] = 1.0f;
-            ops[i] = init_logit;
-            dc[3u * i + 0u] = (scene.points_rgb[3u * i + 0u] - 0.5f) / kShC0;
-            dc[3u * i + 1u] = (scene.points_rgb[3u * i + 1u] - 0.5f) / kShC0;
-            dc[3u * i + 2u] = (scene.points_rgb[3u * i + 2u] - 0.5f) / kShC0;
+            std::vector<float> scales(3u * init_P), rots(4u * init_P), ops(init_P),
+                               dc(3u * init_P), rest(45u * init_P, 0.0f);
+            const float init_logit = std::log(cfg.pcd_init_opacity / (1.0f - cfg.pcd_init_opacity));
+            for (uint32_t i = 0; i < init_P; ++i) {
+                const float log_s = std::log(std::sqrt(std::max(dist2[i], 1.0e-7f)));
+                scales[3u * i + 0u] = log_s;
+                scales[3u * i + 1u] = log_s;
+                scales[3u * i + 2u] = log_s;
+                rots[4u * i + 0u] = 1.0f;
+                ops[i] = init_logit;
+                dc[3u * i + 0u] = (scene.points_rgb[3u * i + 0u] - 0.5f) / kShC0;
+                dc[3u * i + 1u] = (scene.points_rgb[3u * i + 1u] - 0.5f) / kShC0;
+                dc[3u * i + 2u] = (scene.points_rgb[3u * i + 2u] - 0.5f) / kShC0;
+            }
+
+            igs_metal::GaussianScene gs{};
+            gs.count = init_P;
+            gs.sh_degree = 0u;
+            gs.compact_box_mult = cfg.compact_box_mult;
+            gs.means3D = scene.points_xyz.data();
+            gs.scales_raw = scales.data();
+            gs.rotations = rots.data();
+            gs.opacities = ops.data();
+            gs.sh_dc = dc.data();
+            gs.sh_rest_f = rest.data();
+            rast.upload_gaussians(gs);
         }
 
-        igs_metal::GaussianScene gs{};
-        gs.count = init_P;
-        gs.sh_degree = 0u;
-        gs.compact_box_mult = cfg.compact_box_mult;
-        gs.means3D = scene.points_xyz.data();
-        gs.scales_raw = scales.data();
-        gs.rotations = rots.data();
-        gs.opacities = ops.data();
-        gs.sh_dc = dc.data();
-        gs.sh_rest_f = rest.data();
-        rast.upload_gaussians(gs);
+        igs_metal::MetalTrainer trainer(ctx, rast);
+        trainer.set_fp16_sh_moments(fp16_sh);
+        if (cfg.use_bilagrid) {
+            trainer.init_bilagrid(static_cast<uint32_t>(scene.train_views.size()));
+        } else if (cfg.use_appearance) {
+            trainer.init_appearance(static_cast<uint32_t>(scene.train_views.size()));
+        }
+        bool loaded_opt = false;
+        if (!resume_path.empty()) {
+            // Restore moments, raw unbaked scales/opacities (IGSR), and refined camera poses (IGSP)
+            // BEFORE building all_train_cams, calling recompute_3d_filter(), or initializing pose_opt.
+            if (!res_opt.empty()) {
+                loaded_opt = trainer.load_optimizer_state(res_opt, &res_cbm, &res_sh, &scene.train_views);
+                if (loaded_opt) {
+                    rast.set_compact_box_mult(res_cbm);
+                    rast.set_sh_degree(std::min(res_sh, cfg.max_sh_degree));
+                    if (res_iter == 0u) res_iter = trainer.step();
+                }
+            }
+            std::printf("Resumed from %s at iter %u (gaussians=%u, sh=%u, opt=%s)\n",
+                        res_ply.c_str(), res_iter, rast.gaussian_count(), rast.sh_degree(),
+                        loaded_opt ? "restored" : "reset");
+        }
 
         std::vector<igs_metal::CameraParams> all_train_cams;
         std::vector<uint32_t> all_train_w, all_train_h;
@@ -426,13 +488,6 @@ int main(int argc, char** argv) {
         };
         recompute_3d_filter();
 
-        igs_metal::MetalTrainer trainer(ctx, rast);
-        trainer.set_fp16_sh_moments(fp16_sh);
-        if (cfg.use_bilagrid) {
-            trainer.init_bilagrid(static_cast<uint32_t>(scene.train_views.size()));
-        } else if (cfg.use_appearance) {
-            trainer.init_appearance(static_cast<uint32_t>(scene.train_views.size()));
-        }
         igs_metal::DensityManager density(ctx, rast, trainer);
         igs_metal::CameraPoseOptimizer pose_opt;
         if (cfg.opt_poses) {
@@ -443,7 +498,7 @@ int main(int argc, char** argv) {
         igs_metal::LossConfig loss_cfg{cfg.lambda_l1, cfg.lambda_dssim, cfg.lambda_l2, 1e-4f, 9e-4f, cfg.use_ssim_11x11};
 
         const auto t_init = std::chrono::steady_clock::now();
-        std::mt19937 rng(42);
+        std::mt19937 rng(42u + res_iter * 2654435761u);
         std::uniform_int_distribution<size_t> view_dist(0, scene.train_views.size() - 1);
         std::uniform_real_distribution<float> bg_jitter(-1.0f, 1.0f);
 
@@ -452,8 +507,30 @@ int main(int argc, char** argv) {
         const uint32_t mip_freeze_iter = static_cast<uint32_t>(float(cfg.iterations) * cfg.mip_freeze_fraction);
         int prev_lvl = -1;
         bool released_q = false, released_h = false, released_st = false;
+        if (!resume_path.empty()) {
+            if (progressive && res_iter >= quarter_end) {
+                for (auto& v : scene.train_views) {
+                    v.image_chw_quarter = igs_metal::MetalBuffer{};
+                    v.mask_chw_quarter = igs_metal::MetalBuffer{};
+                    v.depth_f32_quarter = igs_metal::MetalBuffer{};
+                }
+                released_q = true;
+            }
+            if (progressive && res_iter >= half_end) {
+                for (auto& v : scene.train_views) {
+                    v.image_chw_half = igs_metal::MetalBuffer{};
+                    v.mask_chw_half = igs_metal::MetalBuffer{};
+                    v.depth_f32_half = igs_metal::MetalBuffer{};
+                }
+                released_h = true;
+            }
+            if (res_iter >= cfg.densify_until_iter) {
+                released_st = true;
+            }
+        }
 
-        for (uint32_t iter = 1; iter <= cfg.iterations; ++iter) @autoreleasepool {
+        const uint32_t start_iter = resume_path.empty() ? 1u : (res_iter + 1u);
+        for (uint32_t iter = start_iter; iter <= cfg.iterations; ++iter) @autoreleasepool {
             rast.set_sh_degree(igs_metal::sh_degree_at_iter(iter, cfg));
             rast.set_compact_box_mult(igs_metal::compact_box_mult_at_iter(iter, cfg));
 
@@ -680,7 +757,7 @@ int main(int argc, char** argv) {
                 recompute_3d_filter();
             }
 
-            if (iter == 1 || iter % 100 == 0 || iter == cfg.iterations) {
+            if (iter == start_iter || iter % 100 == 0 || iter == cfg.iterations) {
                 trainer.flush_async();
                 const double elapsed = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - t_init).count();
@@ -689,6 +766,14 @@ int main(int argc, char** argv) {
                             rast.gaussian_count(), rast.sh_degree(), rast.compact_box_mult(),
                             lvl, B, elapsed);
                 (void)res;
+            }
+            if (eval_every > 0u && !scene.test_views.empty() &&
+                (iter % eval_every == 0u || iter == cfg.iterations)) {
+                trainer.flush_async();
+                const EvalMetrics em = eval_views_metrics(ctx, rast, trainer, img_cache, scene.test_views, bg);
+                std::printf("  [EVAL iter=%u] test_PSNR=%.2f dB  test_SSIM=%.4f (%zu views)\n",
+                            iter, em.psnr, em.ssim, em.evaluated_views);
+                std::fflush(stdout);
             }
         }
 
@@ -704,8 +789,9 @@ int main(int argc, char** argv) {
 
         std::printf("\nTraining complete (final gaussians=%u, peak_rss=%.1f MB)\n",
                     rast.gaussian_count(), peak_rss_mb());
+        const double train_iters_run = (cfg.iterations >= start_iter) ? double(cfg.iterations - start_iter + 1u) : 0.0;
         std::printf("  Timings   : load=%.2fs  init=%.2fs  train=%.2fs (%.1f it/s)  total=%.2fs\n",
-                    load_s, init_s, train_s, train_s > 0.0 ? double(cfg.iterations) / train_s : 0.0, total_s);
+                    load_s, init_s, train_s, train_s > 0.0 ? train_iters_run / train_s : 0.0, total_s);
         std::printf("  Train     : PSNR=%.2f dB  SSIM=%.4f (%zu views)\n",
                     train_m.psnr, train_m.ssim, train_m.evaluated_views);
         if (!scene.test_views.empty()) {
@@ -723,10 +809,17 @@ int main(int argc, char** argv) {
         }
 
         igs_metal::save_instantgs_metadata(model_path, scene, rast.compact_box_mult(), cfg.white_background, load_opts.eval_split);
-        const std::string ply_out = model_path + "/point_cloud/iteration_" + std::to_string(cfg.iterations) + "/point_cloud.ply";
+        const std::string iter_dir = model_path + "/point_cloud/iteration_" + std::to_string(cfg.iterations);
+        const std::string ply_out = iter_dir + "/point_cloud.ply";
         trainer.export_ply(ply_out);
         const double ply_mb = double(std::filesystem::file_size(ply_out)) / (1024.0 * 1024.0);
         std::printf("Saved checkpoint to %s (%.2f MB)\n", ply_out.c_str(), ply_mb);
+        if (save_resume) {
+            const std::string opt_out = iter_dir + "/optimizer.bin";
+            trainer.save_optimizer_state(opt_out, cfg.opt_poses ? &scene.train_views : nullptr);
+            const double opt_mb = double(std::filesystem::file_size(opt_out)) / (1024.0 * 1024.0);
+            std::printf("Saved optimizer state to %s (%.2f MB)\n", opt_out.c_str(), opt_mb);
+        }
         igs_metal::OwnedGaussianData decimated_data;
         igs_metal::ExportGaussianData decimated_view{};
         const bool use_decimated = (decimate_count > 0u && decimate_count < rast.gaussian_count());

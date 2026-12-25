@@ -299,7 +299,8 @@ void test_ssim11_loss_and_grads(MetalContext& ctx) {
         const double rel_err = std::sqrt(num_err2 / std::max(1.0e-18, nn));
         std::printf("  %-18s base=%.5f  fwd_err=%.2e  ref_rel=%.2e  fd_cos=%.6f  fd_rel=%.2e\n",
                     label, base_loss, fwd_err, ref_rel, cos_sim, rel_err);
-        check(ref_rel < 1.0e-4, std::string(label) + " CPU ref relative error too high: " + std::to_string(ref_rel));
+        // Allow 2.5e-4 for FP16 intermediate ssim_dm_ scratch buffer quantization.
+        check(ref_rel < 2.5e-4, std::string(label) + " CPU ref relative error too high: " + std::to_string(ref_rel));
         check(cos_sim > 0.999, std::string(label) + " cosine similarity too low: " + std::to_string(cos_sim));
         check(rel_err < 2.0e-2, std::string(label) + " relative error too high: " + std::to_string(rel_err));
     };

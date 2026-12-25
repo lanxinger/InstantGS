@@ -265,6 +265,8 @@ struct ConfigureInspectorView: View {
                         }
                         Toggle("Lens Undistortion", isOn: $vm.params.undistort)
                             .font(.caption)
+                        Toggle("Native Principal Point (cx, cy)", isOn: $vm.params.nativePrincipalPoint)
+                            .font(.caption)
                         TextField("Masks dir (blank = auto, 'none' = off)", text: $vm.params.masksDir)
                             .textFieldStyle(.roundedBorder)
                             .font(.caption2.monospaced())
@@ -342,6 +344,20 @@ struct ConfigureInspectorView: View {
                                 Stepper("Batch Size: \(vm.params.batchSize == 0 ? "Auto" : "\(vm.params.batchSize)")",
                                         value: $vm.params.batchSize, in: 0...8, step: 1)
                                     .font(.caption2)
+                                Stepper("Test Eval Interval: \(vm.params.evalEvery == 0 ? "Off" : "every \(vm.params.evalEvery)")",
+                                        value: $vm.params.evalEvery, in: 0...5000, step: 250)
+                                    .font(.caption2)
+                                Toggle("Save Optimizer State for Resume", isOn: $vm.params.saveResume)
+                                    .font(.caption2)
+                                HStack(spacing: 6) {
+                                    TextField("Resume checkpoint dir/PLY (optional)", text: $vm.params.resumePath)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.caption2.monospaced())
+                                    Button("Browse…") {
+                                        vm.chooseResumeCheckpoint()
+                                    }
+                                    .controlSize(.mini)
+                                }
                             }
                             .padding(.top, 4)
                         }

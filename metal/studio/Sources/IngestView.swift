@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct IngestCanvasView: View {
     @ObservedObject var vm: StudioViewModel
     @State private var isDropTargeted = false
+    @State private var showMaskOverlay = true
 
     var body: some View {
         ScrollView {
@@ -119,10 +120,25 @@ struct IngestCanvasView: View {
                             .font(.subheadline)
 
                         if !pr.previewImagePaths.isEmpty {
+                            let hasAvailableMasks = pr.hasMasks || !vm.preprocessedMasksDir.isEmpty
+                            if hasAvailableMasks {
+                                HStack {
+                                    Toggle(isOn: $showMaskOverlay) {
+                                        Label("Mask Overlay", systemImage: "theatermasks")
+                                            .font(.caption2.weight(.medium))
+                                    }
+                                    .toggleStyle(.switch)
+                                    .controlSize(.mini)
+                                    Spacer()
+                                }
+                            }
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
                                     ForEach(pr.previewImagePaths, id: \.self) { imgPath in
-                                        ThumbnailTile(path: imgPath)
+                                        ThumbnailTile(
+                                            path: imgPath,
+                                            masksDir: showMaskOverlay ? vm.effectiveMasksDirForPreview(probe: pr) : ""
+                                        )
                                     }
                                 }
                             }
@@ -199,14 +215,24 @@ struct IngestCanvasView: View {
 
 private struct ThumbnailTile: View {
     let path: String
+    let masksDir: String
     @State private var img: NSImage?
+    @State private var maskImg: NSImage?
 
     var body: some View {
-        Group {
+        ZStack {
             if let img {
                 Image(nsImage: img)
                     .resizable()
                     .scaledToFill()
+                if let maskImg {
+                    Image(nsImage: maskImg)
+                        .resizable()
+                        .scaledToFill()
+                        .colorMultiply(Color(red: 0.15, green: 0.95, blue: 0.65))
+                        .opacity(0.42)
+                        .blendMode(.screen)
+                }
             } else {
                 Color.white.opacity(0.06)
                     .overlay(ProgressView().controlSize(.mini))
@@ -214,19 +240,45 @@ private struct ThumbnailTile: View {
         }
         .frame(width: 112, height: 76)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.white.opacity(0.12), lineWidth: 1))
-        .task(id: path) {
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(maskImg != nil ? Color.igsAccent.opacity(0.65) : Color.white.opacity(0.12), lineWidth: 1)
+        )
+        .task(id: "\(path)|\(masksDir)") {
             let p = path
-            let loaded = await Task.detached(priority: .utility) { () -> NSImage? in
-                guard let full = NSImage(contentsOfFile: p) else { return nil }
+            let md = masksDir
+            let result = await Task.detached(priority: .utility) { () -> (NSImage?, NSImage?) in
+                guard let full = NSImage(contentsOfFile: p) else { return (nil, nil) }
                 let target = NSSize(width: 224, height: 152)
                 let thumb = NSImage(size: target)
                 thumb.lockFocus()
                 full.draw(in: NSRect(origin: .zero, size: target), from: .zero, operation: .copy, fraction: 1.0)
                 thumb.unlockFocus()
-                return thumb
+
+                var mThumb: NSImage? = nil
+                if !md.isEmpty {
+                    let stem = URL(fileURLWithPath: p).deletingPathExtension().lastPathComponent
+                    let baseName = URL(fileURLWithPath: p).lastPathComponent
+                    let fm = FileManager.default
+                    let cands = [
+                        "\(md)/\(stem).png",
+                        "\(md)/\(baseName).png",
+                        "\(md)/\(stem).jpg",
+                        "\(md)/\(baseName)",
+                    ]
+                    if let mPath = cands.first(where: { fm.isReadableFile(atPath: $0) }),
+                       let mFull = NSImage(contentsOfFile: mPath) {
+                        let mt = NSImage(size: target)
+                        mt.lockFocus()
+                        mFull.draw(in: NSRect(origin: .zero, size: target), from: .zero, operation: .copy, fraction: 1.0)
+                        mt.unlockFocus()
+                        mThumb = mt
+                    }
+                }
+                return (thumb, mThumb)
             }.value
-            img = loaded
+            img = result.0
+            maskImg = result.1
         }
     }
 }

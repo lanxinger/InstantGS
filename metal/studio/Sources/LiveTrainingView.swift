@@ -169,11 +169,21 @@ struct LiveChartsStripView: View {
                         .interpolationMethod(.catmullRom)
                 }
             }
-            chartCard("Train PSNR (dB)", color: .igsAccent) {
-                Chart(vm.metricsHistory) { s in
-                    LineMark(x: .value("Iter", s.iteration), y: .value("PSNR", s.psnr))
-                        .foregroundStyle(Color.igsAccent)
-                        .interpolationMethod(.catmullRom)
+            chartCard("PSNR (dB)", color: .igsAccent) {
+                Chart {
+                    ForEach(vm.metricsHistory) { s in
+                        LineMark(x: .value("Iter", s.iteration), y: .value("PSNR", s.psnr))
+                            .foregroundStyle(Color.igsAccent)
+                            .interpolationMethod(.catmullRom)
+                    }
+                    ForEach(vm.evalCurveHistory) { e in
+                        LineMark(x: .value("Iter", e.iteration), y: .value("Test PSNR", e.testPSNR))
+                            .foregroundStyle(Color.yellow)
+                            .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 2]))
+                        PointMark(x: .value("Iter", e.iteration), y: .value("Test PSNR", e.testPSNR))
+                            .foregroundStyle(Color.yellow)
+                            .symbolSize(18)
+                    }
                 }
             }
             chartCard("Gaussians", color: .igsAccentBlue) {

@@ -102,8 +102,8 @@ inline PreprocessUniforms make_preprocess_uniforms(
     u.limy = IGS_FRUSTUM_GUARD * cam.tan_fovy;
     u.focal_x = static_cast<float>(width) / (2.0f * cam.tan_fovx);
     u.focal_y = static_cast<float>(height) / (2.0f * cam.tan_fovy);
-    u.image_centre_x = 0.5f * static_cast<float>(width - 1u);
-    u.image_centre_y = 0.5f * static_cast<float>(height - 1u);
+    u.image_centre_x = camera_cx_px(cam, width);
+    u.image_centre_y = camera_cy_px(cam, height);
     u.last_pixel_x = static_cast<float>(width - 1u);
     u.last_pixel_y = static_cast<float>(height - 1u);
     u.compact_box_mult = compact_box_mult;
@@ -2127,11 +2127,12 @@ RenderTimings MetalRasterizer::render_temporal_to_textures(
     tu.far_z = std::max(far_z, tu.near_z + 1.0f);
     tu.focal_x = static_cast<float>(width) / (2.0f * cam.tan_fovx);
     tu.focal_y = static_cast<float>(height) / (2.0f * cam.tan_fovy);
-    tu.cx = 0.5f * static_cast<float>(width - 1u);
-    tu.cy = 0.5f * static_cast<float>(height - 1u);
+    tu.cx = camera_cx_px(cam, width);
+    tu.cy = camera_cy_px(cam, height);
     tu.prev_focal_x = static_cast<float>(width) / (2.0f * prev_cam.tan_fovx);
     tu.prev_focal_y = static_cast<float>(height) / (2.0f * prev_cam.tan_fovy);
-    tu.prev_cx = tu.cx; tu.prev_cy = tu.cy;
+    tu.prev_cx = camera_cx_px(prev_cam, width);
+    tu.prev_cy = camera_cy_px(prev_cam, height);
     tu.jitter_x = jitter_x; tu.jitter_y = jitter_y;
     std::memcpy(tu.cur_c2w, cur_c2w, sizeof(tu.cur_c2w));
     std::memcpy(tu.prev_w2c, prev_w2c, sizeof(tu.prev_w2c));

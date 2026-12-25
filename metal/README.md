@@ -17,7 +17,7 @@ All Metal port code lives under `metal/` (plus `CMakeLists.txt` and ImGui's Meta
 | `metal/cli/` | Unified COLMAP (`.bin`/`.txt`/`points3D.ply`) + Nerfstudio/Instant-NGP `transforms.json` loader (lens undistortion, binary/alpha masks, conservative mask mips, `ViewImageCache` LRU) and standalone `instantgs-train` CLI |
 | `metal/viewer/` | Native `instantgs-viewer` (Splats / Depth / Initial Points / Ellipsoids, double-buffered texture ring, **MetalFX Spatial & Temporal** upscaling `--upscale` / `--upscale_mode spatial\|temporal`, `MTLSharedEvent` GPU-to-GPU sync, direct `.spz`/`.splat`/`.ply` opening, drag-and-drop hot-reload, exposure/gamma controls, `[B]` keyframe path editor + `--keyframes`, camera frustums, headless PNG & MP4 export, zero-copy live training with masks/appearance/bilagrid/2DGS/low-VRAM, live loss/PSNR sparkline, split-screen GT comparison, `[M]` Quant8/FP32 toggle, VRAM readout, opacity/scale filters) |
 | `metal/homebrew/` | Homebrew formula (`instantgs-metal.rb`) for macOS arm64 |
-| `metal/tests/` | Eleven native verification & benchmark suites (Phases 1–4 + Waves 5–11) and Python/PyTorch MPS tests |
+| `metal/tests/` | Fourteen native verification & benchmark suites (Phases 1–4 + Waves 5–14) and Python/PyTorch MPS tests |
 | `metal/macos/` | Native macOS `InstantGS.app` bundle (`Info.plist`, `build_app_bundle.sh` icon generator + ad-hoc signing) |
 | `metal/studio/` | Native **SwiftUI + Metal 4.1** macOS Studio app (`InstantGSStudio.app`) covering the full pipeline from input ingest & DA3/video preprocessing to live training, charts, editing, and multi-format exports |
 | `metal/common/` | Pure-C++ InstantGS block-quantized `sh_rest` encoder/decoder, `.splat` / Niantic `.spz` v2 exporters & loaders, and GPU TSDF + Marching Tetrahedra `.obj` / `.glb` / `.usdz` mesh exporter |
@@ -142,6 +142,10 @@ Example:
 | `--alpha_masks` | off | Extract validity mask from RGBA alpha channel (un-premultiplies RGB) |
 | `--invert_masks` | off | Invert binary/alpha masks (`0` = valid, `255` = ignore) |
 | `--no_undistort` | off | Disable automatic lens undistortion and use pinhole approximation |
+| `--native_pp` | off | Keep off-center `(cx, cy)` principal point natively in projection instead of remapping pinhole images |
+| `--eval_every N` | `0` (off) | Evaluate held-out test PSNR & `11×11` SSIM every `N` iterations |
+| `--resume DIR\|PLY` | off | Resume training from a model folder, iteration directory, or `point_cloud.ply` (restores `optimizer.bin` if present) |
+| `--save_resume` | off | Save `optimizer.bin` (FP16/FP32 moments, step, optional BilaGrid/appearance state) alongside `point_cloud.ply` |
 | `--appearance` | off | Enable per-camera 3×4 affine color compensation (`--appearance_lr`, `--appearance_reg`) |
 | `--mip_splatting` | off | Enable 3D Mip-Splatting smoothing filter (baked into exported `.ply`/`.splat`/`.spz`) |
 | `--mip_3d_filter_size` | `0.2` | 3D smoothing filter kernel variance multiplier |
@@ -232,9 +236,9 @@ cmake --build build -j --target instantgs-studio instantgs-studio-test
 open build/InstantGSStudio.app
 ```
 
-- **1. Ingest**: drag-and-drop or browse videos (`.mov`/`.mp4`), COLMAP, Polycam, ARKit / Nerfstudio `transforms.json`, or trained splat scenes (`.sog`/`.spz`/`.splat`/`.ply` / model folder); auto-probing with thumbnail filmstrip, workspace dataset quick-open, video extraction controls, Depth Anything V3 mono-depth runner (`capture_to_splat.py`), and **BiRefNet foreground auto-masking** (`auto_mask.py` with `BiRefNet`, `BiRefNet_lite`, and `BiRefNet_HR` presets, resolution/threshold/dilate/erode controls).
-- **2. Configure**: 5 tuned presets (*Fast Preview*, *Balanced 3DGS*, *High Quality (7k)*, *Surface & Mesh 2DGS*, *Compact MCMC*), Quality Profile (`Auto` / `Fast` / `Quality`), `11×11` Gaussian D-SSIM toggle, Standard-3DGS tail annealing (`cbm → 1.0`), resolution/SH/progressive/low-VRAM controls, Mip-Splatting, Bilateral Grid, affine appearance, 2DGS + normal + Welford L2 depth distortion, gradient-weighted MCMC, depth supervision, and lens undistortion/masks.
-- **3. Live Train**: zero-copy Metal 4.1 `MTKView` viewport (`RGB` / `Depth` + pixel-locked draggable `Split GT` compare), floating `.ultraThinMaterial` HUD, live SwiftUI `Charts` (Loss / PSNR / Gaussian count), KPI tiles & ETA, Pause/Resume (`Space`), and on-demand GPU Train/Test PSNR & 11×11 SSIM evaluation.
+- **1. Ingest**: drag-and-drop or browse videos (`.mov`/`.mp4`), COLMAP, Polycam, ARKit / Nerfstudio `transforms.json`, or trained splat scenes (`.sog`/`.spz`/`.splat`/`.ply` / model folder); auto-probing with thumbnail filmstrip + **BiRefNet mask overlay preview** toggle, workspace dataset quick-open, video extraction controls, Depth Anything V3 mono-depth runner (`capture_to_splat.py`), and **BiRefNet foreground auto-masking** (`auto_mask.py` with `BiRefNet`, `BiRefNet_lite`, and `BiRefNet_HR` presets, resolution/threshold/dilate/erode controls).
+- **2. Configure**: 5 tuned presets (*Fast Preview*, *Balanced 3DGS*, *High Quality (7k)*, *Surface & Mesh 2DGS*, *Compact MCMC*), Quality Profile (`Auto` / `Fast` / `Quality`), `11×11` Gaussian D-SSIM toggle, Standard-3DGS tail annealing (`cbm → 1.0`), resolution/SH/progressive/low-VRAM controls, Mip-Splatting, Bilateral Grid, affine appearance, 2DGS + normal + Welford L2 depth distortion, gradient-weighted MCMC, depth supervision, lens undistortion/masks, **Native Principal Point `(cx, cy)`**, periodic test eval interval (`--eval_every`), and checkpoint **Resume / Save Optimizer State**.
+- **3. Live Train**: zero-copy Metal 4.1 `MTKView` viewport (`RGB` / `Depth` + pixel-locked draggable `Split GT` compare), floating `.ultraThinMaterial` HUD, live SwiftUI `Charts` (Loss / Train + periodic Test PSNR / Gaussian count), KPI tiles & ETA, Pause/Resume (`Space`), and on-demand GPU Train/Test PSNR & 11×11 SSIM evaluation.
 - **4. Inspect & Edit**: seamless Live → Edit handoff (baking 3D Mip & 2DGS flattening), FP16 compact toggle (`24 B/G`), Splat Scale / FOV sliders, PCA Auto-Level, Recenter, Scale/Rotate, AABB & Sphere crops, GPU Morton decimation, 10-level Undo/Redo (`Cmd+Z` / `Cmd+Shift+Z`), turntable, and 1080p PNG snapshots.
 - **5. Export Studio**: batch or single export to PlayCanvas **SOG v3**, Scaniverse **SPZ v2**, `.splat`, full PLY checkpoint (or standalone `.ply`), and photo-projected TSDF textured `.usdz` / `.glb` / `.obj` meshes, with inline **Quick Look**, **Reveal in Finder**, and **Copy Path**.
 
@@ -427,6 +431,26 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (macOS 27.4 / Metal 4.1) usi
 
 *Note: Scaling `iters > 8000` to ~9 structure-densify waves (`structure_densification_interval = 1000` @ 15k / `1600` @ 30k, `densification_interval = 200`, `max_growth_ratio_per_step = 0.25`) keeps `15k` runs under `900k` splats at `88–109 it/s` with zero overfitting on `playroom` (`30.54 dB / 0.9124`).*
 
+### Wave 14: Native Principal Point, Checkpoint Resume, Periodic Eval, Mask Overlay & FP16 `ssim_dm_`
+- **Native off-center `(cx, cy)` (`--native_pp`)**: Skips pinhole image recentering/border masking when enabled and applies `cx_offset_frac`/`cy_offset_frac` directly across rasterizer preprocess, temporal G-buffer, densification frequency stats, and 2DGS normal consistency (default stays `false` for full backward compatibility).
+- **Checkpoint resume (`--resume DIR|PLY`, `--save_resume`)**: Saves/restores `optimizer.bin` (`IGSO` binary header, step, FP16/FP32 `sh_rest` moments, `compact_box_mult`, `sh_degree`, and optional `IGSB` BilaGrid / `IGSA` appearance tail) alongside `point_cloud.ply` in both CLI and `InstantGSStudio.app`.
+- **Periodic test evaluation (`--eval_every N`)**: Streams held-out test PSNR & `11×11` SSIM checkpoints during training and plots them directly over the Train PSNR curve in Studio `LiveChartsStripView`.
+- **Studio mask overlay preview**: Adds a live translucent emerald mask overlay toggle in `IngestView.swift`'s thumbnail filmstrip (`masks/` or BiRefNet output dir).
+- **FP16 `ssim_dm_` scratch buffer**: Halves `11×11` D-SSIM intermediate adjoint VRAM/bandwidth (`-21 MB` peak RSS on `playroom 7k` @ `1264×832`, identical `95.5 it/s` throughput, `ref_rel <= 1.0e-4`).
+
+Measured on **Apple M4 Pro (24 GB unified memory)** (`7,000` iters Quality `-r 1 --eval --eval_every 1000 --save_resume`, native-GT `cbm=1.0`, AlexNet LPIPS on PyTorch MPS):
+
+| Scene | Native Res | Final P | Train (s) | it/s | Peak RSS | Self-Eval PSNR / SSIM | Native-GT PSNR / SSIM | Test LPIPS (Alex) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `playroom` | 1264×832 | 873,977 | 73.60* | 95.1* | 1,739.4 MB | 30.10 / 0.9027 | **30.33 / 0.9099** | **0.1771** |
+| `truck` | 979×546 | 995,017 | 93.53* | 74.8* | 1,730.5 MB | 24.28 / 0.8719 | **24.30 / 0.8726** | **0.1150** |
+| `train` | 980×545 | 1,286,927 | 118.89* | 58.9* | 2,162.0 MB | 20.61 / 0.8038 | **20.63 / 0.8047** | **0.1791** |
+| `drjohnson` | 1332×876 | 1,352,989 | 100.91* | 69.4* | 2,549.3 MB | 29.32 / 0.9024 | **29.37 / 0.9047** | **0.2024** |
+
+*\*Train time includes 7 full test-set evaluations (`--eval_every 1000`). Without `--eval_every`, `playroom 7k` runs in `73.30s` (`95.5 it/s`, `1,735.6 MB` peak RSS).*
+
+*Real-scene CLI `--resume` smoke test on `playroom` (`873,977` G, `7000 → 7020`): restored `optimizer.bin` cleanly in `0.22s`, completed 20 steps in `0.36s` (`1,558.2 MB` peak RSS, `30.05 dB / 0.9025` test).*
+
 ### Releases & Continuous Integration
 - Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.8.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.8.0-metal) (`instantgs-metal-v0.8.0-macos-arm64.tar.gz`, `InstantGSStudio-v0.8.0-macos-arm64.app.zip`, `InstantGS-v0.8.0-macos-arm64.app.zip`, `instantgs_metal-0.8.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
@@ -446,6 +470,7 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (macOS 27.4 / Metal 4.1) usi
 ./build/instantgs-metal-wave11-test
 ./build/instantgs-metal-wave12-test
 ./build/instantgs-metal-wave13-test
+./build/instantgs-metal-wave14-test
 ./build/instantgs-studio-test
 ```
 

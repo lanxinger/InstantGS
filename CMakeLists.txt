@@ -224,6 +224,13 @@ if(INSTANTGS_BUILD_TESTS)
     )
     target_compile_options(instantgs-metal-wave13-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(instantgs-metal-wave13-test PRIVATE instantgs_metal)
+
+    # Wave 14 verification executable (native principal point, optimizer resume, eval_every, FP16 ssim_dm_).
+    add_executable(instantgs-metal-wave14-test
+        metal/tests/test_wave14.mm
+    )
+    target_compile_options(instantgs-metal-wave14-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(instantgs-metal-wave14-test PRIVATE instantgs_metal)
 endif()
 
 if(INSTANTGS_BUILD_CLI)

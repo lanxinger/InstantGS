@@ -1797,7 +1797,7 @@ ColmapScene load_colmap_impl(
             }
 
             const bool needs_remap = is_fisheye_model(rc.model_id) || has_nonzero_distortion(dp) ||
-                                     has_offcenter_principal_point(rc.width, rc.height, raw_cx, raw_cy);
+                                     (!opts.native_principal_point && has_offcenter_principal_point(rc.width, rc.height, raw_cx, raw_cy));
             const bool do_undistort = opts.undistort && needs_remap;
             if (!opts.undistort && needs_remap && !warned_distortion) {
                 std::fprintf(stderr,
@@ -1866,6 +1866,10 @@ ColmapScene load_colmap_impl(
             v.fx = raw_fx * (double(v.width) / double(rc.width));
             v.fy = raw_fy * (double(v.height) / double(rc.height));
             write_viewmatrix_from_Rwc_t(Rwc, twc, v);
+            if (!v.needs_undistort && opts.native_principal_point && rc.width > 0u && rc.height > 0u) {
+                v.camera.cx_offset_frac = static_cast<float>((raw_cx - 0.5 * double(rc.width - 1u)) / double(rc.width));
+                v.camera.cy_offset_frac = static_cast<float>((raw_cy - 0.5 * double(rc.height - 1u)) / double(rc.height));
+            }
 
             const bool is_test = opts.eval_split && (i % 8u == 0u);
             build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb);
@@ -2078,7 +2082,7 @@ void append_views_from_transforms_json(
                     for (int k = 4; k < 8; ++k) dp[k] = 0.0;
                 }
                 const bool needs_remap = is_fisheye_model(model_id) || has_nonzero_distortion(dp) ||
-                                         has_offcenter_principal_point(raw_w, raw_h, cx, cy);
+                                         (!opts.native_principal_point && has_offcenter_principal_point(raw_w, raw_h, cx, cy));
                 const bool do_undistort = opts.undistort && needs_remap;
                 if (!opts.undistort && needs_remap && !warned_distortion) {
                     std::fprintf(stderr,
@@ -2222,6 +2226,10 @@ void append_views_from_transforms_json(
                 v.fx = fx * (double(v.width) / double(raw_w));
                 v.fy = fy * (double(v.height) / double(raw_h));
                 write_viewmatrix_from_Rwc_t(Rwc, twc, v);
+                if (!v.needs_undistort && opts.native_principal_point && raw_w > 0u && raw_h > 0u) {
+                    v.camera.cx_offset_frac = static_cast<float>((cx - 0.5 * double(raw_w - 1u)) / double(raw_w));
+                    v.camera.cy_offset_frac = static_cast<float>((cy - 0.5 * double(raw_h - 1u)) / double(raw_h));
+                }
 
                 const bool is_test = (split_mode == ViewSplitMode::AllTest) ||
                                      (split_mode == ViewSplitMode::EvalEvery8 && (frame_idx % 8u == 0u));
@@ -2340,8 +2348,8 @@ void init_points_from_depth_or_random(ColmapScene& scene, size_t target_pts = 16
             if (!dptr || !cptr || w == 0 || h == 0) continue;
             const double fx = double(w) / (2.0 * double(v.camera.tan_fovx));
             const double fy = double(h) / (2.0 * double(v.camera.tan_fovy));
-            const double cx = 0.5 * double(w - 1u);
-            const double cy = 0.5 * double(h - 1u);
+            const double cx = static_cast<double>(camera_cx_px(v.camera, w));
+            const double cy = static_cast<double>(camera_cy_px(v.camera, h));
             const size_t plane = size_t(w) * h;
             const uint32_t step = std::max(1u, static_cast<uint32_t>(std::sqrt(double(plane) / double(per_view))));
             // C2W rotation is v.rotation (row-major), camera center is v.position.
@@ -2484,7 +2492,7 @@ ColmapScene load_polycam_keyframes_impl(
 
             uint32_t req_w = raw_w, req_h = raw_h;
             compute_target_dims(raw_w, raw_h, opts.resolution, false, req_w, req_h);
-            const bool needs_remap = has_offcenter_principal_point(raw_w, raw_h, cx, cy);
+            const bool needs_remap = !opts.native_principal_point && has_offcenter_principal_point(raw_w, raw_h, cx, cy);
             const bool do_undistort = opts.undistort && needs_remap;
 
             ColmapView v;
@@ -2533,6 +2541,10 @@ ColmapScene load_polycam_keyframes_impl(
             v.fx = fx * (double(v.width) / double(raw_w));
             v.fy = fy * (double(v.height) / double(raw_h));
             write_viewmatrix_from_Rwc_t(Rwc, twc, v);
+            if (!v.needs_undistort && opts.native_principal_point && raw_w > 0u && raw_h > 0u) {
+                v.camera.cx_offset_frac = static_cast<float>((cx - 0.5 * double(raw_w - 1u)) / double(raw_w));
+                v.camera.cy_offset_frac = static_cast<float>((cy - 0.5 * double(raw_h - 1u)) / double(raw_h));
+            }
 
             const bool is_test = opts.eval_split && (v.id % 8 == 0);
             build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb);
@@ -2606,7 +2618,7 @@ ColmapScene load_record3d_impl(
 
         uint32_t req_w = raw_w, req_h = raw_h;
         compute_target_dims(raw_w, raw_h, opts.resolution, false, req_w, req_h);
-        const bool needs_remap = has_offcenter_principal_point(raw_w, raw_h, cx, cy);
+        const bool needs_remap = !opts.native_principal_point && has_offcenter_principal_point(raw_w, raw_h, cx, cy);
         const bool do_undistort = opts.undistort && needs_remap;
 
         for (NSUInteger i = 0; i < [poses count]; ++i) {
@@ -2713,6 +2725,10 @@ ColmapScene load_record3d_impl(
                 v.fx = fx * (double(v.width) / double(raw_w));
                 v.fy = fy * (double(v.height) / double(raw_h));
                 write_viewmatrix_from_Rwc_t(Rwc, twc, v);
+                if (!v.needs_undistort && opts.native_principal_point && raw_w > 0u && raw_h > 0u) {
+                    v.camera.cx_offset_frac = static_cast<float>((cx - 0.5 * double(raw_w - 1u)) / double(raw_w));
+                    v.camera.cy_offset_frac = static_cast<float>((cy - 0.5 * double(raw_h - 1u)) / double(raw_h));
+                }
 
                 const bool is_test = opts.eval_split && (v.id % 8 == 0);
                 build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb);

@@ -75,6 +75,7 @@ struct SceneLoadOptions {
     int resolution = -1;
     bool eval_split = false;
     bool undistort = true;
+    bool native_principal_point = false;  // Keep off-center (cx, cy) natively in projection instead of remapping pinhole images
     bool alpha_masks = false;
     bool invert_masks = false;
     size_t image_cache_mb = 0;          // 0 = keep full-res in RAM; >0 = release full-res after mips and stream via ViewImageCache
