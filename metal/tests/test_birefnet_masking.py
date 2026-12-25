@@ -399,6 +399,26 @@ class TestBiRefNetMasking(unittest.TestCase):
                 am.generate_birefnet_masks(empty_ds, Path(td) / "out_empty", mode="on")
             self.assertIsNone(am.generate_birefnet_masks(empty_ds, Path(td) / "out_empty", mode="auto"))
 
+            # 4) Extensionless transforms.json frames resolve .tiff and uppercase .JPG case-insensitively
+            ds_ext = Path(td) / "tf_ext"
+            out_ext = Path(td) / "out_ext"
+            _write_solid_rgb(ds_ext / "images" / "frame_a.tiff", 24, 24, (100, 120, 140))
+            _write_solid_rgb(ds_ext / "images" / "FRAME_B.JPG", 24, 24, (140, 120, 100))
+            (ds_ext / "transforms.json").write_text(json.dumps({
+                "w": 24, "h": 24, "fl_x": 20.0, "fl_y": 20.0,
+                "frames": [
+                    {"file_path": "images/frame_a", "transform_matrix": np.eye(4).tolist()},
+                    {"file_path": "images/frame_b", "transform_matrix": np.eye(4).tolist()},
+                ],
+            }))
+            mask_dir_ext = am.generate_birefnet_masks(
+                ds_ext, out_ext, mode="on",
+                predict_fn=lambda ps: [np.full((24, 24), 0.9, dtype=np.float32) for _ in ps],
+            )
+            assert mask_dir_ext is not None
+            self.assertTrue((mask_dir_ext / "images" / "frame_a.png").is_file())
+            self.assertTrue((mask_dir_ext / "images" / "frame_b.png").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

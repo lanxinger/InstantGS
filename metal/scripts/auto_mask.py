@@ -271,6 +271,34 @@ def _import_c2s_helpers():
     )
 
 
+def _resolve_case_insensitive_image(base_dir: Path, raw_fp: str) -> Optional[Path]:
+    """Mirrors colmap_loader.mm resolve_file_case_insensitive(..., allow_stem_fallback=true)."""
+    raw_p = Path(raw_fp)
+    direct = raw_p if raw_p.is_absolute() else (base_dir / raw_p)
+    if direct.is_file():
+        return direct
+    if raw_p.is_absolute():
+        search_dir = raw_p.parent
+        want_name = raw_p.name.lower()
+        want_stem = raw_p.stem.lower()
+    else:
+        rel_dir = raw_p.parent
+        search_dir = base_dir if str(rel_dir) in ("", ".") else (base_dir / rel_dir)
+        want_name = raw_p.name.lower()
+        want_stem = raw_p.stem.lower()
+    if not search_dir.is_dir():
+        return None
+    supported_exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".heic", ".heif"}
+    entries = sorted((e for e in search_dir.iterdir() if e.is_file()), key=lambda x: x.name)
+    for e in entries:
+        if e.name.lower() == want_name:
+            return e
+    for e in entries:
+        if e.stem.lower() == want_stem and e.suffix.lower() in supported_exts:
+            return e
+    return None
+
+
 def _discover_mask_dataset_images(dataset_dir: Path, fallback_discover) -> list[tuple[str, Path]]:
     """Discovers the union of all images loaded by colmap_loader.mm (including paired train/test splits)."""
     tf_names = [n for n in ("transforms_train.json", "transforms_test.json") if (dataset_dir / n).is_file()]
@@ -289,18 +317,11 @@ def _discover_mask_dataset_images(dataset_dir: Path, fallback_discover) -> list[
                     continue
                 raw_p = Path(fp)
                 if raw_p.is_absolute():
-                    p = raw_p
                     logical_p = Path(os.path.normpath(os.path.abspath(str(raw_p))))
                 else:
-                    p = dataset_dir / fp
                     logical_p = Path(os.path.normpath(os.path.join(ds_abs, fp)))
-                if not p.is_file():
-                    for ext in (".jpg", ".jpeg", ".png"):
-                        cand = p.with_suffix(ext)
-                        if cand.is_file():
-                            p = cand
-                            break
-                if not p.is_file():
+                p = _resolve_case_insensitive_image(dataset_dir, fp)
+                if p is None:
                     continue
                 canon = p.resolve()
                 if canon in seen_paths:

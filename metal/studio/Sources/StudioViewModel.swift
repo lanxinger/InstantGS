@@ -566,6 +566,11 @@ final class StudioViewModel: ObservableObject {
                         self.statusMessage = "BiRefNet masks ready"
                         self.log(.success, "BiRefNet masks saved to \(discoveredDir)")
                     } else {
+                        let expectedMaskDir = URL(fileURLWithPath: outDir).appendingPathComponent("_birefnet_masks").path
+                        if self.params.masksDir == self.preprocessedMasksDir || self.params.masksDir == expectedMaskDir {
+                            self.params.masksDir = ""
+                        }
+                        self.preprocessedMasksDir = ""
                         self.lastError = "BiRefNet exited with status \(rc). See Log Drawer for install hints."
                         self.statusMessage = "BiRefNet failed"
                         self.log(.warning, self.lastError!)
@@ -574,10 +579,16 @@ final class StudioViewModel: ObservableObject {
             } catch {
                 pipe.fileHandleForReading.readabilityHandler = nil
                 Task { @MainActor [weak self] in
-                    self?.isPreprocessing = false
-                    self?.preprocessTask = nil
-                    self?.lastError = error.localizedDescription
-                    self?.log(.error, error.localizedDescription)
+                    guard let self else { return }
+                    self.isPreprocessing = false
+                    self.preprocessTask = nil
+                    let expectedMaskDir = URL(fileURLWithPath: outDir).appendingPathComponent("_birefnet_masks").path
+                    if self.params.masksDir == self.preprocessedMasksDir || self.params.masksDir == expectedMaskDir {
+                        self.params.masksDir = ""
+                    }
+                    self.preprocessedMasksDir = ""
+                    self.lastError = error.localizedDescription
+                    self.log(.error, error.localizedDescription)
                 }
             }
         }
