@@ -676,12 +676,64 @@ void test_4_da3_disparity_loader(MetalContext& ctx) {
     check(std::fabs(sd0 - 1.8f) < 1e-3f && std::fabs(sd1 - 2.8f) < 1e-3f,
           "Symlinked and external views must receive their own distinct disparity maps");
 
-    std::printf("[Test 4] DA3 mock disparity .npy -> colmap_loader ingested %zu views cleanly; multi-cam (%.2f, %.2f) + symlink/ext (%.2f, %.2f) + cache invalidation OK\n",
-                scene.depth_view_count, d0, d1, sd0, sd1);
+    // External colliding parent/filename paths (/take1/images/000.png vs /take2/images/000.png).
+    const std::string col_dir = "/tmp/igs_w11_da3_col";
+    const std::string col_ds  = "/tmp/igs_w11_da3_col_ds";
+    std::filesystem::remove_all(col_dir);
+    std::filesystem::remove_all(col_ds);
+    std::filesystem::create_directories(col_dir + "/take1/images");
+    std::filesystem::create_directories(col_dir + "/take2/images");
+    std::filesystem::create_directories(col_ds);
+    const std::string cscript =
+        "import json, sys, numpy as np\n"
+        "from pathlib import Path\n"
+        "from PIL import Image\n"
+        "sys.path.insert(0, 'metal/scripts')\n"
+        "import capture_to_splat as c2s\n"
+        "col = Path('" + col_dir + "')\n"
+        "ds = Path('" + col_ds + "')\n"
+        "p1 = col / 'take1' / 'images' / '000.png'\n"
+        "p2 = col / 'take2' / 'images' / '000.png'\n"
+        "Image.fromarray(np.full((32, 48, 3), 60, dtype=np.uint8)).save(p1)\n"
+        "Image.fromarray(np.full((32, 48, 3), 190, dtype=np.uint8)).save(p2)\n"
+        "frames = [\n"
+        "    {'file_path': str(p1), 'transform_matrix': np.eye(4).tolist()},\n"
+        "    {'file_path': str(p2), 'transform_matrix': np.eye(4).tolist()},\n"
+        "]\n"
+        "(ds / 'transforms.json').write_text(json.dumps({'w':48,'h':32,'fl_x':40.0,'fl_y':40.0,'cx':24.0,'cy':16.0,'frames':frames}))\n"
+        "def mock_col(items, out_d):\n"
+        "    assert len(items) == 2 and items[0][0] != items[1][0], items\n"
+        "    for stem, p in items:\n"
+        "        val = float(np.asarray(Image.open(p))[0, 0, 0]) / 100.0 + 1.0\n"
+        "        dst = out_d / f'{stem}.npy'\n"
+        "        dst.parent.mkdir(parents=True, exist_ok=True)\n"
+        "        np.save(dst, np.full((32, 48), val, dtype=np.float32))\n"
+        "dep_dir = c2s.generate_monocular_depths(ds, ds, mode='on', backend_fn=mock_col)\n"
+        "mf = json.loads((dep_dir / '.da3_cache_manifest.json').read_text())\n"
+        "assert len(mf['depth_map']) == 2\n";
+    check(std::system((py + " -c \"" + cscript + "\"").c_str()) == 0,
+          "capture_to_splat colliding external path check failed");
+
+    SceneLoadOptions copts{};
+    copts.depths_dir = col_ds + "/_da3_depths";
+    const auto cscene = load_scene(ctx, col_ds, copts);
+    check(cscene.depth_view_count == 2u, "colmap_loader must ingest both colliding external depth maps");
+    float cd0 = 0.0f, cd1 = 0.0f;
+    for (const auto& v : cscene.train_views) {
+        if (v.image_path.find("take1/images/000.png") != std::string::npos) cd0 = v.depth_f32.data_as<float>()[0];
+        if (v.image_path.find("take2/images/000.png") != std::string::npos) cd1 = v.depth_f32.data_as<float>()[0];
+    }
+    check(std::fabs(cd0 - 1.6f) < 1e-3f && std::fabs(cd1 - 2.9f) < 1e-3f,
+          "Colliding external absolute views must receive their own distinct hash-resolved disparity maps");
+
+    std::printf("[Test 4] DA3 mock disparity .npy -> colmap_loader ingested %zu views cleanly; multi-cam (%.2f, %.2f) + symlink/ext (%.2f, %.2f) + colliding (%.2f, %.2f) + cache invalidation OK\n",
+                scene.depth_view_count, d0, d1, sd0, sd1, cd0, cd1);
     std::filesystem::remove_all(dir);
     std::filesystem::remove_all(mdir);
     std::filesystem::remove_all(ext_dir);
     std::filesystem::remove_all(sym_dir);
+    std::filesystem::remove_all(col_dir);
+    std::filesystem::remove_all(col_ds);
 }
 
 }  // namespace

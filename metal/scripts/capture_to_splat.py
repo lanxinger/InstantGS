@@ -502,15 +502,19 @@ def generate_monocular_depths(
     }
 
     prev_frames: dict[str, object] = {}
+    prev_depth_map: dict[str, object] = {}
     config_matches = False
     if manifest_path.is_file():
         try:
             loaded = json.loads(manifest_path.read_text())
             if loaded.get("version") == 1 and loaded.get("config") == cfg_key and isinstance(loaded.get("frames"), dict):
                 prev_frames = loaded["frames"]
+                if isinstance(loaded.get("depth_map"), dict):
+                    prev_depth_map = loaded["depth_map"]
                 config_matches = True
         except Exception:
             prev_frames = {}
+            prev_depth_map = {}
             config_matches = False
 
     if not config_matches:
@@ -518,12 +522,14 @@ def generate_monocular_depths(
             stale.unlink(missing_ok=True)
 
     current_sigs: dict[str, dict[str, object]] = {}
+    current_canon: dict[str, str] = {}
     missing: list[tuple[str, Path]] = []
     valid_keys: set[str] = set()
     for rel_stem, img_p in image_paths:
         valid_keys.add(rel_stem)
         sig = _file_signature(img_p)
         current_sigs[rel_stem] = sig
+        current_canon[rel_stem] = str(img_p.resolve())
         dst = dep_dir / f"{rel_stem}.npy"
         if config_matches and prev_frames.get(rel_stem) == sig and dst.is_file():
             continue
@@ -537,16 +543,26 @@ def generate_monocular_depths(
             existing.unlink(missing_ok=True)
             removed_orphan = True
 
+    def _build_depth_map() -> dict[str, str]:
+        return {
+            current_canon[rel_stem]: f"{rel_stem}.npy"
+            for rel_stem, _ in image_paths
+            if (dep_dir / f"{rel_stem}.npy").is_file()
+        }
+
     def _commit_manifest() -> None:
         recorded = {
             rel_stem: current_sigs[rel_stem]
             for rel_stem, _ in image_paths
             if (dep_dir / f"{rel_stem}.npy").is_file()
         }
-        _write_cache_manifest(manifest_path, {"version": 1, "config": cfg_key, "frames": recorded})
+        _write_cache_manifest(
+            manifest_path,
+            {"version": 1, "config": cfg_key, "frames": recorded, "depth_map": _build_depth_map()},
+        )
 
     if not missing:
-        if removed_orphan:
+        if removed_orphan or prev_depth_map != _build_depth_map():
             _commit_manifest()
         print(f"[capture_to_splat] Reusing {len(image_paths)} cached DA3 disparity maps in {dep_dir}")
         return dep_dir
