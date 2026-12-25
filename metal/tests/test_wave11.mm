@@ -266,11 +266,13 @@ void test_2_depth_distortion_loss(MetalContext& ctx) {
         MetalContext::end_compute_encoder(enc);
         MetalContext::commit_and_wait(cb);
         const float* dm = rast.dist_meta_buf().data_as<float>();
+        const float* ft = rast.final_T_buf().data_as<float>();
         const uint8_t* mp = mask_buf ? mask_buf->data_as<uint8_t>() : nullptr;
         double sum = 0.0;
         for (size_t i = 0; i < px; ++i) {
             if (mp && mp[i] <= 127u) continue;
-            sum += double(dm[2u * i + 1u]);
+            const double w_acc = 1.0 - double(ft[i]);
+            sum += 2.0 * w_acc * double(dm[2u * i + 1u]);
         }
         return sum * double(distort_w);
     };
@@ -392,6 +394,83 @@ void test_2_depth_distortion_loss(MetalContext& ctx) {
     std::printf("[Test 2] 2-layer distortion collapse: z_gap %.3f -> %.3f (mask_leak=%.1e)\n",
                 z_gap_init, z_gap_final, max_leak);
     check(z_gap_final < z_gap_init * 0.5f, "Depth-distortion regularization must collapse separated translucent layers");
+
+    // Same-bucket inverted-order 1080p regression test (duplicate_with_keys_u32 tie).
+    {
+        const uint32_t Wf = 1920u, Hf = 1080u;
+        const size_t pxf = size_t(Wf) * Hf;
+        const CameraParams camf = make_lookat_cam({0.0f, 0.0f, 4.0f}, {0.0f, 0.0f, 0.0f}, 0.55f);
+        std::vector<float> mf = {0.0f, 0.0f, -0.0004f, 0.0f, 0.0f, -0.0002f};
+        std::vector<float> sf = {std::log(0.05f), std::log(0.05f), -12.0f, std::log(0.05f), std::log(0.05f), -12.0f};
+        std::vector<float> rf = {1, 0, 0, 0, 1, 0, 0, 0};
+        std::vector<float> of = {0.4f, 0.4f};
+        std::vector<float> dcf(6, 0.0f);
+        const float w_hi = 1.0f;
+
+        MetalBuffer pf_chw, pf_d, pf_n;
+        MetalBuffer dlf_pix = ctx.make_buffer(pxf * 3u * sizeof(float));
+        MetalBuffer dlf_d   = ctx.make_buffer(pxf * sizeof(float));
+        MetalBuffer dlf_n   = ctx.make_buffer(pxf * 3u * sizeof(float));
+        std::memset(dlf_pix.data(), 0, pxf * 3u * sizeof(float));
+        std::memset(dlf_d.data(), 0, pxf * sizeof(float));
+        std::memset(dlf_n.data(), 0, pxf * 3u * sizeof(float));
+
+        auto upload_f = [&](const std::vector<float>& m) {
+            GaussianScene gs{};
+            gs.count = 2u; gs.sh_degree = 0u; gs.compact_box_mult = 0.25f;
+            gs.means3D = m.data(); gs.scales_raw = sf.data();
+            gs.rotations = rf.data(); gs.opacities = of.data(); gs.sh_dc = dcf.data();
+            rast.upload_gaussians(gs);
+        };
+        auto eval_f = [&](const std::vector<float>& m) -> double {
+            upload_f(m);
+            rast.forward_training_prepare(camf, Wf, Hf, 1.0f, pf_chw, nullptr, false);
+            void* cb = ctx.begin_command_buffer();
+            void* enc = ctx.begin_compute_encoder(cb);
+            rast.encode_compute_projected_normals(enc, camf, Wf, Hf, 1.0f);
+            rast.encode_forward_training_render_depth_normal(enc, Wf, Hf, bg, pf_chw, pf_d, pf_n);
+            MetalContext::end_compute_encoder(enc);
+            MetalContext::commit_and_wait(cb);
+            const float* dm = rast.dist_meta_buf().data_as<float>();
+            const float* ft = rast.final_T_buf().data_as<float>();
+            double sum = 0.0;
+            for (size_t i = 0; i < pxf; ++i) {
+                const double w_acc = 1.0 - double(ft[i]);
+                sum += 2.0 * w_acc * double(dm[2u * i + 1u]);
+            }
+            return sum * double(w_hi);
+        };
+
+        const double base_l = eval_f(mf);
+        {
+            void* cb = ctx.begin_command_buffer();
+            void* enc = ctx.begin_compute_encoder(cb);
+            rast.encode_backward_render_depth_normal(enc, Wf, Hf, bg, dlf_pix, dlf_d, pf_d, dlf_n,
+                                                      proj_g, gd_p, gn_p, false, w_hi, nullptr);
+            rast.encode_backward_preprocess(enc, camf, Wf, Hf, 1.0f, proj_g, gm, gs_b, gr, go, gdc, grst, &gd_p);
+            MetalContext::end_compute_encoder(enc);
+            MetalContext::commit_and_wait(cb);
+        }
+        const std::vector<double> ag_z = {double(gm.data_as<float>()[2]), double(gm.data_as<float>()[5])};
+        const float eps_z = 2.0e-5f;
+        std::vector<double> fg_z(2, 0.0);
+        for (size_t k = 0; k < 2; ++k) {
+            const size_t idx = (k == 0) ? 2 : 5;
+            const float orig = mf[idx];
+            mf[idx] = orig + eps_z;
+            const double lp = eval_f(mf);
+            mf[idx] = orig - eps_z;
+            const double lm = eval_f(mf);
+            mf[idx] = orig;
+            fg_z[k] = (lp - lm) / (2.0 * double(eps_z));
+        }
+        const double cos_z = cosine_sim(ag_z, fg_z);
+        std::printf("[Test 2] 1080p same-bucket tie: loss=%.3e  ag_z=(%.3e, %.3e)  fd_z=(%.3e, %.3e)  cos=%.5f\n",
+                    base_l, ag_z[0], ag_z[1], fg_z[0], fg_z[1], cos_z);
+        check(base_l > 0.0, "Same-bucket inverted-order distortion loss must be strictly positive");
+        check(ag_z[0] < 0.0 && ag_z[1] > 0.0, "Same-bucket inverted-order gradients must collapse, not repel");
+        check(cos_z > 0.999, "1080p same-bucket distortion z-gradients must match central FD");
+    }
 }
 
 // --- Test 3: Gradient-weighted 3DGS-MCMC sampling ---
@@ -547,10 +626,62 @@ void test_4_da3_disparity_loader(MetalContext& ctx) {
     }
     check(std::fabs(d0 - 2.2f) < 1e-3f && std::fabs(d1 - 3.0f) < 1e-3f,
           "Multi-camera views must receive their own distinct disparity maps");
-    std::printf("[Test 4] DA3 mock disparity .npy -> colmap_loader ingested %zu views cleanly; multi-cam (%.2f, %.2f) + cache invalidation OK\n",
-                scene.depth_view_count, d0, d1);
+    // Symlinked & external absolute path regression check.
+    const std::string ext_dir = "/tmp/igs_w11_da3_ext";
+    const std::string sym_dir = "/tmp/igs_w11_da3_sym";
+    std::filesystem::remove_all(ext_dir);
+    std::filesystem::remove_all(sym_dir);
+    std::filesystem::create_directories(ext_dir + "/originals");
+    std::filesystem::create_directories(ext_dir + "/extcam");
+    std::filesystem::create_directories(sym_dir + "/images");
+    const std::string sscript =
+        "import json, os, sys, numpy as np\n"
+        "from pathlib import Path\n"
+        "from PIL import Image\n"
+        "sys.path.insert(0, 'metal/scripts')\n"
+        "import capture_to_splat as c2s\n"
+        "ext = Path('" + ext_dir + "')\n"
+        "sym = Path('" + sym_dir + "')\n"
+        "Image.fromarray(np.full((32, 48, 3), 80, dtype=np.uint8)).save(ext / 'originals' / '000.png')\n"
+        "Image.fromarray(np.full((32, 48, 3), 180, dtype=np.uint8)).save(ext / 'extcam' / '000.png')\n"
+        "os.symlink(ext / 'originals' / '000.png', sym / 'images' / '000.png')\n"
+        "frames = [\n"
+        "    {'file_path': 'images/000.png', 'transform_matrix': np.eye(4).tolist()},\n"
+        "    {'file_path': str(ext / 'extcam' / '000.png'), 'transform_matrix': np.eye(4).tolist()},\n"
+        "]\n"
+        "(sym / 'transforms.json').write_text(json.dumps({'w':48,'h':32,'fl_x':40.0,'fl_y':40.0,'cx':24.0,'cy':16.0,'frames':frames}))\n"
+        "def mock_sym(items, out_d):\n"
+        "    keys = sorted(k for k, _ in items)\n"
+        "    assert keys == ['extcam/000', 'images/000'], keys\n"
+        "    for stem, p in items:\n"
+        "        val = float(np.asarray(Image.open(p))[0, 0, 0]) / 100.0 + 1.0\n"
+        "        dst = out_d / f'{stem}.npy'\n"
+        "        dst.parent.mkdir(parents=True, exist_ok=True)\n"
+        "        np.save(dst, np.full((32, 48), val, dtype=np.float32))\n"
+        "dep_dir = c2s.generate_monocular_depths(sym, sym, mode='on', backend_fn=mock_sym)\n"
+        "assert (dep_dir / 'images' / '000.npy').is_file()\n"
+        "assert (dep_dir / 'extcam' / '000.npy').is_file()\n";
+    check(std::system((py + " -c \"" + sscript + "\"").c_str()) == 0,
+          "capture_to_splat symlinked/external frame key check failed");
+
+    SceneLoadOptions sopts{};
+    sopts.depths_dir = sym_dir + "/_da3_depths";
+    const auto sscene = load_scene(ctx, sym_dir, sopts);
+    check(sscene.depth_view_count == 2u, "colmap_loader must ingest both symlinked and external depth maps");
+    float sd0 = 0.0f, sd1 = 0.0f;
+    for (const auto& v : sscene.train_views) {
+        if (v.depth_path.find("images/000.npy") != std::string::npos) sd0 = v.depth_f32.data_as<float>()[0];
+        if (v.depth_path.find("extcam/000.npy") != std::string::npos) sd1 = v.depth_f32.data_as<float>()[0];
+    }
+    check(std::fabs(sd0 - 1.8f) < 1e-3f && std::fabs(sd1 - 2.8f) < 1e-3f,
+          "Symlinked and external views must receive their own distinct disparity maps");
+
+    std::printf("[Test 4] DA3 mock disparity .npy -> colmap_loader ingested %zu views cleanly; multi-cam (%.2f, %.2f) + symlink/ext (%.2f, %.2f) + cache invalidation OK\n",
+                scene.depth_view_count, d0, d1, sd0, sd1);
     std::filesystem::remove_all(dir);
     std::filesystem::remove_all(mdir);
+    std::filesystem::remove_all(ext_dir);
+    std::filesystem::remove_all(sym_dir);
 }
 
 }  // namespace

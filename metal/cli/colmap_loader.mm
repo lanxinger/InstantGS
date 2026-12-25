@@ -1957,16 +1957,25 @@ void append_views_from_transforms_json(
                         else throw std::runtime_error("Depth file listed in transforms.json not found: " + pf.depth_path);
                     } else {
                         const fs::path fp_path = fs::path(pf.file_path).lexically_normal();
+                        auto is_escaping = [](const std::string& s) {
+                            return s.empty() || s == ".." || s.rfind("../", 0) == 0;
+                        };
+                        std::string rel_str;
                         if (!fp_path.is_absolute()) {
-                            const std::string rel_str = fp_path.generic_string();
-                            if (rel_str != fp_path.filename().generic_string()) {
-                                depth_full = resolve_depth_path(depths_folder, rel_str);
-                            }
+                            const std::string g = fp_path.generic_string();
+                            if (!is_escaping(g)) rel_str = g;
                         } else {
-                            std::error_code ec;
-                            const fs::path rel_p = fs::relative(fp_path, root_dir, ec);
-                            if (!ec && !rel_p.empty() && rel_p.generic_string().rfind("..", 0) != 0) {
-                                depth_full = resolve_depth_path(depths_folder, rel_p.generic_string());
+                            const fs::path root_abs = fs::absolute(root_dir).lexically_normal();
+                            const fs::path rel_p = fp_path.lexically_relative(root_abs).lexically_normal();
+                            const std::string g = rel_p.generic_string();
+                            if (!is_escaping(g)) rel_str = g;
+                        }
+                        if (!rel_str.empty() && rel_str != fp_path.filename().generic_string()) {
+                            depth_full = resolve_depth_path(depths_folder, rel_str);
+                        } else if (rel_str.empty()) {
+                            const std::string parent_name = fp_path.parent_path().filename().string();
+                            if (!parent_name.empty() && parent_name != "." && parent_name != "..") {
+                                depth_full = resolve_depth_path(depths_folder, parent_name + "/" + fp_path.filename().string());
                             }
                         }
                         if (depth_full.empty()) {

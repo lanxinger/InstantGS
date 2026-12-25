@@ -337,7 +337,7 @@ def _coreml_signature(coreml_path: Path) -> dict[str, object]:
 def _discover_dataset_images(dataset_dir: Path) -> list[tuple[str, Path]]:
     """Returns list of (relative_stem_key, image_path) preserving unique paths per frame."""
     results: list[tuple[str, Path]] = []
-    dataset_root = dataset_dir.resolve()
+    ds_abs = os.path.normpath(os.path.abspath(str(dataset_dir)))
     for name in ("transforms.json", "transforms_train.json"):
         tf_path = dataset_dir / name
         if tf_path.is_file():
@@ -348,9 +348,13 @@ def _discover_dataset_images(dataset_dir: Path) -> list[tuple[str, Path]]:
                 fp = f.get("file_path", "")
                 if not fp:
                     continue
-                p = Path(fp)
-                if not p.is_absolute():
+                raw_p = Path(fp)
+                if raw_p.is_absolute():
+                    p = raw_p
+                    logical_p = Path(os.path.normpath(os.path.abspath(str(raw_p))))
+                else:
                     p = dataset_dir / fp
+                    logical_p = Path(os.path.normpath(os.path.join(ds_abs, fp)))
                 if not p.is_file():
                     for ext in (".jpg", ".jpeg", ".png"):
                         cand = p.with_suffix(ext)
@@ -362,11 +366,13 @@ def _discover_dataset_images(dataset_dir: Path) -> list[tuple[str, Path]]:
                     if canon in seen_paths:
                         continue
                     seen_paths.add(canon)
-                    try:
-                        rel_stem = canon.relative_to(dataset_root).with_suffix("").as_posix()
-                    except ValueError:
-                        parent_name = canon.parent.name
-                        rel_stem = f"{parent_name}/{canon.stem}" if parent_name else canon.stem
+                    rel_posix = Path(os.path.relpath(str(logical_p), ds_abs)).as_posix()
+                    if rel_posix != ".." and not rel_posix.startswith("../"):
+                        rel_stem = Path(rel_posix).with_suffix("").as_posix()
+                    else:
+                        parent_name = logical_p.parent.name
+                        stem = logical_p.stem
+                        rel_stem = f"{parent_name}/{stem}" if parent_name and parent_name not in (".", "..") else stem
                     if rel_stem in seen_keys:
                         digest = hashlib.sha256(str(canon).encode("utf-8")).hexdigest()[:8]
                         rel_stem = f"{rel_stem}_{digest}"

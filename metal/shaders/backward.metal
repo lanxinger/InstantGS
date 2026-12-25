@@ -562,7 +562,9 @@ kernel void backward_render_depth_normal(
 
     const bool unmasked = inside && ((u.has_mask == 0u) || (mask_u8[pix] > 127u));
     const float w_dist = (unmasked && u.distort_weight > 0.0f) ? u.distort_weight : 0.0f;
-    const float M_total = (w_dist > 0.0f) ? dist_meta[pix].x : 0.0f;
+    const float2 dmeta = (w_dist > 0.0f) ? dist_meta[pix] : float2(0.0f);
+    const float m_mean = dmeta.x;
+    const float V_dist = dmeta.y;
 
     const bool active_pix = inside && (dL_dpix.x != 0.0f || dL_dpix.y != 0.0f || dL_dpix.z != 0.0f ||
                                        g_D != 0.0f ||
@@ -579,8 +581,6 @@ kernel void backward_render_depth_normal(
 
     float T = active_pix ? final_T[pix] : 0.0f;
     float accum_rec = dot(float3(u.bg_r, u.bg_g, u.bg_b), dL_dpix);
-    float A_after = 0.0f;
-    float B_after = 0.0f;
     const float inv_conic_scale = 2.0f / IGS_LOG2E;
 
     for (int batch_end = int(num_splats); batch_end > 0; batch_end -= int(IGS_BLOCK_SIZE)) {
@@ -651,16 +651,12 @@ kernel void backward_render_depth_normal(
                             if (w_dist > 0.0f) {
                                 const float z_pos = max(z_k, 0.0f);
                                 const float m_k = z_pos / (1.0f + z_pos);
-                                const float A_before = max(0.0f, W_acc - A_after - dch_dc);
-                                const float B_before = M_total - B_after - dch_dc * m_k;
-                                const float dA = A_before - A_after;
-                                g_w_dist = w_dist * 2.0f * (m_k * dA + (B_after - B_before));
+                                const float dm = m_k - m_mean;
+                                g_w_dist = w_dist * 2.0f * (W_acc * dm * dm + V_dist);
                                 if (z_k > 0.0f) {
                                     const float inv1pz = 1.0f / (1.0f + z_pos);
-                                    g_depth += w_dist * 2.0f * dch_dc * dA * inv1pz * inv1pz;
+                                    g_depth += w_dist * 4.0f * dch_dc * W_acc * dm * inv1pz * inv1pz;
                                 }
-                                A_after += dch_dc;
-                                B_after += dch_dc * m_k;
                             }
                             const float delta = dot(c.xyz, dL_dpix) + (z_k - D_pix) * g_D + dot(n_k, dL_dN) + g_w_dist - accum_rec;
                             accum_rec += alpha * delta;
