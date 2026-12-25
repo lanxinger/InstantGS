@@ -56,14 +56,13 @@ inline float3 load_sh_rest(
                     : sh_rest_coeff_quantized(sh_rest_q, idx, c);
 }
 
-inline float3 compute_sh_color(
-    uint32_t idx, uint32_t deg, float3 pos, float3 campos,
-    device const float* dc,
+inline float3 compute_sh_color_dc(
+    float3 dc0, uint32_t idx, uint32_t deg, float3 pos, float3 campos,
     device const int8_t* sh_rest_q,
     device const float* sh_rest_f,
     bool is_float)
 {
-    float3 result = SH_C0 * float3(dc[idx * 3u], dc[idx * 3u + 1u], dc[idx * 3u + 2u]);
+    float3 result = SH_C0 * dc0;
     if (deg > 0u) {
         const float3 d = normalize(pos - campos);
         const float x = d.x, y = d.y, z = d.z;
@@ -92,6 +91,18 @@ inline float3 compute_sh_color(
         }
     }
     return max(result + 0.5f, 0.0f);
+}
+
+inline float3 compute_sh_color(
+    uint32_t idx, uint32_t deg, float3 pos, float3 campos,
+    device const float* dc,
+    device const int8_t* sh_rest_q,
+    device const float* sh_rest_f,
+    bool is_float)
+{
+    return compute_sh_color_dc(
+        float3(dc[idx * 3u], dc[idx * 3u + 1u], dc[idx * 3u + 2u]),
+        idx, deg, pos, campos, sh_rest_q, sh_rest_f, is_float);
 }
 
 inline void quat_to_rot_cols(float4 q, thread float3& c0, thread float3& c1, thread float3& c2)
@@ -279,6 +290,135 @@ kernel void preprocess_gaussians(
     }
     rgb_opacity[idx] = out_rgb;
 
+    tiles_touched[idx] = touched;
+}
+
+// Wave 10: Compact FP16 inference preprocess kernel (FP32 means3D + 24 B CompactGaussianHalf).
+kernel void preprocess_gaussians_compact(
+    device const float* means3D               [[buffer(0)]],
+    device const CompactGaussianHalf* compact [[buffer(1)]],
+    device const int8_t* sh_rest_q            [[buffer(2)]],
+    device const float* sh_rest_f             [[buffer(3)]],
+    device Mean2DConicOpacity* projected      [[buffer(4)]],
+    device RGBOpacity* rgb_opacity            [[buffer(5)]],
+    device uint32_t* tiles_touched            [[buffer(6)]],
+    device const float* filter_3d_var         [[buffer(7)]],
+    constant PreprocessUniforms& u            [[buffer(8)]],
+    uint idx                                  [[thread_position_in_grid]])
+{
+    if (idx >= u.num_gaussians) return;
+    tiles_touched[idx] = 0u;
+
+    const float3 p_orig = float3(means3D[idx * 3u], means3D[idx * 3u + 1u], means3D[idx * 3u + 2u]);
+    const float pz = u.viewmatrix[2] * p_orig.x + u.viewmatrix[6] * p_orig.y + u.viewmatrix[10] * p_orig.z + u.viewmatrix[14];
+    if (!(pz > IGS_NEAR_PLANE)) return;
+    const float px = u.viewmatrix[0] * p_orig.x + u.viewmatrix[4] * p_orig.y + u.viewmatrix[8] * p_orig.z + u.viewmatrix[12];
+    const float py = u.viewmatrix[1] * p_orig.x + u.viewmatrix[5] * p_orig.y + u.viewmatrix[9] * p_orig.z + u.viewmatrix[13];
+
+    const float inv_z = 1.0f / pz;
+    const float2 point_image = float2(
+        fma(u.focal_x * px, inv_z, u.image_centre_x + u.jitter_x),
+        fma(u.focal_y * py, inv_z, u.image_centre_y + u.jitter_y));
+
+    const CompactGaussianHalf cg = compact[idx];
+    const float3 s_raw = float3(
+        exp(float(cg.scale_x)) * u.scale_modifier,
+        exp(float(cg.scale_y)) * u.scale_modifier,
+        exp(float(cg.scale_z)) * u.scale_modifier);
+    const float s3d_sq = (u.has_filter_3d != 0u) ? max(filter_3d_var[idx], 0.0f) : 0.0f;
+    float3 s_eff = (s3d_sq > 0.0f) ? sqrt(s_raw * s_raw + s3d_sq) : s_raw;
+    float filter_3d_factor = (s3d_sq > 0.0f)
+        ? ((s_raw.x / s_eff.x) * (s_raw.y / s_eff.y) * (s_raw.z / s_eff.z))
+        : 1.0f;
+    if ((u.is_2dgs & 1u) != 0u) {
+        s_eff.z = 0.0f;
+        filter_3d_factor = (s3d_sq > 0.0f) ? ((s_raw.x / s_eff.x) * (s_raw.y / s_eff.y)) : 1.0f;
+    }
+
+    const float4 q = float4(float(cg.rot_w), float(cg.rot_x), float(cg.rot_y), float(cg.rot_z));
+    float3 R0, R1, R2;
+    quat_to_rot_cols(q, R0, R1, R2);
+
+    const float rx = clamp(px * inv_z, -u.limx, u.limx);
+    const float ry = clamp(py * inv_z, -u.limy, u.limy);
+    const float tx = rx * pz;
+    const float ty = ry * pz;
+    const float J00 = u.focal_x * inv_z;
+    const float J02 = -(u.focal_x * tx) * (inv_z * inv_z);
+    const float J11 = u.focal_y * inv_z;
+    const float J12 = -(u.focal_y * ty) * (inv_z * inv_z);
+    const float3 T0 = float3(
+        u.viewmatrix[0] * J00 + u.viewmatrix[2] * J02,
+        u.viewmatrix[4] * J00 + u.viewmatrix[6] * J02,
+        u.viewmatrix[8] * J00 + u.viewmatrix[10] * J02);
+    const float3 T1 = float3(
+        u.viewmatrix[1] * J11 + u.viewmatrix[2] * J12,
+        u.viewmatrix[5] * J11 + u.viewmatrix[6] * J12,
+        u.viewmatrix[9] * J11 + u.viewmatrix[10] * J12);
+
+    const float3 u0 = s_eff * (R0 * T0.x + R1 * T0.y + R2 * T0.z);
+    const float3 u1 = s_eff * (R0 * T1.x + R1 * T1.y + R2 * T1.z);
+    const float cov_xx_raw = dot(u0, u0);
+    const float cov_xy = dot(u0, u1);
+    const float cov_yy_raw = dot(u1, u1);
+    const float det_unfiltered = max(IGS_DETERMINANT_FLOOR, cov_xx_raw * cov_yy_raw - cov_xy * cov_xy);
+
+    const float f2d = max(u.filter_2d_var, 0.0f);
+    const float cov_xx = cov_xx_raw + (f2d > 0.0f ? f2d : 1.0e-6f);
+    const float cov_yy = cov_yy_raw + (f2d > 0.0f ? f2d : 1.0e-6f);
+    const float det = cov_xx * cov_yy - cov_xy * cov_xy;
+    if (!(det > 0.0f) || !isfinite(det)) return;
+
+    const float det_inv = 1.0f / det;
+    const float conic_scale = -IGS_CONIC_LOG2_SCALE;
+    const float3 con = float3(
+        conic_scale * (cov_yy * det_inv),
+        conic_scale * (-cov_xy * det_inv),
+        conic_scale * (cov_xx * det_inv));
+
+    const bool has_over_unity = ((u.is_2dgs & 2u) != 0u);
+    const float base_op = float(cg.opacity_lin);
+    if (u.min_opacity_cutoff > 0.0f && base_op < u.min_opacity_cutoff) return;
+    if (u.max_scale_cutoff > 0.0f && max(s_eff.x, max(s_eff.y, s_eff.z)) > u.max_scale_cutoff) return;
+    const float filter_factor = (f2d > 0.0f) ? sqrt(det_unfiltered * det_inv) : 1.0f;
+    const float opacity = base_op * filter_3d_factor * filter_factor;
+    if (!(opacity >= (1.0f / IGS_INV_MIN_ALPHA))) return;
+
+    const float2 last_pixel = float2(u.last_pixel_x, u.last_pixel_y);
+    const TileWalkGeometry geom = igs_prepare_tile_walk(
+        point_image, con, min(opacity, IGS_MAX_ALPHA), u.grid_x, u.grid_y, u.compact_box_mult, last_pixel);
+    if (!geom.valid) return;
+    const uint32_t touched = igs_count_tiles(geom, con, point_image);
+    if (touched == 0u) return;
+
+    Mean2DConicOpacity out_geom;
+    out_geom.x = point_image.x;
+    out_geom.y = point_image.y;
+    out_geom.conic_a = con.x;
+    out_geom.conic_b = con.y;
+    out_geom.conic_c = con.z;
+    out_geom.opacity = opacity;
+    out_geom.depth = pz;
+    out_geom.filter_factor = filter_factor;
+    projected[idx] = out_geom;
+
+    const float3 campos = float3(u.cam_pos[0], u.cam_pos[1], u.cam_pos[2]);
+    const float3 color = compute_sh_color_dc(
+        float3(float(cg.dc_r), float(cg.dc_g), float(cg.dc_b)),
+        idx, u.sh_degree, p_orig, campos, sh_rest_q, sh_rest_f, u.sh_rest_is_float != 0u);
+
+    RGBOpacity out_rgb;
+    out_rgb.r = color.x;
+    out_rgb.g = color.y;
+    out_rgb.b = color.z;
+    if (has_over_unity && opacity > 1.0f) {
+        const float t = clamp(opacity - 1.0f, 0.0f, 0.5625f);
+        const float u0 = max(1.0e-4f, sqrt(0.5094726f * 0.5094726f + 0.5398832f * t) - 0.5094726f);
+        out_rgb.opacity_exp = u0;
+    } else {
+        out_rgb.opacity_exp = log2(min(opacity, IGS_MAX_ALPHA));
+    }
+    rgb_opacity[idx] = out_rgb;
     tiles_touched[idx] = touched;
 }
 

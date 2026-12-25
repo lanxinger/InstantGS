@@ -6,6 +6,8 @@
 
 namespace igs_metal {
 
+class MetalContext;
+
 struct ExportGaussianData {
     uint32_t count = 0;
     uint32_t sh_degree = 3;
@@ -35,6 +37,7 @@ struct OwnedGaussianData {
 struct SogExportOptions {
     uint32_t sh_palette_size = 0;  // 0 = auto (exact for P <= 1024; up to 16384 for large scenes)
     int webp_level = 6;            // libwebp lossless preset 0..9 (6 matches PlayCanvas)
+    MetalContext* gpu_ctx = nullptr;  // optional Metal GPU context for fast SH k-means
 };
 
 // Exports antimatter15 / web-viewer compatible .splat (32 bytes/Gaussian, importance-sorted).
@@ -57,6 +60,7 @@ void export_sog(const std::string& path, const ExportGaussianData& data,
 void load_sog(const std::string& path, OwnedGaussianData& out);
 
 // Mass-preserving Morton-window Gaussian decimation (outputs SOG v3 over-unity opacity_linear when A > 1).
-void decimate_gaussians(const ExportGaussianData& in, uint32_t target_count, OwnedGaussianData& out);
+void decimate_gaussians(const ExportGaussianData& in, uint32_t target_count, OwnedGaussianData& out,
+                        MetalContext* gpu_ctx = nullptr);
 
 }  // namespace igs_metal

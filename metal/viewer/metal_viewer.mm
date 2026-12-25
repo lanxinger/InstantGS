@@ -21,6 +21,7 @@
 #include "model.h"
 #include "metal/cli/colmap_loader.h"
 #include "metal/common/exporters.h"
+#include "metal/common/mesh_export.h"
 #include "metal/common/sh_rest_codes.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
@@ -79,7 +80,8 @@ namespace {
 constexpr const char* kUsage =
     "instantgs-viewer [-m MODEL_OR_FILE | FILE] [--iteration N] [--headless-png PATH] [--width W] [--height H] "
     "[--mode splats|depth|points|ellipsoids] [--cameras] [--scale S] [--min-opacity A] [--max-scale S] "
-    "[--exposure EV] [--gamma G] [--upscale F] [--upscale_mode spatial|temporal] [--keyframes PATH.json]\n"
+    "[--exposure EV] [--gamma G] [--upscale F] [--upscale_mode spatial|temporal] [--keyframes PATH.json] "
+    "[--fp16|--no-fp16]\n"
     "  FILE may be a model directory, .sog (v2/v3), SOG meta.json, .spz, .splat, or standalone .ply\n"
     "  Export: [--export-frames DIR] [--export-video PATH.mp4] [--num-frames N] [--video-fps F] [--keyframes PATH.json]\n"
     "Live training: instantgs-viewer --train -s SOURCE_PATH [-m OUT_MODEL] [-i images] [-r RES] "
@@ -102,7 +104,8 @@ enum class UiAction {
     OpenFileDialog,
     ToggleEditPanel, EditUndo, EditRedo, EditResetCrop, EditCropInside, EditCropOutside,
     EditAutoLevel, EditRecenter, EditScaleHalf, EditScaleDouble,
-    EditExportSog, EditExportSpz, EditExportSplat, EditExportPly
+    EditExportSog, EditExportSpz, EditExportSplat, EditExportPly,
+    ToggleFp16Layout, HandOffLiveToEdit, ExportMeshUsdz, ExportMeshGlb
 };
 
 struct PanelState {
@@ -140,10 +143,12 @@ struct PanelState {
     bool split_available = false;
     bool split_gt = false;
     float split_x = 0.5f;
-    // SH precision mode, VRAM readout & inspection filters.
+    // SH precision mode, compact FP16 layout, VRAM readout & inspection filters.
     double vram_mb = 0.0;
     bool sh_is_float = false;
     bool sh_toggle_available = false;
+    bool compact_fp16 = false;
+    bool fp16_toggle_available = false;
     float min_opacity = 0.0f;
     float max_scale = 0.0f;
     bool resetting_min_op = false;
@@ -907,7 +912,7 @@ struct EditState {
         return out;
     }
 
-    void upload_to_rasterizer(igs_metal::MetalRasterizer& rast, PanelState& panel) {
+    void upload_to_rasterizer(igs_metal::MetalRasterizer& rast, PanelState& panel, bool compact_fp16 = false) {
         if (!has_base) return;
         const auto d = build_compacted();
         igs_metal::GaussianScene gs{};
@@ -921,9 +926,11 @@ struct EditState {
         gs.opacity_linear = d.opacity_linear.empty() ? nullptr : d.opacity_linear.data();
         gs.sh_dc = d.sh_dc.data();
         gs.sh_rest_f = d.sh_rest_f.empty() ? nullptr : d.sh_rest_f.data();
+        gs.compact_fp16 = compact_fp16;
         rast.set_2dgs(is_2dgs);
         rast.upload_gaussians(gs);
         panel.gaussians = d.count;
+        panel.compact_fp16 = rast.is_compact_fp16();
         sync_panel(panel);
     }
 
@@ -1109,7 +1116,8 @@ void commit_viewer_scene(
     igs_metal::MetalRasterizer& rasterizer,
     igs::ModelFolder& model,
     igs::PlyGaussians& ply,
-    std::vector<igs::Point>& sfm_points) {
+    std::vector<igs::Point>& sfm_points,
+    bool compact_fp16 = false) {
     igs_metal::GaussianScene scene{};
     scene.count = static_cast<uint32_t>(st.ply.count);
     scene.sh_degree = st.sh_degree;
@@ -1126,6 +1134,7 @@ void commit_viewer_scene(
         scene.sh_rest_q = st.sh_q.data();
         scene.sh_rest_q_bytes = st.sh_q.size();
     }
+    scene.compact_fp16 = compact_fp16;
     rasterizer.set_2dgs(st.is_2dgs);
     rasterizer.upload_gaussians(scene);
     model = std::move(st.model);
@@ -1321,21 +1330,45 @@ public:
         }
         id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx_.mtl_device();
         const float* xyz = rast.means3D_buf().data_as<float>();
-        const float* dc = rast.sh_dc_buf().data_as<float>();
-        const float* sc = rast.scales_raw_buf().data_as<float>();
-        const float* rot = rast.rotations_buf().data_as<float>();
         std::vector<EllipsoidInstance> insts(static_cast<size_t>(P));
-        for (uint32_t i = 0; i < P; ++i) {
-            auto& e = insts[i];
-            e.x = xyz[3 * i + 0]; e.y = xyz[3 * i + 1]; e.z = xyz[3 * i + 2];
-            e.r = std::clamp(0.5f + 0.282094792f * dc[3 * i + 0], 0.0f, 1.0f);
-            e.g = std::clamp(0.5f + 0.282094792f * dc[3 * i + 1], 0.0f, 1.0f);
-            e.b = std::clamp(0.5f + 0.282094792f * dc[3 * i + 2], 0.0f, 1.0f);
-            e.rx = std::exp(sc[3 * i + 0]); e.ry = std::exp(sc[3 * i + 1]); e.rz = std::exp(sc[3 * i + 2]);
-            const float* q = rot + 4 * i;
-            const float n = std::sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
-            if (n > 0.0f) { e.qw = q[0] / n; e.qx = q[1] / n; e.qy = q[2] / n; e.qz = q[3] / n; }
-            else { e.qw = 1.0f; e.qx = e.qy = e.qz = 0.0f; }
+        if (rast.is_compact_fp16()) {
+            auto h2f = [](uint16_t bits) -> float {
+                __fp16 h;
+                std::memcpy(&h, &bits, sizeof(h));
+                return static_cast<float>(h);
+            };
+            const auto* cg = rast.compact_geom_buf().data_as<CompactGaussianHalf>();
+            for (uint32_t i = 0; i < P; ++i) {
+                auto& e = insts[i];
+                e.x = xyz[3 * i + 0]; e.y = xyz[3 * i + 1]; e.z = xyz[3 * i + 2];
+                e.r = std::clamp(0.5f + 0.282094792f * h2f(cg[i].dc_r), 0.0f, 1.0f);
+                e.g = std::clamp(0.5f + 0.282094792f * h2f(cg[i].dc_g), 0.0f, 1.0f);
+                e.b = std::clamp(0.5f + 0.282094792f * h2f(cg[i].dc_b), 0.0f, 1.0f);
+                e.rx = std::exp(h2f(cg[i].scale_x));
+                e.ry = std::exp(h2f(cg[i].scale_y));
+                e.rz = std::exp(h2f(cg[i].scale_z));
+                const float qw = h2f(cg[i].rot_w), qx = h2f(cg[i].rot_x),
+                            qy = h2f(cg[i].rot_y), qz = h2f(cg[i].rot_z);
+                const float n = std::sqrt(qw*qw + qx*qx + qy*qy + qz*qz);
+                if (n > 0.0f) { e.qw = qw / n; e.qx = qx / n; e.qy = qy / n; e.qz = qz / n; }
+                else { e.qw = 1.0f; e.qx = e.qy = e.qz = 0.0f; }
+            }
+        } else {
+            const float* dc = rast.sh_dc_buf().data_as<float>();
+            const float* sc = rast.scales_raw_buf().data_as<float>();
+            const float* rot = rast.rotations_buf().data_as<float>();
+            for (uint32_t i = 0; i < P; ++i) {
+                auto& e = insts[i];
+                e.x = xyz[3 * i + 0]; e.y = xyz[3 * i + 1]; e.z = xyz[3 * i + 2];
+                e.r = std::clamp(0.5f + 0.282094792f * dc[3 * i + 0], 0.0f, 1.0f);
+                e.g = std::clamp(0.5f + 0.282094792f * dc[3 * i + 1], 0.0f, 1.0f);
+                e.b = std::clamp(0.5f + 0.282094792f * dc[3 * i + 2], 0.0f, 1.0f);
+                e.rx = std::exp(sc[3 * i + 0]); e.ry = std::exp(sc[3 * i + 1]); e.rz = std::exp(sc[3 * i + 2]);
+                const float* q = rot + 4 * i;
+                const float n = std::sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
+                if (n > 0.0f) { e.qw = q[0] / n; e.qx = q[1] / n; e.qy = q[2] / n; e.qz = q[3] / n; }
+                else { e.qw = 1.0f; e.qx = e.qy = e.qz = 0.0f; }
+            }
         }
         ellipsoid_buf_ = [dev newBufferWithBytes:insts.data()
                                           length:insts.size() * sizeof(EllipsoidInstance)
@@ -1446,10 +1479,10 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
 
     const bool follow = p.camera == CameraMode::Follow;
     const bool show_edit_toggle = (!p.live_training && p.expanded && !p.help && p.edit_available);
-    const float edit_extra = show_edit_toggle ? (p.edit_open ? 290.0f : 28.0f) : 0.0f;
-    const float train_extra = (p.live_training && p.expanded && !p.help) ? 186.0f : 0.0f;
-    const float inspect_extra = (p.expanded && !p.help) ? 284.0f : 0.0f;
-    const float h = (!p.expanded ? 107.0f : p.help ? 548.0f : follow ? 365.0f : 306.0f) + train_extra + inspect_extra + edit_extra;
+    const float edit_extra = show_edit_toggle ? (p.edit_open ? 314.0f : 28.0f) : 0.0f;
+    const float train_extra = (p.live_training && p.expanded && !p.help) ? 212.0f : 0.0f;
+    const float inspect_extra = (p.expanded && !p.help) ? 304.0f : 0.0f;
+    const float h = (!p.expanded ? 107.0f : p.help ? 566.0f : follow ? 365.0f : 306.0f) + train_extra + inspect_extra + edit_extra;
     const auto screen = GetIO().DisplaySize;
     const float k = std::min({1.0f, screen.x / 246.0f, screen.y / (h + 32.0f)});
     const float x = screen.x - 230.0f * k, y = 16.0f * k;
@@ -1522,7 +1555,7 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
             {"Move", "W A S D"}, {"Down / up", "Q   E"}, {"Look", "RMB + drag"}, {"Speed", "RMB + wheel"},
             {"Faster", "Shift"}, {"Roll", "U   O"}, {"Free / Follow", "V"}, {"Pause follow", "Space"},
             {"Step camera", "Left / Right"}, {"Snap nearest", "P"}, {"Toggle cameras", "C"}, {"Train pause", "T"},
-            {"Split GT view", "G"}, {"SH Quant/FP32", "M"}, {"Add keyframe", "B"}, {"Save PLY", "K"}, {"Hide UI", "H"}, {"Fullscreen", "F11"}, {"Quit", "Esc"}
+            {"Split GT view", "G"}, {"SH Quant/FP32", "M"}, {"FP16 / FP32", "F"}, {"Add keyframe", "B"}, {"Save PLY", "K"}, {"Hide UI", "H"}, {"Fullscreen", "F11"}, {"Quit", "Esc"}
         };
         float row = 152;
         for (const auto& pair : rows) {
@@ -1693,66 +1726,85 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
                  p.split_available ? (p.split_gt ? mint : white) : grey, 1, true);
             if (button("tr_split", 150, by2, 51, 22) && p.split_available) action = UiAction::ToggleSplitGT;
 
+            // Live Training -> Edit handoff & one-click textured TSDF mesh export.
+            const float by3 = by2 + 26.0f;
+            box(13, by3, 66, 22, 6, IM_COL32(123, 233, 205, 42));
+            text(46, by3 + 11, "Edit", 10, mint, 1, true);
+            if (button("tr_edit", 13, by3, 66, 22)) action = UiAction::HandOffLiveToEdit;
+
+            box(83, by3, 57, 22, 6, soft);
+            text(111.5f, by3 + 11, "USDZ", 10, mint, 1, true);
+            if (button("tr_usdz", 83, by3, 57, 22)) action = UiAction::ExportMeshUsdz;
+
+            box(144, by3, 57, 22, 6, soft);
+            text(172.5f, by3 + 11, "GLB", 10, mint, 1, true);
+            if (button("tr_glb", 144, by3, 57, 22)) action = UiAction::ExportMeshGlb;
+
             if (!p.save_status.empty()) {
-                text(14, by2 + 30.0f, p.save_status, 10, mint);
+                text(14, by3 + 30.0f, p.save_status, 10, mint);
             }
         }
         // Inspection filters, tone controls, keyframe path editor & VRAM readout.
         {
-            const float iy = (follow ? 324.0f : 276.0f) + (p.live_training ? 182.0f : 0.0f);
+            const float iy = (follow ? 324.0f : 276.0f) + (p.live_training ? 208.0f : 0.0f);
             stroke(14, iy, 200, iy, line, 1);
             char vbuf[64];
-            std::snprintf(vbuf, sizeof(vbuf), "VRAM %.1f MB (%s)",
-                          p.vram_mb, p.sh_is_float ? "FP32" : "Quant8");
-            text(14, iy + 15, vbuf, 11, grey);
-            if (p.sh_toggle_available) {
-                box(144, iy + 5, 57, 20, 5, p.sh_is_float ? soft : IM_COL32(123, 233, 205, 50));
-                text(172, iy + 15, p.sh_is_float ? "Quant [M]" : "FP32 [M]", 10, mint, 1, true);
-                if (button("sh_mode", 144, iy + 5, 57, 20)) action = UiAction::ToggleShMode;
-            }
+            std::snprintf(vbuf, sizeof(vbuf), "VRAM %.1f MB (%s %s)",
+                          p.vram_mb, p.compact_fp16 ? "FP16" : "FP32", p.sh_is_float ? "SH32" : "SH8");
+            text(14, iy + 13, vbuf, 10, grey);
 
-            button("min_op", 10, iy + 36, 194, 20);
+            box(13, iy + 24, 92, 18, 5, p.compact_fp16 ? IM_COL32(123, 233, 205, 50) : soft);
+            text(59, iy + 33, p.compact_fp16 ? "FP16 [F]" : "FP32 [F]", 9,
+                 p.fp16_toggle_available ? mint : grey, 1, true);
+            if (button("fp16_mode", 13, iy + 24, 92, 18) && p.fp16_toggle_available) action = UiAction::ToggleFp16Layout;
+
+            box(109, iy + 24, 92, 18, 5, (p.sh_toggle_available && !p.sh_is_float) ? IM_COL32(123, 233, 205, 50) : soft);
+            text(155, iy + 33, p.sh_is_float ? "SH FP32 [M]" : "SH Quant [M]", 9,
+                 p.sh_toggle_available ? mint : grey, 1, true);
+            if (button("sh_mode", 109, iy + 24, 92, 18) && p.sh_toggle_available) action = UiAction::ToggleShMode;
+
+            button("min_op", 10, iy + 56, 194, 20);
             if (IsItemActive() && !p.resetting_min_op) p.min_opacity = std::clamp(dragged() * 0.95f, 0.0f, 0.95f);
             if (IsItemHovered() && IsMouseDoubleClicked(0)) { p.resetting_min_op = true; p.min_opacity = 0.0f; }
             if (!IsMouseDown(0)) p.resetting_min_op = false;
             char ob[24];
             std::snprintf(ob, sizeof(ob), "%.2f", p.min_opacity);
-            text(14, iy + 32, "Min α", 11, grey);
-            text(200, iy + 32, p.min_opacity > 0.0f ? ob : "off", 11, white, 2, true);
-            track(iy + 46, p.min_opacity / 0.95f);
+            text(14, iy + 52, "Min α", 11, grey);
+            text(200, iy + 52, p.min_opacity > 0.0f ? ob : "off", 11, white, 2, true);
+            track(iy + 66, p.min_opacity / 0.95f);
 
-            button("max_sc", 10, iy + 68, 194, 20);
+            button("max_sc", 10, iy + 88, 194, 20);
             if (IsItemActive() && !p.resetting_max_sc) p.max_scale = std::clamp(dragged() * 2.0f, 0.0f, 2.0f);
             if (IsItemHovered() && IsMouseDoubleClicked(0)) { p.resetting_max_sc = true; p.max_scale = 0.0f; }
             if (!IsMouseDown(0)) p.resetting_max_sc = false;
             char sb[24];
             std::snprintf(sb, sizeof(sb), "%.2f", p.max_scale);
-            text(14, iy + 64, "Max scale", 11, grey);
-            text(200, iy + 64, p.max_scale > 0.0f ? sb : "off", 11, white, 2, true);
-            track(iy + 78, p.max_scale / 2.0f);
+            text(14, iy + 84, "Max scale", 11, grey);
+            text(200, iy + 84, p.max_scale > 0.0f ? sb : "off", 11, white, 2, true);
+            track(iy + 98, p.max_scale / 2.0f);
 
-            button("exp_ev", 10, iy + 100, 194, 20);
+            button("exp_ev", 10, iy + 120, 194, 20);
             if (IsItemActive() && !p.resetting_exp) p.exposure_ev = std::clamp((dragged() - 0.5f) * 8.0f, -4.0f, 4.0f);
             if (IsItemHovered() && IsMouseDoubleClicked(0)) { p.resetting_exp = true; p.exposure_ev = 0.0f; }
             if (!IsMouseDown(0)) p.resetting_exp = false;
             char eb[24];
             std::snprintf(eb, sizeof(eb), "%+.2f EV", p.exposure_ev);
-            text(14, iy + 96, "Exposure", 11, grey);
-            text(200, iy + 96, eb, 11, white, 2, true);
-            track(iy + 110, (p.exposure_ev + 4.0f) / 8.0f);
+            text(14, iy + 116, "Exposure", 11, grey);
+            text(200, iy + 116, eb, 11, white, 2, true);
+            track(iy + 130, (p.exposure_ev + 4.0f) / 8.0f);
 
-            button("gamma_s", 10, iy + 132, 194, 20);
+            button("gamma_s", 10, iy + 152, 194, 20);
             if (IsItemActive() && !p.resetting_gamma) p.gamma = std::clamp(0.5f + dragged() * 2.0f, 0.5f, 2.5f);
             if (IsItemHovered() && IsMouseDoubleClicked(0)) { p.resetting_gamma = true; p.gamma = 1.0f; }
             if (!IsMouseDown(0)) p.resetting_gamma = false;
             char gb[24];
             std::snprintf(gb, sizeof(gb), "%.2f", p.gamma);
-            text(14, iy + 128, "Gamma", 11, grey);
-            text(200, iy + 128, gb, 11, white, 2, true);
-            track(iy + 142, (p.gamma - 0.5f) / 2.0f);
+            text(14, iy + 148, "Gamma", 11, grey);
+            text(200, iy + 148, gb, 11, white, 2, true);
+            track(iy + 162, (p.gamma - 0.5f) / 2.0f);
 
             // 2D Mip / EWA anti-aliasing filter selector.
-            const float my = iy + 158.0f;
+            const float my = iy + 178.0f;
             text(14, my + 10, "2D Filter", 10, grey);
             const struct { const char* lbl; float val; float bx; } fopts[3] = {
                 {"Mip 0.1", 0.1f, 68.0f}, {"EWA 0.3", 0.3f, 114.0f}, {"Off", 0.0f, 160.0f}};
@@ -1767,7 +1819,7 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
             }
 
             // MetalFX spatial / temporal upscaling selector.
-            const float fxy = iy + 184.0f;
+            const float fxy = iy + 204.0f;
             text(14, fxy + 10, "FX Spat", 10, grey);
             const struct { const char* lbl; float val; float bx; } uopts[3] = {
                 {"Off", 1.0f, 68.0f}, {"0.67x", 0.67f, 114.0f}, {"0.5x", 0.5f, 160.0f}};
@@ -1785,7 +1837,7 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
                     p.upscale_mode = UpscaleMode::Spatial;
                 }
             }
-            const float txy = iy + 208.0f;
+            const float txy = iy + 228.0f;
             text(14, txy + 10, "FX Temp", 10, grey);
             const struct { const char* lbl; float val; float bx; float bw; } topts[2] = {
                 {"0.67x", 0.67f, 68.0f, 64.0f}, {"0.5x", 0.5f, 136.0f, 65.0f}};
@@ -1802,7 +1854,7 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
             }
 
             // Keyframe path editor.
-            const float ky = iy + 238.0f;
+            const float ky = iy + 258.0f;
             char kb[48];
             std::snprintf(kb, sizeof(kb), "Path Keys: %zu", p.keyframe_count);
             text(14, ky + 10, kb, 11, grey);
@@ -1833,7 +1885,7 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
         }
         // Collapsible interactive Edit section (view mode only).
         if (show_edit_toggle) {
-            const float ey = (follow ? 324.0f : 276.0f) + 292.0f;
+            const float ey = (follow ? 324.0f : 276.0f) + 312.0f;
             stroke(14, ey, 200, ey, line, 1);
             text(14, ey + 15.0f, p.edit_open ? "Edit Scene" : "Edit Scene...", 12, mint, 0, true);
             chevron(192, ey + 15.0f, p.edit_open ? -1 : 1);
@@ -1949,8 +2001,16 @@ UiAction draw_overlay_ui(const OverlayFonts& fonts, PanelState& p, int fb_w, int
                 text(178.5f, eby + 10, "PLY", 9, white, 1, true);
                 if (button("ed_ply", 156, eby, 45, 20)) action = UiAction::EditExportPly;
 
+                const float mby = eby + 24.0f;
+                box(13, mby, 92, 20, 5, soft);
+                text(59, mby + 10, "Mesh USDZ", 9, mint, 1, true);
+                if (button("ed_usdz", 13, mby, 92, 20)) action = UiAction::ExportMeshUsdz;
+                box(109, mby, 92, 20, 5, soft);
+                text(155, mby + 10, "Mesh GLB", 9, mint, 1, true);
+                if (button("ed_glb", 109, mby, 92, 20)) action = UiAction::ExportMeshGlb;
+
                 if (!p.save_status.empty()) {
-                    text(14, eby + 31.0f, p.save_status, 10, mint);
+                    text(14, mby + 30.0f, p.save_status, 10, mint);
                 }
             }
         }
@@ -2011,6 +2071,7 @@ int main(int argc, char** argv) {
         bool eval_split = false;
         int progressive_override = -1;
         bool fp16_sh = true;
+        bool use_fp16 = true;
         uint32_t steps_per_frame = 2;
         bool initial_split_gt = false;
         float initial_split_x = 0.5f;
@@ -2123,6 +2184,10 @@ int main(int argc, char** argv) {
                 progressive_override = 0;
             } else if (arg == "--fp32_sh_moments") {
                 fp16_sh = false;
+            } else if (arg == "--fp16") {
+                use_fp16 = true;
+            } else if (arg == "--no-fp16") {
+                use_fp16 = false;
             } else if (arg == "-m" || arg == "--model_path") {
                 model_path = next();
             } else if (arg == "--iteration") {
@@ -2278,7 +2343,7 @@ int main(int argc, char** argv) {
             const float init_cbm = staged.compact_box_mult;
             const bool init_2dgs = staged.is_2dgs;
             const std::string init_mtag = staged.model_tag;
-            commit_viewer_scene(std::move(staged), rasterizer, model, ply, sfm_points);
+            commit_viewer_scene(std::move(staged), rasterizer, model, ply, sfm_points, use_fp16);
             edit.init_from_staged(ply, init_rest, init_oplin, init_deg, init_cbm, init_2dgs, init_mtag, model_path, panel);
         }
 
@@ -2931,6 +2996,101 @@ int main(int argc, char** argv) {
                 }
                 overlays.ensure_depth(fbw, fbh);
 
+                auto export_viewer_mesh = [&](const char* ext) {
+                    if (rasterizer.gaussian_count() == 0u || model.train_cameras.empty()) {
+                        panel.save_status = "No scene/cameras for mesh";
+                        return;
+                    }
+                    try {
+                        if (live_session) live_session->trainer().flush_async();
+                        rasterizer.flush_pending_texture();
+                        std::vector<igs_metal::CameraParams> mcams;
+                        std::vector<uint32_t> mw, mh;
+                        mcams.reserve(model.train_cameras.size());
+                        mw.reserve(model.train_cameras.size());
+                        mh.reserve(model.train_cameras.size());
+                        for (const auto& e : model.train_cameras) {
+                            igs::CameraEntry e_tx = e;
+                            if (!live_session && edit.has_base) {
+                                const auto& R = edit.cur.rot;
+                                const auto& t = edit.cur.trans;
+                                const double s = double(edit.cur.scale);
+                                const double px = e.position[0] * s;
+                                const double py = e.position[1] * s;
+                                const double pz = e.position[2] * s;
+                                e_tx.position[0] = R[0] * px + R[1] * py + R[2] * pz + t[0];
+                                e_tx.position[1] = R[3] * px + R[4] * py + R[5] * pz + t[1];
+                                e_tx.position[2] = R[6] * px + R[7] * py + R[8] * pz + t[2];
+                                for (int r = 0; r < 3; ++r) {
+                                    for (int c = 0; c < 3; ++c) {
+                                        e_tx.rotation[r * 3 + c] =
+                                            R[r * 3 + 0] * e.rotation[0 * 3 + c] +
+                                            R[r * 3 + 1] * e.rotation[1 * 3 + c] +
+                                            R[r * 3 + 2] * e.rotation[2 * 3 + c];
+                                    }
+                                }
+                            }
+                            const int ew = std::max(1, e_tx.width);
+                            const int eh = std::max(1, e_tx.height);
+                            const int max_side = std::max(ew, eh);
+                            const float sc = (max_side > 640) ? (640.0f / float(max_side)) : 1.0f;
+                            const uint32_t rw_m = std::max(16u, static_cast<uint32_t>(std::lround(float(ew) * sc)));
+                            const uint32_t rh_m = std::max(16u, static_cast<uint32_t>(std::lround(float(eh) * sc)));
+                            int iw_m = static_cast<int>(rw_m);
+                            int ih_m = static_cast<int>(rh_m);
+                            const IgsCamera ic = igs::camera_from_entry(e_tx, iw_m, ih_m);
+                            mcams.push_back(to_metal_camera(ic));
+                            mw.push_back(rw_m);
+                            mh.push_back(rh_m);
+                        }
+                        struct CompactRestoreGuard {
+                            igs_metal::MetalRasterizer& r;
+                            bool restore = false;
+                            ~CompactRestoreGuard() {
+                                if (restore && !r.is_compact_fp16()) r.enable_compact_fp16();
+                            }
+                        } guard{rasterizer, rasterizer.is_compact_fp16()};
+                        if (guard.restore) rasterizer.disable_compact_fp16();
+
+                        igs_metal::TSDFExtractConfig mcfg{};
+                        mcfg.resolution = 192;
+                        mcfg.max_views = 48;
+                        mcfg.target_faces = 40000;
+                        mcfg.bake_texture = true;
+                        mcfg.atlas_res = 2048;
+                        mcfg.bg = model.background;
+                        const auto mesh = igs_metal::extract_tsdf_mesh(ctx, rasterizer, mcams, mw, mh, mcfg);
+                        if (mesh.faces.empty()) {
+                            panel.save_status = "Mesh extraction empty";
+                            return;
+                        }
+                        std::string out_p;
+                        if (live_session) {
+                            std::filesystem::create_directories(model.model_path);
+                            out_p = model.model_path + "/export_iter_" +
+                                    std::to_string(live_session->iteration()) + ext;
+                        } else if (edit.has_base) {
+                            out_p = edit.edited_export_path(ext);
+                        } else {
+                            std::filesystem::path mp(model.model_path);
+                            out_p = std::filesystem::is_directory(mp)
+                                ? (mp / (std::string("scene_mesh") + ext)).string()
+                                : (mp.parent_path() / (mp.stem().string() + "_mesh" + ext)).string();
+                        }
+                        const auto parent = std::filesystem::path(out_p).parent_path();
+                        if (!parent.empty()) std::filesystem::create_directories(parent);
+                        if (std::strcmp(ext, ".usdz") == 0) igs_metal::export_mesh_usdz(out_p, mesh);
+                        else igs_metal::export_mesh_glb(out_p, mesh);
+                        const double mb = double(std::filesystem::file_size(out_p)) / (1024.0 * 1024.0);
+                        char msg[128];
+                        std::snprintf(msg, sizeof(msg), "Saved %s (%.1fMB, %zuk tris)",
+                                      std::filesystem::path(out_p).filename().c_str(), mb, mesh.faces.size() / 1000u);
+                        panel.save_status = msg;
+                    } catch (const std::exception& e) {
+                        panel.save_status = std::string("Mesh err: ") + e.what();
+                    }
+                };
+
                 // Keyboard actions.
                 auto apply_action = [&](UiAction a) {
                     if (panel.welcome_mode && a != UiAction::OpenFileDialog) return;
@@ -3048,6 +3208,97 @@ int main(int argc, char** argv) {
                                 else rasterizer.switch_to_float_sh_rest();
                             }
                             break;
+                        case UiAction::ToggleFp16Layout:
+                            if (!panel.live_training && !panel.welcome_mode && rasterizer.gaussian_count() > 0u) {
+                                use_fp16 = !use_fp16;
+                                if (use_fp16) rasterizer.enable_compact_fp16();
+                                else rasterizer.disable_compact_fp16();
+                                panel.compact_fp16 = rasterizer.is_compact_fp16();
+                                fx_temp_reset = true;
+                                panel.save_status = panel.compact_fp16 ? "Layout: FP16 compact" : "Layout: FP32 full";
+                            }
+                            break;
+                        case UiAction::HandOffLiveToEdit:
+                            if (live_session) {
+                                live_session->trainer().flush_async();
+                                rasterizer.flush_pending_texture();
+                                rasterizer.switch_to_float_sh_rest();
+                                const uint32_t P = rasterizer.gaussian_count();
+                                const uint32_t deg = rasterizer.sh_degree();
+                                const float cbm = rasterizer.compact_box_mult();
+                                const bool is_2d = rasterizer.is_2dgs();
+                                const bool has_f3d = rasterizer.has_filter_3d();
+                                const float* m_src = rasterizer.means3D_buf().data_as<float>();
+                                const float* sc_src = rasterizer.scales_raw_buf().data_as<float>();
+                                const float* r_src = rasterizer.rotations_buf().data_as<float>();
+                                const float* op_src = rasterizer.opacities_buf().data_as<float>();
+                                const float* dc_src = rasterizer.sh_dc_buf().data_as<float>();
+                                const float* f3d = has_f3d ? rasterizer.filter_3d_var_buf().data_as<float>() : nullptr;
+
+                                ply = igs::PlyGaussians{};
+                                ply.count = static_cast<int64_t>(P);
+                                ply.xyz.assign(m_src, m_src + size_t(P) * 3u);
+                                ply.rotation.assign(r_src, r_src + size_t(P) * 4u);
+                                ply.f_dc.assign(dc_src, dc_src + size_t(P) * 3u);
+                                ply.scale.resize(size_t(P) * 3u);
+                                ply.opacity.resize(size_t(P));
+                                for (uint32_t i = 0; i < P; ++i) {
+                                    const float s3d_sq = has_f3d ? std::max(f3d[i], 0.0f) : 0.0f;
+                                    float c3d = 1.0f;
+                                    const uint32_t n_axes = is_2d ? 2u : 3u;
+                                    for (uint32_t k = 0; k < n_axes; ++k) {
+                                        const float sr = std::exp(sc_src[3u * i + k]);
+                                        if (has_f3d && s3d_sq > 0.0f) {
+                                            const float se = std::sqrt(sr * sr + s3d_sq);
+                                            ply.scale[3u * i + k] = std::log(std::max(se, 1.0e-12f));
+                                            c3d *= (sr / se);
+                                        } else {
+                                            ply.scale[3u * i + k] = sc_src[3u * i + k];
+                                        }
+                                    }
+                                    if (is_2d) {
+                                        ply.scale[3u * i + 2u] = std::min(
+                                            -12.0f, std::min(ply.scale[3u * i + 0u], ply.scale[3u * i + 1u]) - 6.0f);
+                                    }
+                                    if (has_f3d) {
+                                        const float sig = 1.0f / (1.0f + std::exp(-op_src[i]));
+                                        const float sig_b = std::clamp(sig * c3d, 1.0e-6f, 1.0f - 1.0e-6f);
+                                        ply.opacity[i] = std::log(sig_b / (1.0f - sig_b));
+                                    } else {
+                                        ply.opacity[i] = op_src[i];
+                                    }
+                                }
+                                std::vector<float> init_rest;
+                                if (deg > 0u && rasterizer.sh_rest_is_float() && rasterizer.sh_rest_f_buf().valid()) {
+                                    const float* rf = rasterizer.sh_rest_f_buf().data_as<float>();
+                                    init_rest.assign(rf, rf + size_t(P) * IGS_SH_REST_VALUES);
+                                }
+                                const std::string mtag = is_2d ? "2dgs" : (rasterizer.filter_2d_var() > 0.0f ? "antialiased" : "");
+                                const std::string src_p = model.model_path;
+                                live_session.reset();
+                                camera_gt_views.clear();
+                                gt_tex = nil;
+                                gt_tex_cam = SIZE_MAX;
+
+                                edit.init_from_staged(ply, init_rest, {}, deg, cbm, is_2d, mtag, src_p, panel);
+                                edit.upload_to_rasterizer(rasterizer, panel, use_fp16);
+                                panel.live_training = false;
+                                panel.split_available = false;
+                                panel.split_gt = false;
+                                panel.edit_open = true;
+                                panel.edit_available = true;
+                                overlays.invalidate_buffers();
+                                edit_ellipsoids_dirty = true;
+                                fx_temp_reset = true;
+                                panel.save_status = "Handed off to Edit";
+                            }
+                            break;
+                        case UiAction::ExportMeshUsdz:
+                            export_viewer_mesh(".usdz");
+                            break;
+                        case UiAction::ExportMeshGlb:
+                            export_viewer_mesh(".glb");
+                            break;
                         case UiAction::AddKeyframe: {
                             const igs::Pose kp = fol ? follow_cam.pose() : free_cam.pose;
                             igs::CameraEntry e{};
@@ -3148,7 +3399,7 @@ int main(int argc, char** argv) {
                                 edit.cur = edit.undo_stack.back();
                                 edit.undo_stack.pop_back();
                                 edit.recompute_bounds(panel);
-                                edit.upload_to_rasterizer(rasterizer, panel);
+                                edit.upload_to_rasterizer(rasterizer, panel, use_fp16);
                                 overlays.invalidate_buffers();
                                 edit_ellipsoids_dirty = true;
                                 fx_temp_reset = true;
@@ -3161,7 +3412,7 @@ int main(int argc, char** argv) {
                                 edit.cur = edit.redo_stack.back();
                                 edit.redo_stack.pop_back();
                                 edit.recompute_bounds(panel);
-                                edit.upload_to_rasterizer(rasterizer, panel);
+                                edit.upload_to_rasterizer(rasterizer, panel, use_fp16);
                                 overlays.invalidate_buffers();
                                 edit_ellipsoids_dirty = true;
                                 fx_temp_reset = true;
@@ -3207,7 +3458,7 @@ int main(int argc, char** argv) {
                                     }
                                 }
                                 if (removed > 0) {
-                                    edit.upload_to_rasterizer(rasterizer, panel);
+                                    edit.upload_to_rasterizer(rasterizer, panel, use_fp16);
                                     overlays.invalidate_buffers();
                                     edit_ellipsoids_dirty = true;
                                     fx_temp_reset = true;
@@ -3247,7 +3498,7 @@ int main(int argc, char** argv) {
                                     edit.cur.trans[1] = static_cast<float>(Rlvl[3]*dx + Rlvl[4]*dy + Rlvl[5]*dz + c[1]);
                                     edit.cur.trans[2] = static_cast<float>(Rlvl[6]*dx + Rlvl[7]*dy + Rlvl[8]*dz + c[2]);
                                     edit.recompute_bounds(panel);
-                                    edit.upload_to_rasterizer(rasterizer, panel);
+                                    edit.upload_to_rasterizer(rasterizer, panel, use_fp16);
                                     overlays.invalidate_buffers();
                                     edit_ellipsoids_dirty = true;
                                     fx_temp_reset = true;
@@ -3274,7 +3525,7 @@ int main(int argc, char** argv) {
                                     edit.cur.trans[1] -= static_cast<float>(c[1] / double(cnt));
                                     edit.cur.trans[2] -= static_cast<float>(c[2] / double(cnt));
                                     edit.recompute_bounds(panel);
-                                    edit.upload_to_rasterizer(rasterizer, panel);
+                                    edit.upload_to_rasterizer(rasterizer, panel, use_fp16);
                                     overlays.invalidate_buffers();
                                     edit_ellipsoids_dirty = true;
                                     fx_temp_reset = true;
@@ -3306,7 +3557,7 @@ int main(int argc, char** argv) {
                                 edit.cur.trans[1] = cy + k * (edit.cur.trans[1] - cy);
                                 edit.cur.trans[2] = cz + k * (edit.cur.trans[2] - cz);
                                 edit.recompute_bounds(panel);
-                                edit.upload_to_rasterizer(rasterizer, panel);
+                                edit.upload_to_rasterizer(rasterizer, panel, use_fp16);
                                 overlays.invalidate_buffers();
                                 edit_ellipsoids_dirty = true;
                                 fx_temp_reset = true;
@@ -3336,7 +3587,11 @@ int main(int argc, char** argv) {
                                     else if (a == UiAction::EditExportSpz) ext = ".spz";
                                     else if (a == UiAction::EditExportSplat) ext = ".splat";
                                     const std::string out_p = edit.edited_export_path(ext);
-                                    if (a == UiAction::EditExportSog) igs_metal::export_sog(out_p, ed);
+                                    if (a == UiAction::EditExportSog) {
+                                        igs_metal::SogExportOptions sopts{};
+                                        sopts.gpu_ctx = &ctx;
+                                        igs_metal::export_sog(out_p, ed, sopts);
+                                    }
                                     else if (a == UiAction::EditExportSpz) igs_metal::export_spz(out_p, ed);
                                     else if (a == UiAction::EditExportSplat) igs_metal::export_splat(out_p, ed);
                                     else write_binary_ply(out_p, comp);
@@ -3378,7 +3633,7 @@ int main(int argc, char** argv) {
                         const float init_cbm = staged.compact_box_mult;
                         const bool init_2dgs = staged.is_2dgs;
                         const std::string init_mtag = staged.model_tag;
-                        commit_viewer_scene(std::move(staged), rasterizer, model, ply, sfm_points);
+                        commit_viewer_scene(std::move(staged), rasterizer, model, ply, sfm_points, use_fp16);
                         edit.init_from_staged(ply, init_rest, init_oplin, init_deg, init_cbm, init_2dgs, init_mtag, drop_path, panel);
                         if (drop_f2d >= 0.0f) panel.filter_2d_var = drop_f2d;
                         overlays.invalidate_buffers();
@@ -3417,6 +3672,7 @@ int main(int argc, char** argv) {
                     else if (key == GLFW_KEY_T) apply_action(UiAction::ToggleTrainPause);
                     else if (key == GLFW_KEY_G) apply_action(UiAction::ToggleSplitGT);
                     else if (key == GLFW_KEY_M) apply_action(UiAction::ToggleShMode);
+                    else if (key == GLFW_KEY_F) apply_action(UiAction::ToggleFp16Layout);
                     else if (key == GLFW_KEY_B) apply_action(UiAction::AddKeyframe);
                     else if (key == GLFW_KEY_K) apply_action(UiAction::SaveCheckpoint);
                     else if (key == GLFW_KEY_P) apply_action(UiAction::Snap);
@@ -3507,6 +3763,8 @@ int main(int argc, char** argv) {
                 panel.vram_mb = double(rasterizer.gaussian_vram_bytes()) / (1024.0 * 1024.0);
                 panel.sh_is_float = rasterizer.sh_rest_is_float();
                 panel.sh_toggle_available = (rasterizer.sh_degree() > 0u && rasterizer.sh_rest_has_float());
+                panel.compact_fp16 = rasterizer.is_compact_fp16();
+                panel.fp16_toggle_available = (!panel.live_training && !panel.welcome_mode && rasterizer.gaussian_count() > 0u);
 
                 const igs::Pose cur_pose = panel.camera == CameraMode::Follow ? follow_cam.pose() : free_cam.pose;
                 IgsCamera cur_cam = igs::camera_of(cur_pose, fbw, fbh);
@@ -3551,7 +3809,7 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (any_deleted) {
-                        edit.upload_to_rasterizer(rasterizer, panel);
+                        edit.upload_to_rasterizer(rasterizer, panel, use_fp16);
                         overlays.invalidate_buffers();
                         edit_ellipsoids_dirty = true;
                         fx_temp_reset = true;

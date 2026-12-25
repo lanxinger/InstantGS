@@ -631,3 +631,40 @@ struct McmcNoiseUniforms {
     float sharpness;
 };
 IGS_STATIC_ASSERT(sizeof(McmcNoiseUniforms) == 32, "McmcNoiseUniforms size");
+
+// --- Wave 10: FP16 Compact Inference Layout & GPU SOG v3 K-Means / Decimation ---
+
+#ifdef __METAL_VERSION__
+struct CompactGaussianHalf {
+    half scale_x, scale_y, scale_z, opacity_lin;
+    half rot_w, rot_x, rot_y, rot_z;
+    half dc_r, dc_g, dc_b, pad;
+};
+#else
+struct CompactGaussianHalf {
+    uint16_t scale_x, scale_y, scale_z, opacity_lin;
+    uint16_t rot_w, rot_x, rot_y, rot_z;
+    uint16_t dc_r, dc_g, dc_b, pad;
+};
+#endif
+IGS_STATIC_ASSERT(sizeof(CompactGaussianHalf) == 24, "CompactGaussianHalf size");
+
+struct SogKmeansUniforms {
+    uint32_t num_points;
+    uint32_t dim;
+    uint32_t k_total;
+    uint32_t num_buckets;
+    uint32_t is_batched;
+    uint32_t pad0, pad1, pad2;
+};
+IGS_STATIC_ASSERT(sizeof(SogKmeansUniforms) == 32, "SogKmeansUniforms size");
+
+struct SogDecimateUniforms {
+    uint32_t num_in;
+    uint32_t num_out;
+    uint32_t has_rest;
+    uint32_t is_2dgs;
+    uint32_t has_op_lin;
+    uint32_t pad0, pad1, pad2;
+};
+IGS_STATIC_ASSERT(sizeof(SogDecimateUniforms) == 32, "SogDecimateUniforms size");
