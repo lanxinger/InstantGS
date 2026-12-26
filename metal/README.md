@@ -529,6 +529,13 @@ Replaces CPU-only macOS COLMAP/GLOMAP with two complementary Metal-accelerated S
 - **Studio UI (`ConfigureView.swift`, `StudioViewModel.swift`)**: Adds **Turntable Capture (Mask Before Posing)** toggle, automatic fallback status hint, and sparse-capture (`<= 16` photos) hint recommending `DA3-Pose` / `VGGT-1B`.
 - **Verification (`metal/tests/test_wave21.py`)**: All 7 tests pass, including real desktop `colmap-metal` `--ImageReader.mask_path` (`COLMAP-Metal-Global: 6/6 views registered with mask_path` on `truck`, `Mask: Yes` on every frame), stale `.bin` cleanup before neural fallback, full `ColmapSparse` partial snapshot restore, neural exception recovery, and `neural_fallback_max_views` enforcement across no-SfM shortcuts.
 
+### Wave 22: Zero-Python Native Studio (CoreML BiRefNet & DA3 + Apple Vision + AVFoundation + C++ Plinth Alignment)
+Turns **Plinth Splat** (`InstantGSStudio.app`) into a self-contained native macOS app that no longer requires Python for standard capture-to-splat workflows:
+- **Native C++ Plinth COLMAP Alignment (`metal/cli/plinth_align.{h,mm}`)**: Ports gravity leveling (`R_level @ g_mean -> (0, +1, 0)`), metric LiDAR scale alignment (track-observed `POINT3D_ID` with z-buffer fallback), atomic `images.{bin,txt}` / `points3D.{bin,txt,ply}` rewriting, and `gravity.json` emission into `libinstantgs_metal.a` and exposes `IGSStudioEngine.alignColmapAtPath:plinthMetaPath:error:` + `writeNpyFloat32:width:height:toPath:error:`.
+- **Native CoreML & Apple Vision Runner (`NativeCoreMLRunner.swift`)**: Loads compiled `.mlmodelc` or compiles `.mlpackage` models once into `~/Library/Caches/PlinthSplat/CoreML/` (`computeUnits = .all`). Uses **CoreML BiRefNet** when configured (env `PLINTH_BIREFNET_COREML`, bundle `Resources/Models/`, or UI picker) and built-in macOS **Apple Vision** (`VNGenerateForegroundInstanceMaskRequest`) otherwise (zero downloads, zero Python). Runs **CoreML DA3** (`PLINTH_DA3_COREML` or UI picker) to generate `pearson_disp` `.npy` disparity maps with canonical manifest caching.
+- **Native Capture Pipeline (`NativeCapturePipeline.swift`)**: Replaces `capture_to_splat.py` for Studio workflows with `AVFoundation` sharp-frame video extraction (Laplacian variance temporal binning), `instantgs-heic-extract` staging, `ARQuickScan.json` Metal SIFT BA refinement, turntable pre-pose masking, `instantgs-sfm-metal` / desktop `colmap-metal` orchestration, collision-free `000001.jpg` remapping, and C++ Plinth alignment. Falls back to Python only if explicitly running PyTorch MPS `DA3-Pose`/`VGGT-1B` or if native SfM under-registers and Python is present.
+- **Verification (`instantgs-metal-wave22-test`, `MTL_SHADER_VALIDATION=1`)**: All 4 tests pass — C++ Plinth alignment (`scale=2.5000`, `gravity.json` + `.bin` + `.ply`), `writeNpyFloat32` v1.0 `<f4` round-trip, `detectLocalTools` (`native_pipeline=1 vision_mask=1 colmap_sparse=1 heic_extract=1 colmap_metal=1`), and zero-`ffmpeg` `AVAssetWriter`→`AVAssetImageGenerator` frame extraction.
+
 ### Releases & Continuous Integration
 - Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.9.0-metal Release](https://github.com/lanxinger/plinth-splat/releases/tag/v0.9.0-metal) (`instantgs-metal-v0.9.0-macos-arm64.tar.gz`, `InstantGSStudio-v0.9.0-macos-arm64.app.zip`, `InstantGS-v0.9.0-macos-arm64.app.zip`, `instantgs_metal-0.9.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/plinth-splat/releases/tag/v0.4.0-metal).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
@@ -554,6 +561,7 @@ Replaces CPU-only macOS COLMAP/GLOMAP with two complementary Metal-accelerated S
 ./build/instantgs-metal-wave19-test
 ./build/instantgs-metal-wave20-test
 ./build/venv/bin/python metal/tests/test_wave21.py
+./build/instantgs-metal-wave22-test
 ./build/instantgs-studio-test
 ```
 

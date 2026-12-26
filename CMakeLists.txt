@@ -72,6 +72,7 @@ add_library(instantgs_metal STATIC
     metal/training/live_train_session.mm
     metal/cli/colmap_loader.mm
     metal/cli/heic_capture.mm
+    metal/cli/plinth_align.mm
     metal/common/exporters.cpp
     metal/common/sog_io.mm
     metal/common/mesh_export.mm
@@ -499,6 +500,18 @@ if(INSTANTGS_BUILD_STUDIO)
         )
         target_compile_options(instantgs-studio-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
         target_link_libraries(instantgs-studio-test PRIVATE instantgs_studio_bridge)
+
+        add_executable(instantgs-metal-wave22-test
+            metal/tests/test_wave22.mm
+        )
+        target_compile_options(instantgs-metal-wave22-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+        target_link_libraries(instantgs-metal-wave22-test PRIVATE
+            instantgs_studio_bridge
+            "-framework AVFoundation"
+            "-framework CoreMedia"
+            "-framework CoreVideo"
+            "-framework Vision"
+        )
     endif()
 endif()
 
