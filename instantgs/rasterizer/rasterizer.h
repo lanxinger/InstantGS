@@ -50,7 +50,7 @@ __host__ __device__ __forceinline__ size_t opacityOffset(const int B, const int 
 }
 __host__ __device__ __forceinline__ size_t atomicFloats(const int B, const int P)
 {
-	return opacityOffset(B, P) + (size_t)P;
+	return opacityOffset(B, P) + (size_t)B * (size_t)P;
 }
 }
 

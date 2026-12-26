@@ -1341,6 +1341,10 @@ static void load_plinth_exposure_map_studio(const fs::path& dataset_dir,
     std::atomic<bool> _isEditingAtomic;
     std::atomic<bool> _isSparsePreviewAtomic;
     std::atomic<bool> _compactFP16Atomic;
+    // P2: Reuse extracted/decimated/UV-baked mesh across multi-format exports (USDZ/GLB/OBJ).
+    bool _cachedMeshValid;
+    std::string _cachedMeshKey;
+    igs_metal::TriangleMesh _cachedMesh;
 }
 
 - (nullable instancetype)initWithMetallibPath:(nullable NSString *)metallibPath
@@ -1367,6 +1371,7 @@ static void load_plinth_exposure_map_studio(const fs::path& dataset_dir,
             _isEditingAtomic.store(false);
             _isSparsePreviewAtomic.store(false);
             _compactFP16Atomic.store(false);
+            _cachedMeshValid = false;
         } catch (const std::exception& e) {
             set_error(error, 1, e.what());
             return nil;
@@ -1664,16 +1669,19 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         res.detailSummary = @"Trained InstantGS model folder";
         return res;
     }
+    std::string colmapSparseDir;
+    bool colmapIsBinary = false;
     if (fs::is_regular_file(p / "ARQuickScan.json")) {
         populate_arquickscan_probe(p / "ARQuickScan.json", p, res, previews);
-    } else if (fs::is_directory(p / "sparse" / "0") || fs::is_regular_file(p / "cameras.bin") || fs::is_regular_file(p / "cameras.txt")) {
+    } else if (igs_metal::resolve_colmap_sparse_dir(p.string(), colmapSparseDir, colmapIsBinary)) {
         res.kind = @"COLMAP";
+        const fs::path sparsePath(colmapSparseDir);
         const fs::path imgDir = fs::is_directory(p / "images") ? (p / "images") : (p / "images_2");
         res.viewCount = static_cast<NSInteger>(count_images_in(imgDir));
         collect_preview_images(imgDir, previews);
-        res.hasSparsePoints = fs::is_regular_file(p / "sparse" / "0" / "points3D.bin") ||
-                              fs::is_regular_file(p / "sparse" / "0" / "points3D.txt") ||
-                              fs::is_regular_file(p / "sparse" / "0" / "points3D.ply") ||
+        res.hasSparsePoints = fs::is_regular_file(sparsePath / "points3D.bin") ||
+                              fs::is_regular_file(sparsePath / "points3D.txt") ||
+                              fs::is_regular_file(sparsePath / "points3D.ply") ||
                               fs::is_regular_file(p / "points3D.ply");
         res.hasMasks = fs::is_directory(p / "masks");
         res.hasSensorDepth = fs::is_directory(p / "depths") || fs::is_directory(p / "depth");
@@ -1801,6 +1809,9 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     gs.compact_fp16 = _preferFP16;
     _rast->set_2dgs(_edit.is_2dgs);
     _rast->upload_gaussians(gs);
+    _cachedMeshValid = false;
+    _cachedMeshKey.clear();
+    _cachedMesh = igs_metal::TriangleMesh{};
 }
 
 - (BOOL)loadTrainedSceneAtPath:(NSString *)path error:(NSError * _Nullable * _Nullable)error {
@@ -2213,6 +2224,10 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         _live.reset();
     }
     _edit.clear();
+    if (_rast) _rast->clear();
+    _cachedMeshValid = false;
+    _cachedMeshKey.clear();
+    _cachedMesh = igs_metal::TriangleMesh{};
     _model = igs::ModelFolder{};
     _trainPPs.clear();
     _trainImagePaths.clear();
@@ -2883,10 +2898,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         mh.reserve(_model.train_cameras.size());
 
         for (size_t i = 0; i < _model.train_cameras.size(); ++i) {
-            const auto& e = _model.train_cameras[i];
-            igs::CameraEntry etx = (!_live && _edit.has_base)
-                ? transform_camera_entry(e, _edit.cur.rot, _edit.cur.trans, double(_edit.cur.scale))
-                : e;
+            const igs::CameraEntry etx = [self _activeCameraEntryAtIndex:i];
             const int ew = std::max(1, etx.width);
             const int eh = std::max(1, etx.height);
             const float sc = (std::max(ew, eh) > 640) ? (640.0f / float(std::max(ew, eh))) : 1.0f;
@@ -2907,7 +2919,6 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
             mh.push_back(rhm);
         }
 
-        CompactRestoreGuard guard(*_rast);
         igs_metal::TSDFExtractConfig mcfg{};
         mcfg.resolution = config.resolution > 0 ? config.resolution : 192;
         mcfg.max_views = config.maxViews > 0 ? config.maxViews : 48;
@@ -2918,36 +2929,59 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         mcfg.atlas_res = config.atlasRes > 0 ? config.atlasRes : 2048;
         mcfg.bg = _model.background;
 
-        std::vector<igs_metal::ViewImageCache::Handle> pv_handles;
-        std::vector<igs_metal::PhotoBakeView> pviews;
-        if (_live && !_live->scene().train_views.empty() && mcfg.bake_texture && mcfg.photo_project) {
-            const auto& tviews = _live->scene().train_views;
-            const uint32_t nv = static_cast<uint32_t>(tviews.size());
-            const uint32_t ns = std::min(nv, std::max(1u, mcfg.photo_views));
-            pv_handles.reserve(ns);
-            pviews.reserve(ns);
-            for (uint32_t s = 0; s < ns; ++s) {
-                const uint32_t vi = (ns == 1u) ? 0u : static_cast<uint32_t>((uint64_t(s) * (nv - 1u)) / (ns - 1u));
-                const auto& tv = tviews[vi];
-                auto h = _live->image_cache().acquire_full_res(*_ctx, tv);
-                if (!h.img || !h.img->valid()) continue;
-                igs_metal::PhotoBakeView pv{};
-                pv.cam = tv.camera;
-                pv.width = tv.width;
-                pv.height = tv.height;
-                pv.rgb_chw_u8 = h.img->data_as<uint8_t>();
-                pv.mask_u8 = (h.mask && h.mask->valid()) ? h.mask->data_as<uint8_t>() : nullptr;
-                pv_handles.push_back(std::move(h));
-                pviews.push_back(pv);
-            }
+        std::ostringstream key_ss;
+        key_ss << _sceneName << "|" << _rast->gaussian_count() << "|"
+               << (_live ? _live->iteration() : 0u) << "|"
+               << _edit.alive_count() << "|" << _edit.base_count << "|"
+               << _edit.cur.scale << "|"
+               << _edit.cur.trans[0] << "," << _edit.cur.trans[1] << "," << _edit.cur.trans[2] << "|"
+               << _edit.cur.rot[0] << "," << _edit.cur.rot[4] << "," << _edit.cur.rot[8] << "|"
+               << mcfg.resolution << "|" << mcfg.max_views << "|" << mcfg.target_faces << "|"
+               << mcfg.bake_texture << "|" << mcfg.photo_project << "|" << mcfg.photo_views << "|"
+               << mcfg.atlas_res << "|" << mcams.size();
+        for (size_t i = 0; i < mcams.size(); ++i) {
+            key_ss << "|" << mcams[i].campos[0] << "," << mcams[i].campos[1] << "," << mcams[i].campos[2]
+                   << "," << mcams[i].cx_offset_frac << "," << mcams[i].cy_offset_frac;
         }
+        const std::string cacheKey = key_ss.str();
 
-        const auto mesh = igs_metal::extract_tsdf_mesh(
-            *_ctx, *_rast, mcams, mw, mh, mcfg, pviews.empty() ? nullptr : &pviews);
-        pv_handles.clear();
-        if (mesh.faces.empty()) {
-            throw std::runtime_error("TSDF mesh extraction produced 0 faces.");
+        if (!_cachedMeshValid || _cachedMeshKey != cacheKey) {
+            CompactRestoreGuard guard(*_rast);
+            std::vector<igs_metal::ViewImageCache::Handle> pv_handles;
+            std::vector<igs_metal::PhotoBakeView> pviews;
+            if (_live && !_live->scene().train_views.empty() && mcfg.bake_texture && mcfg.photo_project) {
+                const auto& tviews = _live->scene().train_views;
+                const uint32_t nv = static_cast<uint32_t>(tviews.size());
+                const uint32_t ns = std::min(nv, std::max(1u, mcfg.photo_views));
+                pv_handles.reserve(ns);
+                pviews.reserve(ns);
+                for (uint32_t s = 0; s < ns; ++s) {
+                    const uint32_t vi = (ns == 1u) ? 0u : static_cast<uint32_t>((uint64_t(s) * (nv - 1u)) / (ns - 1u));
+                    const auto& tv = tviews[vi];
+                    auto h = _live->image_cache().acquire_full_res(*_ctx, tv);
+                    if (!h.img || !h.img->valid()) continue;
+                    igs_metal::PhotoBakeView pv{};
+                    pv.cam = tv.camera;
+                    pv.width = tv.width;
+                    pv.height = tv.height;
+                    pv.rgb_chw_u8 = h.img->data_as<uint8_t>();
+                    pv.mask_u8 = (h.mask && h.mask->valid()) ? h.mask->data_as<uint8_t>() : nullptr;
+                    pv_handles.push_back(std::move(h));
+                    pviews.push_back(pv);
+                }
+            }
+
+            _cachedMesh = igs_metal::extract_tsdf_mesh(
+                *_ctx, *_rast, mcams, mw, mh, mcfg, pviews.empty() ? nullptr : &pviews);
+            pv_handles.clear();
+            if (_cachedMesh.faces.empty()) {
+                _cachedMeshValid = false;
+                throw std::runtime_error("TSDF mesh extraction produced 0 faces.");
+            }
+            _cachedMeshKey = cacheKey;
+            _cachedMeshValid = true;
         }
+        const auto& mesh = _cachedMesh;
         const std::string outP([path UTF8String]);
         const auto parent = fs::path(outP).parent_path();
         if (!parent.empty()) fs::create_directories(parent);
@@ -3389,6 +3423,10 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         const bool preserveCamera = (!resetCamera && _hasSparsePreview && !_live);
         if (_live) { _live->trainer().flush_async(); _live.reset(); }
         _edit.clear();
+        if (_rast) _rast->clear();
+        _cachedMeshValid = false;
+        _cachedMeshKey.clear();
+        _cachedMesh = igs_metal::TriangleMesh{};
         _cachedGTTex = nil;
         _cachedGTCamIndex = -1;
         _cachedGTW = 0;

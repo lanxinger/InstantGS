@@ -159,7 +159,7 @@ struct BatchQueueView: View {
                         )
                     }
                     .buttonStyle(PlinthPrimaryButtonStyle(compact: true))
-                    .disabled(vm.batchItems.isEmpty)
+                    .disabled(vm.batchItems.isEmpty || (!batchExportSOG && !batchExportUSDZ && !batchExportMP4))
                 }
             }
         }

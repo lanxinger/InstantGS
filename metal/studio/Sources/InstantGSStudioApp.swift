@@ -67,13 +67,13 @@ struct InstantGSStudioApp: App {
                     vm.stage = .export
                 }
                 .keyboardShortcut("e", modifiers: .command)
-                .disabled(!vm.hasScene)
+                .disabled(!vm.hasScene || vm.isSparsePreviewOnly)
 
                 Button("Save Snapshot…") {
                     vm.saveSnapshotPNG()
                 }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
-                .disabled(!vm.hasScene)
+                .disabled(!vm.hasScene || vm.isSparsePreviewOnly)
 
                 Divider()
 

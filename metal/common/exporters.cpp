@@ -439,15 +439,17 @@ void load_ply_gaussians(const std::string& path, OwnedGaussianData& out) {
         throw std::runtime_error("Not a valid PLY file: " + path);
     }
     bool binary_le = false;
-    bool in_vertex = false;
-    uint32_t vertex_count = 0u;
+    bool has_header_end = false;
     struct PlyProp { std::string name; std::string type; size_t offset; size_t bytes; };
-    std::vector<PlyProp> props;
-    size_t row_stride = 0u;
+    struct PlyElem { std::string name; uint64_t count = 0; std::vector<PlyProp> props; size_t stride = 0; };
+    std::vector<PlyElem> elements;
 
     while (std::getline(f, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line == "end_header") break;
+        if (line == "end_header") {
+            has_header_end = true;
+            break;
+        }
         std::istringstream iss(line);
         std::string kw;
         iss >> kw;
@@ -457,48 +459,134 @@ void load_ply_gaussians(const std::string& path, OwnedGaussianData& out) {
             binary_le = (fmt == "binary_little_endian");
             if (!binary_le) throw std::runtime_error("Only binary_little_endian PLY supported: " + path);
         } else if (kw == "element") {
-            std::string elem;
-            uint64_t cnt = 0;
-            iss >> elem >> cnt;
-            in_vertex = (elem == "vertex");
-            if (in_vertex) vertex_count = static_cast<uint32_t>(cnt);
-        } else if (kw == "property" && in_vertex) {
+            PlyElem elem;
+            iss >> elem.name >> elem.count;
+            elements.push_back(std::move(elem));
+        } else if (kw == "property" && !elements.empty()) {
             std::string type, name;
             iss >> type >> name;
             if (type == "list") {
-                throw std::runtime_error("Unsupported PLY list property in vertex element: " + path);
+                throw std::runtime_error("Unsupported PLY list property in element '" + elements.back().name + "': " + path);
             }
             const size_t b = ply_type_bytes(type);
-            props.push_back({name, type, row_stride, b});
-            row_stride += b;
+            auto& cur = elements.back();
+            cur.props.push_back({name, type, cur.stride, b});
+            cur.stride += b;
         }
     }
     if (!binary_le) throw std::runtime_error("PLY missing binary_little_endian format header: " + path);
+    if (!has_header_end) throw std::runtime_error("PLY missing end_header: " + path);
 
-    auto find_prop = [&](const std::string& name) -> const PlyProp* {
-        for (const auto& p : props) if (p.name == name) return &p;
+    auto find_elem = [&](const std::string& name) -> const PlyElem* {
+        for (const auto& e : elements) if (e.name == name) return &e;
         return nullptr;
     };
-    const PlyProp* px = find_prop("x");
-    const PlyProp* py = find_prop("y");
-    const PlyProp* pz = find_prop("z");
-    const PlyProp* pop = find_prop("opacity");
-    const PlyProp* ps[3] = {find_prop("scale_0"), find_prop("scale_1"), find_prop("scale_2")};
-    const PlyProp* pr[4] = {find_prop("rot_0"), find_prop("rot_1"), find_prop("rot_2"), find_prop("rot_3")};
-    const PlyProp* pdc[3] = {find_prop("f_dc_0"), find_prop("f_dc_1"), find_prop("f_dc_2")};
+    auto find_prop = [&](const PlyElem& e, const std::string& name) -> const PlyProp* {
+        for (const auto& p : e.props) if (p.name == name) return &p;
+        return nullptr;
+    };
+    auto is_char_type = [](const std::string& t) { return t == "char" || t == "int8"; };
+    auto is_float_type = [](const std::string& t) {
+        return t == "float" || t == "float32" || t == "double" || t == "float64";
+    };
+
+    const PlyElem* vertex_elem = find_elem("vertex");
+    if (!vertex_elem) throw std::runtime_error("PLY missing vertex element: " + path);
+    const uint32_t vertex_count = static_cast<uint32_t>(vertex_elem->count);
+    if (vertex_elem->count != static_cast<uint64_t>(vertex_count)) {
+        throw std::runtime_error("PLY vertex count overflows uint32_t: " + path);
+    }
+
+    const PlyProp* px = find_prop(*vertex_elem, "x");
+    const PlyProp* py = find_prop(*vertex_elem, "y");
+    const PlyProp* pz = find_prop(*vertex_elem, "z");
+    const PlyProp* pop = find_prop(*vertex_elem, "opacity");
+    const PlyProp* ps[3] = {
+        find_prop(*vertex_elem, "scale_0"),
+        find_prop(*vertex_elem, "scale_1"),
+        find_prop(*vertex_elem, "scale_2"),
+    };
+    const PlyProp* pr[4] = {
+        find_prop(*vertex_elem, "rot_0"),
+        find_prop(*vertex_elem, "rot_1"),
+        find_prop(*vertex_elem, "rot_2"),
+        find_prop(*vertex_elem, "rot_3"),
+    };
+    const PlyProp* pdc[3] = {
+        find_prop(*vertex_elem, "f_dc_0"),
+        find_prop(*vertex_elem, "f_dc_1"),
+        find_prop(*vertex_elem, "f_dc_2"),
+    };
     if (!px || !py || !pz || !pop || !ps[0] || !ps[1] || !ps[2] ||
         !pr[0] || !pr[1] || !pr[2] || !pr[3] || !pdc[0] || !pdc[1] || !pdc[2]) {
         throw std::runtime_error("PLY missing required 3DGS vertex properties: " + path);
     }
-    std::vector<const PlyProp*> prest(IGS_SH_REST_VALUES, nullptr);
+
+    // Discover contiguous f_rest_0..N-1 properties and check type/layout.
+    std::vector<const PlyProp*> prest;
     int max_rest_idx = -1;
     for (int k = 0; k < IGS_SH_REST_VALUES; ++k) {
-        prest[k] = find_prop("f_rest_" + std::to_string(k));
-        if (prest[k]) max_rest_idx = k;
+        const PlyProp* pp = find_prop(*vertex_elem, "f_rest_" + std::to_string(k));
+        if (pp) {
+            if (static_cast<int>(prest.size()) != k) {
+                throw std::runtime_error("PLY has non-contiguous f_rest_* properties: " + path);
+            }
+            prest.push_back(pp);
+            max_rest_idx = k;
+        }
+    }
+    const size_t rest_n = prest.size();
+    if (rest_n != 0u && rest_n != 9u && rest_n != 24u && rest_n != 45u) {
+        throw std::runtime_error(
+            "PLY has unsupported f_rest property count (" + std::to_string(rest_n) +
+            "; expected 0, 9, 24, or 45): " + path);
+    }
+    const size_t rest_k = rest_n / 3u;  // 0, 3, 8, or 15 per RGB channel
+
+    bool rest_quantized = false;
+    const PlyElem* exp_elem = nullptr;
+    std::vector<const PlyProp*> pexp;
+    const uint64_t expected_exp_count = (static_cast<uint64_t>(vertex_count) + 31ull) / 32ull;
+
+    if (rest_n > 0u) {
+        const bool first_char = is_char_type(prest[0]->type);
+        const bool first_float = is_float_type(prest[0]->type);
+        if (!first_char && !first_float) {
+            throw std::runtime_error(
+                "PLY has unsupported f_rest_0 type '" + prest[0]->type + "': " + path);
+        }
+        for (size_t k = 1; k < rest_n; ++k) {
+            if ((first_char && !is_char_type(prest[k]->type)) ||
+                (first_float && !is_float_type(prest[k]->type))) {
+                throw std::runtime_error("PLY has mixed f_rest_* property types: " + path);
+            }
+        }
+        rest_quantized = first_char;
+        if (rest_quantized) {
+            exp_elem = find_elem("f_rest_exponent");
+            if (!exp_elem) {
+                throw std::runtime_error(
+                    "Quantized char f_rest_* PLY missing f_rest_exponent element: " + path);
+            }
+            if (exp_elem->count != expected_exp_count) {
+                throw std::runtime_error(
+                    "PLY f_rest_exponent count mismatch (expected " +
+                    std::to_string(expected_exp_count) + ", got " +
+                    std::to_string(exp_elem->count) + "): " + path);
+            }
+            pexp.reserve(rest_n);
+            for (size_t k = 0; k < rest_n; ++k) {
+                const PlyProp* ep = find_prop(*exp_elem, "f_rest_" + std::to_string(k));
+                if (!ep || !is_char_type(ep->type)) {
+                    throw std::runtime_error(
+                        "PLY f_rest_exponent missing or non-char property f_rest_" +
+                        std::to_string(k) + ": " + path);
+                }
+                pexp.push_back(ep);
+            }
+        }
     }
 
-    uint32_t sh_deg = 0u;
-    std::vector<uint8_t> row(row_stride);
     out.count = vertex_count;
     out.means3D.resize(size_t(vertex_count) * 3u);
     out.scales_raw.resize(size_t(vertex_count) * 3u);
@@ -507,32 +595,97 @@ void load_ply_gaussians(const std::string& path, OwnedGaussianData& out) {
     out.sh_dc.resize(size_t(vertex_count) * 3u);
     out.sh_rest_f.assign(size_t(vertex_count) * IGS_SH_REST_VALUES, 0.0f);
 
+    std::vector<int8_t> raw_codes;
+    std::vector<int8_t> exponents;
+    if (rest_quantized) {
+        raw_codes.resize(size_t(vertex_count) * rest_n);
+        exponents.resize(size_t(expected_exp_count) * rest_n);
+    }
+
     bool any_rest_nonzero = false;
-    for (uint32_t i = 0; i < vertex_count; ++i) {
-        f.read(reinterpret_cast<char*>(row.data()), static_cast<std::streamsize>(row_stride));
-        if (!f) throw std::runtime_error("Truncated PLY payload at vertex " + std::to_string(i) + ": " + path);
-        out.means3D[3u * i + 0u] = ply_read_as_float(row.data() + px->offset, px->type);
-        out.means3D[3u * i + 1u] = ply_read_as_float(row.data() + py->offset, py->type);
-        out.means3D[3u * i + 2u] = ply_read_as_float(row.data() + pz->offset, pz->type);
-        out.opacities[i] = ply_read_as_float(row.data() + pop->offset, pop->type);
-        for (int c = 0; c < 3; ++c) {
-            out.scales_raw[3u * i + c] = ply_read_as_float(row.data() + ps[c]->offset, ps[c]->type);
-            out.sh_dc[3u * i + c] = ply_read_as_float(row.data() + pdc[c]->offset, pdc[c]->type);
-        }
-        for (int k = 0; k < 4; ++k) {
-            out.rotations[4u * i + k] = ply_read_as_float(row.data() + pr[k]->offset, pr[k]->type);
-        }
-        for (int k = 0; k < IGS_SH_REST_VALUES; ++k) {
-            if (!prest[k]) continue;
-            const float v = ply_read_as_float(row.data() + prest[k]->offset, prest[k]->type);
-            out.sh_rest_f[size_t(i) * IGS_SH_REST_VALUES + k] = v;
-            if (v != 0.0f) any_rest_nonzero = true;
+    bool read_exp = false;
+    for (const auto& elem : elements) {
+        if (&elem == vertex_elem) {
+            std::vector<uint8_t> row(elem.stride);
+            for (uint32_t i = 0; i < vertex_count; ++i) {
+                f.read(reinterpret_cast<char*>(row.data()), static_cast<std::streamsize>(elem.stride));
+                if (!f) throw std::runtime_error("Truncated PLY payload at vertex " + std::to_string(i) + ": " + path);
+                out.means3D[3u * i + 0u] = ply_read_as_float(row.data() + px->offset, px->type);
+                out.means3D[3u * i + 1u] = ply_read_as_float(row.data() + py->offset, py->type);
+                out.means3D[3u * i + 2u] = ply_read_as_float(row.data() + pz->offset, pz->type);
+                out.opacities[i] = ply_read_as_float(row.data() + pop->offset, pop->type);
+                for (int c = 0; c < 3; ++c) {
+                    out.scales_raw[3u * i + c] = ply_read_as_float(row.data() + ps[c]->offset, ps[c]->type);
+                    out.sh_dc[3u * i + c] = ply_read_as_float(row.data() + pdc[c]->offset, pdc[c]->type);
+                }
+                for (int k = 0; k < 4; ++k) {
+                    out.rotations[4u * i + k] = ply_read_as_float(row.data() + pr[k]->offset, pr[k]->type);
+                }
+                if (rest_quantized) {
+                    for (size_t k = 0; k < rest_n; ++k) {
+                        int8_t code = 0;
+                        std::memcpy(&code, row.data() + prest[k]->offset, 1);
+                        raw_codes[size_t(i) * rest_n + k] = code;
+                    }
+                } else if (rest_n > 0u) {
+                    for (size_t ch = 0; ch < 3u; ++ch) {
+                        for (size_t c = 0; c < rest_k; ++c) {
+                            const size_t src_idx = ch * rest_k + c;
+                            const float v = ply_read_as_float(row.data() + prest[src_idx]->offset, prest[src_idx]->type);
+                            out.sh_rest_f[size_t(i) * IGS_SH_REST_VALUES + ch * IGS_SH_REST_COEFFS + c] = v;
+                            if (v != 0.0f) any_rest_nonzero = true;
+                        }
+                    }
+                }
+            }
+        } else if (exp_elem && &elem == exp_elem) {
+            std::vector<uint8_t> row(elem.stride);
+            for (uint64_t b = 0; b < elem.count; ++b) {
+                f.read(reinterpret_cast<char*>(row.data()), static_cast<std::streamsize>(elem.stride));
+                if (!f) {
+                    throw std::runtime_error(
+                        "Truncated PLY f_rest_exponent payload at block " + std::to_string(b) + ": " + path);
+                }
+                for (size_t k = 0; k < rest_n; ++k) {
+                    int8_t ex = 0;
+                    std::memcpy(&ex, row.data() + pexp[k]->offset, 1);
+                    exponents[size_t(b) * rest_n + k] = ex;
+                }
+            }
+            read_exp = true;
+        } else {
+            const uint64_t skip_bytes = elem.count * static_cast<uint64_t>(elem.stride);
+            if (skip_bytes > 0u) {
+                f.seekg(static_cast<std::streamoff>(skip_bytes), std::ios::cur);
+                if (!f) throw std::runtime_error("Truncated PLY element '" + elem.name + "': " + path);
+            }
         }
     }
+
+    if (rest_quantized) {
+        if (!read_exp) {
+            throw std::runtime_error("PLY failed to read f_rest_exponent element: " + path);
+        }
+        for (uint32_t i = 0; i < vertex_count; ++i) {
+            const size_t blk = static_cast<size_t>(i) / 32u;
+            for (size_t ch = 0; ch < 3u; ++ch) {
+                for (size_t c = 0; c < rest_k; ++c) {
+                    const size_t src_idx = ch * rest_k + c;
+                    const float v = std::ldexp(
+                        static_cast<float>(raw_codes[size_t(i) * rest_n + src_idx]),
+                        static_cast<int>(exponents[blk * rest_n + src_idx]));
+                    out.sh_rest_f[size_t(i) * IGS_SH_REST_VALUES + ch * IGS_SH_REST_COEFFS + c] = v;
+                    if (v != 0.0f) any_rest_nonzero = true;
+                }
+            }
+        }
+    }
+
+    uint32_t sh_deg = 0u;
     if (any_rest_nonzero && max_rest_idx >= 0) {
-        if (max_rest_idx >= 44) sh_deg = 3u;
-        else if (max_rest_idx >= 23) sh_deg = 2u;
-        else sh_deg = 1u;
+        if (rest_k == 15u) sh_deg = 3u;
+        else if (rest_k == 8u) sh_deg = 2u;
+        else if (rest_k == 3u) sh_deg = 1u;
     }
     out.sh_degree = sh_deg;
 }

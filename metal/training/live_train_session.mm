@@ -127,11 +127,17 @@ LiveTrainSession::LiveTrainSession(
         // Restore moments, raw unbaked scales/opacities (IGSR), and refined camera poses (IGSP)
         // BEFORE building all_train_cams_, calling recompute_3d_filter(), or initializing pose_opt_.
         if (!res_opt.empty()) {
-            if (trainer_->load_optimizer_state(res_opt, &res_cbm, &res_sh, &scene_.train_views)) {
-                rast_.set_compact_box_mult(res_cbm);
-                rast_.set_sh_degree(std::min(res_sh, cfg_.max_sh_degree));
-                if (res_iter == 0u) res_iter = trainer_->step();
+            if (!trainer_->load_optimizer_state(res_opt, &res_cbm, &res_sh, &scene_.train_views, &scene_.train_views)) {
+                throw std::runtime_error("Corrupt, truncated, or mismatched optimizer checkpoint: " + res_opt);
             }
+            rast_.set_compact_box_mult(res_cbm);
+            rast_.set_sh_degree(std::min(res_sh, cfg_.max_sh_degree));
+            if (res_iter == 0u) res_iter = trainer_->step();
+        }
+        if (cfg_.iterations <= res_iter) {
+            throw std::runtime_error(
+                "Resume checkpoint is already at iteration " + std::to_string(res_iter) +
+                ", which is >= target iterations " + std::to_string(cfg_.iterations) + ".");
         }
         iter_ = res_iter;
         start_iter_ = res_iter;
@@ -514,7 +520,7 @@ void LiveTrainSession::save_checkpoint(const std::string& model_dir) const {
     const std::string ply_out = iter_dir + "/point_cloud.ply";
     trainer_->export_ply(ply_out);
     if (save_resume_) {
-        trainer_->save_optimizer_state(iter_dir + "/optimizer.bin", (cfg_.opt_poses || cfg_.opt_pp) ? &scene_.train_views : nullptr);
+        trainer_->save_optimizer_state(iter_dir + "/optimizer.bin", (cfg_.opt_poses || cfg_.opt_pp) ? &scene_.train_views : nullptr, &scene_.train_views);
     }
 }
 

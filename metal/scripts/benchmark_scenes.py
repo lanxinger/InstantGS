@@ -10,7 +10,10 @@ import sys
 
 def parse_output(text: str) -> dict:
     out = {}
-    m = re.search(r"Loaded COLMAP scene: (\d+) train views, (\d+) test views, (\d+) SfM points", text)
+    m = re.search(
+        r"Loaded COLMAP scene: (\d+) train(?: views)?, (\d+) test(?: views)?, (\d+) (?:pts|SfM points)",
+        text,
+    )
     if m:
         out["train_views"] = int(m.group(1))
         out["test_views"] = int(m.group(2))
@@ -166,10 +169,13 @@ def compute_lpips_on_model(model_dir: str, dataset_dir: str, resolution: int, it
         white_bg = bool(cfg.get("white_background", False))
     bg = (1.0, 1.0, 1.0) if white_bg else (0.0, 0.0, 0.0)
 
-    # Held-out split matches colmap_loader.mm: sorted stems, every 8th view (i % 8 == 0).
-    sorted_stems = sorted(c["img_name"] for c in cameras)
-    test_stems = {stem for i, stem in enumerate(sorted_stems) if i % 8 == 0}
-    test_cams = [c for c in cameras if c["img_name"] in test_stems]
+    # Prefer explicit split metadata from cameras.json; fall back to every 8th sorted view.
+    if all("split" in c for c in cameras):
+        test_cams = [c for c in cameras if c["split"] == "test"]
+    else:
+        sorted_stems = sorted(c["img_name"] for c in cameras)
+        test_stems = {stem for i, stem in enumerate(sorted_stems) if i % 8 == 0}
+        test_cams = [c for c in cameras if c["img_name"] in test_stems]
     if not test_cams:
         return None
 

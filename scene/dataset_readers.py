@@ -80,10 +80,22 @@ def read_colmap_cameras(cam_extrinsics, cam_intrinsics, images_folder, cameras_p
         intr = cam_intrinsics[extr.camera_id]
         if intr.model == "SIMPLE_PINHOLE":
             focal_x = focal_y = intr.params[0]
+            cx, cy = intr.params[1], intr.params[2]
         elif intr.model == "PINHOLE":
             focal_x, focal_y = intr.params[0], intr.params[1]
+            cx, cy = intr.params[2], intr.params[3]
         else:
             raise unsupported_camera_model(cameras_path, intr.model)
+        # CUDA forward projection assumes centered pinhole ((W-1)/2, (H-1)/2).
+        cx_exp = 0.5 * (intr.width - 1)
+        cy_exp = 0.5 * (intr.height - 1)
+        if abs(cx - cx_exp) > 1.0 or abs(cy - cy_exp) > 1.0:
+            raise ValueError(
+                f"{cameras_path}: camera {intr.id} ({extr.name}) has off-center principal point "
+                f"({cx:.2f}, {cy:.2f}) vs centered ({cx_exp:.2f}, {cy_exp:.2f}); "
+                "rectify/crop images to a centered pinhole before CUDA training, "
+                "or use the Metal trainer with --native_principal_point."
+            )
         rotations[row] = qvec2rotmat(np.asarray(extr.qvec)).T
         translations[row] = extr.tvec
         info.append(CameraMetadata(focal2fov(focal_y, intr.height), focal2fov(focal_x, intr.width),

@@ -42,10 +42,22 @@ foreach(shader ${METAL_SHADER_SOURCES})
     get_filename_component(name ${shader} NAME_WE)
     set(air_file "${CMAKE_CURRENT_BINARY_DIR}/metal_air/${name}.air")
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/metal_air")
+    set(_shader_deps "${shader}")
+    file(STRINGS "${shader}" _shader_includes REGEX "^[ \t]*#include[ \t]+\"[^\"]+\"")
+    foreach(_inc_line ${_shader_includes})
+        string(REGEX REPLACE "^[ \t]*#include[ \t]+\"([^\"]+)\".*$" "\\1" _inc_file "${_inc_line}")
+        if(EXISTS "${METAL_SHADER_DIR}/${_inc_file}")
+            list(APPEND _shader_deps "${METAL_SHADER_DIR}/${_inc_file}")
+        endif()
+    endforeach()
+    if(EXISTS "${METAL_SHADER_DIR}/shader_types.h")
+        list(APPEND _shader_deps "${METAL_SHADER_DIR}/shader_types.h")
+    endif()
+    list(REMOVE_DUPLICATES _shader_deps)
     add_custom_command(
         OUTPUT "${air_file}"
         COMMAND xcrun -sdk macosx metal -std=metal4.1 -O2 -I "${METAL_SHADER_DIR}" -c "${shader}" -o "${air_file}"
-        DEPENDS "${shader}" "${METAL_SHADER_DIR}/shader_types.h"
+        DEPENDS ${_shader_deps}
         COMMENT "Compiling Metal shader ${name}.metal"
         VERBATIM
     )
@@ -142,6 +154,7 @@ else()
 endif()
 
 if(INSTANTGS_BUILD_TESTS)
+    enable_testing()
     # Verification & benchmark executable.
     add_executable(instantgs-metal-test
         metal/tests/test_main.mm
@@ -276,6 +289,29 @@ if(INSTANTGS_BUILD_TESTS)
         "-framework CoreGraphics"
         "-framework UniformTypeIdentifiers"
     )
+
+    foreach(_t
+        instantgs-metal-test
+        instantgs-metal-train-test
+        instantgs-metal-phase3-test
+        instantgs-metal-phase4-test
+        instantgs-metal-wave5-test
+        instantgs-metal-wave6-test
+        instantgs-metal-wave7-test
+        instantgs-metal-wave8-test
+        instantgs-metal-wave9-test
+        instantgs-metal-wave10-test
+        instantgs-metal-wave11-test
+        instantgs-metal-wave12-test
+        instantgs-metal-wave13-test
+        instantgs-metal-wave14-test
+        instantgs-metal-wave16-test
+        instantgs-metal-wave17-test
+        instantgs-metal-wave19-test
+        instantgs-metal-wave20-test
+    )
+        add_test(NAME "${_t}" COMMAND "${_t}" WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    endforeach()
 endif()
 
 if(INSTANTGS_BUILD_CLI)
@@ -568,6 +604,16 @@ if(INSTANTGS_BUILD_STUDIO)
             "-framework UniformTypeIdentifiers"
             "-framework Accelerate"
         )
+
+        foreach(_t
+            instantgs-studio-test
+            instantgs-metal-wave22-test
+            instantgs-metal-wave23-test
+            instantgs-metal-wave24-test
+            instantgs-metal-wave25-test
+        )
+            add_test(NAME "${_t}" COMMAND "${_t}" WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+        endforeach()
     endif()
 endif()
 
@@ -580,16 +626,37 @@ if(INSTANTGS_BUILD_PYTHON)
     add_dependencies(_instantgs_metal instantgs_metallib)
     target_compile_options(_instantgs_metal PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(_instantgs_metal PRIVATE instantgs_metal)
+    set(PY_PKG_DIR "${CMAKE_CURRENT_BINARY_DIR}/python/instantgs_metal")
+    set(PY_STAGED_INIT "${PY_PKG_DIR}/__init__.py")
+    set(PY_STAGED_METALLIB "${PY_PKG_DIR}/instantgs_metal.metallib")
     set_target_properties(_instantgs_metal PROPERTIES
-        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/python/instantgs_metal"
+        LIBRARY_OUTPUT_DIRECTORY "${PY_PKG_DIR}"
     )
-    add_custom_command(TARGET _instantgs_metal POST_BUILD
+    add_custom_command(
+        OUTPUT "${PY_STAGED_INIT}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${PY_PKG_DIR}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/metal/python/instantgs_metal/__init__.py"
-            "${CMAKE_CURRENT_BINARY_DIR}/python/instantgs_metal/__init__.py"
+            "${PY_STAGED_INIT}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/metal/python/instantgs_metal/__init__.py"
+        COMMENT "Staging instantgs_metal/__init__.py"
+        VERBATIM
+    )
+    add_custom_command(
+        OUTPUT "${PY_STAGED_METALLIB}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${PY_PKG_DIR}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${METALLIB_OUTPUT}"
-            "${CMAKE_CURRENT_BINARY_DIR}/python/instantgs_metal/instantgs_metal.metallib"
-        COMMENT "Staging instantgs_metal Python package"
+            "${PY_STAGED_METALLIB}"
+        DEPENDS "${METALLIB_OUTPUT}"
+        COMMENT "Staging instantgs_metal/instantgs_metal.metallib"
+        VERBATIM
+    )
+    add_custom_target(instantgs_python_staging
+        DEPENDS "${PY_STAGED_INIT}" "${PY_STAGED_METALLIB}"
+    )
+    add_dependencies(_instantgs_metal instantgs_python_staging)
+    add_custom_target(instantgs_python_package ALL
+        DEPENDS _instantgs_metal instantgs_python_staging
     )
 endif()

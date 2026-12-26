@@ -28,6 +28,8 @@ class SceneManager:
             if index:
                 from instantgs import device
 
+                if getattr(self, "prefetch", None) is not None:
+                    self.prefetch.close()
                 torch.cuda.synchronize()
                 device.reset_rasterizer_state()
             self.index = index

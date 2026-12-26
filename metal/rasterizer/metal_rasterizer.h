@@ -81,7 +81,9 @@ public:
         const ExternalBufferRef& opacities,
         const ExternalBufferRef& sh_dc,
         const ExternalBufferRef& sh_rest_f);
+    void clear();
     uint32_t gaussian_count() const { return count_; }
+    uint64_t forward_generation() const { return forward_generation_; }
 
     // Renders CHW float32 image into out_chw (size 3 * width * height).
     // Optionally fills detailed per-stage GPU timings (slightly slower due to per-stage waits).
@@ -168,6 +170,11 @@ public:
     bool read_indirect_overflow(uint32_t& out_total_pairs) const;
     void record_indirect_pairs(uint32_t total_pairs);
     void flush_pending_texture() const;
+    bool consume_texture_overflow() const {
+        const bool ov = last_texture_overflow_;
+        last_texture_overflow_ = false;
+        return ov;
+    }
 
     void encode_training_prepare_and_bin_indirect(
         void* encoder,
@@ -459,6 +466,7 @@ private:
 
     // Uploaded Gaussian scene buffers.
     uint32_t count_ = 0;
+    uint64_t forward_generation_ = 0;
     uint32_t sh_degree_ = 3;
     float compact_box_mult_ = 0.25f;
     float min_opacity_cutoff_ = 0.0f;
@@ -523,6 +531,7 @@ private:
     uint32_t last_indirect_total_ = 0;
     bool indirect_cap_forced_ = false;
     mutable void* pending_tex_cb_ = nullptr;
+    mutable bool last_texture_overflow_ = false;
 
     // Wave 16: Parallel tile-list slicing buffers.
     bool tile_slicing_ = true;

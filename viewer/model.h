@@ -14,6 +14,10 @@ struct CameraEntry {
     std::array<double, 3> position{};   // camera centre
     std::array<double, 9> rotation{};   // camera-to-world rotation, row-major
     double fx = 0, fy = 0;
+    bool has_pp = false;
+    double cx = 0.0, cy = 0.0;
+    bool has_split = false;
+    bool is_test = false;
 };
 
 struct ModelFolder {

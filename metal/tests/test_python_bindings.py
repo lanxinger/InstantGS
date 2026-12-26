@@ -3,15 +3,22 @@
 import math
 import os
 import sys
+import tempfile
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
-ROOT = "/Users/markus/.gemini/antigravity/scratch/InstantGS"
-sys.path.insert(0, os.path.join(ROOT, "build/python"))
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+BUILD_DIR = os.environ.get("INSTANTGS_BUILD_DIR", os.path.join(ROOT, "build"))
+PY_PKG_ROOT = os.path.join(BUILD_DIR, "python")
+sys.path.insert(0, PY_PKG_ROOT)
 
 import instantgs_metal as igs
+
+assert os.path.realpath(igs.__file__).startswith(os.path.realpath(PY_PKG_ROOT)), (
+    f"Loaded instantgs_metal from unexpected location: {igs.__file__} (expected under {PY_PKG_ROOT})"
+)
 
 
 def make_orbit_camera(angle_deg: float, radius: float = 4.2, height: float = -0.3, tan_fov: float = 0.55):
@@ -30,7 +37,7 @@ def make_orbit_camera(angle_deg: float, radius: float = 4.2, height: float = -0.
 
 
 def test_numpy_and_sh_pack():
-    ctx = igs.MetalContext(os.path.join(ROOT, "build/instantgs_metal.metallib"))
+    ctx = igs.MetalContext(os.path.join(BUILD_DIR, "instantgs_metal.metallib"))
     rast = igs.MetalRasterizer(ctx)
     P, W, H = 64, 128, 96
     rng = np.random.default_rng(7)
@@ -153,19 +160,21 @@ def test_pytorch_mps_adam_opt():
 
 
 def test_python_live_session():
-    data_dir = os.path.join(ROOT, "build/colmap_test_data")
-    out_dir = os.path.join(ROOT, "build/models/python_live_test")
-    assert os.path.isdir(data_dir), "build/colmap_test_data missing"
-    ctx = igs.MetalContext(os.path.join(ROOT, "build/instantgs_metal.metallib"))
-    rast = igs.MetalRasterizer(ctx)
-    session = igs.create_live_session(ctx, rast, data_dir, iterations=200, progressive=False)
-    while session.step(20):
-        pass
-    session.save_checkpoint(out_dir)
-    ply_path = os.path.join(out_dir, "point_cloud/iteration_200/point_cloud.ply")
-    assert os.path.isfile(ply_path) and os.path.getsize(ply_path) > 1000
-    assert session.last_loss() < 0.04 and session.gaussian_count() > 200
-    print(f"  [PASS] Test 4 (Python LiveTrainSession)     iter={session.iteration()}  P={session.gaussian_count()}  loss={session.last_loss():.4f}  t={session.train_elapsed_s():.2f}s")
+    data_dir = os.path.join(BUILD_DIR, "colmap_test_data")
+    if not os.path.isdir(data_dir):
+        print(f"  [SKIP] Test 4 (Python LiveTrainSession)     {data_dir} missing")
+        return
+    with tempfile.TemporaryDirectory() as out_dir:
+        ctx = igs.MetalContext(os.path.join(BUILD_DIR, "instantgs_metal.metallib"))
+        rast = igs.MetalRasterizer(ctx)
+        session = igs.create_live_session(ctx, rast, data_dir, iterations=200, progressive=False)
+        while session.step(20):
+            pass
+        session.save_checkpoint(out_dir)
+        ply_path = os.path.join(out_dir, "point_cloud/iteration_200/point_cloud.ply")
+        assert os.path.isfile(ply_path) and os.path.getsize(ply_path) > 1000
+        assert session.last_loss() < 0.04 and session.gaussian_count() > 200
+        print(f"  [PASS] Test 4 (Python LiveTrainSession)     iter={session.iteration()}  P={session.gaussian_count()}  loss={session.last_loss():.4f}  t={session.train_elapsed_s():.2f}s")
 
 
 def test_zero_copy_mps_parity():
@@ -305,7 +314,7 @@ def test_external_buffer_detach_on_staged_upload():
 
 
 def test_masked_loss_and_ssim():
-    ctx = igs.MetalContext(os.path.join(ROOT, "build/instantgs_metal.metallib"))
+    ctx = igs.MetalContext(os.path.join(BUILD_DIR, "instantgs_metal.metallib"))
     rast = igs.MetalRasterizer(ctx)
     P, W, H = 8, 40, 30
     rast.upload_gaussians(
@@ -338,7 +347,7 @@ def test_masked_loss_and_ssim():
 
 
 def test_mip_and_depth_loss():
-    ctx = igs.MetalContext(os.path.join(ROOT, "build/instantgs_metal.metallib"))
+    ctx = igs.MetalContext(os.path.join(BUILD_DIR, "instantgs_metal.metallib"))
     rast = igs.MetalRasterizer(ctx)
     P, W, H = 16, 40, 30
     rng = np.random.default_rng(23)
@@ -394,6 +403,109 @@ def test_mip_and_depth_loss():
     print(f"  [PASS] Test 9 (Python Mip-3D + depth loss)  pearson={lp0:.2e}  inv={li0:.4f}  rebind_keep=ok")
 
 
+def test_multiview_autograd_parity():
+    """H2: sum of multi-view losses must match sum of per-view gradients in both modes."""
+    for staging in (True, False):
+        rast = igs.MetalGaussianRasterizer(force_cpu_staging=staging)
+        torch.manual_seed(21)
+        n = 48
+        xyz = torch.empty((n, 3)).uniform_(-0.9, 0.9)
+        rot = torch.zeros(n, 4)
+        rot[:, 0] = 1.0
+        inputs = (
+            xyz,
+            torch.full_like(xyz, -1.7),
+            rot,
+            torch.full((n, 1), 0.2),
+            torch.empty_like(xyz).uniform_(-0.7, 0.7),
+            torch.zeros(n, 3, 15),
+        )
+        params = [x.to("mps").requires_grad_() for x in inputs]
+        cam0 = make_orbit_camera(0.0)
+        cam90 = make_orbit_camera(90.0)
+
+        def view_loss(cam):
+            return rast(*params, cam, 96, 64, sh_degree=0, compact_box_mult=0.5).square().mean()
+
+        ga = torch.autograd.grad(view_loss(cam0), params)
+        gb = torch.autograd.grad(view_loss(cam90), params)
+        combined = torch.autograd.grad(view_loss(cam0) + view_loss(cam90), params)
+        max_rel = 0.0
+        for name, a, b, c in zip(("position", "scale", "rotation", "opacity", "DC", "rest"), ga, gb, combined):
+            expected = a.cpu() + b.cpu()
+            if expected.norm() > 1e-8:
+                rel = float((expected - c.cpu()).norm() / expected.norm())
+                max_rel = max(max_rel, rel)
+                assert rel < 1e-4, f"H2 mismatch (staging={staging}, {name}): rel={rel}"
+        print(f"  [PASS] Test 10 (H2 multiview staging={str(staging):5s})  max_rel={max_rel:.2e}")
+
+        # Retained-graph multi-backward regression (Codex review #5060633455).
+        l0 = view_loss(cam0)
+        _ = view_loss(cam90)  # overwrite rasterizer state before replaying l0 twice
+        g0_a = torch.autograd.grad(l0, params, retain_graph=True)
+        # Allocate churn on MPS to catch dangling replay_out keepalive under tile slicing.
+        _ = torch.empty((3, 64, 96), device="mps").fill_(999.0)
+        g0_b = torch.autograd.grad(l0, params, retain_graph=False)
+        for name, a, b in zip(("position", "scale", "rotation", "opacity", "DC", "rest"), g0_a, g0_b):
+            assert torch.allclose(a, b, rtol=1e-4, atol=1e-6), f"retain_graph mismatch ({staging}, {name})"
+
+
+def test_numpy_sh_upload_dtype_and_stride_parity():
+    """H5: float64 and non-contiguous sh_rest uploads must keep temporary storage alive."""
+    ctx = igs.MetalContext(os.path.join(BUILD_DIR, "instantgs_metal.metallib"))
+    for n in (8, 30, 128):
+        rast = igs.MetalRasterizer(ctx)
+        rng = np.random.default_rng(42)
+        xyz = rng.uniform(-1.0, 1.0, (n, 3)).astype(np.float32)
+        rot = np.zeros((n, 4), dtype=np.float32)
+        rot[:, 0] = 1.0
+        params = (
+            xyz,
+            np.full_like(xyz, -1.7),
+            rot,
+            np.full((n, 1), 0.2, dtype=np.float32),
+            rng.uniform(-0.7, 0.7, (n, 3)).astype(np.float32),
+        )
+        rest_f32 = rng.normal(0.0, 0.1, (n, 3, 15)).astype(np.float32)
+        rest_f64 = rest_f32.astype(np.float64)
+        rest_t_f32 = np.asfortranarray(rest_f32)
+        rest_t_f64 = np.asfortranarray(rest_f64)
+        assert not rest_t_f32.flags["C_CONTIGUOUS"]
+        assert not rest_t_f64.flags["C_CONTIGUOUS"]
+
+        def pack(sr):
+            rast.upload_gaussians(*params, sr, 3, 0.5)
+            return rast.quantize_sh_rest().copy()
+
+        ref = pack(rest_f32)
+        for label, cand in (("f64", rest_f64), ("transposed_f32", rest_t_f32), ("transposed_f64", rest_t_f64)):
+            got = pack(cand)
+            assert np.array_equal(ref, got), f"H5 SH mismatch for n={n} {label}"
+    print("  [PASS] Test 11 (H5 NumPy SH dtype/stride) all byte-exact")
+
+
+def test_cpu_staging_gradient_shapes():
+    """M7: backward gradients must preserve input shapes ([P], [P,45], etc.) in both modes."""
+    n = 8
+    cam = make_orbit_camera(0.0)
+    for staging in (True, False):
+        rast = igs.MetalGaussianRasterizer(force_cpu_staging=staging)
+        for op_shape, sr_shape in (((n,), (n, 3, 15)), ((n, 1), (n, 45))):
+            xyz = torch.zeros(n, 3, device="mps", requires_grad=True)
+            sc = torch.full_like(xyz, -1.7, requires_grad=True)
+            rot = torch.zeros(n, 4, device="mps")
+            rot[:, 0] = 1.0
+            rot.requires_grad_(True)
+            op = torch.full(op_shape, 0.2, device="mps", requires_grad=True)
+            dc = torch.zeros_like(xyz, requires_grad=True)
+            sr = torch.zeros(sr_shape, device="mps", requires_grad=True)
+            out = rast(xyz, sc, rot, op, dc, sr, cam, 96, 64)
+            out.mean().backward()
+            assert op.grad.shape == op_shape
+            assert sr.grad.shape == sr_shape
+    print("  [PASS] Test 12 (M7 gradient shapes)         all shapes preserved")
+
+
 if __name__ == "__main__":
     print(f"InstantGS Metal Python/PyTorch MPS Test Suite (torch={torch.__version__}, mps={torch.backends.mps.is_available()})\n")
     test_numpy_and_sh_pack()
@@ -404,4 +516,7 @@ if __name__ == "__main__":
     test_external_buffer_detach_on_staged_upload()
     test_masked_loss_and_ssim()
     test_mip_and_depth_loss()
+    test_multiview_autograd_parity()
+    test_numpy_sh_upload_dtype_and_stride_parity()
+    test_cpu_staging_gradient_shapes()
     print("\nALL PYTHON/MPS TESTS PASSED.")

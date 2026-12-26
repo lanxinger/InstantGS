@@ -50,6 +50,11 @@ def shared_block(descriptor_path, inode):
     return block
 
 
+def clear_shared_block():
+    shared_block.cache_clear()
+    return True
+
+
 def decode_worker(block, index, path, size, resolution):
     with Image.open(path) as image:
         if image.size != size:
@@ -64,6 +69,8 @@ class ImagePrefetch:
         self.pool = pool
         self.resolution = resolution
         self.pending = {}
+        self.file = None
+        self.block = None
 
     def start(self, source, images):
         cam_extrinsics = read_extrinsics_binary(os.path.join(sparse_directory(source), "images.bin"))
@@ -97,5 +104,14 @@ class ImagePrefetch:
     def close(self):
         if self.pending:
             wait([future for _, future in self.pending.values()])
+            self.pending.clear()
+        if self.file is not None:
+            # Ask every worker to drop its cached mmap so /dev/shm is freed before the next scene checks free space.
+            workers = getattr(self.pool, "_max_workers", 1) or 1
+            wait([self.pool.submit(clear_shared_block) for _ in range(workers)])
+        if self.block is not None:
             self.block.close()
+            self.block = None
+        if self.file is not None:
             self.file.close()
+            self.file = None

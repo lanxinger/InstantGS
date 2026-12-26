@@ -353,6 +353,176 @@ void test_fp16_ssim_dm_accuracy(MetalContext& ctx) {
     std::printf("  OK  loss=%.5f  max|grad|=%.5f (finite & clean)\n", loss, max_abs);
 }
 
+void test_quantized_and_low_degree_ply_load() {
+    std::printf("[5/7] Testing quantized SH PLY & SH1 channel-stride PLY loading (H4)...\n");
+    const fs::path tmp = fs::temp_directory_path() / "igs_wave14_ply_h4";
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+
+    // 1. Quantized char f_rest_0..44 + f_rest_exponent (code=64, exp=-8 => 0.25).
+    const fs::path qply = tmp / "quantized.ply";
+    {
+        std::ofstream f(qply, std::ios::binary);
+        f << "ply\nformat binary_little_endian 1.0\n"
+          << "element vertex 32\n"
+          << "property float x\nproperty float y\nproperty float z\n"
+          << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n";
+        for (int i = 0; i < 45; ++i) f << "property char f_rest_" << i << "\n";
+        f << "property float opacity\nproperty float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+          << "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+          << "element f_rest_exponent 1\n";
+        for (int i = 0; i < 45; ++i) f << "property char f_rest_" << i << "\n";
+        f << "end_header\n";
+        for (int v = 0; v < 32; ++v) {
+            float xyz[3] = {0, 0, 0}, dc[3] = {0, 0, 0};
+            int8_t rest[45] = {};
+            rest[0] = 64;   // R coeff 0
+            rest[15] = -32; // G coeff 0
+            float op = 0.0f, sc[3] = {-1, -1, -1}, rot[4] = {1, 0, 0, 0};
+            f.write(reinterpret_cast<const char*>(xyz), sizeof(xyz));
+            f.write(reinterpret_cast<const char*>(dc), sizeof(dc));
+            f.write(reinterpret_cast<const char*>(rest), sizeof(rest));
+            f.write(reinterpret_cast<const char*>(&op), sizeof(op));
+            f.write(reinterpret_cast<const char*>(sc), sizeof(sc));
+            f.write(reinterpret_cast<const char*>(rot), sizeof(rot));
+        }
+        int8_t exps[45] = {};
+        exps[0] = -8;  // 64 * 2^-8 = 0.25
+        exps[15] = -7; // -32 * 2^-7 = -0.25
+        f.write(reinterpret_cast<const char*>(exps), sizeof(exps));
+    }
+    OwnedGaussianData qdata;
+    load_ply_gaussians(qply.string(), qdata);
+    check(qdata.count == 32u && qdata.sh_degree == 3u, "Quantized PLY count/degree mismatch");
+    check(std::fabs(qdata.sh_rest_f[0] - 0.25f) < 1e-6f, "Quantized R0 decode mismatch");
+    check(std::fabs(qdata.sh_rest_f[15] - (-0.25f)) < 1e-6f, "Quantized G0 decode mismatch");
+
+    // 2. Lower-degree SH1 float PLY (f_rest_0..8 => [3, 3] padded into [3, 15]).
+    const fs::path sh1ply = tmp / "sh1.ply";
+    {
+        std::ofstream f(sh1ply, std::ios::binary);
+        f << "ply\nformat binary_little_endian 1.0\n"
+          << "element vertex 1\n"
+          << "property float x\nproperty float y\nproperty float z\n"
+          << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n";
+        for (int i = 0; i < 9; ++i) f << "property float f_rest_" << i << "\n";
+        f << "property float opacity\nproperty float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+          << "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+          << "end_header\n";
+        float xyz[3] = {0, 0, 0}, dc[3] = {0, 0, 0};
+        float rest[9] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        float op = 0.0f, sc[3] = {-1, -1, -1}, rot[4] = {1, 0, 0, 0};
+        f.write(reinterpret_cast<const char*>(xyz), sizeof(xyz));
+        f.write(reinterpret_cast<const char*>(dc), sizeof(dc));
+        f.write(reinterpret_cast<const char*>(rest), sizeof(rest));
+        f.write(reinterpret_cast<const char*>(&op), sizeof(op));
+        f.write(reinterpret_cast<const char*>(sc), sizeof(sc));
+        f.write(reinterpret_cast<const char*>(rot), sizeof(rot));
+    }
+    OwnedGaussianData s1data;
+    load_ply_gaussians(sh1ply.string(), s1data);
+    check(s1data.count == 1u && s1data.sh_degree == 1u, "SH1 PLY count/degree mismatch");
+    check(s1data.sh_rest_f[0] == 1.0f && s1data.sh_rest_f[1] == 2.0f && s1data.sh_rest_f[2] == 3.0f && s1data.sh_rest_f[3] == 0.0f,
+          "SH1 R channel stride/padding mismatch");
+    check(s1data.sh_rest_f[15] == 4.0f && s1data.sh_rest_f[16] == 5.0f && s1data.sh_rest_f[17] == 6.0f,
+          "SH1 G channel stride mismatch");
+    check(s1data.sh_rest_f[30] == 7.0f && s1data.sh_rest_f[31] == 8.0f && s1data.sh_rest_f[32] == 9.0f,
+          "SH1 B channel stride mismatch");
+    std::printf("  OK  quantized SH exponent & SH1 channel-major padding verified\n");
+    fs::remove_all(tmp);
+}
+
+void test_truncated_optimizer_rejected(MetalContext& ctx) {
+    std::printf("[6/7] Testing truncated optimizer checkpoint rejection without mutation (H6)...\n");
+    const fs::path tmp_opt = fs::temp_directory_path() / "igs_wave14_trunc_opt.bin";
+    fs::remove(tmp_opt);
+
+    const uint32_t P = 8;
+    std::vector<float> xyz(P * 3u, 0.0f), sc(P * 3u, -1.5f), rot(P * 4u, 0.0f),
+                       op(P, 0.5f), dc(P * 3u, 0.2f), rest(P * 45u, 0.0f);
+    for (uint32_t i = 0; i < P; ++i) rot[4u * i] = 1.0f;
+    GaussianScene gs{};
+    gs.count = P; gs.sh_degree = 0; gs.compact_box_mult = 0.5f;
+    gs.means3D = xyz.data(); gs.scales_raw = sc.data(); gs.rotations = rot.data();
+    gs.opacities = op.data(); gs.sh_dc = dc.data(); gs.sh_rest_f = rest.data();
+
+    MetalRasterizer rast(ctx);
+    rast.upload_gaussians(gs);
+    MetalTrainer tr(ctx, rast);
+    tr.save_optimizer_state(tmp_opt.string());
+    const uint64_t full_sz = fs::file_size(tmp_opt);
+
+    // Test truncation by 1 byte and at multiple tail offsets.
+    for (uint64_t cut : {1ull, 4ull, 8ull, 16ull, 40ull}) {
+        if (cut >= full_sz) continue;
+        const fs::path bad = fs::temp_directory_path() / "igs_wave14_trunc_opt_bad.bin";
+        fs::copy_file(tmp_opt, bad, fs::copy_options::overwrite_existing);
+        fs::resize_file(bad, full_sz - cut);
+        rast.scales_raw_buf().data_as<float>()[0] = 123.0f;
+        tr.m_means3D_buf().data_as<float>()[0] = 77.0f;
+        const bool ok = tr.load_optimizer_state(bad.string());
+        check(!ok, "Truncated optimizer (-" + std::to_string(cut) + " bytes) must return false");
+        check(rast.scales_raw_buf().data_as<float>()[0] == 123.0f, "Truncated load mutated scales_raw_buf");
+        check(tr.m_means3D_buf().data_as<float>()[0] == 77.0f, "Truncated load mutated m_means3D_buf");
+        fs::remove(bad);
+    }
+    std::printf("  OK  truncated checkpoints rejected with zero live-state mutation\n");
+    fs::remove(tmp_opt);
+}
+
+void test_resume_rejects_earlier_target_and_wrong_scene(MetalContext& ctx) {
+    std::printf("[7/7] Testing resume rejects earlier target & mismatched dataset (H7)...\n");
+    const fs::path tmp = fs::temp_directory_path() / "igs_wave14_h7_test";
+    fs::remove_all(tmp);
+    write_offcenter_colmap_fixture(tmp / "ds_a", 48, 36, 24.0, 18.0, 4);
+    write_offcenter_colmap_fixture(tmp / "ds_b", 64, 48, 32.0, 24.0, 6);
+    const fs::path out_dir = tmp / "model";
+
+    SceneLoadOptions lo{};
+    lo.resolution = 1;
+    TrainConfig cfg{};
+    cfg.iterations = 20;
+    cfg.quality_preset = QualityPreset::Fast;
+    apply_training_schedule(cfg);
+
+    {
+        auto sc = load_scene(ctx, (tmp / "ds_a").string(), lo);
+        MetalRasterizer rast(ctx);
+        LiveTrainSession sess(ctx, rast, std::move(sc), cfg, true, true, false, false, 0, "", true, 0);
+        sess.step(20);
+        sess.save_checkpoint(out_dir.string());
+    }
+
+    // Earlier target must throw.
+    bool threw_target = false;
+    try {
+        TrainConfig cfg_early = cfg;
+        cfg_early.iterations = 10;
+        auto sc = load_scene(ctx, (tmp / "ds_a").string(), lo);
+        MetalRasterizer rast(ctx);
+        LiveTrainSession sess(ctx, rast, std::move(sc), cfg_early, true, true, false, false, 0, out_dir.string(), false, 0);
+    } catch (const std::exception&) {
+        threw_target = true;
+    }
+    check(threw_target, "Expected exception when resuming iter 20 with target 10");
+
+    // Mismatched dataset must throw.
+    bool threw_scene = false;
+    try {
+        TrainConfig cfg_next = cfg;
+        cfg_next.iterations = 30;
+        auto sc = load_scene(ctx, (tmp / "ds_b").string(), lo);
+        MetalRasterizer rast(ctx);
+        LiveTrainSession sess(ctx, rast, std::move(sc), cfg_next, true, true, false, false, 0, out_dir.string(), false, 0);
+    } catch (const std::exception&) {
+        threw_scene = true;
+    }
+    check(threw_scene, "Expected exception when resuming checkpoint on mismatched dataset");
+
+    std::printf("  OK  earlier-target and mismatched-dataset resumes rejected\n");
+    fs::remove_all(tmp);
+}
+
 }  // namespace
 
 int main() {
@@ -363,6 +533,9 @@ int main() {
         test_optimizer_checkpoint_roundtrip(ctx);
         test_live_session_resume_and_eval(ctx);
         test_fp16_ssim_dm_accuracy(ctx);
+        test_quantized_and_low_degree_ply_load();
+        test_truncated_optimizer_rejected(ctx);
+        test_resume_rejects_earlier_target_and_wrong_scene(ctx);
         std::printf("ALL WAVE 14 TESTS PASSED\n");
         return 0;
     } catch (const std::exception& e) {

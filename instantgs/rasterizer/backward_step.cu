@@ -75,7 +75,9 @@ __device__ __forceinline__ float inverseDiagonalNumerator(const float opposite_d
 
 __device__ __forceinline__ float3 computeCov2DBackward(const int idx, const float3 mean, const vec3 scale,
 	const mat3& R, const ViewIntrinsics& intrinsics, const float* view_matrix,
-	const Mean2DConicColorGrad* dL_dmean2D_conic_color, const float2 grad2d, mat3& grad_scaled_rotation)
+	const Mean2DConicColorGrad* dL_dmean2D_conic_color, const float2 grad2d,
+	const float dL_dlog_opacity, const float opacity_sig, float& opacity_grad_accum,
+	mat3& grad_scaled_rotation)
 {
 	const float h_x = intrinsics.focal_x, h_y = intrinsics.focal_y;
 	const float limx = intrinsics.limx, limy = intrinsics.limy;
@@ -112,6 +114,23 @@ __device__ __forceinline__ float3 computeCov2DBackward(const int idx, const floa
 		const float cross_from_z = a * b * dL_dconic.z;
 		const float cross_from_y = (denom + 2 * b * b) * dL_dconic.y;
 		dL_db = (denom2inv * 2) * ((cross_from_x - cross_from_y) + cross_from_z);
+	}
+
+	// 2D antialiasing filter factor chain rule: alpha_eff = sigmoid(op_raw) * sqrt(det_raw / det).
+	constexpr float kDeterminantFloor = 1e-6f;
+	const float det_raw_val = cov.x * cov.z - cov.y * cov.y;
+	const float det_raw = max(kDeterminantFloor, det_raw_val);
+	const bool det_raw_active = (det_raw_val > kDeterminantFloor);
+	const float det_inv = denom > 0.0f ? rcpApprox(denom) : 0.0f;
+	const float filter_factor = sqrtApprox(det_raw * det_inv);
+	const float eff_opacity_grad = (opacity_sig * filter_factor < kMaxAlpha) ? dL_dlog_opacity : 0.0f;
+	opacity_grad_accum += eff_opacity_grad;
+	if (eff_opacity_grad != 0.0f && det_inv != 0.0f)
+	{
+		const float det_raw_inv = det_raw_active ? rcpApprox(det_raw) : 0.0f;
+		dL_da += 0.5f * eff_opacity_grad * (cov.z * det_raw_inv - c * det_inv);
+		dL_db += eff_opacity_grad * (b * det_inv - cov.y * det_raw_inv);
+		dL_dc += 0.5f * eff_opacity_grad * (cov.x * det_raw_inv - a * det_inv);
 	}
 
 	const vec3 dL_du0 = (2.0f * dL_da) * pc.u0 + dL_db * pc.u1;
@@ -192,6 +211,7 @@ __device__ __forceinline__ void addDensificationStats(DensificationStats& stats,
 struct CovarianceBackwardResult
 {
 	float3 mean_gradient;
+	float opacity_gradient;
 	unsigned int update_mask;
 	OpacityEntropy opacity_only;
 };
@@ -200,13 +220,13 @@ template<int B>
 __device__ __forceinline__ bool renderGradientIsZero(
 	const float* __restrict__ projected_grads, const int P, const int idx, const unsigned int visible_views)
 {
-	if (projected_grads[projected_grads::opacityOffset(B, P) + idx] != 0.f)
-		return false;
 	#pragma unroll
 	for (int v = 0; v < B; ++v)
 	{
 		if (!viewVisible(visible_views, v))
 			continue;
+		if (projected_grads[projected_grads::opacityOffset(B, P) + (size_t)v * (size_t)P + (size_t)idx] != 0.f)
+			return false;
 		const float4* const record = reinterpret_cast<const float4*>(projected_grads)
 			+ projected_grads::kRecordVectors * ((size_t)v * (size_t)P + (size_t)idx);
 		const float4 a = record[0], b = record[1];
@@ -230,7 +250,7 @@ __device__ __forceinline__ CovarianceBackwardResult computeCov2DAndStep(const in
 	const unsigned int visible_views, const float3* __restrict__ means, const vec3* __restrict__ scales,
 	const vec4* __restrict__ rotations, const BatchIntrinsics<B>& intrinsics, const float* __restrict__ viewmatrix,
 	const Mean2DConicColorGrad* __restrict__ dL_dmean2D_conic_color, const float2* __restrict__ dL_dmean2D_abs,
-	const CameraImageIndicesFor<B>& image_indices, const AdamStep& step, float3& mean)
+	const float* __restrict__ dL_dopacity, const CameraImageIndicesFor<B>& image_indices, const AdamStep& step, float3& mean)
 {
 	__shared__ float scale_gradient_warp[kShBatchThreads / 32][warpScratchFloats(3)];
 	__shared__ float rotation_gradient_warp[kShBatchThreads / 32][warpScratchFloats(4)];
@@ -273,6 +293,8 @@ __device__ __forceinline__ CovarianceBackwardResult computeCov2DAndStep(const in
 	{
 		return v < kRegisterViews ? grad2d_views[v] : meanGrad2D(dL_dmean2D_conic_color, (size_t)P * (size_t)v + idx);
 	};
+	const float opacity_sig = (visible_any && !skip_main_update) ? sigmoidApprox(step.opacity_param[idx]) : 0.0f;
+	float opacity_grad_accum = 0.0f;
 	mat3 grad_scaled_rotation(0.0f);
 	float3 mean_grad = {0.0f, 0.0f, 0.0f};
 	#pragma unroll
@@ -280,9 +302,11 @@ __device__ __forceinline__ CovarianceBackwardResult computeCov2DAndStep(const in
 	{
 		if (!viewVisible(cov_views, v))
 			continue;
+		const float dL_dlog_op_v = dL_dopacity[(size_t)P * (size_t)v + (size_t)idx];
 		const float3 mean_grad_v = computeCov2DBackward(idx, mean, activations.scale, R, intrinsics.view[v],
 			viewmatrix + 16u * (unsigned)image_indices.index[v],
-			dL_dmean2D_conic_color + (size_t)P * (size_t)v, grad2d(v), grad_scaled_rotation);
+			dL_dmean2D_conic_color + (size_t)P * (size_t)v, grad2d(v),
+			dL_dlog_op_v, opacity_sig, opacity_grad_accum, grad_scaled_rotation);
 		mean_grad.x = v == 0 ? mean_grad_v.x : mean_grad.x + mean_grad_v.x;
 		mean_grad.y = v == 0 ? mean_grad_v.y : mean_grad.y + mean_grad_v.y;
 		mean_grad.z = v == 0 ? mean_grad_v.z : mean_grad.z + mean_grad_v.z;
@@ -298,7 +322,10 @@ __device__ __forceinline__ CovarianceBackwardResult computeCov2DAndStep(const in
 		step.densification_stats[idx] = stats;
 	}
 	if (visible_any && !skip_main_update)
+	{
 		result.mean_gradient = mean_grad;
+		result.opacity_gradient = opacity_grad_accum;
+	}
 
 	const bool update = valid && (step.sparse == 0 || visible_any) && !skip_main_update;
 	vec3 grad_scale(0.f);
@@ -325,7 +352,7 @@ __device__ __forceinline__ void computeColorFromSHAndStep(const int idx, const i
 	const float3 mean, const CovarianceBackwardResult& covariance, const int degree,
 	const signed char* __restrict__ sh_rest, const uint32_t* __restrict__ clamped_bits,
 	const vec3* __restrict__ campos, const Mean2DConicColorGrad* __restrict__ dL_dmean2D_conic_color,
-	const float* __restrict__ dL_dopacity, const CameraImageIndicesFor<B>& image_indices,
+	const CameraImageIndicesFor<B>& image_indices,
 	const ShAdamState& sh_adam, const AdamStep& step)
 {
 	extern __shared__ float sh_batch_view_stage[];
@@ -420,8 +447,7 @@ __device__ __forceinline__ void computeColorFromSHAndStep(const int idx, const i
 	{
 		const float raw = step.opacity_param[idx];
 		const float sig = sigmoidApprox(raw);
-		const float accumulated = visible_any ? dL_dopacity[idx] : 0.0f;
-		opacity_gradient = accumulated * (1.0f - sig) * sig;
+		opacity_gradient = visible_any ? (covariance.opacity_gradient * (1.0f - sig)) : 0.0f;
 		if (step.entropy_weight != 0.0f)
 			opacity_entropy = opacityEntropy<B>(step, sig, raw, visible_views).gradient;
 	}
@@ -458,9 +484,9 @@ __global__ void __launch_bounds__(kShBatchThreads) preprocessAndStepCUDA(const i
 	}
 	float3 mean = {0.0f, 0.0f, 0.0f};
 	const auto covariance = computeCov2DAndStep<B>(idx, P, visible_views, means, scales,
-		rotations, intrinsics, viewmatrix, dL_dmean2D_conic_color, dL_dmean2D_abs, image_indices, step, mean);
+		rotations, intrinsics, viewmatrix, dL_dmean2D_conic_color, dL_dmean2D_abs, dL_dopacity, image_indices, step, mean);
 	computeColorFromSHAndStep<B>(idx, P, visible_views, mean, covariance, degree, sh_rest, clamped_bits,
-		campos, dL_dmean2D_conic_color, dL_dopacity, image_indices, sh_adam, step);
+		campos, dL_dmean2D_conic_color, image_indices, sh_adam, step);
 }
 
 void BACKWARD::preprocessAndStep(int B, int P, int degree, const float3* means,

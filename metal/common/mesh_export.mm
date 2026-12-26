@@ -357,8 +357,8 @@ TriangleMesh extract_tsdf_mesh(
         tu.width = W; tu.height = H;
         tu.focal_x = float(W) / (2.0f * cams[vi].tan_fovx);
         tu.focal_y = float(H) / (2.0f * cams[vi].tan_fovy);
-        tu.cx = 0.5f * float(W - 1u);
-        tu.cy = 0.5f * float(H - 1u);
+        tu.cx = camera_cx_px(cams[vi], W);
+        tu.cy = camera_cy_px(cams[vi], H);
         tu.trunc_dist = trunc_dist;
         tu.max_depth = max_depth;
 
@@ -1357,8 +1357,8 @@ void bake_mesh_uv_atlas_multiview(
             const float far_z = std::max(100.0f, max_vz * 2.0f + diag * 2.0f);
             const float fx = float(pv.width) / (2.0f * pv.cam.tan_fovx);
             const float fy = float(pv.height) / (2.0f * pv.cam.tan_fovy);
-            const float cx = 0.5f * float(pv.width - 1u);
-            const float cy = 0.5f * float(pv.height - 1u);
+            const float cx = camera_cx_px(pv.cam, pv.width);
+            const float cy = camera_cy_px(pv.cam, pv.height);
 
             MeshDepthUniforms du{};
             std::memcpy(du.viewmatrix, pv.cam.viewmatrix, sizeof(du.viewmatrix));

@@ -299,7 +299,6 @@ final class StudioViewModel: ObservableObject {
         trainingEpoch &+= 1
         let cancelEpoch = bumpSessionEpoch()
         let eng = engine
-        eng.closeScene()
         workerQueue.async { [weak self] in
             guard let self, cancelEpoch == self.currentLatestSessionEpoch() else { return }
             eng.closeScene()
@@ -338,6 +337,7 @@ final class StudioViewModel: ObservableObject {
         evalCurveHistory = []
         lastRecordedEvalIter = 0
         artifacts = []
+        params.resumePath = ""
         lastError = nil
         stage = .ingest
         statusMessage = "Ready"
@@ -556,6 +556,7 @@ final class StudioViewModel: ObservableObject {
         lastRecordedEvalIter = 0
         params.depthsDir = ""
         params.masksDir = ""
+        params.resumePath = ""
 
         if pr.hasSensorDepth {
             params.useDepthSupervision = true
@@ -1066,10 +1067,27 @@ final class StudioViewModel: ObservableObject {
         }
     }
 
+    private static func studioPathsOverlap(_ a: URL, _ b: URL) -> Bool {
+        let ca = a.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let cb = b.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let n = min(ca.count, cb.count)
+        return n > 0 && Array(ca.prefix(n)) == Array(cb.prefix(n))
+    }
+
     func runPosePreparationAndTrain() {
         guard let src = selectedURL else { return }
         let outDir = params.outputDir.isEmpty ? (probe?.recommendedOutputDir ?? src.path + "_instantgs") : params.outputDir
         let isVideo = probe?.isVideo == true
+        let stagingWorkURL = URL(fileURLWithPath: outDir)
+            .appendingPathComponent(isVideo ? "video_work" : "sfm_work", isDirectory: true)
+        let srcImagesURL = src.appendingPathComponent("images", isDirectory: true)
+        if Self.studioPathsOverlap(stagingWorkURL, src) || Self.studioPathsOverlap(stagingWorkURL, srcImagesURL) {
+            lastError = "Output staging directory \(stagingWorkURL.path) overlaps input \(src.path). Choose an output directory outside the source photos."
+            log(.error, lastError!)
+            stage = .configure
+            return
+        }
+        params.resumePath = ""
         let probeKind = probe?.kind ?? ""
         let opts = preprocess
         let explicitMasks = params.masksDir.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1152,8 +1170,14 @@ final class StudioViewModel: ObservableObject {
                     )
                     Task { @MainActor [weak self] in
                         guard let self else { return }
+                        guard prepEpoch == self.trainingSessionEpoch else { return }
                         self.isPreprocessing = false
-                        self.nativeCancelToken = nil
+                        if self.nativeCancelToken === token { self.nativeCancelToken = nil }
+                        if token.isCancelled {
+                            self.stage = .configure
+                            self.statusMessage = "Pose estimation cancelled"
+                            return
+                        }
                         if prep.needsPythonNeuralFallback {
                             if self.findPythonBinary() != nil && self.findCaptureScript() != nil {
                                 self.log(.warning, "Native SfM under-registered (\(prep.fallbackReason ?? "few views")); trying Python neural pose fallback…")
@@ -1198,12 +1222,15 @@ final class StudioViewModel: ObservableObject {
                 } catch {
                     Task { @MainActor [weak self] in
                         guard let self else { return }
+                        guard prepEpoch == self.trainingSessionEpoch else { return }
                         self.isPreprocessing = false
-                        self.nativeCancelToken = nil
-                        self.lastError = error.localizedDescription
+                        if self.nativeCancelToken === token { self.nativeCancelToken = nil }
+                        self.lastError = token.isCancelled ? nil : error.localizedDescription
                         self.stage = .configure
-                        self.statusMessage = "Pose estimation failed"
-                        self.log(.error, error.localizedDescription)
+                        self.statusMessage = token.isCancelled ? "Pose estimation cancelled" : "Pose estimation failed"
+                        if !token.isCancelled {
+                            self.log(.error, error.localizedDescription)
+                        }
                     }
                 }
             }
@@ -1869,7 +1896,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     func saveSnapshotPNG() {
-        guard hasScene else { return }
+        guard hasScene && !isSparsePreviewOnly else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = "\(exportSelection.baseName)_render.png"
@@ -2220,6 +2247,13 @@ final class StudioViewModel: ObservableObject {
                             self.batchItems[idx].detail = "Rendering 360° turntable MP4…"
                         }
                         _ = try batchEngine.exportTurntableMP4(toPath: outURL.appendingPathComponent("\(base)_turntable.mp4").path, width: 1280, height: 720, frames: 120, fps: 30)
+                    }
+                    if !exportSOG && !exportUSDZ && !exportMP4 {
+                        Task { @MainActor [weak self] in
+                            guard let self, idx < self.batchItems.count else { return }
+                            self.batchItems[idx].detail = "Saving PLY checkpoint…"
+                        }
+                        _ = try batchEngine.exportPLYCheckpoint(toDir: outURL.path)
                     }
                     batchEngine.closeScene()
                     let dt = Date().timeIntervalSince(t0)

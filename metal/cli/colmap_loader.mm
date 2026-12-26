@@ -3657,6 +3657,47 @@ static void apply_lut_to_buffer(MetalBuffer& buf, const uint8_t lut[256]) {
     for (size_t i = 0; i < n; ++i) p[i] = lut[p[i]];
 }
 
+static void apply_per_channel_lut_chw(
+    MetalBuffer& buf, uint32_t w, uint32_t h,
+    const std::array<std::array<uint8_t, 256>, 3>& lut) {
+    if (!buf.valid() || w == 0u || h == 0u) return;
+    const size_t plane = static_cast<size_t>(w) * static_cast<size_t>(h);
+    if (buf.size_bytes() < plane * 3u) return;
+    uint8_t* p = buf.data_as<uint8_t>();
+    for (size_t c = 0; c < 3u; ++c) {
+        uint8_t* ch = p + c * plane;
+        const auto& cl = lut[c];
+        for (size_t i = 0; i < plane; ++i) ch[i] = cl[ch[i]];
+    }
+}
+
+static std::string json_escape_string(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    out += "\\u00";
+                    out += kHex[(c >> 4) & 0x0f];
+                    out += kHex[c & 0x0f];
+                } else {
+                    out += static_cast<char>(c);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
 }  // namespace
 
 ViewImageCache::Handle ViewImageCache::acquire_full_res(MetalContext& ctx, const ColmapView& v) {
@@ -3688,6 +3729,9 @@ ViewImageCache::Handle ViewImageCache::acquire_full_res(MetalContext& ctx, const
         build_exposure_lut(v.exif_exposure_gain, lut);
         apply_lut_to_buffer(e->img, lut);
     }
+    if (v.has_color_match_lut) {
+        apply_per_channel_lut_chw(e->img, v.width, v.height, v.color_match_lut);
+    }
     e->bytes = e->img.size_bytes() + (e->has_mask ? e->mask.size_bytes() : 0u)
              + (e->has_depth ? e->depth.size_bytes() : 0u);
     used_bytes_ += e->bytes;
@@ -3713,6 +3757,10 @@ void ViewImageCache::get_full_res(
     out_img = h.img;
     out_mask = h.mask;
     out_valid_pixels = h.valid_pixels;
+}
+
+bool resolve_colmap_sparse_dir(const std::string& root_dir, std::string& out_sparse_dir, bool& out_is_binary) {
+    return has_sparse_colmap(fs::path(root_dir), out_sparse_dir, out_is_binary);
 }
 
 ColmapScene load_scene(
@@ -3881,23 +3929,29 @@ void save_instantgs_metadata(
     {
         std::ofstream cfg(model_dir + "/config.json");
         cfg << "{\n"
+            << "  \"cameras_extent\": " << scene.cameras_extent << ",\n"
             << "  \"compact_box_mult\": " << compact_box_mult << ",\n"
             << "  \"eval\": " << (eval_split ? "true" : "false") << ",\n"
             << "  \"white_background\": " << (white_background ? "true" : "false") << "\n"
             << "}\n";
     }
 
-    std::vector<const ColmapView*> ordered;
-    for (const auto& v : scene.test_views) ordered.push_back(&v);
-    for (const auto& v : scene.train_views) ordered.push_back(&v);
+    std::vector<std::pair<const ColmapView*, const char*>> ordered;
+    ordered.reserve(scene.test_views.size() + scene.train_views.size());
+    for (const auto& v : scene.test_views) ordered.emplace_back(&v, "test");
+    for (const auto& v : scene.train_views) ordered.emplace_back(&v, "train");
 
     std::ofstream cj(model_dir + "/cameras.json");
     cj << "[\n";
     for (size_t i = 0; i < ordered.size(); ++i) {
-        const auto& v = *ordered[i];
+        const auto& v = *ordered[i].first;
+        const char* split_label = ordered[i].second;
+        const float cx = camera_cx_px(v.camera, v.width);
+        const float cy = camera_cy_px(v.camera, v.height);
         cj << "  {\n"
            << "    \"id\": " << i << ",\n"
-           << "    \"img_name\": \"" << v.stem << "\",\n"
+           << "    \"img_name\": \"" << json_escape_string(v.stem) << "\",\n"
+           << "    \"split\": \"" << split_label << "\",\n"
            << "    \"width\": " << v.width << ",\n"
            << "    \"height\": " << v.height << ",\n"
            << "    \"position\": [" << v.position[0] << ", " << v.position[1] << ", " << v.position[2] << "],\n"
@@ -3907,7 +3961,9 @@ void save_instantgs_metadata(
            << "      [" << v.rotation[6] << ", " << v.rotation[7] << ", " << v.rotation[8] << "]\n"
            << "    ],\n"
            << "    \"fx\": " << v.fx << ",\n"
-           << "    \"fy\": " << v.fy << "\n"
+           << "    \"fy\": " << v.fy << ",\n"
+           << "    \"cx\": " << cx << ",\n"
+           << "    \"cy\": " << cy << "\n"
            << "  }" << (i + 1 < ordered.size() ? "," : "") << "\n";
     }
     cj << "]\n";

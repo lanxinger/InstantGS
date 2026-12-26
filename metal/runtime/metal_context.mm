@@ -96,6 +96,7 @@ struct CmdSlot {
     CmdHandle* active_handle = nullptr;
     bool in_use = false;
     bool committed = false;
+    bool timed_out = false;
 
     void track_alloc(void* obj_ptr) {
         if (obj_ptr) used_allocs.push_back((__bridge id<MTLAllocation>)obj_ptr);
@@ -204,7 +205,18 @@ struct MetalContext::Impl {
         std::string err_msg;
         if (timed_out) {
             err_msg = "Metal 4 command buffer timed out waiting for event value " + std::to_string(sig);
-        } else if (fb_state) {
+            std::lock_guard<std::mutex> lk(slot_mu);
+            if (mark_handle_completed && slot->active_handle) {
+                slot->active_handle->gpu_ms = 0.0;
+                slot->active_handle->error_msg = err_msg;
+                slot->active_handle->completed = true;
+            }
+            slot->active_handle = nullptr;
+            slot->timed_out = true;
+            // Keep slot in_use/committed and retain allocator/arenas/allocs while GPU work may still run.
+            return;
+        }
+        if (fb_state) {
             std::unique_lock<std::mutex> lk(fb_state->mu);
             fb_state->cv.wait_for(lk, std::chrono::milliseconds(500),
                                   [&]() { return fb_state->done; });
@@ -227,6 +239,7 @@ struct MetalContext::Impl {
             slot->active_handle = nullptr;
             slot->feedback.reset();
             slot->committed = false;
+            slot->timed_out = false;
             slot->in_use = false;
         }
     }
@@ -251,20 +264,20 @@ struct MetalContext::Impl {
                     }
                 }
             }
-            // All slots busy: wait for the oldest committed slot to finish, recording its
+            // All slots busy: wait for the oldest committed (non-timed-out) slot to finish, recording its
             // completion into its still-outstanding CmdHandle so the caller never aliases slots.
             CmdSlot* oldest = nullptr;
             {
                 std::lock_guard<std::mutex> lk(slot_mu);
                 for (auto& s : slots) {
-                    if (s->in_use && s->committed) {
+                    if (s->in_use && s->committed && !s->timed_out) {
                         if (!oldest || s->signal_value < oldest->signal_value) oldest = s.get();
                     }
                 }
             }
             if (!oldest) {
                 throw std::runtime_error("Metal 4 command buffer slot pool exhausted (more than " +
-                                         std::to_string(kMaxCmdSlots) + " open un-committed buffers)");
+                                         std::to_string(kMaxCmdSlots) + " open un-committed or timed-out buffers)");
             }
             complete_slot(oldest, true);
         }
@@ -468,7 +481,7 @@ MetalContext::~MetalContext() {
     if (impl_) {
         // Wait for any outstanding committed command buffers before releasing resources.
         for (auto& s : impl_->slots) {
-            if (s->in_use && s->committed) {
+            if (s->in_use && s->committed && !s->timed_out) {
                 try { impl_->complete_slot(s.get(), true); } catch (...) {}
             }
         }
@@ -619,6 +632,12 @@ double MetalContext::wait_completed(void* cmd_buf) {
 
         id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)ctx->shared_event_;
         if (![ev waitUntilSignaledValue:sig timeoutMS:60000]) {
+            std::lock_guard<std::mutex> lk(ctx->impl_->slot_mu);
+            if (slot->active_handle == h.get()) {
+                slot->active_handle = nullptr;
+            }
+            slot->timed_out = true;
+            h->completed = true;
             throw std::runtime_error("Metal 4 command buffer timed out waiting for event value " +
                                      std::to_string(sig));
         }

@@ -99,6 +99,8 @@ try:
             ctx.orig_dtype = dtype
             ctx.has_sh_rest = sh_rest is not None
             ctx.num_gaussians = int(means3D.shape[0])
+            ctx.sh_degree = int(sh_degree)
+            ctx.compact_box_mult = float(compact_box_mult)
             ctx.means3D_shape = tuple(means3D.shape)
             ctx.scales_shape = tuple(scales.shape)
             ctx.rotations_shape = tuple(rotations.shape)
@@ -145,6 +147,7 @@ try:
                     camera, int(width), int(height), ctx.bg, float(scale_modifier),
                     _mps_buf_tuple(out),
                 )
+                ctx.forward_gen = rast.forward_generation()
                 ctx._out_keepalive = out.detach()
                 if sr_c is not None:
                     ctx.save_for_backward(m_c, sc_c, rot_c, op_c, dc_c, sr_c)
@@ -152,19 +155,27 @@ try:
                     ctx.save_for_backward(m_c, sc_c, rot_c, op_c, dc_c)
                 return out if dtype == _torch.float32 else out.to(dtype=dtype)
 
+            m_np = _to_numpy_f32(means3D)
+            sc_np = _to_numpy_f32(scales)
+            rot_np = _to_numpy_f32(rotations)
+            op_np = _to_numpy_f32(opacities)
+            dc_np = _to_numpy_f32(sh_dc)
+            sr_np = _to_numpy_f32(sh_rest) if sh_rest is not None else None
             rast.upload_gaussians(
-                _to_numpy_f32(means3D),
-                _to_numpy_f32(scales),
-                _to_numpy_f32(rotations),
-                _to_numpy_f32(opacities),
-                _to_numpy_f32(sh_dc),
-                _to_numpy_f32(sh_rest) if sh_rest is not None else None,
+                m_np,
+                sc_np,
+                rot_np,
+                op_np,
+                dc_np,
+                sr_np,
                 int(sh_degree),
                 float(compact_box_mult),
             )
             img_np, _ = rast.forward_training(
                 camera, int(width), int(height), ctx.bg, float(scale_modifier)
             )
+            ctx.forward_gen = rast.forward_generation()
+            ctx._saved_np = (m_np, sc_np, rot_np, op_np, dc_np, sr_np)
             return _torch.from_numpy(img_np).to(device=device, dtype=dtype)
 
         @staticmethod
@@ -172,6 +183,31 @@ try:
             dev = ctx.orig_device
             dt = ctx.orig_dtype
             if ctx.zero_copy:
+                replay_keepalive = None
+                if ctx.rast.forward_generation() != ctx.forward_gen:
+                    saved = ctx.saved_tensors
+                    m_c, sc_c, rot_c, op_c, dc_c = saved[:5]
+                    sr_c = saved[5] if ctx.has_sh_rest else None
+                    replay_out = _torch.empty((3, ctx.height, ctx.width), device=dev, dtype=_torch.float32)
+                    _torch.mps.synchronize()
+                    ctx.rast.bind_mps_gaussians(
+                        ctx.num_gaussians,
+                        ctx.sh_degree,
+                        ctx.compact_box_mult,
+                        _mps_buf_tuple(m_c),
+                        _mps_buf_tuple(sc_c),
+                        _mps_buf_tuple(rot_c),
+                        _mps_buf_tuple(op_c),
+                        _mps_buf_tuple(dc_c),
+                        _mps_buf_tuple(sr_c) if sr_c is not None else None,
+                    )
+                    ctx.rast.forward_training_mps(
+                        ctx.camera, ctx.width, ctx.height, ctx.bg, ctx.scale_modifier,
+                        _mps_buf_tuple(replay_out),
+                    )
+                    ctx._out_keepalive = replay_out
+                    replay_keepalive = replay_out
+
                 g_out_c = _mps_contiguous_f32(grad_output)
                 g_xyz = _torch.empty(ctx.means3D_shape, device=dev, dtype=_torch.float32)
                 g_sc = _torch.empty(ctx.scales_shape, device=dev, dtype=_torch.float32)
@@ -194,7 +230,8 @@ try:
                     _mps_buf_tuple(g_dc),
                     _mps_buf_tuple(g_rest) if g_rest is not None else None,
                 )
-                ctx._out_keepalive = None
+                ctx.forward_gen = ctx.rast.forward_generation()
+                replay_keepalive = None
                 if dt != _torch.float32:
                     g_xyz = g_xyz.to(dtype=dt)
                     g_sc = g_sc.to(dtype=dt)
@@ -208,17 +245,28 @@ try:
                     None, None, None, None, None, None, None, None, None,
                 )
 
+            if ctx.rast.forward_generation() != ctx.forward_gen:
+                m_np, sc_np, rot_np, op_np, dc_np, sr_np = ctx._saved_np
+                ctx.rast.upload_gaussians(
+                    m_np, sc_np, rot_np, op_np, dc_np, sr_np,
+                    ctx.sh_degree, ctx.compact_box_mult,
+                )
+                ctx.rast.forward_training(
+                    ctx.camera, ctx.width, ctx.height, ctx.bg, ctx.scale_modifier
+                )
+                ctx.forward_gen = ctx.rast.forward_generation()
+
             dL_np = _to_numpy_f32(grad_output)
             grads = ctx.rast.backward(
                 ctx.camera, ctx.width, ctx.height, ctx.bg, dL_np, ctx.scale_modifier
             )
-            g_xyz = _torch.from_numpy(grads["means3D"]).to(device=dev, dtype=dt)
-            g_sc = _torch.from_numpy(grads["scales"]).to(device=dev, dtype=dt)
-            g_rot = _torch.from_numpy(grads["rotations"]).to(device=dev, dtype=dt)
-            g_op = _torch.from_numpy(grads["opacities"]).to(device=dev, dtype=dt)
-            g_dc = _torch.from_numpy(grads["sh_dc"]).to(device=dev, dtype=dt)
+            g_xyz = _torch.from_numpy(grads["means3D"]).reshape(ctx.means3D_shape).to(device=dev, dtype=dt)
+            g_sc = _torch.from_numpy(grads["scales"]).reshape(ctx.scales_shape).to(device=dev, dtype=dt)
+            g_rot = _torch.from_numpy(grads["rotations"]).reshape(ctx.rotations_shape).to(device=dev, dtype=dt)
+            g_op = _torch.from_numpy(grads["opacities"]).reshape(ctx.opacities_shape).to(device=dev, dtype=dt)
+            g_dc = _torch.from_numpy(grads["sh_dc"]).reshape(ctx.sh_dc_shape).to(device=dev, dtype=dt)
             g_rest = (
-                _torch.from_numpy(grads["sh_rest"]).to(device=dev, dtype=dt)
+                _torch.from_numpy(grads["sh_rest"]).reshape(ctx.sh_rest_shape).to(device=dev, dtype=dt)
                 if ctx.has_sh_rest
                 else None
             )

@@ -146,7 +146,7 @@ __device__ __forceinline__ BucketReduction bucketReductionLane(const uint32_t la
 		reduction.base = reinterpret_cast<char*>(dL_dopacity);
 		reduction.stride_bytes = 4u;
 		reduction.scale = kHalfColorInvScale;
-		reduction.opacity = 1.0f;
+		reduction.opacity = 0.0f;
 		break;
 	case 3: case 11: case 15:
 		reduction.base = reinterpret_cast<char*>(&dL_dmean2D_conic_color->dL_dcolors.x + c / 6u);
@@ -435,10 +435,6 @@ renderCUDA(const BACKWARD::BucketQueue queue, const uint2* __restrict__ ranges, 
 						continue;
 					const TileCamera tile = tileCamera<CAMERA_BATCH>(tile_id, tiles);
 					const uint32_t cam_id = tile.cam;
-					if constexpr (CAMERA_BATCH)
-						if (owner && reduction.opacity != 0.0f)
-							reduction.base = reinterpret_cast<char*>(dL_dopacity)
-								- (size_t)(cam_id * (uint32_t)gaussians_per_camera) * sizeof(float);
 					const uint32_t tile_x = tile.tile_x;
 					const uint32_t tile_y = tile.tile_y;
 					const int x = (int)(tile_x * BLOCK_X + column);
@@ -519,9 +515,8 @@ renderCUDA(const BACKWARD::BucketQueue queue, const uint2* __restrict__ ranges, 
 								__pipeline_memcpy_async(&slots[s].mean2D_conic_opacity, &means2D_conic_opacity[g], 16);
 								__pipeline_memcpy_async(&slots[s].appearance, &rgb_opacity[g], 8);
 								slots[s].gid = g;
-								prefetchGaussianReductionLines<ABS_GRAD>(g,
-									g - (int)(cam_id * (uint32_t)gaussians_per_camera), dL_dmean2D_conic_color,
-									dL_dmean2D_abs, dL_dopacity);
+								prefetchGaussianReductionLines<ABS_GRAD>(g, g,
+									dL_dmean2D_conic_color, dL_dmean2D_abs, dL_dopacity);
 							}
 							__pipeline_commit();
 						}
@@ -758,12 +753,13 @@ __global__ void __launch_bounds__(kProjectedGradZeroThreads) zeroVisibleProjecte
 			atomicAdd(entropy_counts + cam, __popc(word));
 		if (((word >> (idx & 31)) & 1u) != 0u)
 		{
-			zeroProjectedGradView((unsigned long long)cam * P + idx, projected_grads, dL_dmean2D_abs);
+			const unsigned long long splat = (unsigned long long)cam * P + idx;
+			zeroProjectedGradView(splat, projected_grads, dL_dmean2D_abs);
+			projected_grads[projected_grads::opacityOffset(B, P) + splat] = 0.f;
 			visible_any = true;
 		}
 	}
-	if (visible_any)
-		projected_grads[projected_grads::opacityOffset(B, P) + idx] = 0.f;
+	(void)visible_any;
 }
 
 __global__ void __launch_bounds__(kMaxBatchViews) computeEntropyReciprocalsCUDA(

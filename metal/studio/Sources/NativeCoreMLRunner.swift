@@ -826,29 +826,59 @@ enum NativeCoreMLRunner {
         }
 
         let k = max(1, min(topK, n - 1))
-        var pairSet = Set<String>()
-        var pairs: [(String, String)] = []
-        var minDistByName: [String: Double] = [:]
+        var topLists = Array(repeating: [(dist: Float, idx: Int)](), count: n)
+        for i in 0..<n {
+            topLists[i].reserveCapacity(k + 1)
+        }
+
+        func insertTop(_ list: inout [(dist: Float, idx: Int)], dist: Float, idx: Int) {
+            if list.count == k {
+                let tail = list[k - 1]
+                if dist > tail.dist || (dist == tail.dist && idx >= tail.idx) {
+                    return
+                }
+            }
+            var pos = list.count
+            while pos > 0 {
+                let prev = list[pos - 1]
+                if dist < prev.dist || (dist == prev.dist && idx < prev.idx) {
+                    pos -= 1
+                } else {
+                    break
+                }
+            }
+            list.insert((dist: dist, idx: idx), at: pos)
+            if list.count > k {
+                list.removeLast()
+            }
+        }
 
         for i in 0..<n {
+            if shouldCancel() {
+                throw NativeCoreMLError.message("Vision pair retrieval cancelled")
+            }
             guard let obsI = observations[i] else { continue }
-            var dists: [(Int, Float)] = []
-            dists.reserveCapacity(n - 1)
-            for j in 0..<n where j != i {
+            for j in (i + 1)..<n {
                 guard let obsJ = observations[j] else { continue }
                 var d: Float = 0
                 if (try? obsI.computeDistance(&d, to: obsJ)) != nil && d.isFinite {
-                    dists.append((j, d))
+                    insertTop(&topLists[i], dist: d, idx: j)
+                    insertTop(&topLists[j], dist: d, idx: i)
                 }
             }
-            dists.sort { $0.1 < $1.1 }
+        }
+
+        var pairSet = Set<Int64>()
+        var pairs: [(String, String)] = []
+        var minDistByName: [String: Double] = [:]
+        for i in 0..<n {
             let nameI = imageURLs[i].lastPathComponent
-            if let best = dists.first {
-                minDistByName[nameI] = Double(best.1)
+            if let best = topLists[i].first {
+                minDistByName[nameI] = Double(best.dist)
             }
-            for (j, _) in dists.prefix(k) {
-                let a = min(i, j), b = max(i, j)
-                let key = "\(a):\(b)"
+            for item in topLists[i] {
+                let a = min(i, item.idx), b = max(i, item.idx)
+                let key = (Int64(a) << 32) | Int64(b)
                 if pairSet.insert(key).inserted {
                     pairs.append((imageURLs[a].lastPathComponent, imageURLs[b].lastPathComponent))
                 }
