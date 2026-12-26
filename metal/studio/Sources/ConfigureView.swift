@@ -91,7 +91,7 @@ struct ConfigureInspectorView: View {
                                             .foregroundStyle(PlinthDesign.success)
                                     }
 
-                                    biRefNetDownloadControl
+                                    modelDownloadControl(for: .biRefNet)
                                 }
                             }
                             .padding(.top, 2)
@@ -147,6 +147,14 @@ struct ConfigureInspectorView: View {
                     // Single collapsed Advanced Settings group preserving all power-user controls
                     DisclosureGroup("Advanced Settings", isExpanded: $showAdvanced) {
                         VStack(alignment: .leading, spacing: 12) {
+                            Button {
+                                vm.openModelsSheet()
+                            } label: {
+                                Label("Manage Models & Add-ons…", systemImage: "square.and.arrow.down")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
+
                             DisclosureGroup("Resolution & Calibration", isExpanded: $showCalibrationSection) {
                                 calibrationControls
                                     .padding(.top, 6)
@@ -420,7 +428,7 @@ struct ConfigureInspectorView: View {
                         .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                 }
                 if !vm.hasBiRefNetCoreML || vm.isDownloadingBiRefNet {
-                    biRefNetDownloadControl
+                    modelDownloadControl(for: .biRefNet)
                 }
             }
             if vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true {
@@ -506,8 +514,18 @@ struct ConfigureInspectorView: View {
             HStack(spacing: 6) {
                 TextField("CoreML .mlpackage (optional)", text: $vm.preprocess.coremlPath)
                     .plinthTextFieldStyle(compact: true)
+                    .onChange(of: vm.preprocess.coremlPath) { _, _ in
+                        vm.refreshModelAvailability()
+                    }
                 Button("Choose…") { vm.pickCoreMLModel(forMask: false) }
                     .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
+            }
+            if !vm.hasDA3CoreML || vm.isDownloading(.da3Depth) {
+                modelDownloadControl(for: .da3Depth)
+            } else {
+                Label("Depth Anything 3 CoreML ready", systemImage: "cpu")
+                    .font(PlinthDesign.bodyFont(10.5))
+                    .foregroundStyle(PlinthDesign.secondaryText)
             }
             if !vm.preprocessedDepthsDir.isEmpty {
                 Label("Depth maps ready", systemImage: "checkmark.circle.fill")
@@ -725,38 +743,44 @@ struct ConfigureInspectorView: View {
     }
 
     @ViewBuilder
-    private var biRefNetDownloadControl: some View {
-        if vm.isDownloadingBiRefNet {
+    private func modelDownloadControl(for kind: CoreMLModelKind) -> some View {
+        let dl = vm.downloadState(for: kind)
+        let isInstalled = vm.installedModels[kind] != nil
+        if dl.isDownloading {
             VStack(alignment: .leading, spacing: 4) {
-                ProgressView(value: min(max(vm.biRefNetDownloadProgress, 0), 1))
+                ProgressView(value: min(max(dl.progress, 0), 1))
                     .tint(PlinthDesign.purple)
                 HStack(spacing: 6) {
-                    Text(vm.biRefNetDownloadStatus.isEmpty ? "Downloading BiRefNet CoreML…" : vm.biRefNetDownloadStatus)
+                    Text(dl.status.isEmpty ? "Downloading \(kind.displayName)…" : dl.status)
                         .font(PlinthDesign.bodyFont(10.5))
                         .foregroundStyle(PlinthDesign.secondaryText)
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer()
                     Button("Cancel") {
-                        vm.cancelBiRefNetDownload()
+                        vm.cancelModelDownload(kind)
                     }
                     .buttonStyle(PlinthToolbarButtonStyle())
                 }
             }
-        } else if !vm.hasBiRefNetCoreML {
+        } else if !isInstalled {
             VStack(alignment: .leading, spacing: 3) {
                 Button {
-                    vm.downloadBiRefNetCoreML()
+                    vm.downloadModel(kind)
                 } label: {
-                    Label("Download BiRefNet CoreML (\(NativeCoreMLRunner.biRefNetArchiveSizeMB) MB)", systemImage: "arrow.down.circle")
+                    Label("Download \(kind.displayName) (\(kind.archiveSizeMB) MB)", systemImage: "arrow.down.circle")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                 .disabled(vm.isPreprocessing)
-                gossamerNote("Optional — uses Apple Vision until downloaded.")
+                if kind == .biRefNet {
+                    gossamerNote("Optional — uses Apple Vision until downloaded.")
+                } else {
+                    gossamerNote("Optional — adds zero-LiDAR depth supervision on-device.")
+                }
             }
         } else {
-            Label("BiRefNet CoreML ready", systemImage: "cpu")
+            Label("\(kind.displayName) ready", systemImage: "cpu")
                 .font(PlinthDesign.bodyFont(10.5))
                 .foregroundStyle(PlinthDesign.secondaryText)
         }

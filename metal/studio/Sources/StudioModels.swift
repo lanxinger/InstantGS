@@ -67,6 +67,12 @@ enum MaskPreviewMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+struct ModelDownloadState {
+    var isDownloading: Bool = false
+    var progress: Double = 0.0
+    var status: String = ""
+}
+
 enum CaptureMode: String, CaseIterable, Identifiable {
     case object
     case environment

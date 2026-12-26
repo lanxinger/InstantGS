@@ -80,6 +80,9 @@ struct ContentView: View {
         .sheet(isPresented: $vm.showBatchQueue) {
             BatchQueueView(vm: vm)
         }
+        .sheet(isPresented: $vm.showModelsSheet) {
+            ModelsManagerView(vm: vm)
+        }
     }
 }
 

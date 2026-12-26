@@ -42,6 +42,11 @@ struct EmptyScreen: View {
                         vm.showBatchQueue = true
                     }
                     .buttonStyle(PlinthSecondaryButtonStyle())
+
+                    Button("Models & Add-ons…") {
+                        vm.openModelsSheet()
+                    }
+                    .buttonStyle(PlinthSecondaryButtonStyle())
                 }
                 .padding(.top, 6)
             }
