@@ -318,7 +318,9 @@ bool load_rough_poses_json(const std::string& path,
             by_stem[inputs[i].stem().string()] = i;
         }
         size_t matched = 0;
-        for (NSDictionary* entry in cams) {
+        std::vector<size_t> cam_to_input(cams.count, inputs.size());
+        for (NSUInteger cam_i = 0; cam_i < cams.count; ++cam_i) {
+            NSDictionary* entry = cams[cam_i];
             if (![entry isKindOfClass:[NSDictionary class]]) continue;
             NSString* nm = entry[@"name"];
             size_t idx = inputs.size();
@@ -375,22 +377,32 @@ bool load_rough_poses_json(const std::string& path,
                 rc.has_intrinsics = (rc.fx > 1.0 && rc.fy > 1.0);
             }
             if (rc.has_pose) {
+                cam_to_input[cam_i] = idx;
+                if (!out_entries[idx].has_pose) ++matched;
                 out_entries[idx] = rc;
-                ++matched;
             }
         }
-        if (matched < inputs.size()) {
-            std::cerr << "instantgs-sfm-metal: rough poses JSON matched only " << matched << "/" << inputs.size() << " images\n";
+        const size_t min_matched = (inputs.size() >= 3u) ? 3u : inputs.size();
+        if (matched < min_matched) {
+            std::cerr << "instantgs-sfm-metal: rough poses JSON matched only " << matched << "/" << inputs.size() << " images (need >= " << min_matched << ")\n";
             return false;
+        }
+        if (matched < inputs.size()) {
+            std::printf("SFM_ROUGH_POSES_PARTIAL matched=%zu total=%zu\n", matched, inputs.size());
+            std::fflush(stdout);
         }
         NSArray* pairs = root[@"pairs"];
         if ([pairs isKindOfClass:[NSArray class]]) {
             for (NSArray* p in pairs) {
                 if (![p isKindOfClass:[NSArray class]] || p.count != 2) continue;
-                uint32_t a = [p[0] unsignedIntValue];
-                uint32_t b = [p[1] unsignedIntValue];
+                const uint32_t raw_a = [p[0] unsignedIntValue];
+                const uint32_t raw_b = [p[1] unsignedIntValue];
+                if (raw_a >= cam_to_input.size() || raw_b >= cam_to_input.size()) continue;
+                const size_t a = cam_to_input[raw_a];
+                const size_t b = cam_to_input[raw_b];
                 if (a < inputs.size() && b < inputs.size() && a != b) {
-                    out_pairs.push_back({std::min(a, b), std::max(a, b)});
+                    out_pairs.push_back({static_cast<uint32_t>(std::min(a, b)),
+                                         static_cast<uint32_t>(std::max(a, b))});
                 }
             }
         }
@@ -646,12 +658,22 @@ int run_sparse_reconstruct(
 
     std::vector<cm_sparse_pair> custom_pairs;
     std::vector<RoughCameraEntry> rough_entries;
+    std::vector<uint8_t> c_pose_valid;
+    size_t valid_pose_count = 0;
     const bool use_rough_poses = !rough_poses_path.empty();
     if (use_rough_poses) {
         if (!load_rough_poses_json(rough_poses_path, inputs, rough_entries, custom_pairs)) {
             return 1;
         }
-        std::printf("SFM_ROUGH_POSES loaded=%zu pairs=%zu\n", rough_entries.size(), custom_pairs.size());
+        c_pose_valid.assign(items.size(), 0u);
+        for (size_t i = 0; i < items.size() && i < rough_entries.size(); ++i) {
+            if (rough_entries[i].has_pose) {
+                c_pose_valid[i] = 1u;
+                ++valid_pose_count;
+            }
+        }
+        std::printf("SFM_ROUGH_POSES loaded=%zu total=%zu pairs=%zu\n",
+                    valid_pose_count, items.size(), custom_pairs.size());
         std::fflush(stdout);
     }
     if (!pairs_file_path.empty()) {
@@ -674,10 +696,12 @@ int run_sparse_reconstruct(
     std::vector<std::string> path_strs(items.size());
     if (use_rough_poses) {
         for (size_t i = 0; i < items.size(); ++i) {
-            c_rough_poses[i] = rough_entries[i].pose;
-            if (rough_entries[i].has_intrinsics) {
-                items[i].f = 0.5 * (rough_entries[i].fx * items[i].scale_x +
-                                    rough_entries[i].fy * items[i].scale_y);
+            if (c_pose_valid[i]) {
+                c_rough_poses[i] = rough_entries[i].pose;
+                if (rough_entries[i].has_intrinsics) {
+                    items[i].f = 0.5 * (rough_entries[i].fx * items[i].scale_x +
+                                        rough_entries[i].fy * items[i].scale_y);
+                }
             }
         }
     }
@@ -759,11 +783,19 @@ int run_sparse_reconstruct(
             ropts.initial_max_reproj_error = 15.0;
             ropts.min_tri_angle_deg = 1.0;
             ropts.minimum_registered_fraction = std::clamp(min_reg_frac, 0.1, 1.0);
-            jst = cm_sparse_job_create_with_rough_poses(
-                c_imgs.data(), c_rough_poses.data(), c_imgs.size(),
-                custom_pairs.empty() ? nullptr : custom_pairs.data(), custom_pairs.size(),
-                &run_opts, &ropts, dst_dir.c_str(), metallib_path.c_str(),
-                &job, err_buf, sizeof(err_buf));
+            if (valid_pose_count < c_imgs.size()) {
+                jst = cm_sparse_job_create_with_partial_rough_poses(
+                    c_imgs.data(), c_rough_poses.data(), c_pose_valid.data(), c_imgs.size(),
+                    custom_pairs.empty() ? nullptr : custom_pairs.data(), custom_pairs.size(),
+                    &run_opts, &ropts, dst_dir.c_str(), metallib_path.c_str(),
+                    &job, err_buf, sizeof(err_buf));
+            } else {
+                jst = cm_sparse_job_create_with_rough_poses(
+                    c_imgs.data(), c_rough_poses.data(), c_imgs.size(),
+                    custom_pairs.empty() ? nullptr : custom_pairs.data(), custom_pairs.size(),
+                    &run_opts, &ropts, dst_dir.c_str(), metallib_path.c_str(),
+                    &job, err_buf, sizeof(err_buf));
+            }
         } else if (!custom_pairs.empty()) {
             jst = cm_sparse_job_create_with_pairs(
                 c_imgs.data(), c_imgs.size(),

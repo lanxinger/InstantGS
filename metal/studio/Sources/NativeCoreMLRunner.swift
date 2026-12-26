@@ -1373,6 +1373,7 @@ enum NativeCoreMLRunner {
     struct VisionPairRetrievalResult {
         let pairs: [(String, String)]
         let minDistByName: [String: Double]
+        let keyframeIndices: [Int]
     }
 
     static func loadThumbnailCGImage(from url: URL, maxPixel: Int = 512) -> CGImage? {
@@ -1389,11 +1390,18 @@ enum NativeCoreMLRunner {
     static func computeVisionTopKPairs(
         imageURLs: [URL],
         topK: Int = 24,
+        maxKeyframes: Int = 0,
         shouldCancel: () -> Bool = { false },
         onProgress: ((Int, Int, String) -> Void)? = nil
     ) throws -> VisionPairRetrievalResult {
         let n = imageURLs.count
-        guard n >= 2 else { return VisionPairRetrievalResult(pairs: [], minDistByName: [:]) }
+        guard n >= 2 else {
+            return VisionPairRetrievalResult(
+                pairs: [],
+                minDistByName: [:],
+                keyframeIndices: Array(0..<n)
+            )
+        }
 
         var observations: [VNFeaturePrintObservation?] = Array(repeating: nil, count: n)
         for (i, url) in imageURLs.enumerated() {
@@ -1439,6 +1447,12 @@ enum NativeCoreMLRunner {
             }
         }
 
+        let needFPS = (maxKeyframes > 0 && maxKeyframes < n)
+        var distMat: [Float] = needFPS ? Array(repeating: Float.nan, count: n * n) : []
+        if needFPS {
+            for i in 0..<n { distMat[i * n + i] = 0 }
+        }
+
         for i in 0..<n {
             if shouldCancel() {
                 throw NativeCoreMLError.message("Vision pair retrieval cancelled")
@@ -1450,6 +1464,10 @@ enum NativeCoreMLRunner {
                 if (try? obsI.computeDistance(&d, to: obsJ)) != nil && d.isFinite {
                     insertTop(&topLists[i], dist: d, idx: j)
                     insertTop(&topLists[j], dist: d, idx: i)
+                    if needFPS {
+                        distMat[i * n + j] = d
+                        distMat[j * n + i] = d
+                    }
                 }
             }
         }
@@ -1470,6 +1488,48 @@ enum NativeCoreMLRunner {
                 }
             }
         }
-        return VisionPairRetrievalResult(pairs: pairs, minDistByName: minDistByName)
+
+        let keyframeIndices: [Int]
+        if needFPS {
+            let firstValid = observations.firstIndex { $0 != nil } ?? 0
+            var selected = [firstValid]
+            var used = Array(repeating: false, count: n)
+            used[firstValid] = true
+            var minDist = Array(repeating: Float(-1.0), count: n)
+            for j in 0..<n where !used[j] {
+                let d = distMat[firstValid * n + j]
+                if d.isFinite { minDist[j] = d }
+            }
+            while selected.count < maxKeyframes {
+                var bestIdx = -1
+                var bestDist: Float = -Float.infinity
+                for j in 0..<n where !used[j] {
+                    if minDist[j] > bestDist {
+                        bestDist = minDist[j]
+                        bestIdx = j
+                    }
+                }
+                guard bestIdx >= 0 else { break }
+                used[bestIdx] = true
+                selected.append(bestIdx)
+                for j in 0..<n where !used[j] {
+                    let d = distMat[bestIdx * n + j]
+                    if d.isFinite {
+                        if minDist[j] < 0 || d < minDist[j] {
+                            minDist[j] = d
+                        }
+                    }
+                }
+            }
+            selected.sort()
+            keyframeIndices = selected
+        } else {
+            keyframeIndices = Array(0..<n)
+        }
+        return VisionPairRetrievalResult(
+            pairs: pairs,
+            minDistByName: minDistByName,
+            keyframeIndices: keyframeIndices
+        )
     }
 }
