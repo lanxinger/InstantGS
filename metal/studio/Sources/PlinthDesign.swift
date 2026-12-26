@@ -432,8 +432,12 @@ struct PlinthSegmentedPicker<Value: Hashable>: View {
                         .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .accessibilityRemoveTraits(isSelected ? [] : .isSelected)
+                .accessibilityValue(isSelected ? "Selected" : "Not selected")
             }
         }
+        .accessibilityElement(children: .contain)
         .padding(2)
         .background {
             RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous)
