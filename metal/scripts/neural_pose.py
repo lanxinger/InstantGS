@@ -225,6 +225,8 @@ def export_neural_colmap_dataset(
     backend_tag: str = "neural",
     model_id: str = "",
     transforms: Optional[list[PreprocessTransform]] = None,
+    mask_paths: Optional[list[Optional[Path]]] = None,
+    invert_masks: bool = False,
 ) -> tuple[Path, int]:
     """Writes COLMAP sparse/0/{cameras.txt,images.txt,points3D.ply} and disparity maps.
 
@@ -388,6 +390,15 @@ def export_neural_colmap_dataset(
 
         # Unproject / collect valid 3D points from active (unpadded) pixels
         valid = np.isfinite(d_active) & (d_active > 1.0e-4)
+        if mask_paths is not None and i < len(mask_paths) and mask_paths[i] is not None:
+            mp = mask_paths[i]
+            if mp is not None and mp.is_file():
+                with Image.open(mp) as mim:
+                    m_gray = mim.convert("L").resize((active_w, active_h), resample=Image.NEAREST)
+                    m_arr = np.asarray(m_gray, dtype=np.uint8)
+                if invert_masks:
+                    m_arr = (255 - m_arr).astype(np.uint8)
+                valid = valid & (m_arr > 127)
         if conf_arr is not None:
             cv = conf_arr[i, pad_top : pad_top + active_h, pad_left : pad_left + active_w]
             valid = valid & np.isfinite(cv)
@@ -564,22 +575,34 @@ def run_neural_pose_pipeline(
     max_points: int = 120000,
     conf_percentile: float = 25.0,
     predictor_fn: Optional[Callable[[list[Path]], tuple]] = None,
+    inference_images_dir: Optional[Path] = None,
+    mask_paths: Optional[list[Optional[Path]]] = None,
+    invert_masks: bool = False,
 ) -> tuple[Path, int]:
     """Runs neural pose + dense point initialization on work_dir/images and writes COLMAP sparse/0."""
     imgs = _list_work_images(work_dir)
+    infer_imgs = imgs
+    if inference_images_dir is not None and inference_images_dir.is_dir():
+        mapped_imgs: list[Path] = []
+        for p in imgs:
+            cand = inference_images_dir / p.name
+            if not cand.is_file():
+                raise FileNotFoundError(f"Missing masked inference image for {p.name} in {inference_images_dir}")
+            mapped_imgs.append(cand)
+        infer_imgs = mapped_imgs
     transforms: Optional[list[PreprocessTransform]] = None
     if predictor_fn is not None:
-        pred_out = predictor_fn(imgs)
+        pred_out = predictor_fn(infer_imgs)
         if len(pred_out) == 6:
             extr, intr, depth, conf, world_pts, transforms = pred_out
         else:
             extr, intr, depth, conf, world_pts = pred_out
         used_model = model_id or "custom"
     elif backend == "da3":
-        extr, intr, depth, conf, world_pts = run_da3_pose_mps(imgs, model_id=model_id)
+        extr, intr, depth, conf, world_pts = run_da3_pose_mps(infer_imgs, model_id=model_id)
         used_model = model_id or DEFAULT_DA3_POSE_MODEL
     elif backend == "vggt":
-        extr, intr, depth, conf, world_pts, transforms = run_vggt_mps(imgs, model_id=model_id)
+        extr, intr, depth, conf, world_pts, transforms = run_vggt_mps(infer_imgs, model_id=model_id)
         used_model = model_id or DEFAULT_VGGT_MODEL
     else:
         raise ValueError(f"Unknown neural pose backend: {backend}")
@@ -598,6 +621,8 @@ def run_neural_pose_pipeline(
         backend_tag=f"neural_{backend}",
         model_id=used_model,
         transforms=transforms,
+        mask_paths=mask_paths,
+        invert_masks=invert_masks,
     )
 
 
@@ -607,8 +632,11 @@ def try_auto_neural_pose_pipeline(
     model_id: Optional[str] = None,
     max_points: int = 120000,
     conf_percentile: float = 25.0,
+    inference_images_dir: Optional[Path] = None,
+    mask_paths: Optional[list[Optional[Path]]] = None,
+    invert_masks: bool = False,
 ) -> Optional[tuple[Path, int, str]]:
-    """Attempts DA3-Pose then VGGT automatically when COLMAP is unavailable."""
+    """Attempts DA3-Pose then VGGT automatically when COLMAP is unavailable or fails."""
     for backend, mod_name in (("da3", "depth_anything_3"), ("vggt", "vggt")):
         try:
             __import__(mod_name)
@@ -620,6 +648,9 @@ def try_auto_neural_pose_pipeline(
             model_id=model_id,
             max_points=max_points,
             conf_percentile=conf_percentile,
+            inference_images_dir=inference_images_dir,
+            mask_paths=mask_paths,
+            invert_masks=invert_masks,
         )
         return dep_dir, reg, backend.upper()
     return None

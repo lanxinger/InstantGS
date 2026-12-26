@@ -661,6 +661,233 @@ def _remap_masks_after_colmap_sparse(dataset_dir: Path, masks_dir_str: str) -> O
     return str(dst_masks)
 
 
+def _build_mask_lookup(mask_dir: Path) -> tuple[dict[str, str], dict[str, Path]]:
+    """Loads optional BiRefNet manifest map plus case-insensitive stem/name lookup."""
+    manifest_map: dict[str, str] = {}
+    manifest_path = mask_dir / ".birefnet_cache_manifest.json"
+    if manifest_path.is_file():
+        try:
+            data = json.loads(manifest_path.read_text())
+            raw_map = data.get("mask_map", {})
+            if isinstance(raw_map, dict):
+                manifest_map = {str(k): str(v) for k, v in raw_map.items()}
+        except Exception:
+            pass
+    by_stem: dict[str, Path] = {}
+    for mp in sorted(mask_dir.rglob("*")):
+        if mp.is_file() and not mp.name.startswith(".") and mp.suffix.lower() in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"):
+            by_stem.setdefault(mp.stem.lower(), mp)
+            by_stem.setdefault(mp.name.lower(), mp)
+    return manifest_map, by_stem
+
+
+def _resolve_mask_for_image(
+    img_p: Path,
+    mask_dir: Path,
+    manifest_map: dict[str, str],
+    by_stem: dict[str, Path],
+) -> Optional[Path]:
+    canon = str(img_p.resolve())
+    rel_m = manifest_map.get(canon)
+    if rel_m:
+        cand = mask_dir / rel_m
+        if cand.is_file():
+            return cand
+    return (
+        by_stem.get(img_p.name.lower())
+        or by_stem.get(img_p.stem.lower())
+        or by_stem.get(f"{img_p.name}.png".lower())
+    )
+
+
+def _stage_colmap_mask_dir(
+    img_dir: Path,
+    mask_dir: Path,
+    out_mask_dir: Path,
+    invert_masks: bool = False,
+) -> Path:
+    """Writes COLMAP-compatible <image_name>.png masks matching each image's exact (W, H)."""
+    import numpy as np
+    from PIL import Image
+
+    if out_mask_dir.exists():
+        shutil.rmtree(out_mask_dir)
+    out_mask_dir.mkdir(parents=True, exist_ok=True)
+    manifest_map, by_stem = _build_mask_lookup(mask_dir)
+    exts = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff"}
+    matched = 0
+    unmatched = 0
+    for img_p in sorted(img_dir.iterdir(), key=lambda p: p.name):
+        if not img_p.is_file() or img_p.suffix.lower() not in exts:
+            continue
+        with Image.open(img_p) as im:
+            w, h = im.size
+        mp = _resolve_mask_for_image(img_p, mask_dir, manifest_map, by_stem)
+        dst = out_mask_dir / f"{img_p.name}.png"
+        if mp is not None:
+            with Image.open(mp) as mim:
+                m_gray = mim.convert("L")
+                if m_gray.size != (w, h):
+                    m_gray = m_gray.resize((w, h), resample=Image.NEAREST)
+                arr = np.asarray(m_gray, dtype=np.uint8)
+            if invert_masks:
+                arr = (255 - arr).astype(np.uint8)
+            arr = np.where(arr > 127, 255, 0).astype(np.uint8)
+            Image.fromarray(arr, mode="L").save(dst)
+            matched += 1
+        else:
+            print(f"[capture_to_splat] WARNING: no mask found for {img_p.name}; using full-frame fallback mask.")
+            Image.fromarray(np.full((h, w), 255, dtype=np.uint8), mode="L").save(dst)
+            unmatched += 1
+    print(f"[capture_to_splat] Staged {matched} COLMAP masks ({unmatched} fallback) -> {out_mask_dir}")
+    return out_mask_dir
+
+
+def _create_masked_sfm_images(
+    img_dir: Path,
+    mask_dir: Path,
+    out_img_dir: Path,
+    invert_masks: bool = False,
+) -> tuple[Path, list[Optional[Path]]]:
+    """Creates eroded/feathered mid-gray masked image copies for ColmapSparse or neural pose."""
+    import numpy as np
+    from PIL import Image, ImageFilter, ImageOps
+
+    if out_img_dir.exists():
+        shutil.rmtree(out_img_dir)
+    out_img_dir.mkdir(parents=True, exist_ok=True)
+    manifest_map, by_stem = _build_mask_lookup(mask_dir)
+    exts = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff"}
+    resolved_masks: list[Optional[Path]] = []
+    for img_p in sorted(img_dir.iterdir(), key=lambda p: p.name):
+        if not img_p.is_file() or img_p.suffix.lower() not in exts:
+            continue
+        mp = _resolve_mask_for_image(img_p, mask_dir, manifest_map, by_stem)
+        resolved_masks.append(mp)
+        dst = out_img_dir / img_p.name
+        if mp is None:
+            try:
+                os.symlink(img_p.resolve(), dst)
+            except OSError:
+                shutil.copy2(img_p, dst)
+            continue
+        with Image.open(img_p) as im:
+            raw_exif = im.getexif()
+            orig_orient = raw_exif.get(274, 1) if raw_exif else 1
+            raw_rgb = im.convert("RGB")
+            w, h = raw_rgb.size
+            with Image.open(mp) as mim:
+                m_gray = mim.convert("L")
+                if m_gray.size != (w, h):
+                    # If mask matches transposed dimensions, align cleanly.
+                    if orig_orient in (5, 6, 7, 8) and m_gray.size == (h, w):
+                        m_gray = m_gray.resize((w, h), resample=Image.NEAREST)
+                    else:
+                        m_gray = m_gray.resize((w, h), resample=Image.NEAREST)
+                if invert_masks:
+                    m_gray = ImageOps.invert(m_gray)
+                # Erode 2 px + box feather 2 px to suppress false mask-contour SIFT keypoints.
+                eroded = m_gray.filter(ImageFilter.MinFilter(5))
+                feathered = eroded.filter(ImageFilter.BoxBlur(2))
+                alpha = (np.asarray(feathered, dtype=np.float32) / 255.0)[..., None]
+            arr = np.asarray(raw_rgb, dtype=np.float32)
+            comp = np.clip(arr * alpha + 128.0 * (1.0 - alpha), 0.0, 255.0).astype(np.uint8)
+            out_im = Image.fromarray(comp, mode="RGB")
+            save_kwargs: dict[str, object] = {}
+            if dst.suffix.lower() in (".jpg", ".jpeg"):
+                save_kwargs["quality"] = 95
+                if raw_exif and len(raw_exif) > 0:
+                    save_kwargs["exif"] = raw_exif.tobytes()
+            out_im.save(dst, **save_kwargs)
+    return out_img_dir, resolved_masks
+
+
+def _restore_unmasked_colmap_sparse_images(
+    work_dir: Path,
+    orig_img_dir: Path,
+    name_map_path: Path,
+) -> None:
+    """Restores original unmasked RGB images over ColmapSparse's published 000001.jpg outputs."""
+    from PIL import Image, ImageOps
+
+    if not name_map_path.is_file():
+        return
+    name_map = json.loads(name_map_path.read_text())
+    pub_dir = work_dir / "images"
+    for pub_name, info in name_map.items():
+        orig_name = info.get("orig_name", "")
+        if not orig_name:
+            continue
+        src_p = orig_img_dir / orig_name
+        pub_p = pub_dir / pub_name
+        if not src_p.is_file() or not pub_p.is_file():
+            continue
+        with Image.open(pub_p) as pim:
+            pub_w, pub_h = pim.size
+        with Image.open(src_p) as sim:
+            raw_exif = sim.getexif()
+            orient = raw_exif.get(274, 1) if raw_exif else 1
+            same_size = (sim.size == (pub_w, pub_h))
+            both_jpeg = src_p.suffix.lower() in (".jpg", ".jpeg") and pub_p.suffix.lower() in (".jpg", ".jpeg")
+            if same_size and both_jpeg and orient in (None, 1):
+                shutil.copy2(src_p, pub_p)
+                continue
+            rgb = ImageOps.exif_transpose(sim).convert("RGB")
+            if rgb.size != (pub_w, pub_h):
+                rgb = rgb.resize((pub_w, pub_h), resample=Image.LANCZOS)
+            save_kwargs: dict[str, object] = {}
+            if pub_p.suffix.lower() in (".jpg", ".jpeg"):
+                save_kwargs["quality"] = 95
+            rgb.save(pub_p, **save_kwargs)
+
+
+def _prepare_pre_pose_masks(
+    work_dir: Path,
+    out_dir: Path,
+    masks_dir: Optional[str],
+    mask_model: str,
+    mask_coreml: Optional[Path],
+    mask_coreml_output: str,
+    mask_res: int,
+    mask_batch: int,
+    mask_threshold: float,
+    mask_dilate: int,
+    mask_erode: int,
+    mask_soft: bool,
+) -> Path:
+    """Returns explicit masks directory or runs BiRefNet on unposed work_dir/images before posing."""
+    if masks_dir is not None and masks_dir != "none":
+        cand = Path(masks_dir)
+        if cand.is_dir():
+            print(f"[capture_to_splat] Turntable mode: reusing explicit pre-pose masks from {cand}")
+            return cand
+        raise FileNotFoundError(f"Turntable mode: explicit masks directory not found: {cand}")
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from auto_mask import generate_birefnet_masks
+
+    print("[capture_to_splat] Turntable mode: running BiRefNet foreground masking BEFORE posing...")
+    gen = generate_birefnet_masks(
+        dataset_dir=work_dir,
+        out_dir=out_dir,
+        mode="on",
+        model_id=mask_model,
+        coreml_path=mask_coreml,
+        coreml_output=mask_coreml_output,
+        resolution=mask_res,
+        batch_size=mask_batch,
+        threshold=mask_threshold,
+        dilate_px=mask_dilate,
+        erode_px=mask_erode,
+        invert=False,
+        soft=mask_soft,
+    )
+    if gen is None:
+        raise RuntimeError("Turntable mode requires BiRefNet masks (or explicit --masks DIR).")
+    return gen
+
+
 COLMAP_SPARSE_CAMERA_MODELS = ("PINHOLE", "SIMPLE_RADIAL", "RADIAL", "OPENCV")
 
 
@@ -671,6 +898,7 @@ def run_colmap_sparse_metal(
     shared_intrinsics: bool = True,
     matcher: str = "auto",
     min_reg_frac: float = 0.5,
+    sfm_images_dir: Optional[Path] = None,
 ) -> tuple[Path, int, str]:
     """Runs built-in ColmapSparse Metal SfM (instantgs-sfm-metal) in-process."""
     sfm_bin = find_sfm_metal_binary()
@@ -685,6 +913,7 @@ def run_colmap_sparse_metal(
             f"(supported: {', '.join(COLMAP_SPARSE_CAMERA_MODELS)}). Use --pose-backend colmap-metal or colmap."
         )
     img_dir = work_dir / "images"
+    input_img_dir = sfm_images_dir if sfm_images_dir is not None else img_dir
     cs_out = work_dir / "_cs_out"
     name_map = work_dir / "_cs_name_map.json"
     if cs_out.exists():
@@ -694,7 +923,7 @@ def run_colmap_sparse_metal(
     cs_model = camera_model
     cmd = [
         str(sfm_bin),
-        "--images", str(img_dir),
+        "--images", str(input_img_dir),
         "--out", str(cs_out),
         "--name-map", str(name_map),
         "--camera-model", cs_model,
@@ -719,6 +948,8 @@ def run_colmap_sparse_metal(
         shutil.rmtree(old_imgs)
     img_dir.rename(old_imgs)
     shutil.move(str(cs_out / "images"), str(img_dir))
+    if sfm_images_dir is not None:
+        _restore_unmasked_colmap_sparse_images(work_dir, old_imgs, name_map)
     shutil.rmtree(old_imgs, ignore_errors=True)
     shutil.rmtree(cs_out, ignore_errors=True)
     _remap_plinth_after_colmap_sparse(work_dir, name_map)
@@ -738,6 +969,7 @@ def run_sfm(
     matcher: str = "auto",
     ordered_sequence: bool = False,
     colmap_bin: Optional[str] = None,
+    mask_path: Optional[Path] = None,
 ) -> tuple[Path, int, str]:
     """Runs colmap-metal (global_mapper/mapper), GLOMAP, or COLMAP SfM on work_dir/images."""
     colmap = find_colmap_binary(colmap_bin)
@@ -789,6 +1021,8 @@ def run_sfm(
     ]
     if is_metal:
         fe_cmd.extend(["--FeatureExtraction.use_gpu", "1"])
+    if mask_path is not None:
+        fe_cmd.extend(["--ImageReader.mask_path", str(mask_path)])
     subprocess.check_call(fe_cmd)
 
     if matcher == "sequential" or (matcher == "auto" and ordered_sequence and n_frames > 120):
@@ -1461,87 +1695,343 @@ def detect_capture(
     neural_conf_percentile: float = 25.0,
     colmap_bin: Optional[str] = None,
     refine_arquickscan: bool = False,
+    turntable: bool = False,
+    min_reg_frac: float = 0.5,
+    neural_fallback_max_views: int = 64,
+    masks_dir: Optional[str] = None,
+    invert_masks: bool = False,
+    mask_model: str = "ZhengPeng7/BiRefNet",
+    mask_coreml: Optional[Path] = None,
+    mask_coreml_output: str = "logits",
+    mask_res: int = 1024,
+    mask_batch: int = 2,
+    mask_threshold: float = 0.5,
+    mask_dilate: int = 0,
+    mask_erode: int = 0,
+    mask_soft: bool = False,
+    out_state: Optional[dict] = None,
 ) -> tuple[Path, str, Optional[Path], int]:
     """Returns (dataset_dir, capture_kind, depths_dir, image_count)."""
-    def _run_best_sfm(work_dir: Path, n_imgs: int, ordered: bool) -> tuple[Optional[Path], int, str]:
+    def _maybe_pre_pose_masks(work_dir: Path) -> Optional[Path]:
+        if not turntable:
+            return None
+        return _prepare_pre_pose_masks(
+            work_dir, out_dir,
+            masks_dir=masks_dir,
+            mask_model=mask_model,
+            mask_coreml=mask_coreml,
+            mask_coreml_output=mask_coreml_output,
+            mask_res=mask_res,
+            mask_batch=mask_batch,
+            mask_threshold=mask_threshold,
+            mask_dilate=mask_dilate,
+            mask_erode=mask_erode,
+            mask_soft=mask_soft,
+        )
+
+    def _run_best_sfm(
+        work_dir: Path,
+        n_imgs: int,
+        ordered: bool,
+        pre_pose_masks: Optional[Path] = None,
+    ) -> tuple[Optional[Path], int, str]:
         sfm_metal = find_sfm_metal_binary()
         colmap_path = find_colmap_binary(colmap_bin)
         colmap_is_metal = bool(colmap_path and probe_colmap_capabilities(colmap_path)["is_metal"])
-        if pose_backend == "colmap-sparse":
-            _, reg, used = run_colmap_sparse_metal(
-                work_dir, n_imgs, camera_model=camera_model,
-                shared_intrinsics=shared_intrinsics, matcher=matcher,
-            )
-            return None, reg, used
-        if pose_backend == "auto":
-            # Prefer built-in zero-install ColmapSparse Metal SfM only when image count and camera model
-            # are supported (<=256 images, non-fisheye), and defer >128 unordered sets to desktop colmap-metal.
-            cs_model_ok = camera_model in COLMAP_SPARSE_CAMERA_MODELS
-            prefer_desktop_metal = (
-                colmap_is_metal and not ordered and n_imgs > 128
-            )
-            if sfm_metal is not None and cs_model_ok and 2 <= n_imgs <= 256 and not prefer_desktop_metal:
-                try:
-                    _, reg, used = run_colmap_sparse_metal(
-                        work_dir, n_imgs, camera_model=camera_model,
-                        shared_intrinsics=shared_intrinsics, matcher=matcher,
-                    )
-                    return None, reg, used
-                except Exception as exc:
-                    if colmap_path is not None:
-                        print(f"[capture_to_splat] Built-in ColmapSparse failed ({exc}); falling back to {colmap_path}.")
-                    else:
-                        raise
-            if colmap_path is not None:
-                _, reg, used = run_sfm(
-                    work_dir, n_imgs, sfm_backend="auto",
-                    camera_model=camera_model, shared_intrinsics=shared_intrinsics,
-                    matcher=matcher, ordered_sequence=ordered, colmap_bin=colmap_path,
+        min_required = max(2, math.ceil(float(n_imgs) * float(min_reg_frac))) if min_reg_frac > 0.0 else 2
+        masked_sfm_dir: Optional[Path] = None
+        masked_paths: Optional[list[Optional[Path]]] = None
+        colmap_mask_dir: Optional[Path] = None
+
+        def _ensure_masked_images() -> tuple[Optional[Path], Optional[list[Optional[Path]]]]:
+            nonlocal masked_sfm_dir, masked_paths
+            if pre_pose_masks is None:
+                return None, None
+            if masked_sfm_dir is None:
+                masked_sfm_dir, masked_paths = _create_masked_sfm_images(
+                    work_dir / "images", pre_pose_masks, work_dir / "_images_masked_sfm",
+                    invert_masks=invert_masks,
                 )
+            return masked_sfm_dir, masked_paths
+
+        def _ensure_colmap_masks() -> Optional[Path]:
+            nonlocal colmap_mask_dir
+            if pre_pose_masks is None:
+                return None
+            if colmap_mask_dir is None:
+                colmap_mask_dir = _stage_colmap_mask_dir(
+                    work_dir / "images", pre_pose_masks, work_dir / "_colmap_masks",
+                    invert_masks=invert_masks,
+                )
+            return colmap_mask_dir
+
+        def _record_final_masks(remapped_for_cs: bool) -> None:
+            if pre_pose_masks is None or out_state is None:
+                return
+            if remapped_for_cs:
+                remapped = _remap_masks_after_colmap_sparse(work_dir, str(pre_pose_masks))
+                out_state["masks_dir"] = remapped
+                out_state["masks_remapped"] = True
+            else:
+                out_state["masks_dir"] = str(pre_pose_masks)
+
+        def _cleanup_temp_masks() -> None:
+            if masked_sfm_dir is not None:
+                shutil.rmtree(masked_sfm_dir, ignore_errors=True)
+            if colmap_mask_dir is not None:
+                shutil.rmtree(colmap_mask_dir, ignore_errors=True)
+
+        try:
+            if pose_backend == "colmap-sparse":
+                m_dir, _ = _ensure_masked_images()
+                _, reg, used = run_colmap_sparse_metal(
+                    work_dir, n_imgs, camera_model=camera_model,
+                    shared_intrinsics=shared_intrinsics, matcher=matcher,
+                    min_reg_frac=min_reg_frac, sfm_images_dir=m_dir,
+                )
+                _record_final_masks(remapped_for_cs=True)
                 return None, reg, used
-            # Neither ColmapSparse (unsupported count/model) nor desktop COLMAP is usable: try neural pose.
-            from neural_pose import try_auto_neural_pose_pipeline
-            auto_res = try_auto_neural_pose_pipeline(
-                work_dir, out_dir, model_id=neural_model,
-                max_points=neural_max_points, conf_percentile=neural_conf_percentile,
+
+            if pose_backend == "auto":
+                cs_model_ok = camera_model in COLMAP_SPARSE_CAMERA_MODELS
+                cs_ok = (sfm_metal is not None and cs_model_ok and 2 <= n_imgs <= 256)
+                prefer_desktop_metal = (
+                    (turntable and colmap_path is not None)
+                    or (colmap_is_metal and not ordered and n_imgs > 128)
+                )
+                candidates: list[str] = []
+                if prefer_desktop_metal:
+                    if colmap_path is not None:
+                        candidates.append("desktop")
+                    if cs_ok:
+                        candidates.append("colmap-sparse")
+                else:
+                    if cs_ok:
+                        candidates.append("colmap-sparse")
+                    if colmap_path is not None:
+                        candidates.append("desktop")
+
+                best_partial_reg = 0
+                best_partial_used = ""
+                partial_bak = work_dir / "_sparse_partial_bak"
+                orig_imgs_bak = work_dir / "_images_orig_bak"
+                orig_depths_bak = work_dir / "_depths_orig_bak"
+                orig_plinth_bak = work_dir / "_plinth_orig_bak"
+                cs_published = False
+                for p_bak in (partial_bak, orig_imgs_bak, orig_depths_bak, orig_plinth_bak):
+                    if p_bak.is_dir():
+                        shutil.rmtree(p_bak, ignore_errors=True)
+                    elif p_bak.exists():
+                        p_bak.unlink(missing_ok=True)
+                last_err: Optional[Exception] = None
+
+                def _cleanup_backups() -> None:
+                    for p_bak in (partial_bak, orig_imgs_bak, orig_depths_bak, orig_plinth_bak):
+                        if p_bak.is_dir():
+                            shutil.rmtree(p_bak, ignore_errors=True)
+                        elif p_bak.exists():
+                            p_bak.unlink(missing_ok=True)
+
+                def _link_copy_fallback(src_p: str, dst_p: str) -> None:
+                    try:
+                        os.link(src_p, dst_p)
+                    except OSError:
+                        shutil.copy2(src_p, dst_p)
+
+                def _backup_orig_safe() -> None:
+                    if orig_imgs_bak.exists():
+                        return
+                    shutil.copytree(work_dir / "images", orig_imgs_bak, copy_function=_link_copy_fallback)
+                    if (work_dir / "depths").is_dir():
+                        shutil.copytree(work_dir / "depths", orig_depths_bak, copy_function=_link_copy_fallback)
+                    if (work_dir / "plinth_meta.json").is_file():
+                        shutil.copy2(work_dir / "plinth_meta.json", orig_plinth_bak)
+
+                def _restore_orig_safe() -> None:
+                    nonlocal cs_published
+                    if not cs_published or not orig_imgs_bak.exists():
+                        return
+                    shutil.rmtree(work_dir / "images", ignore_errors=True)
+                    shutil.copytree(orig_imgs_bak, work_dir / "images", copy_function=_link_copy_fallback)
+                    if orig_depths_bak.is_dir():
+                        shutil.rmtree(work_dir / "depths", ignore_errors=True)
+                        shutil.copytree(orig_depths_bak, work_dir / "depths", copy_function=_link_copy_fallback)
+                    if orig_plinth_bak.is_file():
+                        shutil.copy2(orig_plinth_bak, work_dir / "plinth_meta.json")
+                    if (work_dir / "masks").is_dir() and out_state and out_state.get("masks_remapped"):
+                        shutil.rmtree(work_dir / "masks", ignore_errors=True)
+                        out_state.pop("masks_remapped", None)
+                    cs_published = False
+
+                try:
+                    for cand in candidates:
+                        try:
+                            if cand == "colmap-sparse":
+                                m_dir, _ = _ensure_masked_images()
+                                _backup_orig_safe()
+                                # Preserve any better desktop partial sparse/0 in case ColmapSparse fails or under-registers.
+                                if best_partial_reg >= 2 and (work_dir / "sparse").is_dir():
+                                    if partial_bak.exists():
+                                        shutil.rmtree(partial_bak)
+                                    shutil.copytree(work_dir / "sparse", partial_bak)
+                                _, reg, used = run_colmap_sparse_metal(
+                                    work_dir, n_imgs, camera_model=camera_model,
+                                    shared_intrinsics=shared_intrinsics, matcher=matcher,
+                                    min_reg_frac=min_reg_frac, sfm_images_dir=m_dir,
+                                )
+                                cs_published = True
+                                if reg >= min_required:
+                                    _record_final_masks(remapped_for_cs=True)
+                                    return None, reg, used
+                                if reg > best_partial_reg:
+                                    best_partial_reg, best_partial_used = reg, used
+                                    if partial_bak.exists():
+                                        shutil.rmtree(partial_bak, ignore_errors=True)
+                                    shutil.copytree(work_dir / "sparse", partial_bak)
+                                    _record_final_masks(remapped_for_cs=True)
+                                last_err = RuntimeError(
+                                    f"{used} registered only {reg}/{n_imgs} views (< {min_required} required)."
+                                )
+                                print(f"[capture_to_splat] {last_err}")
+                                # Restore original filenames/sidecars before trying desktop or neural fallback.
+                                _restore_orig_safe()
+                            else:
+                                _restore_orig_safe()
+                                cm_mask = _ensure_colmap_masks()
+                                _, reg, used = run_sfm(
+                                    work_dir, n_imgs, sfm_backend="auto",
+                                    camera_model=camera_model, shared_intrinsics=shared_intrinsics,
+                                    matcher=matcher, ordered_sequence=ordered, colmap_bin=colmap_path,
+                                    mask_path=cm_mask,
+                                )
+                                if reg >= min_required:
+                                    _record_final_masks(remapped_for_cs=False)
+                                    return None, reg, used
+                                if reg > best_partial_reg:
+                                    best_partial_reg, best_partial_used = reg, used
+                                    if partial_bak.exists():
+                                        shutil.rmtree(partial_bak, ignore_errors=True)
+                                    shutil.copytree(work_dir / "sparse", partial_bak)
+                                    _record_final_masks(remapped_for_cs=False)
+                                last_err = RuntimeError(
+                                    f"{used} registered only {reg}/{n_imgs} views (< {min_required} required)."
+                                )
+                                print(f"[capture_to_splat] {last_err}")
+                        except Exception as exc:
+                            last_err = exc
+                            if cand == "colmap-sparse":
+                                _restore_orig_safe()
+                            print(f"[capture_to_splat] SfM candidate '{cand}' failed ({exc}).")
+
+                    # No SfM candidate met min_reg_frac: fall back to neural pose (within safe view budget).
+                    can_neural = (neural_fallback_max_views <= 0 or n_imgs <= neural_fallback_max_views)
+                    if can_neural:
+                        from neural_pose import try_auto_neural_pose_pipeline
+                        _restore_orig_safe()
+                        m_dir, m_paths = _ensure_masked_images()
+                        print(
+                            f"[capture_to_splat] SfM did not meet {min_required}/{n_imgs} views; "
+                            "attempting automatic neural pose fallback (DA3-Pose / VGGT-1B)..."
+                        )
+                        auto_res = try_auto_neural_pose_pipeline(
+                            work_dir, out_dir, model_id=neural_model,
+                            max_points=neural_max_points, conf_percentile=neural_conf_percentile,
+                            inference_images_dir=m_dir, mask_paths=m_paths, invert_masks=invert_masks,
+                        )
+                        if auto_res is not None:
+                            dep_dir, reg, used = auto_res
+                            _record_final_masks(remapped_for_cs=False)
+                            print(f"[capture_to_splat] Neural fallback succeeded: {used}-Fallback ({reg} views).")
+                            return dep_dir, reg, f"{used}-Fallback"
+                    else:
+                        print(
+                            f"[capture_to_splat] Skipping automatic neural pose fallback "
+                            f"({n_imgs} views > neural_fallback_max_views={neural_fallback_max_views})."
+                        )
+
+                    if best_partial_reg >= 2:
+                        if partial_bak.is_dir():
+                            shutil.rmtree(work_dir / "sparse", ignore_errors=True)
+                            partial_bak.rename(work_dir / "sparse")
+                        print(
+                            f"[capture_to_splat] WARNING: Keeping partial SfM reconstruction "
+                            f"{best_partial_used} ({best_partial_reg}/{n_imgs} views)."
+                        )
+                        return None, best_partial_reg, best_partial_used
+
+                    detail = f" Last error: {last_err}" if last_err is not None else ""
+                    raise RuntimeError(
+                        f"No pose backend registered enough views for {n_imgs} images "
+                        f"(camera model '{camera_model}', min_reg_frac={min_reg_frac:.2f}).{detail} "
+                        "Try --pose-backend da3|vggt, lower --min-reg-frac, or install colmap-metal."
+                    )
+                finally:
+                    _cleanup_backups()
+
+            cm_mask = _ensure_colmap_masks()
+            _, reg, used = run_sfm(
+                work_dir, n_imgs,
+                sfm_backend=pose_backend if pose_backend in ("colmap-metal", "glomap", "colmap") else "auto",
+                camera_model=camera_model, shared_intrinsics=shared_intrinsics,
+                matcher=matcher, ordered_sequence=ordered, colmap_bin=colmap_path,
+                mask_path=cm_mask,
             )
-            if auto_res is not None:
-                dep_dir, reg, used = auto_res
-                return dep_dir, reg, used
-            raise RuntimeError(
-                f"No pose backend available for {n_imgs} images with camera model '{camera_model}'. "
-                "Install colmap-metal / COLMAP ('brew install colmap') or a neural pose backend (DA3 / VGGT), "
-                "or cap images to <=256 with PINHOLE/SIMPLE_RADIAL/RADIAL/OPENCV."
-            )
-        _, reg, used = run_sfm(
-            work_dir, n_imgs,
-            sfm_backend=pose_backend if pose_backend in ("colmap-metal", "glomap", "colmap") else "auto",
-            camera_model=camera_model, shared_intrinsics=shared_intrinsics,
-            matcher=matcher, ordered_sequence=ordered, colmap_bin=colmap_path,
-        )
-        return None, reg, used
+            _record_final_masks(remapped_for_cs=False)
+            return None, reg, used
+        finally:
+            _cleanup_temp_masks()
 
     if src.is_file() and src.suffix.lower() in VIDEO_EXTENSIONS:
         work_dir = extract_sharp_video_frames(src, out_dir, fps=video_fps, max_frames=max_frames)
         n_imgs = sum(1 for p in (work_dir / "images").glob("*.jpg"))
+        pre_pose_masks = _maybe_pre_pose_masks(work_dir)
+        tt_suffix = "+Turntable" if turntable else ""
         if pose_backend in ("vggt", "da3"):
             from neural_pose import run_neural_pose_pipeline
-            dep_dir, reg = run_neural_pose_pipeline(
-                work_dir, out_dir, backend=pose_backend, model_id=neural_model,
-                max_points=neural_max_points, conf_percentile=neural_conf_percentile,
-            )
-            return work_dir, f"Video+{pose_backend.upper()}", dep_dir, reg
+            m_dir: Optional[Path] = None
+            m_paths: Optional[list[Optional[Path]]] = None
+            try:
+                if pre_pose_masks is not None:
+                    m_dir, m_paths = _create_masked_sfm_images(
+                        work_dir / "images", pre_pose_masks, work_dir / "_images_masked_sfm",
+                        invert_masks=invert_masks,
+                    )
+                dep_dir, reg = run_neural_pose_pipeline(
+                    work_dir, out_dir, backend=pose_backend, model_id=neural_model,
+                    max_points=neural_max_points, conf_percentile=neural_conf_percentile,
+                    inference_images_dir=m_dir, mask_paths=m_paths, invert_masks=invert_masks,
+                )
+            finally:
+                if m_dir is not None:
+                    shutil.rmtree(m_dir, ignore_errors=True)
+            if pre_pose_masks is not None and out_state is not None:
+                out_state["masks_dir"] = str(pre_pose_masks)
+            return work_dir, f"Video+{pose_backend.upper()}{tt_suffix}", dep_dir, reg
         if pose_backend == "auto" and find_sfm_metal_binary() is None and find_colmap_binary(colmap_bin) is None:
             from neural_pose import try_auto_neural_pose_pipeline
-            auto_res = try_auto_neural_pose_pipeline(
-                work_dir, out_dir, model_id=neural_model,
-                max_points=neural_max_points, conf_percentile=neural_conf_percentile,
-            )
+            m_dir = None
+            m_paths = None
+            try:
+                if pre_pose_masks is not None:
+                    m_dir, m_paths = _create_masked_sfm_images(
+                        work_dir / "images", pre_pose_masks, work_dir / "_images_masked_sfm",
+                        invert_masks=invert_masks,
+                    )
+                auto_res = try_auto_neural_pose_pipeline(
+                    work_dir, out_dir, model_id=neural_model,
+                    max_points=neural_max_points, conf_percentile=neural_conf_percentile,
+                    inference_images_dir=m_dir, mask_paths=m_paths, invert_masks=invert_masks,
+                )
+            finally:
+                if m_dir is not None:
+                    shutil.rmtree(m_dir, ignore_errors=True)
             if auto_res is not None:
                 dep_dir, reg, used = auto_res
-                return work_dir, f"Video+{used}", dep_dir, reg
-        dep_dir, reg, used = _run_best_sfm(work_dir, n_imgs, ordered=True)
-        return work_dir, f"Video+{used}", dep_dir, reg
+                if pre_pose_masks is not None and out_state is not None:
+                    out_state["masks_dir"] = str(pre_pose_masks)
+                return work_dir, f"Video+{used}{tt_suffix}", dep_dir, reg
+        dep_dir, reg, used = _run_best_sfm(work_dir, n_imgs, ordered=True, pre_pose_masks=pre_pose_masks)
+        return work_dir, f"Video+{used}{tt_suffix}", dep_dir, reg
 
     if (src / "ARQuickScan.json").is_file():
         qs = json.loads((src / "ARQuickScan.json").read_text())
@@ -1638,13 +2128,29 @@ def detect_capture(
             src, out_dir, max_frames=photo_max_frames, blur_filter=blur_filter
         )
         plinth_meta = work_dir / "plinth_meta.json"
+        pre_pose_masks = _maybe_pre_pose_masks(work_dir)
+        tt_suffix = "+Turntable" if turntable else ""
         if pose_backend in ("vggt", "da3"):
             from neural_pose import run_neural_pose_pipeline
-            dep_dir, reg = run_neural_pose_pipeline(
-                work_dir, out_dir, backend=pose_backend, model_id=neural_model,
-                max_points=neural_max_points, conf_percentile=neural_conf_percentile,
-            )
-            kind = f"UnposedImages+{pose_backend.upper()}"
+            m_dir: Optional[Path] = None
+            m_paths: Optional[list[Optional[Path]]] = None
+            try:
+                if pre_pose_masks is not None:
+                    m_dir, m_paths = _create_masked_sfm_images(
+                        work_dir / "images", pre_pose_masks, work_dir / "_images_masked_sfm",
+                        invert_masks=invert_masks,
+                    )
+                dep_dir, reg = run_neural_pose_pipeline(
+                    work_dir, out_dir, backend=pose_backend, model_id=neural_model,
+                    max_points=neural_max_points, conf_percentile=neural_conf_percentile,
+                    inference_images_dir=m_dir, mask_paths=m_paths, invert_masks=invert_masks,
+                )
+            finally:
+                if m_dir is not None:
+                    shutil.rmtree(m_dir, ignore_errors=True)
+            if pre_pose_masks is not None and out_state is not None:
+                out_state["masks_dir"] = str(pre_pose_masks)
+            kind = f"UnposedImages+{pose_backend.upper()}{tt_suffix}"
             if plinth_meta.is_file():
                 p_has_dep, p_dm, p_grav = align_colmap_with_plinth_meta(work_dir, plinth_meta)
                 if p_has_dep:
@@ -1655,13 +2161,27 @@ def detect_capture(
             return work_dir, kind, dep_dir, reg
         if pose_backend == "auto" and find_sfm_metal_binary() is None and find_colmap_binary(colmap_bin) is None:
             from neural_pose import try_auto_neural_pose_pipeline
-            auto_res = try_auto_neural_pose_pipeline(
-                work_dir, out_dir, model_id=neural_model,
-                max_points=neural_max_points, conf_percentile=neural_conf_percentile,
-            )
+            m_dir = None
+            m_paths = None
+            try:
+                if pre_pose_masks is not None:
+                    m_dir, m_paths = _create_masked_sfm_images(
+                        work_dir / "images", pre_pose_masks, work_dir / "_images_masked_sfm",
+                        invert_masks=invert_masks,
+                    )
+                auto_res = try_auto_neural_pose_pipeline(
+                    work_dir, out_dir, model_id=neural_model,
+                    max_points=neural_max_points, conf_percentile=neural_conf_percentile,
+                    inference_images_dir=m_dir, mask_paths=m_paths, invert_masks=invert_masks,
+                )
+            finally:
+                if m_dir is not None:
+                    shutil.rmtree(m_dir, ignore_errors=True)
             if auto_res is not None:
                 dep_dir, reg, used = auto_res
-                kind = f"UnposedImages+{used}"
+                if pre_pose_masks is not None and out_state is not None:
+                    out_state["masks_dir"] = str(pre_pose_masks)
+                kind = f"UnposedImages+{used}{tt_suffix}"
                 if plinth_meta.is_file():
                     p_has_dep, p_dm, p_grav = align_colmap_with_plinth_meta(work_dir, plinth_meta)
                     if p_has_dep:
@@ -1670,8 +2190,8 @@ def detect_capture(
                     if p_grav:
                         kind += "+Gravity"
                 return work_dir, kind, dep_dir, reg
-        dep_dir, reg, used = _run_best_sfm(work_dir, n_imgs, ordered=False)
-        kind = f"UnposedImages+{used}"
+        dep_dir, reg, used = _run_best_sfm(work_dir, n_imgs, ordered=False, pre_pose_masks=pre_pose_masks)
+        kind = f"UnposedImages+{used}{tt_suffix}"
         if plinth_meta.is_file():
             p_has_dep, p_dm, p_grav = align_colmap_with_plinth_meta(work_dir, plinth_meta)
             if p_has_dep:
@@ -2098,6 +2618,12 @@ def main() -> int:
     ap.add_argument("--photo-max-frames", type=int, default=0, help="Optional max images kept for unposed photo folders (0=all)")
     ap.add_argument("--pose-backend", choices=("auto", "colmap-sparse", "colmap-metal", "glomap", "colmap", "vggt", "da3"), default="auto",
                     help="Pose estimation backend for unposed photo folders and videos")
+    ap.add_argument("--turntable", action="store_true",
+                    help="Turntable capture mode: run BiRefNet (or explicit --masks) before posing to mask out static background")
+    ap.add_argument("--min-reg-frac", type=float, default=0.5,
+                    help="Minimum fraction of registered views before auto mode falls back from SfM to neural pose (default: 0.5)")
+    ap.add_argument("--neural-fallback-max-views", type=int, default=64,
+                    help="Maximum view count eligible for automatic SfM -> neural pose fallback (0=unlimited)")
     ap.add_argument("--colmap-bin", default=None, help="Explicit path to colmap / colmap-metal executable")
     ap.add_argument("--refine-arquickscan", action="store_true",
                     help="Refine ARQuickScan.json camera poses with built-in Metal SIFT bundle adjustment")
@@ -2132,6 +2658,7 @@ def main() -> int:
     out_dir = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    prep_state: dict = {}
     dataset_dir, kind, dep_dir, n_imgs = detect_capture(
         src, out_dir,
         video_fps=args.video_fps,
@@ -2147,6 +2674,21 @@ def main() -> int:
         neural_conf_percentile=args.neural_conf_percentile,
         colmap_bin=args.colmap_bin,
         refine_arquickscan=args.refine_arquickscan,
+        turntable=args.turntable,
+        min_reg_frac=args.min_reg_frac,
+        neural_fallback_max_views=args.neural_fallback_max_views,
+        masks_dir=args.masks,
+        invert_masks=args.invert_masks,
+        mask_model=args.mask_model,
+        mask_coreml=args.mask_coreml,
+        mask_coreml_output=args.mask_coreml_output,
+        mask_res=args.mask_res,
+        mask_batch=args.mask_batch,
+        mask_threshold=args.mask_threshold,
+        mask_dilate=args.mask_dilate,
+        mask_erode=args.mask_erode,
+        mask_soft=args.mask_soft,
+        out_state=prep_state,
     )
     print(f"[capture_to_splat] Detected {kind} ({n_imgs} views) at {dataset_dir}")
 
@@ -2193,10 +2735,12 @@ def main() -> int:
                 pass
         return False
 
-    resolved_masks_dir: Optional[str] = args.masks
-    if resolved_masks_dir is not None and resolved_masks_dir != "none" and "ColmapSparse" in kind:
+    resolved_masks_dir: Optional[str] = prep_state.get("masks_dir") or args.masks
+    if prep_state.get("masks_dir"):
+        print(f"[capture_to_splat] Reusing pre-pose masks for training -> {resolved_masks_dir}")
+    elif resolved_masks_dir is not None and resolved_masks_dir != "none" and "ColmapSparse" in kind:
         resolved_masks_dir = _remap_masks_after_colmap_sparse(dataset_dir, resolved_masks_dir)
-    if args.masks is None and args.auto_mask != "off":
+    if not prep_state.get("masks_dir") and args.masks is None and args.auto_mask != "off":
         if args.auto_mask == "auto" and _dataset_has_existing_masks(dataset_dir):
             print(f"[capture_to_splat] Existing masks detected for {dataset_dir}; skipping BiRefNet auto-mask.")
         else:

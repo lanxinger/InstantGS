@@ -795,14 +795,17 @@ final class StudioViewModel: ObservableObject {
         isPreprocessing = true
         showLogDrawer = true
         stage = .train
-        statusMessage = isVideo
-            ? "Extracting frames & estimating camera poses..."
-            : "Estimating camera poses for \(probe?.viewCount ?? 0) unposed photos..."
+        statusMessage = preprocess.turntableMode
+            ? "Turntable mode: masking background & estimating poses..."
+            : (isVideo
+                ? "Extracting frames & estimating camera poses..."
+                : "Estimating camera poses for \(probe?.viewCount ?? 0) unposed photos...")
 
         var args = [
             script, src.path, "-o", outDir,
             "--prepare-only",
             "--pose-backend", preprocess.poseBackend.rawValue,
+            "--min-reg-frac", String(format: "%.2f", preprocess.minRegFrac),
             "--camera-model", preprocess.sfmCameraModel.rawValue,
             "--matcher", preprocess.sfmMatcher.rawValue,
             "--video-fps", "\(preprocess.videoFPS)",
@@ -813,6 +816,8 @@ final class StudioViewModel: ObservableObject {
             "--mono-depth", preprocess.monoDepthMode.rawValue,
             "--depth-model", preprocess.depthModel,
         ]
+        if preprocess.turntableMode { args.append("--turntable") }
+        if params.invertMasks { args.append("--invert-masks") }
         if !preprocess.sfmSharedIntrinsics { args.append("--per-image-intrinsics") }
         if preprocess.sfmBlurFilter { args.append("--blur-filter") }
         if !preprocess.neuralModel.isEmpty { args += ["--neural-model", preprocess.neuralModel] }
@@ -905,7 +910,7 @@ final class StudioViewModel: ObservableObject {
                             }
                         }
                         if let maskPath = obj["masks_dir"] as? String, !maskPath.isEmpty {
-                            if maskPath.hasSuffix("_birefnet_masks") {
+                            if maskPath.hasSuffix("_birefnet_masks") || maskPath.hasSuffix("/masks") {
                                 self.preprocessedMasksDir = maskPath
                             }
                             self.params.masksDir = maskPath

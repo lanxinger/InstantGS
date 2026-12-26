@@ -521,6 +521,14 @@ Replaces CPU-only macOS COLMAP/GLOMAP with two complementary Metal-accelerated S
   - `ColmapSparse-Metal`: **12/12 views, 4,735 points, `0.4822 px` reproj error, `6.78s`**.
   - `COLMAP-Metal-Global` (`global_mapper`): **12/12 views, `9.63s`**.
 
+### Wave 21: Turntable Mode (Pre-Pose BiRefNet Masking) & Smart SfM → Neural Fallback
+- **Smart SfM → Neural Pose Fallback (`--min-reg-frac`, default `0.5`; `--neural-fallback-max-views`, default `64`)**: In `auto` mode, enforces `min_reg_frac` across both `ColmapSparse-Metal` and desktop `colmap-metal`. When SfM fails or registers fewer than `ceil(n_imgs * min_reg_frac)` views, `auto` backs up original filenames/sidecars, automatically tries `DA3-Pose` / `VGGT-1B` (with `--opt_poses` enabled), or cleanly retains the best partial SfM reconstruction if neural pose is unavailable or exceeds `neural_fallback_max_views`.
+- **Turntable Capture Mode (`--turntable` / Studio toggle)**: Runs BiRefNet (or reuses explicit `--masks DIR`) **before** posing to remove static backgrounds during alignment and reuses the exact same masks for training (zero double BiRefNet inference):
+  - **Desktop `colmap-metal` (preferred when installed in turntable mode)**: Stages exact-size `<image_name>.png` masks and passes native `--ImageReader.mask_path` to `colmap feature_extractor`.
+  - **Built-in `ColmapSparse-Metal` & Neural Pose (`DA3-Pose` / `VGGT-1B`)**: Composites eroded/feathered mid-gray masked copies for feature extraction / ViT inference (suppressing silhouette-edge keypoints and filtering `points3D.ply` to foreground pixels only), then restores original unmasked RGB images for training.
+- **Studio UI (`ConfigureView.swift`, `StudioViewModel.swift`)**: Adds **Turntable Capture (Mask Before Posing)** toggle, automatic fallback status hint, and sparse-capture (`<= 16` photos) hint recommending `DA3-Pose` / `VGGT-1B`.
+- **Verification (`metal/tests/test_wave21.py`)**: All 6 tests pass, including real desktop `colmap-metal` `--ImageReader.mask_path` (`COLMAP-Metal-Global: 6/6 views registered with mask_path` on `truck`, `Mask: Yes` on every frame).
+
 ### Releases & Continuous Integration
 - Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.9.0-metal Release](https://github.com/lanxinger/plinth-splat/releases/tag/v0.9.0-metal) (`instantgs-metal-v0.9.0-macos-arm64.tar.gz`, `InstantGSStudio-v0.9.0-macos-arm64.app.zip`, `InstantGS-v0.9.0-macos-arm64.app.zip`, `instantgs_metal-0.9.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/plinth-splat/releases/tag/v0.4.0-metal).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
@@ -545,6 +553,7 @@ Replaces CPU-only macOS COLMAP/GLOMAP with two complementary Metal-accelerated S
 ./build/instantgs-metal-wave17-test
 ./build/instantgs-metal-wave19-test
 ./build/instantgs-metal-wave20-test
+./build/venv/bin/python metal/tests/test_wave21.py
 ./build/instantgs-studio-test
 ```
 
