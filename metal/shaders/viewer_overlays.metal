@@ -33,8 +33,24 @@ vertex ColorVarying camera_vert(
 
     ColorVarying out;
     // Flip Y from InstantGS (+Y down) to Metal NDC (+Y up). Depth stays in [0, 1].
-    out.position = float4(u.proj_x * p.x, -u.proj_y * p.y, u.proj_z * p.z + u.proj_w, p.z);
+    out.position = float4(u.proj_x * p.x + u.cx_shift * p.z, -(u.proj_y * p.y + u.cy_shift * p.z), u.proj_z * p.z + u.proj_w, p.z);
     out.color = float3(1.0f, 0.58f, 0.08f);
+    return out;
+}
+
+vertex ColorVarying camera_selected_vert(
+    device const OverlayVertex* vertices   [[buffer(0)]],
+    constant ViewerOverlayUniforms& u      [[buffer(1)]],
+    uint vid                               [[vertex_id]])
+{
+    const OverlayVertex v = vertices[vid];
+    const float3 origin = float3(v.x, v.y, v.z);
+    const float3 offset = float3(v.r, v.g, v.b);
+    const float3 p = transform_point_view(u, origin + u.camera_scale * offset);
+
+    ColorVarying out;
+    out.position = float4(u.proj_x * p.x + u.cx_shift * p.z, -(u.proj_y * p.y + u.cy_shift * p.z), u.proj_z * p.z + u.proj_w, p.z);
+    out.color = float3(0.20f, 0.78f, 1.0f);
     return out;
 }
 
@@ -47,7 +63,7 @@ vertex ColorVarying point_vert(
     const OverlayVertex pt = points[iid];
     const float3 p = transform_point_view(u, float3(pt.x, pt.y, pt.z));
     const float2 corner = float2(float(vid & 1u), float(vid >> 1)) - 0.5f;
-    const float2 xy = float2(u.proj_x * p.x, u.proj_y * p.y)
+    const float2 xy = float2(u.proj_x * p.x + u.cx_shift * p.z, u.proj_y * p.y + u.cy_shift * p.z)
                     + corner * u.point_size * float2(u.pixel_x, u.pixel_y) * p.z;
 
     ColorVarying out;

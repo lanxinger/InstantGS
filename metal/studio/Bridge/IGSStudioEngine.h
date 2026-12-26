@@ -131,6 +131,16 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) uint32_t atlasRes;
 @end
 
+@interface IGSPhotoDiagnostic : NSObject
+@property (nonatomic, copy) NSString *imagePath;
+@property (nonatomic, copy) NSString *fileName;
+@property (nonatomic, assign) NSInteger status;       // 0=waiting, 1=used, 2=doubtful, 3=leftOut
+@property (nonatomic, copy) NSString *reason;         // @"", @"few_points", @"exposure", @"no_detail", @"no_overlap", @"unregistered"
+@property (nonatomic, assign) NSInteger supportPoints;
+@property (nonatomic, assign) float exposureGain;
+@property (nonatomic, assign) NSInteger cameraIndex;  // -1 if unregistered
+@end
+
 @interface IGSExportResult : NSObject
 @property (nonatomic, copy) NSString *outputPath;
 @property (nonatomic, assign) uint64_t fileSizeBytes;
@@ -149,6 +159,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL hasScene;
 @property (nonatomic, readonly) BOOL isLiveTraining;
 @property (nonatomic, readonly) BOOL isEditing;
+@property (nonatomic, readonly) BOOL isSparsePreviewOnly;
 @property (nonatomic, readonly) BOOL compactFP16;
 
 - (nullable instancetype)initWithMetallibPath:(nullable NSString *)metallibPath
@@ -164,8 +175,14 @@ NS_ASSUME_NONNULL_BEGIN
                  height:(uint32_t)height
                  toPath:(NSString *)path
                   error:(NSError * _Nullable * _Nullable)error;
++ (NSArray<IGSPhotoDiagnostic *> *)inspectColmapDiagnosticsAtPath:(NSString *)datasetDir
+                                                  inputImagePaths:(nullable NSArray<NSString *> *)inputPaths
+                                                  sharpnessByName:(nullable NSDictionary<NSString *, NSNumber *> *)sharpnessByName
+                                            minFeatureDistByName:(nullable NSDictionary<NSString *, NSNumber *> *)minDistByName;
 
 // Scene & Training lifecycle
+- (BOOL)loadSparsePreviewAtColmapDir:(NSString *)dir error:(NSError * _Nullable * _Nullable)error;
+- (NSArray<IGSPhotoDiagnostic *> *)currentViewDiagnostics;
 - (BOOL)loadTrainedSceneAtPath:(NSString *)path error:(NSError * _Nullable * _Nullable)error;
 - (BOOL)startTrainingWithConfig:(IGSTrainConfig *)config error:(NSError * _Nullable * _Nullable)error;
 - (IGSTrainingSnapshot *)stepTraining:(uint32_t)steps;
@@ -186,6 +203,19 @@ NS_ASSUME_NONNULL_BEGIN
              splatScale:(float)splatScale
                 frameMs:(double * _Nullable)outMs
                   error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)renderOverlaysToCommandBuffer:(id<MTLCommandBuffer>)cb
+                              texture:(id<MTLTexture>)texture
+                                width:(uint32_t)width
+                               height:(uint32_t)height
+                      clearBackground:(BOOL)clearBG
+                          showCameras:(BOOL)showCameras
+                     showSparsePoints:(BOOL)showSparsePoints
+                       selectedCamera:(NSInteger)selectedCamera;
+- (NSInteger)pickCameraAtScreenX:(float)px
+                               y:(float)py
+                           width:(uint32_t)width
+                          height:(uint32_t)height
+                        radiusPx:(float)radiusPx;
 - (nullable id<MTLTexture>)gtTextureForCurrentCamera;
 - (nullable id<MTLTexture>)gtTextureForCurrentCameraWithWidth:(uint32_t)width height:(uint32_t)height;
 - (void)orbitDeltaX:(float)dx dy:(float)dy;

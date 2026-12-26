@@ -447,6 +447,82 @@ struct LocalDatasetItem: Identifiable {
     let detail: String
 }
 
+enum PhotoDiagnosticStatus: Int {
+    case waiting = 0
+    case used = 1
+    case doubtful = 2
+    case leftOut = 3
+
+    var symbol: String? {
+        switch self {
+        case .waiting: return nil
+        case .used: return "checkmark.circle.fill"
+        case .doubtful: return "exclamationmark.triangle.fill"
+        case .leftOut: return "xmark.circle.fill"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .waiting: return .secondary
+        case .used: return .green
+        case .doubtful: return .orange
+        case .leftOut: return .red
+        }
+    }
+}
+
+struct PhotoDiagnosticItem: Identifiable {
+    let id: String
+    let imagePath: String
+    let fileName: String
+    let status: PhotoDiagnosticStatus
+    let reason: String
+    let supportPoints: Int
+    let exposureGain: Float
+    let cameraIndex: Int
+
+    var statusTitle: String {
+        switch status {
+        case .waiting: return "Pending"
+        case .used: return "Used"
+        case .doubtful:
+            return reason == "exposure" ? "Used, exposed differently" : "Used, loosely placed"
+        case .leftOut:
+            switch reason {
+            case "no_detail": return "Left out: too little detail"
+            case "no_overlap": return "Left out: no overlap"
+            default: return "Left out: could not register"
+            }
+        }
+    }
+
+    var advice: String? {
+        switch status {
+        case .waiting, .used:
+            return nil
+        case .doubtful:
+            if reason == "exposure" {
+                return "More than 2× brighter or darker than the median frame. Enable EXIF Exposure Compensation or lock exposure when capturing."
+            }
+            return "Fewer than 40 shared 3D points hold this camera in place. Add overlapping photos nearby."
+        case .leftOut:
+            switch reason {
+            case "no_detail":
+                return "Low sharpness or plain texture (blurry, dark, or bare wall). Hold steady or include textured background."
+            case "no_overlap":
+                return "Apple Vision found low similarity to neighboring frames. Take smaller steps between shots."
+            default:
+                return "Did not align consistently with the main reconstruction. Try Turntable Mode or add bridging shots."
+            }
+        }
+    }
+
+    var needsAttention: Bool {
+        status == .doubtful || status == .leftOut
+    }
+}
+
 extension Color {
     static let igsAccent = Color.accentColor
     static let igsAccentBlue = Color.blue

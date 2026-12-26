@@ -770,4 +770,79 @@ enum NativeCoreMLRunner {
         try mData.write(to: manifestURL, options: .atomic)
         return depDir
     }
+
+    // MARK: - Wave 24: Apple Vision VNFeaturePrintObservation Top-K Pair Retrieval
+
+    struct VisionPairRetrievalResult {
+        let pairs: [(String, String)]
+        let minDistByName: [String: Double]
+    }
+
+    static func loadThumbnailCGImage(from url: URL, maxPixel: Int = 512) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceShouldCacheImmediately: false,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+    }
+
+    static func computeVisionTopKPairs(
+        imageURLs: [URL],
+        topK: Int = 24,
+        shouldCancel: () -> Bool = { false },
+        onProgress: ((Int, Int, String) -> Void)? = nil
+    ) throws -> VisionPairRetrievalResult {
+        let n = imageURLs.count
+        guard n >= 2 else { return VisionPairRetrievalResult(pairs: [], minDistByName: [:]) }
+
+        var observations: [VNFeaturePrintObservation?] = Array(repeating: nil, count: n)
+        for (i, url) in imageURLs.enumerated() {
+            if shouldCancel() {
+                throw NativeCoreMLError.message("Vision pair retrieval cancelled")
+            }
+            if let cg = loadThumbnailCGImage(from: url, maxPixel: 512) {
+                let req = VNGenerateImageFeaturePrintRequest()
+                let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
+                try? handler.perform([req])
+                observations[i] = req.results?.first as? VNFeaturePrintObservation
+            }
+            if (i + 1) % 10 == 0 || i + 1 == n {
+                onProgress?(i + 1, n, "Vision embeddings \(i + 1)/\(n)…")
+            }
+        }
+
+        let k = max(1, min(topK, n - 1))
+        var pairSet = Set<String>()
+        var pairs: [(String, String)] = []
+        var minDistByName: [String: Double] = [:]
+
+        for i in 0..<n {
+            guard let obsI = observations[i] else { continue }
+            var dists: [(Int, Float)] = []
+            dists.reserveCapacity(n - 1)
+            for j in 0..<n where j != i {
+                guard let obsJ = observations[j] else { continue }
+                var d: Float = 0
+                if (try? obsI.computeDistance(&d, to: obsJ)) != nil && d.isFinite {
+                    dists.append((j, d))
+                }
+            }
+            dists.sort { $0.1 < $1.1 }
+            let nameI = imageURLs[i].lastPathComponent
+            if let best = dists.first {
+                minDistByName[nameI] = Double(best.1)
+            }
+            for (j, _) in dists.prefix(k) {
+                let a = min(i, j), b = max(i, j)
+                let key = "\(a):\(b)"
+                if pairSet.insert(key).inserted {
+                    pairs.append((imageURLs[a].lastPathComponent, imageURLs[b].lastPathComponent))
+                }
+            }
+        }
+        return VisionPairRetrievalResult(pairs: pairs, minDistByName: minDistByName)
+    }
 }

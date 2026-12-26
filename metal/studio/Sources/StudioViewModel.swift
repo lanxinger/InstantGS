@@ -104,10 +104,14 @@ final class StudioViewModel: ObservableObject {
     @Published var splitGT: Bool = false
     @Published var splitPosition: Double = 0.5
     @Published var turntable: Bool = false
+    @Published var showCameras: Bool = true
     @Published var compactFP16: Bool = true
     @Published var fovDegrees: Double = 55.0
     @Published var frameMs: Double = 0.0
     @Published var viewportRevision: UInt64 = 0
+    @Published var isSparsePreviewOnly: Bool = false
+    @Published var photoDiagnostics: [PhotoDiagnosticItem] = []
+    @Published var showNeedsAttentionOnly: Bool = false
 
     // Edit state
     @Published var bounds = IGSSceneBounds()
@@ -165,17 +169,105 @@ final class StudioViewModel: ObservableObject {
         hasScene && !isLoadingScene && (hasFinishedTraining || snapshot.isFinished || snapshot.isEditing)
     }
 
+    var selectedCameraIndexForOverlay: Int {
+        guard let idx = selectedPhotoIndex else { return -1 }
+        if idx >= 0 && idx < photoDiagnostics.count {
+            return photoDiagnostics[idx].cameraIndex
+        }
+        return idx
+    }
+
     func selectPhoto(_ index: Int?) {
         selectedPhotoIndex = index
-        if let i = index, hasScene, i >= 0, i < Int(snapshot.cameraCount) {
-            engine.jump(toCameraIndex: i)
-            snapshot = engine.currentSnapshot()
+        guard let i = index, hasScene else {
             bumpViewport()
+            return
+        }
+        let camIdx: Int
+        if i >= 0 && i < photoDiagnostics.count {
+            camIdx = photoDiagnostics[i].cameraIndex
+        } else {
+            camIdx = i
+        }
+        if camIdx >= 0 && camIdx < Int(snapshot.cameraCount) {
+            engine.jump(toCameraIndex: camIdx)
+            snapshot = engine.currentSnapshot()
+        }
+        bumpViewport()
+    }
+
+    func pickCameraAt(px: Float, py: Float, width: UInt32, height: UInt32, radius: Float) {
+        guard hasScene, snapshot.cameraCount > 0 else { return }
+        let camIdx = engine.pickCamera(atScreenX: px, y: py, width: width, height: height, radiusPx: radius)
+        guard camIdx >= 0 else { return }
+        if let diagIdx = photoDiagnostics.firstIndex(where: { $0.cameraIndex == camIdx }) {
+            selectPhoto(diagIdx)
+        } else {
+            selectPhoto(camIdx)
+        }
+    }
+
+    func refreshDiagnostics(
+        forDatasetDir datasetDir: URL,
+        inputPaths: [String]? = nil,
+        sharpnessByName: [String: Double]? = nil,
+        minDistByName: [String: Double]? = nil
+    ) {
+        let dsPath = datasetDir.path
+        let expectedEpoch = inputEpoch
+        let shDict = sharpnessByName?.mapValues { NSNumber(value: $0) }
+        let mdDict = minDistByName?.mapValues { NSNumber(value: $0) }
+        workerQueue.async { [weak self] in
+            let raw = IGSStudioEngine.inspectColmapDiagnostics(
+                atPath: dsPath,
+                inputImagePaths: inputPaths,
+                sharpnessByName: shDict,
+                minFeatureDistByName: mdDict
+            )
+            let items = raw.map { d in
+                PhotoDiagnosticItem(
+                    id: d.imagePath,
+                    imagePath: d.imagePath,
+                    fileName: d.fileName,
+                    status: PhotoDiagnosticStatus(rawValue: d.status) ?? .waiting,
+                    reason: d.reason,
+                    supportPoints: d.supportPoints,
+                    exposureGain: d.exposureGain,
+                    cameraIndex: d.cameraIndex
+                )
+            }
+            Task { @MainActor [weak self] in
+                guard let self, expectedEpoch == self.inputEpoch else { return }
+                self.photoDiagnostics = items
+            }
+        }
+    }
+
+    private func loadSparsePreview(forColmapURL url: URL) {
+        let epoch = bumpSessionEpoch()
+        let eng = engine
+        workerQueue.async { [weak self] in
+            guard let self, epoch == self.currentLatestSessionEpoch() else { return }
+            var ok = false
+            do {
+                try eng.loadSparsePreview(atColmapDir: url.path)
+                ok = true
+            } catch {
+                ok = false
+            }
+            guard ok, epoch == self.currentLatestSessionEpoch() else { return }
+            let snap = eng.currentSnapshot()
+            Task { @MainActor [weak self] in
+                guard let self, epoch == self.trainingSessionEpoch else { return }
+                self.snapshot = snap
+                self.isSparsePreviewOnly = true
+                self.bumpViewport()
+            }
         }
     }
 
     func stepPhoto(_ delta: Int) {
-        let count = max(displayPhotoPaths.count, Int(snapshot.cameraCount))
+        let count = !photoDiagnostics.isEmpty ? photoDiagnostics.count : max(displayPhotoPaths.count, Int(snapshot.cameraCount))
         guard count > 0 else { return }
         let cur = selectedPhotoIndex ?? (hasScene ? Int(snapshot.currentCameraIndex) : 0)
         let next = ((cur + delta) % count + count) % count
@@ -208,6 +300,9 @@ final class StudioViewModel: ObservableObject {
             eng.closeScene()
         }
         trainPhotoPaths = []
+        photoDiagnostics = []
+        showNeedsAttentionOnly = false
+        isSparsePreviewOnly = false
         selectedPhotoIndex = nil
         splitGT = false
         hasFinishedTraining = false
@@ -337,6 +432,12 @@ final class StudioViewModel: ObservableObject {
         }
         let imageExts: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "webp", "tif", "tiff"]
         let imgURLs = urls.filter { imageExts.contains($0.pathExtension.lowercased()) }
+        // Ignore Live Photo companion .mov files when paired images are dropped.
+        let imageStems = Set(imgURLs.map { $0.deletingPathExtension().lastPathComponent.lowercased() })
+        let droppedMovies = urls.filter { $0.pathExtension.lowercased() == "mov" && imageStems.contains($0.deletingPathExtension().lastPathComponent.lowercased()) }
+        if !droppedMovies.isEmpty {
+            log(.info, "Ignored \(droppedMovies.count) Live Photo companion .mov file(s)")
+        }
         guard imgURLs.count >= 2 else {
             ingest(url: urls[0])
             return
@@ -429,6 +530,9 @@ final class StudioViewModel: ObservableObject {
         preprocessedDepthsDir = ""
         preprocessedMasksDir = ""
         trainPhotoPaths = []
+        photoDiagnostics = []
+        showNeedsAttentionOnly = false
+        isSparsePreviewOnly = false
         selectedPhotoIndex = nil
         hasFinishedTraining = false
         evalResult = nil
@@ -452,6 +556,11 @@ final class StudioViewModel: ObservableObject {
 
         if pr.isTrainedScene {
             loadTrainedScene(url: url)
+        } else if pr.kind == "COLMAP" {
+            splitGT = false
+            stage = .configure
+            loadSparsePreview(forColmapURL: url)
+            refreshDiagnostics(forDatasetDir: url)
         } else {
             if hasScene {
                 isRunningTraining = false
@@ -900,6 +1009,11 @@ final class StudioViewModel: ObservableObject {
                         if prep.hasGravity { self.params.gravityReg = max(self.params.gravityReg, 0.02) }
                         if prep.captureKind.contains("Turntable") { self.params.visualHullCull = true }
                         if prep.captureKind.contains("Refined") { self.preprocess.refineQuickScanPoses = false }
+                        self.refreshDiagnostics(
+                            forDatasetDir: prep.datasetDir,
+                            sharpnessByName: prep.sharpnessByName.isEmpty ? nil : prep.sharpnessByName,
+                            minDistByName: prep.minFeatureDistByName.isEmpty ? nil : prep.minFeatureDistByName
+                        )
                         self.log(.success, "Native prep complete (\(prep.captureKind), \(prep.registeredViews) views) -> Live Metal 4.1 training")
                         self.startLiveTraining(at: prep.datasetDir)
                     }
@@ -1226,6 +1340,7 @@ final class StudioViewModel: ObservableObject {
                 guard let self, startEpoch == self.trainingSessionEpoch else { return }
                 self.isLoadingScene = false
                 if startErr == nil {
+                    self.isSparsePreviewOnly = false
                     self.snapshot = snap
                     self.compactFP16 = snap.compactFP16
                     self.trainPhotoPaths = photoPaths
@@ -1233,6 +1348,43 @@ final class StudioViewModel: ObservableObject {
                     self.readyTab = .summary
                     self.exportSelection.outputDir = cfg.outputDir
                     self.isRunningTraining = true
+                    let liveRaw = eng.currentViewDiagnostics()
+                    if self.photoDiagnostics.isEmpty && !liveRaw.isEmpty {
+                        self.photoDiagnostics = liveRaw.map { d in
+                            PhotoDiagnosticItem(
+                                id: d.imagePath, imagePath: d.imagePath, fileName: d.fileName,
+                                status: PhotoDiagnosticStatus(rawValue: d.status) ?? .used,
+                                reason: d.reason, supportPoints: d.supportPoints,
+                                exposureGain: d.exposureGain, cameraIndex: d.cameraIndex
+                            )
+                        }
+                    } else if !liveRaw.isEmpty {
+                        let byName = Dictionary(uniqueKeysWithValues: liveRaw.map { ($0.fileName, $0) })
+                        self.photoDiagnostics = self.photoDiagnostics.map { item in
+                            guard let live = byName[item.fileName] else {
+                                // Clear stale sparse-preview camera index for held-out test views or dropped items.
+                                return PhotoDiagnosticItem(
+                                    id: item.id, imagePath: item.imagePath, fileName: item.fileName,
+                                    status: item.status, reason: item.reason,
+                                    supportPoints: item.supportPoints, exposureGain: item.exposureGain,
+                                    cameraIndex: -1
+                                )
+                            }
+                            let g = live.exposureGain
+                            let st: PhotoDiagnosticStatus = (item.status == .doubtful && item.reason == "few_points")
+                                ? .doubtful
+                                : ((g > 2.0 || g < 0.5) ? .doubtful : .used)
+                            let rsn = (st == .doubtful)
+                                ? (item.reason == "few_points" ? "few_points" : "exposure")
+                                : ""
+                            return PhotoDiagnosticItem(
+                                id: item.id, imagePath: item.imagePath, fileName: item.fileName,
+                                status: st, reason: rsn,
+                                supportPoints: max(item.supportPoints, live.supportPoints),
+                                exposureGain: g, cameraIndex: live.cameraIndex
+                            )
+                        }
+                    }
                     self.log(.success, "Live training started (\(cfg.iterations) iters, \(snap.cameraCount) cameras, \(formatCount(Int(snap.gaussianCount))) initial pts)")
                     self.statusMessage = "Training live..."
                     self.bumpViewport()

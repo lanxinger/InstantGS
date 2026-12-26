@@ -90,6 +90,14 @@ struct MetalViewportView: View {
                             .onChange(of: vm.splitGT) { _, _ in vm.bumpViewport() }
                     }
 
+                    if vm.snapshot.cameraCount > 0 {
+                        Toggle("Cameras", systemImage: "camera.viewfinder", isOn: $vm.showCameras)
+                            .toggleStyle(.button)
+                            .labelStyle(.iconOnly)
+                            .help("Show or hide 3D camera frustums (⌘K)")
+                            .onChange(of: vm.showCameras) { _, _ in vm.bumpViewport() }
+                    }
+
                     if !vm.snapshot.isLiveTraining {
                         Button(vm.compactFP16 ? "FP16" : "FP32") {
                             vm.toggleFP16()
@@ -232,6 +240,24 @@ struct MetalViewportRepresentable: NSViewRepresentable {
                 return
             }
 
+            // Sparse COLMAP preview mode (3D camera frustums + sparse points before training starts).
+            if vm.isSparsePreviewOnly {
+                guard let cb = vm.engine.commandQueue.makeCommandBuffer() else { return }
+                vm.engine.renderOverlays(
+                    to: cb,
+                    texture: dstTex,
+                    width: UInt32(w),
+                    height: UInt32(h),
+                    clearBackground: true,
+                    showCameras: vm.showCameras,
+                    showSparsePoints: true,
+                    selectedCamera: vm.selectedCameraIndexForOverlay
+                )
+                cb.present(drawable)
+                cb.commit()
+                return
+            }
+
             guard ensureOffscreenRing(device: vm.engine.device, width: w, height: h) else {
                 return
             }
@@ -322,6 +348,18 @@ struct MetalViewportRepresentable: NSViewRepresentable {
             }
 
             blit.endEncoding()
+            if vm.showCameras && vm.snapshot.cameraCount > 0 {
+                vm.engine.renderOverlays(
+                    to: cb,
+                    texture: dstTex,
+                    width: UInt32(w),
+                    height: UInt32(h),
+                    clearBackground: false,
+                    showCameras: true,
+                    showSparsePoints: false,
+                    selectedCamera: vm.selectedCameraIndexForOverlay
+                )
+            }
             if let ev = presentEvent {
                 let sig = nextEventVal
                 nextEventVal &+= 1
@@ -337,18 +375,37 @@ struct MetalViewportRepresentable: NSViewRepresentable {
 final class InteractiveMTKView: MTKView {
     weak var vm: StudioViewModel?
     private var lastMouse: NSPoint = .zero
+    private var mouseDownPoint: NSPoint?
     private var heldKeys = Set<UInt16>()
 
     override var acceptsFirstResponder: Bool { true }
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        lastMouse = convert(event.locationInWindow, from: nil)
+        let p = convert(event.locationInWindow, from: nil)
+        lastMouse = p
+        mouseDownPoint = p
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer { mouseDownPoint = nil }
+        guard let vm, let start = mouseDownPoint, vm.showCameras, vm.snapshot.cameraCount > 0 else { return }
+        let p = convert(event.locationInWindow, from: nil)
+        guard hypot(p.x - start.x, p.y - start.y) <= 3.5 else { return }
+        let scale = Float(window?.backingScaleFactor ?? 2.0)
+        let pw = UInt32(max(1, Int((bounds.width * CGFloat(scale)).rounded())))
+        let ph = UInt32(max(1, Int((bounds.height * CGFloat(scale)).rounded())))
+        let px = Float(p.x) * scale
+        let py = Float(bounds.height - p.y) * scale
+        vm.pickCameraAt(px: px, py: py, width: pw, height: ph, radius: 14.0 * scale)
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard let vm else { return }
         let p = convert(event.locationInWindow, from: nil)
+        if let start = mouseDownPoint, hypot(p.x - start.x, p.y - start.y) > 3.5 {
+            mouseDownPoint = nil
+        }
         let dx = Float(p.x - lastMouse.x)
         let dy = Float(lastMouse.y - p.y)
         lastMouse = p

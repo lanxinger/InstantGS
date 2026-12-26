@@ -546,6 +546,13 @@ Turns **Plinth Splat** (`PlinthSplat.app`) into a self-contained native macOS ap
 - **Studio Batch Queue (`BatchQueueView.swift`, `⇧⌘B`)**: Drop multiple Plinth capture folders into a sequential headless queue exporting `.sog`, `.usdz`, and 360° turntable `.mp4` preview videos.
 - **Verification (`instantgs-metal-wave23-test`, `MTL_SHADER_VALIDATION=1`)**: All 3 tests pass — visual-hull culling (`100/200` floaters pruned, `100` interior retained), EXIF EV100 normalization (`gains=(1.00, 2.00, 0.50) -> matched u8=(137, 137, 137)`), and native H.264 MP4 export (`13836 B`, `0.40s`, `320×180 · 12f @ 30fps`).
 
+### Wave 24: Gossamer-Inspired Diagnostics, 3D Frustums & Picking, Motion-Spaced Video & Vision Pair Retrieval
+- **Per-photo SfM diagnostics & "Needs Attention" UX (`IGSStudioEngine.inspectColmapDiagnosticsAtPath:`)**: Parses COLMAP `images.{bin,txt}` point support and `plinth_meta.json` / EXIF EV100 gains (handling `_cs_name_map.json` remapping), classifying photos as **Used** (green), **Used with doubts** (orange: `<40` support points or `>2×` exposure shift), or **Left out** (red: `no_detail` / `no_overlap` / `unregistered`) with **All / Needs Attention** filtering, thumbnail badges, and actionable shooting advice in `PhotoCard`.
+- **Sparse 3D preview, clickable 3D camera frustums (`⌘K`) & live selection (`camera_selected_vert`)**: Adds `loadSparsePreviewAtColmapDir:`, `renderOverlaysToCommandBuffer:`, and `pickCameraAtScreenX:y:` to `IGSStudioEngine`. COLMAP ingests and post-SfM handoffs frame all camera frustums and up to `150k` sparse points immediately before training; clicking any frustum in 3D selects its photo and highlights it in cyan.
+- **Motion-spaced video selection & Live Photo filtering (`NativeCapturePipeline.swift`)**: Single-pass `AVAssetReader` Y-plane scan (`64×36` coarse-to-fine SAD shift + Laplacian sharpness) selects sharp frames evenly spaced along camera travel (skipping redundant pauses and locally blurry spikes, falling back to uniform time bins on static clips). Ignores Live Photo companion `.mov` files when paired images are dropped.
+- **Apple Vision top-24 pair retrieval (`NativeCoreMLRunner.computeVisionTopKPairs`)**: Computes `VNGenerateImageFeaturePrintObservation` embeddings (zero bundled weights, Apache-clean) for unordered desktop `colmap-metal` sets with `>32` photos and feeds `vision_pairs.txt` into `colmap matches_importer` (with automatic `exhaustive_matcher` fallback).
+- **Verification (`instantgs-metal-wave24-test`, `MTL_SHADER_VALIDATION=1`)**: All 4 tests pass — diagnostics (`used=3, few_points=1, exposure=1, no_detail=1, no_overlap=1`), sparse preview/frustum overlay + cyan highlight + pick HIT/MISS (`bright=448 px, cyan_selected=16 px`), motion-spaced video Y-plane scan (`pan_diff=33.70, pause_diff=0.00`), and Vision FeaturePrint similarity (`similar=0.1440 < dissimilar=0.7831`).
+
 ### Releases & Continuous Integration
 - Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v1.0.0 Release](https://github.com/lanxinger/plinth-splat/releases/tag/v1.0.0) (`plinth-splat-v1.0.0-macos-arm64.tar.gz`, `PlinthSplat-v1.0.0-macos-arm64.app.zip`, `InstantGS-v1.0.0-macos-arm64.app.zip`, `instantgs_metal-1.0.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/plinth-splat/releases/tag/v0.4.0-metal).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
@@ -573,6 +580,7 @@ Turns **Plinth Splat** (`PlinthSplat.app`) into a self-contained native macOS ap
 ./build/venv/bin/python metal/tests/test_wave21.py
 ./build/instantgs-metal-wave22-test
 ./build/instantgs-metal-wave23-test
+./build/instantgs-metal-wave24-test
 ./build/instantgs-studio-test
 ```
 
