@@ -81,7 +81,7 @@ cmake --build build -j --target instantgs-studio
 open build/PlinthSplat.app
 ```
 
-> **Download prebuilt `v1.3.0` binaries:** Signed `PlinthSplat.app`, `InstantGS.app`, arm64 CLI tarball (including `instantgs-sfm-metal`, `instantgs-heic-extract` & `instantgs-vision-mask`), and Python MPS wheel are published on the [v1.3.0 Release](https://github.com/lanxinger/plinth-splat/releases/tag/v1.3.0).
+> **Download prebuilt `v1.4.0` binaries:** Signed `PlinthSplat.app` (`.dmg` + `.zip`), `InstantGS.app`, arm64 CLI tarball (including `instantgs-sfm-metal`, `instantgs-heic-extract` & `instantgs-vision-mask`), and Python MPS wheel are published on the [v1.4.0 Release](https://github.com/lanxinger/plinth-splat/releases/tag/v1.4.0).
 
 > **Compatibility note:** Existing CLI, CMake target, and Python module names (`instantgs-train`, `instantgs-viewer`, `instantgs-sfm-metal`, `instantgs-heic-extract`, `instantgs_metal`) are intentionally kept stable while the macOS Studio app ships as `PlinthSplat.app` (`it.plinth.splat`).
 

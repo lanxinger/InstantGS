@@ -2841,7 +2841,13 @@ int main(int argc, char** argv) {
         ImGui::GetIO().IniFilename = nullptr;
         ImGui::StyleColorsDark();
         OverlayFonts fonts{};
-        const auto font_dir = executable_dir() / "fonts";
+        auto font_dir = executable_dir() / "fonts";
+        if (!std::filesystem::is_regular_file(font_dir / "Inter-Regular.ttf")) {
+            const auto res_fonts = executable_dir() / ".." / "Resources" / "fonts";
+            if (std::filesystem::is_regular_file(res_fonts / "Inter-Regular.ttf")) {
+                font_dir = res_fonts;
+            }
+        }
         if (std::filesystem::is_regular_file(font_dir / "Inter-Regular.ttf"))
             fonts.regular = ImGui::GetIO().Fonts->AddFontFromFileTTF((font_dir / "Inter-Regular.ttf").c_str(), 13.0f);
         if (std::filesystem::is_regular_file(font_dir / "Inter-SemiBold.ttf"))
