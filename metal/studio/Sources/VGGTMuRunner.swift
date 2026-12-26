@@ -428,15 +428,15 @@ enum VGGTMuRunner {
     private static func svd3x3ClosestRotation(_ M: [Double]) -> [Double] {
         // Column-major 3x3 for LAPACK dgesdd_
         var a = [M[0], M[3], M[6], M[1], M[4], M[7], M[2], M[5], M[8]]
-        var m: __CLPK_integer = 3, n: __CLPK_integer = 3, lda: __CLPK_integer = 3
-        var ldu: __CLPK_integer = 3, ldvt: __CLPK_integer = 3
+        var m: __LAPACK_int = 3, n: __LAPACK_int = 3, lda: __LAPACK_int = 3
+        var ldu: __LAPACK_int = 3, ldvt: __LAPACK_int = 3
         var s = [Double](repeating: 0, count: 3)
         var u = [Double](repeating: 0, count: 9)
         var vt = [Double](repeating: 0, count: 9)
         var work = [Double](repeating: 0, count: 256)
-        var lwork: __CLPK_integer = 256
-        var iwork = [__CLPK_integer](repeating: 0, count: 32)
-        var info: __CLPK_integer = 0
+        var lwork: __LAPACK_int = 256
+        var iwork = [__LAPACK_int](repeating: 0, count: 32)
+        var info: __LAPACK_int = 0
         var jobz: Int8 = Int8(Character("A").asciiValue!)
         dgesdd_(&jobz, &m, &n, &a, &lda, &s, &u, &ldu, &vt, &ldvt, &work, &lwork, &iwork, &info)
         if info != 0 { return [1,0,0, 0,1,0, 0,0,1] }
@@ -654,12 +654,12 @@ enum VGGTMuRunner {
                 }
             }
             for d in 0..<dim { H[d * dim + d] += 1e-6 }
-            var nVar = __CLPK_integer(dim)
-            var nrhs: __CLPK_integer = 1
+            var nVar = __LAPACK_int(dim)
+            var nrhs: __LAPACK_int = 1
             var lda = nVar
             var ldb = nVar
-            var ipiv = [__CLPK_integer](repeating: 0, count: dim)
-            var info: __CLPK_integer = 0
+            var ipiv = [__LAPACK_int](repeating: 0, count: dim)
+            var info: __LAPACK_int = 0
             dgesv_(&nVar, &nrhs, &H, &lda, &ipiv, &rhs, &ldb, &info)
             if info == 0 {
                 for i in 1..<n {

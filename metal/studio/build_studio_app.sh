@@ -83,6 +83,7 @@ xcrun -sdk macosx swiftc \
     -O \
     -swift-version 5 \
     -parse-as-library \
+    -Xcc -DACCELERATE_NEW_LAPACK \
     -target "arm64-apple-macosx${SDK_VER}" \
     -import-objc-header "${STUDIO_DIR}/Bridge/InstantGSStudio-Bridging-Header.h" \
     -I "${STUDIO_DIR}/Bridge" \
