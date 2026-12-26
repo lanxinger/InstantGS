@@ -436,7 +436,7 @@ if(INSTANTGS_BUILD_VIEWER)
     )
 endif()
 
-# Native SwiftUI macOS Studio app (InstantGSStudio.app) covering the full pipeline.
+# Native SwiftUI macOS Studio app (PlinthSplat.app) covering the full pipeline.
 option(INSTANTGS_BUILD_STUDIO "Build native SwiftUI InstantGS Studio app" ON)
 if(INSTANTGS_BUILD_STUDIO)
     add_library(instantgs_studio_bridge STATIC
@@ -493,7 +493,7 @@ if(INSTANTGS_BUILD_STUDIO)
             "${CMAKE_CURRENT_SOURCE_DIR}/metal/scripts/capture_to_splat.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/metal/scripts/neural_pose.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/metal/scripts/auto_mask.py"
-        COMMENT "Building InstantGSStudio.app (SwiftUI + Metal 4.1)"
+        COMMENT "Building PlinthSplat.app (SwiftUI + Metal 4.1)"
         VERBATIM
     )
 

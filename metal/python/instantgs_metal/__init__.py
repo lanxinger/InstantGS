@@ -145,6 +145,7 @@ try:
                     camera, int(width), int(height), ctx.bg, float(scale_modifier),
                     _mps_buf_tuple(out),
                 )
+                ctx._out_keepalive = out.detach()
                 if sr_c is not None:
                     ctx.save_for_backward(m_c, sc_c, rot_c, op_c, dc_c, sr_c)
                 else:
@@ -193,6 +194,7 @@ try:
                     _mps_buf_tuple(g_dc),
                     _mps_buf_tuple(g_rest) if g_rest is not None else None,
                 )
+                ctx._out_keepalive = None
                 if dt != _torch.float32:
                     g_xyz = g_xyz.to(dtype=dt)
                     g_sc = g_sc.to(dtype=dt)

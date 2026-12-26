@@ -43,7 +43,7 @@ For the full CLI flag reference, architecture internals, and wave-by-wave benchm
 
 ---
 
-## Plinth Splat Studio (`InstantGSStudio.app`)
+## Plinth Splat Studio (`PlinthSplat.app`)
 
 A native macOS 27+ SwiftUI + Metal 4.1 2-pane studio app built directly over `libinstantgs_metal.a`:
 
@@ -78,10 +78,12 @@ Build and launch **Plinth Splat** (macOS Studio app):
 
 ```bash
 cmake --build build -j --target instantgs-studio
-open build/InstantGSStudio.app
+open build/PlinthSplat.app
 ```
 
-> **Compatibility note:** Existing CLI, CMake target, Python module, and app bundle names (`instantgs-train`, `instantgs-viewer`, `instantgs-sfm-metal`, `instantgs-heic-extract`, `instantgs_metal`, `InstantGSStudio.app`) are intentionally kept stable while the repo and Studio display name move to **Plinth Splat**.
+> **Download prebuilt `v1.0.0` binaries:** Signed `PlinthSplat.app`, `InstantGS.app`, arm64 CLI tarball (including `instantgs-sfm-metal` & `instantgs-heic-extract`), and Python MPS wheel are published on the [v1.0.0 Release](https://github.com/lanxinger/plinth-splat/releases/tag/v1.0.0).
+
+> **Compatibility note:** Existing CLI, CMake target, and Python module names (`instantgs-train`, `instantgs-viewer`, `instantgs-sfm-metal`, `instantgs-heic-extract`, `instantgs_metal`) are intentionally kept stable while the macOS Studio app ships as `PlinthSplat.app` (`it.plinth.splat`).
 
 ---
 
@@ -196,7 +198,7 @@ All Apple Silicon / Metal 4.1 code lives under `metal/` (plus `CMakeLists.txt` a
 | `metal/training/` | `MetalTrainer`, `DensityManager`, `LiveTrainSession`, MCMC, GPU KNN, structure tensor, SSIM evaluator |
 | `metal/cli/` | `instantgs-train`, `instantgs-heic-extract`, `instantgs-sfm-metal`, COLMAP/transforms/Polycam/Record3D/ARQuickScan loaders, `ColorMatch` |
 | `metal/viewer/` | Native `instantgs-viewer` with MetalFX Spatial/Temporal upscaling, live training, and `Edit Scene` |
-| `metal/studio/` | Native SwiftUI + Metal 4.1 **Plinth Splat** macOS app (`InstantGSStudio.app`) and Obj-C++ bridge |
+| `metal/studio/` | Native SwiftUI + Metal 4.1 **Plinth Splat** macOS app (`PlinthSplat.app`, `it.plinth.splat`) and Obj-C++ bridge |
 | `metal/common/` | `.sog` v3, `.spz` v2, `.splat`, quantized SH, QEM mesh decimation, photo-projected UV atlas, `.obj`/`.glb`/`.usdz` export |
 | `metal/scripts/` | `capture_to_splat.py`, `neural_pose.py`, `auto_mask.py`, `fetch_tandt_db.py`, `benchmark_scenes.py`, `train_mps.py` |
 | `metal/python/` | `instantgs_metal` package with pybind11 bindings and zero-copy PyTorch MPS autograd |
