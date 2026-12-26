@@ -72,6 +72,7 @@ SWIFT_FILES=(
     "${STUDIO_DIR}/Sources/InspectEditView.swift"
     "${STUDIO_DIR}/Sources/ExportStudioView.swift"
     "${STUDIO_DIR}/Sources/BatchQueueView.swift"
+    "${STUDIO_DIR}/Sources/ModelsManagerView.swift"
     "${STUDIO_DIR}/Sources/ContentView.swift"
     "${STUDIO_DIR}/Sources/InstantGSStudioApp.swift"
 )

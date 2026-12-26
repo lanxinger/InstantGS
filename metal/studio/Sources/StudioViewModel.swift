@@ -60,13 +60,40 @@ final class StudioViewModel: ObservableObject {
     @Published var preprocessedDepthsDir: String = ""
     @Published var preprocessedMasksDir: String = ""
     @Published var lastMaskBackendLabel: String = ""
-    @Published var hasBiRefNetCoreML: Bool = false
-    @Published var isDownloadingBiRefNet: Bool = false
-    @Published var biRefNetDownloadProgress: Double = 0.0
-    @Published var biRefNetDownloadStatus: String = ""
+    @Published var installedModels: [CoreMLModelKind: URL] = [:]
+    @Published var installedModelSizes: [CoreMLModelKind: UInt64] = [:]
+    @Published var modelDownloads: [CoreMLModelKind: ModelDownloadState] = [:]
+    @Published var showModelsSheet: Bool = false
+    @Published var modelsSheetHighlight: CoreMLModelKind? = nil
+    @Published var modelsSheetBanner: String? = nil
     @Published var localTools: [String: Bool] = [:]
-    private var biRefNetDownloadTask: URLSessionDownloadTask?
-    private var biRefNetDownloadEpoch: UInt64 = 0
+    private var modelDownloadTasks: [CoreMLModelKind: URLSessionDownloadTask] = [:]
+    private var modelDownloadEpochs: [CoreMLModelKind: UInt64] = [:]
+
+    var hasBiRefNetCoreML: Bool { installedModels[.biRefNet] != nil }
+    var hasDA3CoreML: Bool { installedModels[.da3Depth] != nil }
+    var isDownloadingBiRefNet: Bool { downloadState(for: .biRefNet).isDownloading }
+    var biRefNetDownloadProgress: Double { downloadState(for: .biRefNet).progress }
+    var biRefNetDownloadStatus: String { downloadState(for: .biRefNet).status }
+
+    var hasNeuralPoseVenv: Bool {
+        let fm = FileManager.default
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
+        let appParent = Bundle.main.bundleURL.deletingLastPathComponent()
+        let cands = [
+            cwd.appendingPathComponent("build/venv/bin/python").path,
+            appParent.appendingPathComponent("venv/bin/python").path,
+        ]
+        return cands.contains(where: { fm.isExecutableFile(atPath: $0) })
+    }
+
+    func downloadState(for kind: CoreMLModelKind) -> ModelDownloadState {
+        modelDownloads[kind] ?? ModelDownloadState()
+    }
+
+    func isDownloading(_ kind: CoreMLModelKind) -> Bool {
+        downloadState(for: kind).isDownloading
+    }
     private var preprocessTask: Process?
     private var nativeCancelToken: NativePipelineCancelToken?
     private var inputEpoch: UInt64 = 0
@@ -192,7 +219,7 @@ final class StudioViewModel: ObservableObject {
             var tools: [String: Bool] = [:]
             for (k, v) in rawTools { tools[k] = v.boolValue }
             self.localTools = tools
-            self.refreshBiRefNetAvailability()
+            self.refreshModelAvailability()
             self.log(.info, "Initialized Metal 4.1 engine on \(eng.deviceName)")
             self.discoverLocalDatasets()
         } catch {
@@ -792,48 +819,89 @@ final class StudioViewModel: ObservableObject {
         return proc
     }
 
-    func refreshBiRefNetAvailability() {
-        hasBiRefNetCoreML = NativeCoreMLRunner.isBiRefNetCoreMLAvailable(explicit: preprocess.maskCoremlPath)
+    func openModelsSheet(highlight: CoreMLModelKind? = nil, banner: String? = nil) {
+        modelsSheetHighlight = highlight
+        modelsSheetBanner = banner
+        refreshModelAvailability()
+        showModelsSheet = true
     }
 
-    func downloadBiRefNetCoreML() {
-        guard !isDownloadingBiRefNet else { return }
-        biRefNetDownloadEpoch &+= 1
-        let attemptEpoch = biRefNetDownloadEpoch
+    func copyCommand(_ text: String, label: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        statusMessage = "Copied \(label) command"
+        log(.info, "Copied command for \(label): \(text)")
+    }
+
+    func refreshModelAvailability() {
+        var urls: [CoreMLModelKind: URL] = [:]
+        var sizes: [CoreMLModelKind: UInt64] = [:]
+        for kind in CoreMLModelKind.allCases {
+            let explicit = (kind == .biRefNet) ? preprocess.maskCoremlPath : preprocess.coremlPath
+            if let u = NativeCoreMLRunner.installedModelURL(for: kind, explicit: explicit) {
+                urls[kind] = u
+                sizes[kind] = NativeCoreMLRunner.installedModelSizeBytes(for: kind, explicit: explicit)
+            }
+        }
+        installedModels = urls
+        installedModelSizes = sizes
+        let rawTools = IGSStudioEngine.detectLocalTools()
+        var tools: [String: Bool] = [:]
+        for (k, v) in rawTools { tools[k] = v.boolValue }
+        localTools = tools
+    }
+
+    func refreshBiRefNetAvailability() {
+        refreshModelAvailability()
+    }
+
+    func downloadModel(_ kind: CoreMLModelKind) {
+        guard !isDownloading(kind) else { return }
+        let nextEpoch = (modelDownloadEpochs[kind] ?? 0) &+ 1
+        modelDownloadEpochs[kind] = nextEpoch
         lastError = nil
-        isDownloadingBiRefNet = true
-        biRefNetDownloadProgress = 0.0
-        biRefNetDownloadStatus = "Connecting to Hugging Face…"
-        log(.info, "Downloading BiRefNet Lite CoreML (82 MB, MIT) from Hugging Face…")
-        biRefNetDownloadTask = NativeCoreMLRunner.downloadBiRefNetCoreML(
+        modelDownloads[kind] = ModelDownloadState(
+            isDownloading: true,
+            progress: 0.0,
+            status: "Connecting to Hugging Face…"
+        )
+        log(.info, "Downloading \(kind.displayName) (\(kind.archiveSizeMB) MB) from Hugging Face…")
+        modelDownloadTasks[kind] = NativeCoreMLRunner.downloadModel(
+            kind,
             onProgress: { [weak self] frac, status in
                 Task { @MainActor [weak self] in
-                    guard let self, attemptEpoch == self.biRefNetDownloadEpoch, self.isDownloadingBiRefNet else { return }
-                    self.biRefNetDownloadProgress = frac
-                    self.biRefNetDownloadStatus = status
+                    guard let self,
+                          nextEpoch == self.modelDownloadEpochs[kind],
+                          self.isDownloading(kind) else { return }
+                    self.modelDownloads[kind] = ModelDownloadState(
+                        isDownloading: true,
+                        progress: frac,
+                        status: status
+                    )
                 }
             },
             completion: { [weak self] result in
                 Task { @MainActor [weak self] in
-                    guard let self, attemptEpoch == self.biRefNetDownloadEpoch else { return }
-                    self.isDownloadingBiRefNet = false
-                    self.biRefNetDownloadTask = nil
+                    guard let self, nextEpoch == self.modelDownloadEpochs[kind] else { return }
+                    self.modelDownloadTasks[kind] = nil
                     switch result {
                     case .success(let url):
-                        self.biRefNetDownloadProgress = 1.0
-                        self.biRefNetDownloadStatus = "BiRefNet CoreML ready"
-                        self.refreshBiRefNetAvailability()
-                        self.statusMessage = "BiRefNet CoreML installed"
-                        self.log(.success, "Installed BiRefNet CoreML at \(url.path)")
+                        self.modelDownloads[kind] = ModelDownloadState(
+                            isDownloading: false,
+                            progress: 1.0,
+                            status: "\(kind.displayName) ready"
+                        )
+                        self.refreshModelAvailability()
+                        self.statusMessage = "\(kind.displayName) installed"
+                        self.log(.success, "Installed \(kind.displayName) at \(url.path)")
                     case .failure(let error):
                         let nsErr = error as NSError
-                        self.biRefNetDownloadProgress = 0.0
-                        self.biRefNetDownloadStatus = ""
+                        self.modelDownloads[kind] = ModelDownloadState()
                         if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
-                            self.log(.info, "BiRefNet CoreML download cancelled")
+                            self.log(.info, "\(kind.displayName) download cancelled")
                         } else {
                             self.lastError = error.localizedDescription
-                            self.log(.error, "BiRefNet download failed: \(error.localizedDescription)")
+                            self.log(.error, "\(kind.displayName) download failed: \(error.localizedDescription)")
                         }
                     }
                 }
@@ -841,15 +909,36 @@ final class StudioViewModel: ObservableObject {
         )
     }
 
+    func cancelModelDownload(_ kind: CoreMLModelKind) {
+        guard isDownloading(kind) || modelDownloadTasks[kind] != nil else { return }
+        modelDownloadEpochs[kind] = (modelDownloadEpochs[kind] ?? 0) &+ 1
+        modelDownloadTasks[kind]?.cancel()
+        modelDownloadTasks[kind] = nil
+        modelDownloads[kind] = ModelDownloadState()
+        log(.info, "\(kind.displayName) download cancelled")
+    }
+
+    func removeModel(_ kind: CoreMLModelKind) {
+        guard !isPreprocessing, !isDownloading(kind), !isRunningTraining, !isLoadingScene else { return }
+        guard let url = installedModels[kind], NativeCoreMLRunner.isRemovableModel(kind, url: url) else { return }
+        do {
+            try NativeCoreMLRunner.removeInstalledModel(kind)
+            modelDownloads[kind] = ModelDownloadState()
+            refreshModelAvailability()
+            statusMessage = "Removed \(kind.displayName)"
+            log(.info, "Removed \(kind.displayName) from \(url.path)")
+        } catch {
+            lastError = "Failed removing \(kind.displayName): \(error.localizedDescription)"
+            log(.error, lastError!)
+        }
+    }
+
+    func downloadBiRefNetCoreML() {
+        downloadModel(.biRefNet)
+    }
+
     func cancelBiRefNetDownload() {
-        guard isDownloadingBiRefNet || biRefNetDownloadTask != nil else { return }
-        biRefNetDownloadEpoch &+= 1
-        biRefNetDownloadTask?.cancel()
-        biRefNetDownloadTask = nil
-        isDownloadingBiRefNet = false
-        biRefNetDownloadProgress = 0.0
-        biRefNetDownloadStatus = ""
-        log(.info, "BiRefNet CoreML download cancelled")
+        cancelModelDownload(.biRefNet)
     }
 
     func pickCoreMLModel(forMask: Bool) {
@@ -863,10 +952,10 @@ final class StudioViewModel: ObservableObject {
         if panel.runModal() == .OK, let url = panel.url {
             if forMask {
                 preprocess.maskCoremlPath = url.path
-                refreshBiRefNetAvailability()
             } else {
                 preprocess.coremlPath = url.path
             }
+            refreshModelAvailability()
         }
     }
 
@@ -927,8 +1016,11 @@ final class StudioViewModel: ObservableObject {
         }
 
         guard let py = findPythonBinary(), let script = findCaptureScript() else {
-            lastError = "No DA3 CoreML .mlpackage configured (and Python fallback not found). Choose a CoreML model in DA3 Depth & Masks."
-            log(.warning, lastError!)
+            log(.info, "Depth Anything 3 CoreML model is not installed; opening Models & Add-ons.")
+            openModelsSheet(
+                highlight: .da3Depth,
+                banner: "Download Depth Anything 3 CoreML (46 MB) to generate depth maps natively without Python."
+            )
             return
         }
         isPreprocessing = true
@@ -1309,10 +1401,13 @@ final class StudioViewModel: ObservableObject {
                                 self.log(.warning, "Native SfM under-registered (\(prep.fallbackReason ?? "few views")); trying Python neural pose fallback…")
                                 self.runPythonPosePreparationFallback(src: src, outDir: outDir, isVideo: isVideo)
                             } else {
-                                self.lastError = "Metal SfM failed to register enough views (\(prep.fallbackReason ?? "no matches")). Try Turntable Mode or install DA3/VGGT."
                                 self.stage = .configure
-                                self.statusMessage = "Pose estimation failed"
-                                self.log(.error, self.lastError!)
+                                self.statusMessage = "Pose estimation needs more overlap or neural fallback"
+                                self.log(.warning, "Metal SfM failed to register enough views (\(prep.fallbackReason ?? "no matches")).")
+                                self.openModelsSheet(
+                                    highlight: nil,
+                                    banner: "Metal SfM under-registered (\(prep.fallbackReason ?? "few matches")). Enable Turntable Capture for rotating objects, or install the optional Python neural pose fallback below."
+                                )
                             }
                             return
                         }
@@ -1368,9 +1463,12 @@ final class StudioViewModel: ObservableObject {
 
     private func runPythonPosePreparationFallback(src: URL, outDir: String, isVideo: Bool) {
         guard let py = findPythonBinary(), let script = findCaptureScript() else {
-            lastError = "Could not locate Python or capture_to_splat.py for neural pose backend."
-            log(.error, lastError!)
+            log(.error, "Could not locate Python or capture_to_splat.py for neural pose backend.")
             stage = .configure
+            openModelsSheet(
+                highlight: nil,
+                banner: "Neural pose estimation (DA3-Pose / VGGT-1B) needs the optional Python environment — or enable Turntable Capture for rotating objects."
+            )
             return
         }
         lastError = nil

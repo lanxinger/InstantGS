@@ -46,6 +46,13 @@ struct InstantGSStudioApp: App {
         }
         .defaultSize(width: 1240, height: 860)
         .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Models & Add-ons…") {
+                    vm.openModelsSheet()
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+
             CommandGroup(replacing: .newItem) {
                 Button("Open Photos, Video, or Scene…") {
                     vm.openPanelForInput()

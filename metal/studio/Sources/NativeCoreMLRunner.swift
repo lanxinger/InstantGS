@@ -15,6 +15,116 @@ enum NativeCoreMLError: LocalizedError {
     }
 }
 
+enum CoreMLModelKind: String, CaseIterable, Identifiable {
+    case biRefNet
+    case da3Depth
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .biRefNet: return "BiRefNet CoreML"
+        case .da3Depth: return "Depth Anything 3 CoreML"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .biRefNet:
+            return "High-precision foreground masking for hair, whiskers, and fine edges (1024px, MIT)."
+        case .da3Depth:
+            return "Zero-LiDAR monocular depth supervision for regular photos and video (504px, Apache-2.0)."
+        }
+    }
+
+    var downloadURL: URL {
+        switch self {
+        case .biRefNet:
+            return URL(string: "https://huggingface.co/metaclass/birefnet-lite-coreml/resolve/519543b900332b0fd834ab7a40a17099b2d2e7cb/fp16compute-fp32io/r1/BiRefNetLite-1024-FP16Compute-FP32IO-iOS17-r1.mlpackage.zip")!
+        case .da3Depth:
+            return URL(string: "https://huggingface.co/mlboydaisuke/coreml-zoo/resolve/c01cbd3a49a6b4a33605572fbfc0c31501de41b7/depth_anything_v3/DepthAnythingV3_small_504.mlpackage.zip")!
+        }
+    }
+
+    var expectedSHA256: String {
+        switch self {
+        case .biRefNet: return "46e7f3306069d1385761c0db86d65913dc3f980bf5348eb0c3db429e3f8414b7"
+        case .da3Depth: return "c10f8afa01fdc1d22682014824d8e40df67921f96c328f69118ecb725641f78d"
+        }
+    }
+
+    var archiveSizeMB: Int {
+        switch self {
+        case .biRefNet: return 82
+        case .da3Depth: return 46
+        }
+    }
+
+    var packageNameInZip: String {
+        switch self {
+        case .biRefNet: return "BiRefNetLite-1024-FP16Compute-FP32IO.mlpackage"
+        case .da3Depth: return "DepthAnythingV3_small_504.mlpackage"
+        }
+    }
+
+    var installFileName: String {
+        switch self {
+        case .biRefNet: return "BiRefNet.mlpackage"
+        case .da3Depth: return "DA3MONO.mlpackage"
+        }
+    }
+
+    var oldInstallNames: [String] {
+        switch self {
+        case .biRefNet: return ["BiRefNet.mlpackage", "BiRefNet.mlmodelc"]
+        case .da3Depth: return ["DA3MONO.mlpackage", "DA3MONO.mlmodelc", "DA3.mlpackage", "DA3.mlmodelc"]
+        }
+    }
+
+    var envKey: String {
+        switch self {
+        case .biRefNet: return "PLINTH_BIREFNET_COREML"
+        case .da3Depth: return "PLINTH_DA3_COREML"
+        }
+    }
+
+    var defaultSearchNames: [String] {
+        switch self {
+        case .biRefNet: return ["BiRefNet.mlpackage", "BiRefNet.mlmodelc", "birefnet.mlpackage", "birefnet.mlmodelc"]
+        case .da3Depth: return ["DA3MONO.mlpackage", "DA3MONO.mlmodelc", "DA3.mlpackage", "DA3.mlmodelc", "da3.mlpackage", "da3.mlmodelc"]
+        }
+    }
+
+    var licenseDirName: String {
+        switch self {
+        case .biRefNet: return "BiRefNet-LICENSES"
+        case .da3Depth: return "DA3-LICENSES"
+        }
+    }
+
+    var preferredComputeOrder: [MLComputeUnits] {
+        switch self {
+        case .biRefNet, .da3Depth:
+            // Verified on M4 Pro: .cpuAndGPU loads 7x-48x faster than .all with best steady-state latency and 0 NaNs.
+            return [.cpuAndGPU, .cpuOnly, .all]
+        }
+    }
+
+    var preferredOutputNames: [String] {
+        switch self {
+        case .biRefNet: return ["mask_logits", "mask", "logits", "output"]
+        case .da3Depth: return ["depth", "disparity", "depth_map", "output"]
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .biRefNet: return "person.crop.rectangle"
+        case .da3Depth: return "waveform.path.ecg"
+        }
+    }
+}
+
 enum NativeCoreMLRunner {
     static let imageExts: Set<String> = ["jpg", "jpeg", "png", "tif", "tiff", "webp", "heic", "heif"]
     private static let imagenetMean: [Float] = [0.485, 0.456, 0.406]
@@ -45,10 +155,7 @@ enum NativeCoreMLRunner {
         return nil
     }
 
-    static let biRefNetDownloadURL = URL(string: "https://huggingface.co/metaclass/birefnet-lite-coreml/resolve/519543b900332b0fd834ab7a40a17099b2d2e7cb/fp16compute-fp32io/r1/BiRefNetLite-1024-FP16Compute-FP32IO-iOS17-r1.mlpackage.zip")!
-    static let biRefNetExpectedSHA256 = "46e7f3306069d1385761c0db86d65913dc3f980bf5348eb0c3db429e3f8414b7"
-    static let biRefNetPackageNameInZip = "BiRefNetLite-1024-FP16Compute-FP32IO.mlpackage"
-    static let biRefNetArchiveSizeMB = 82
+    static let biRefNetArchiveSizeMB = CoreMLModelKind.biRefNet.archiveSizeMB
 
     static var defaultModelsDirectory: URL {
         let fm = FileManager.default
@@ -58,23 +165,80 @@ enum NativeCoreMLRunner {
     }
 
     static var defaultBiRefNetInstallURL: URL {
-        defaultModelsDirectory.appendingPathComponent("BiRefNet.mlpackage", isDirectory: true)
+        defaultModelsDirectory.appendingPathComponent(CoreMLModelKind.biRefNet.installFileName, isDirectory: true)
+    }
+
+    static func installedModelURL(for kind: CoreMLModelKind, explicit: String = "") -> URL? {
+        findCoreMLModel(explicit: explicit, envKey: kind.envKey, defaultNames: kind.defaultSearchNames)
+    }
+
+    static func installedModelSizeBytes(for kind: CoreMLModelKind, explicit: String = "") -> UInt64? {
+        guard let url = installedModelURL(for: kind, explicit: explicit) else { return nil }
+        return directoryOrFileSizeBytes(at: url)
+    }
+
+    static func isRemovableModel(_ kind: CoreMLModelKind, url: URL) -> Bool {
+        let root = defaultModelsDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        let target = url.standardizedFileURL.resolvingSymlinksInPath().path
+        return target.hasPrefix(root + "/")
+    }
+
+    private static func directoryOrFileSizeBytes(at url: URL) -> UInt64 {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
+        if !isDir.boolValue {
+            let attrs = (try? fm.attributesOfItem(atPath: url.path)) ?? [:]
+            return (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        }
+        var total: UInt64 = 0
+        if let en = fm.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey], options: []) {
+            for case let u as URL in en {
+                let vals = try? u.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                if vals?.isRegularFile == true {
+                    total += UInt64(max(0, vals?.fileSize ?? 0))
+                }
+            }
+        }
+        return total
+    }
+
+    static func removeInstalledModel(_ kind: CoreMLModelKind) throws {
+        let fm = FileManager.default
+        let modelsDir = defaultModelsDirectory
+        for name in kind.oldInstallNames {
+            let u = modelsDir.appendingPathComponent(name)
+            if fm.fileExists(atPath: u.path) {
+                try fm.removeItem(at: u)
+            }
+        }
+        let licDir = modelsDir.appendingPathComponent(kind.licenseDirName, isDirectory: true)
+        if fm.fileExists(atPath: licDir.path) {
+            try? fm.removeItem(at: licDir)
+        }
+        if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let cacheRoot = caches.appendingPathComponent("PlinthSplat/CoreML", isDirectory: true)
+            let stem = (kind.installFileName as NSString).deletingPathExtension
+            if let items = try? fm.contentsOfDirectory(at: cacheRoot, includingPropertiesForKeys: nil) {
+                for item in items where item.lastPathComponent.hasPrefix("\(stem)_") {
+                    try? fm.removeItem(at: item)
+                }
+            }
+        }
     }
 
     static func isBiRefNetCoreMLAvailable(explicit: String = "") -> Bool {
-        findCoreMLModel(
-            explicit: explicit,
-            envKey: "PLINTH_BIREFNET_COREML",
-            defaultNames: ["BiRefNet.mlpackage", "BiRefNet.mlmodelc", "birefnet.mlpackage", "birefnet.mlmodelc"]
-        ) != nil
+        installedModelURL(for: .biRefNet, explicit: explicit) != nil
     }
 
-    private final class BiRefNetDownloadDelegate: NSObject, URLSessionDownloadDelegate {
+    private final class ModelDownloadDelegate: NSObject, URLSessionDownloadDelegate {
+        let kind: CoreMLModelKind
         let onProgress: (Double, String) -> Void
         let completion: (Result<URL, Error>) -> Void
         private var finished = false
 
-        init(onProgress: @escaping (Double, String) -> Void, completion: @escaping (Result<URL, Error>) -> Void) {
+        init(kind: CoreMLModelKind, onProgress: @escaping (Double, String) -> Void, completion: @escaping (Result<URL, Error>) -> Void) {
+            self.kind = kind
             self.onProgress = onProgress
             self.completion = completion
         }
@@ -92,21 +256,21 @@ enum NativeCoreMLRunner {
             totalBytesWritten: Int64,
             totalBytesExpectedToWrite: Int64
         ) {
-            let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : Int64(NativeCoreMLRunner.biRefNetArchiveSizeMB) * 1_000_000
+            let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : Int64(kind.archiveSizeMB) * 1_000_000
             let frac = min(0.99, max(0.0, Double(totalBytesWritten) / Double(max(1, expected))))
             let doneMB = Int((Double(totalBytesWritten) / 1_000_000.0).rounded())
             let totMB = max(doneMB, Int((Double(expected) / 1_000_000.0).rounded()))
-            onProgress(frac * 0.85, "Downloading BiRefNet CoreML (\(doneMB) / \(totMB) MB)…")
+            onProgress(frac * 0.85, "Downloading \(kind.displayName) (\(doneMB) / \(totMB) MB)…")
         }
 
         func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
             let fm = FileManager.default
             if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                finish(.failure(NativeCoreMLError.message("BiRefNet download failed (HTTP \(http.statusCode)).")))
+                finish(.failure(NativeCoreMLError.message("\(kind.displayName) download failed (HTTP \(http.statusCode)).")))
                 return
             }
-            let tmpZip = fm.temporaryDirectory.appendingPathComponent("BiRefNetCoreML_\(UUID().uuidString).zip")
-            let stageDir = fm.temporaryDirectory.appendingPathComponent("BiRefNetCoreML_stage_\(UUID().uuidString)", isDirectory: true)
+            let tmpZip = fm.temporaryDirectory.appendingPathComponent("PlinthModel_\(kind.rawValue)_\(UUID().uuidString).zip")
+            let stageDir = fm.temporaryDirectory.appendingPathComponent("PlinthModel_stage_\(kind.rawValue)_\(UUID().uuidString)", isDirectory: true)
             defer {
                 try? fm.removeItem(at: tmpZip)
                 try? fm.removeItem(at: stageDir)
@@ -121,11 +285,11 @@ enum NativeCoreMLRunner {
                     hasher.update(data: chunk)
                 }
                 let actualSHA = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-                guard actualSHA == NativeCoreMLRunner.biRefNetExpectedSHA256 else {
-                    throw NativeCoreMLError.message("BiRefNet checksum mismatch (got \(actualSHA.prefix(12))…).")
+                guard actualSHA == kind.expectedSHA256 else {
+                    throw NativeCoreMLError.message("\(kind.displayName) checksum mismatch (got \(actualSHA.prefix(12))…).")
                 }
 
-                onProgress(0.90, "Extracting BiRefNet CoreML…")
+                onProgress(0.90, "Extracting \(kind.displayName)…")
                 try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
                 let ditto = Process()
                 ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
@@ -136,30 +300,34 @@ enum NativeCoreMLRunner {
                 ditto.waitUntilExit()
                 guard ditto.terminationStatus == 0 else {
                     let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                    throw NativeCoreMLError.message("Failed extracting BiRefNet archive: \(msg.trimmingCharacters(in: .whitespacesAndNewlines))")
+                    throw NativeCoreMLError.message("Failed extracting \(kind.displayName) archive: \(msg.trimmingCharacters(in: .whitespacesAndNewlines))")
                 }
 
                 var foundPkg: URL?
+                var fallbackPkg: URL?
                 var licenseFiles: [URL] = []
                 if let en = fm.enumerator(at: stageDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
                     for case let u as URL in en {
                         let name = u.lastPathComponent
-                        if name == NativeCoreMLRunner.biRefNetPackageNameInZip {
+                        if name == kind.packageNameInZip {
                             foundPkg = u
+                            en.skipDescendants()
+                        } else if fallbackPkg == nil && u.pathExtension.lowercased() == "mlpackage" {
+                            fallbackPkg = u
                             en.skipDescendants()
                         } else if name.hasPrefix("LICENSE") || name == "NOTICE" {
                             licenseFiles.append(u)
                         }
                     }
                 }
-                guard let pkgURL = foundPkg else {
-                    throw NativeCoreMLError.message("Archive did not contain \(NativeCoreMLRunner.biRefNetPackageNameInZip).")
+                guard let pkgURL = foundPkg ?? fallbackPkg else {
+                    throw NativeCoreMLError.message("Archive did not contain \(kind.packageNameInZip).")
                 }
 
                 let modelsDir = NativeCoreMLRunner.defaultModelsDirectory
-                let installURL = NativeCoreMLRunner.defaultBiRefNetInstallURL
+                let installURL = modelsDir.appendingPathComponent(kind.installFileName, isDirectory: true)
                 try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
-                for oldName in ["BiRefNet.mlpackage", "BiRefNet.mlmodelc"] {
+                for oldName in kind.oldInstallNames {
                     let oldURL = modelsDir.appendingPathComponent(oldName)
                     if fm.fileExists(atPath: oldURL.path) {
                         try fm.removeItem(at: oldURL)
@@ -167,9 +335,9 @@ enum NativeCoreMLRunner {
                 }
                 try fm.moveItem(at: pkgURL, to: installURL)
 
+                let licDir = modelsDir.appendingPathComponent(kind.licenseDirName, isDirectory: true)
+                try? fm.removeItem(at: licDir)
                 if !licenseFiles.isEmpty {
-                    let licDir = modelsDir.appendingPathComponent("BiRefNet-LICENSES", isDirectory: true)
-                    try? fm.removeItem(at: licDir)
                     try fm.createDirectory(at: licDir, withIntermediateDirectories: true)
                     for lf in licenseFiles {
                         let dst = licDir.appendingPathComponent(lf.lastPathComponent)
@@ -177,9 +345,22 @@ enum NativeCoreMLRunner {
                     }
                 }
 
-                onProgress(0.95, "Compiling BiRefNet for Apple Silicon…")
-                _ = try NativeCoreMLRunner.loadCompiledModel(at: installURL, computeUnits: .cpuAndGPU)
-                onProgress(1.0, "BiRefNet CoreML ready")
+                onProgress(0.95, "Compiling \(kind.displayName) for Apple Silicon…")
+                var lastCompileErr: Error?
+                var compiledOK = false
+                for cu in kind.preferredComputeOrder {
+                    do {
+                        _ = try NativeCoreMLRunner.loadCompiledModel(at: installURL, computeUnits: cu)
+                        compiledOK = true
+                        break
+                    } catch {
+                        lastCompileErr = error
+                    }
+                }
+                if !compiledOK {
+                    throw lastCompileErr ?? NativeCoreMLError.message("Failed compiling \(kind.displayName).")
+                }
+                onProgress(1.0, "\(kind.displayName) ready")
                 finish(.success(installURL))
             } catch {
                 finish(.failure(error))
@@ -195,18 +376,27 @@ enum NativeCoreMLRunner {
     }
 
     @discardableResult
+    static func downloadModel(
+        _ kind: CoreMLModelKind,
+        onProgress: @escaping (Double, String) -> Void,
+        completion: @escaping (Result<URL, Error>) -> Void
+    ) -> URLSessionDownloadTask {
+        let delegate = ModelDownloadDelegate(kind: kind, onProgress: onProgress, completion: completion)
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForResource = 600
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let task = session.downloadTask(with: kind.downloadURL)
+        onProgress(0.0, "Connecting to Hugging Face…")
+        task.resume()
+        return task
+    }
+
+    @discardableResult
     static func downloadBiRefNetCoreML(
         onProgress: @escaping (Double, String) -> Void,
         completion: @escaping (Result<URL, Error>) -> Void
     ) -> URLSessionDownloadTask {
-        let delegate = BiRefNetDownloadDelegate(onProgress: onProgress, completion: completion)
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForResource = 600
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        let task = session.downloadTask(with: biRefNetDownloadURL)
-        onProgress(0.0, "Connecting to Hugging Face…")
-        task.resume()
-        return task
+        downloadModel(.biRefNet, onProgress: onProgress, completion: completion)
     }
 
     static func loadCompiledModel(at url: URL, computeUnits: MLComputeUnits = .all) throws -> MLModel {
@@ -671,11 +861,15 @@ enum NativeCoreMLRunner {
     private static func runCoreMLSingleImage(
         model: MLModel,
         cgImage: CGImage,
-        fallbackSize: Int
+        fallbackSize: Int,
+        preferredOutputNames: [String] = []
     ) throws -> (data: [Float], width: Int, height: Int) {
         let desc = model.modelDescription
+        let outNames = desc.outputDescriptionsByName
+        let resolvedOutName = preferredOutputNames.first(where: { outNames[$0] != nil })
+            ?? outNames.keys.sorted().first
         guard let (inName, inDesc) = desc.inputDescriptionsByName.first,
-              let outName = desc.outputDescriptionsByName.keys.first else {
+              let outName = resolvedOutName else {
             throw NativeCoreMLError.message("CoreML model missing input/output description")
         }
         var inW = max(64, fallbackSize)
@@ -809,7 +1003,12 @@ enum NativeCoreMLRunner {
                         activeComputeUnits = cu
                     }
                     guard let ml = loadedModel else { continue }
-                    let res = try runCoreMLSingleImage(model: ml, cgImage: cgImage, fallbackSize: resolution)
+                    let res = try runCoreMLSingleImage(
+                        model: ml,
+                        cgImage: cgImage,
+                        fallbackSize: resolution,
+                        preferredOutputNames: CoreMLModelKind.biRefNet.preferredOutputNames
+                    )
                     let isFiniteAndNonDegenerate: Bool = {
                         guard !res.data.isEmpty else { return false }
                         var lo = Float.infinity
@@ -948,7 +1147,60 @@ enum NativeCoreMLRunner {
         }
 
         onProgress(0, images.count, "Loading CoreML DA3 (\(modelURL.lastPathComponent))…")
-        let model = try loadCompiledModel(at: modelURL)
+        let da3ComputeOrder = CoreMLModelKind.da3Depth.preferredComputeOrder
+        var activeComputeUnits = da3ComputeOrder.first ?? .cpuAndGPU
+        var loadedModel: MLModel?
+        var lastLoadErr: Error?
+        for cu in da3ComputeOrder {
+            do {
+                loadedModel = try loadCompiledModel(at: modelURL, computeUnits: cu)
+                activeComputeUnits = cu
+                break
+            } catch {
+                lastLoadErr = error
+            }
+        }
+        guard loadedModel != nil else {
+            throw lastLoadErr ?? NativeCoreMLError.message("Failed loading DA3 CoreML model")
+        }
+
+        func runDA3WithFallback(cgImage: CGImage) throws -> (data: [Float], width: Int, height: Int) {
+            let startIdx = da3ComputeOrder.firstIndex(of: activeComputeUnits) ?? 0
+            var lastError: Error?
+            for cu in da3ComputeOrder[startIdx...] {
+                do {
+                    if cu != activeComputeUnits || loadedModel == nil {
+                        let cuName = (cu == .cpuOnly) ? "CPU" : ((cu == .cpuAndGPU) ? "CPU+GPU" : "All")
+                        onProgress(0, images.count, "Retrying DA3 CoreML on \(cuName)…")
+                        loadedModel = try loadCompiledModel(at: modelURL, computeUnits: cu)
+                        activeComputeUnits = cu
+                    }
+                    guard let ml = loadedModel else { continue }
+                    let res = try runCoreMLSingleImage(
+                        model: ml,
+                        cgImage: cgImage,
+                        fallbackSize: 504,
+                        preferredOutputNames: CoreMLModelKind.da3Depth.preferredOutputNames
+                    )
+                    var lo = Float.infinity
+                    var hi = -Float.infinity
+                    var allFinite = !res.data.isEmpty
+                    for v in res.data {
+                        if !v.isFinite { allFinite = false; break }
+                        if v < lo { lo = v }
+                        if v > hi { hi = v }
+                    }
+                    if allFinite && (hi - lo) > 1e-4 {
+                        return res
+                    }
+                    lastError = NativeCoreMLError.message("DA3 CoreML produced non-finite or constant depth output")
+                } catch {
+                    lastError = error
+                }
+            }
+            throw lastError ?? NativeCoreMLError.message("DA3 CoreML inference failed on all compute units")
+        }
+
         var recorded: [String: [String: Any]] = [:]
         var depthMap: [String: String] = [:]
         let total = images.count
@@ -970,7 +1222,7 @@ enum NativeCoreMLRunner {
             guard let cg = loadOrientedCGImage(from: item.url) else {
                 throw NativeCoreMLError.message("Failed decoding image \(item.url.lastPathComponent)")
             }
-            let res = try runCoreMLSingleImage(model: model, cgImage: cg, fallbackSize: 518)
+            let res = try runDA3WithFallback(cgImage: cg)
             let full = resizeBilinear(res.data, srcW: res.width, srcH: res.height, dstW: cg.width, dstH: cg.height)
             let positives = full.filter { $0.isFinite && $0 > 0 }.sorted()
             let p1 = positives.isEmpty ? Float(1.0) : positives[max(0, positives.count / 100)]
