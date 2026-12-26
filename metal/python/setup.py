@@ -19,6 +19,8 @@ _NATIVE_FILES = (
     "metal/cli/heic_capture.mm",
     "metal/cli/plinth_align.h",
     "metal/cli/plinth_align.mm",
+    "metal/cli/sfm_refine.h",
+    "metal/cli/sfm_refine.mm",
     "metal/python/bindings.cpp",
     "metal/python/instantgs_metal/__init__.py",
 )
