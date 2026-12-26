@@ -69,6 +69,7 @@ final class StudioViewModel: ObservableObject {
     @Published var localTools: [String: Bool] = [:]
     private var modelDownloadTasks: [CoreMLModelKind: URLSessionDownloadTask] = [:]
     private var modelDownloadEpochs: [CoreMLModelKind: UInt64] = [:]
+    private var modelRefreshEpoch: UInt64 = 0
 
     var hasBiRefNetCoreML: Bool { installedModels[.biRefNet] != nil }
     var hasDA3CoreML: Bool { installedModels[.da3Depth] != nil }
@@ -81,6 +82,7 @@ final class StudioViewModel: ObservableObject {
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
         let appParent = Bundle.main.bundleURL.deletingLastPathComponent()
         let cands = [
+            NativeCoreMLRunner.defaultNeuralPoseVenvURL.appendingPathComponent("bin/python").path,
             cwd.appendingPathComponent("build/venv/bin/python").path,
             appParent.appendingPathComponent("venv/bin/python").path,
         ]
@@ -736,6 +738,7 @@ final class StudioViewModel: ObservableObject {
         let fm = FileManager.default
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
         let cands = [
+            NativeCoreMLRunner.defaultNeuralPoseVenvURL.appendingPathComponent("bin/python").path,
             cwd.appendingPathComponent("build/venv/bin/python").path,
             Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("venv/bin/python").path,
             "/opt/homebrew/bin/python3",
@@ -834,21 +837,33 @@ final class StudioViewModel: ObservableObject {
     }
 
     func refreshModelAvailability() {
-        var urls: [CoreMLModelKind: URL] = [:]
-        var sizes: [CoreMLModelKind: UInt64] = [:]
-        for kind in CoreMLModelKind.allCases {
-            let explicit = (kind == .biRefNet) ? preprocess.maskCoremlPath : preprocess.coremlPath
-            if let u = NativeCoreMLRunner.installedModelURL(for: kind, explicit: explicit) {
-                urls[kind] = u
-                sizes[kind] = NativeCoreMLRunner.installedModelSizeBytes(for: kind, explicit: explicit)
-            }
-        }
-        installedModels = urls
-        installedModelSizes = sizes
+        modelRefreshEpoch &+= 1
+        let refreshEpoch = modelRefreshEpoch
+        let explicitPaths: [CoreMLModelKind: String] = [
+            .biRefNet: preprocess.maskCoremlPath,
+            .da3Depth: preprocess.coremlPath,
+        ]
         let rawTools = IGSStudioEngine.detectLocalTools()
         var tools: [String: Bool] = [:]
         for (k, v) in rawTools { tools[k] = v.boolValue }
         localTools = tools
+
+        workerQueue.async { [weak self] in
+            var urls: [CoreMLModelKind: URL] = [:]
+            var sizes: [CoreMLModelKind: UInt64] = [:]
+            for kind in CoreMLModelKind.allCases {
+                let explicit = explicitPaths[kind] ?? ""
+                if let u = NativeCoreMLRunner.installedModelURL(for: kind, explicit: explicit) {
+                    urls[kind] = u
+                    sizes[kind] = NativeCoreMLRunner.installedModelSizeBytes(at: u)
+                }
+            }
+            Task { @MainActor [weak self] in
+                guard let self, refreshEpoch == self.modelRefreshEpoch else { return }
+                self.installedModels = urls
+                self.installedModelSizes = sizes
+            }
+        }
     }
 
     func refreshBiRefNetAvailability() {
@@ -922,7 +937,18 @@ final class StudioViewModel: ObservableObject {
         guard !isPreprocessing, !isDownloading(kind), !isRunningTraining, !isLoadingScene else { return }
         guard let url = installedModels[kind], NativeCoreMLRunner.isRemovableModel(kind, url: url) else { return }
         do {
-            try NativeCoreMLRunner.removeInstalledModel(kind)
+            try NativeCoreMLRunner.removeInstalledModel(kind, resolvedURL: url)
+            if kind == .biRefNet {
+                let exp = preprocess.maskCoremlPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !exp.isEmpty && URL(fileURLWithPath: exp).standardizedFileURL.resolvingSymlinksInPath().path == url.standardizedFileURL.resolvingSymlinksInPath().path {
+                    preprocess.maskCoremlPath = ""
+                }
+            } else if kind == .da3Depth {
+                let exp = preprocess.coremlPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !exp.isEmpty && URL(fileURLWithPath: exp).standardizedFileURL.resolvingSymlinksInPath().path == url.standardizedFileURL.resolvingSymlinksInPath().path {
+                    preprocess.coremlPath = ""
+                }
+            }
             modelDownloads[kind] = ModelDownloadState()
             refreshModelAvailability()
             statusMessage = "Removed \(kind.displayName)"

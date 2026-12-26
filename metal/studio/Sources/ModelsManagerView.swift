@@ -4,7 +4,7 @@ struct ModelsManagerView: View {
     @ObservedObject var vm: StudioViewModel
 
     private let brewCommand = "brew install colmap glomap"
-    private let pythonCommand = "python3 -m venv build/venv && build/venv/bin/pip install torch torchvision transformers depth-anything-3"
+    private let pythonCommand = NativeCoreMLRunner.neuralPoseSetupCommand
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {

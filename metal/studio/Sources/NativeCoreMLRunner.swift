@@ -130,14 +130,27 @@ enum NativeCoreMLRunner {
     private static let imagenetMean: [Float] = [0.485, 0.456, 0.406]
     private static let imagenetStd: [Float] = [0.229, 0.224, 0.225]
 
+    static func isValidCoreMLBundle(at url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        guard ext == "mlpackage" || ext == "mlmodelc" else { return false }
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+    }
+
     static func findCoreMLModel(explicit: String, envKey: String, defaultNames: [String]) -> URL? {
         let fm = FileManager.default
         let trimmed = explicit.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty, fm.fileExists(atPath: trimmed) {
-            return URL(fileURLWithPath: trimmed)
+        if !trimmed.isEmpty {
+            let cand = URL(fileURLWithPath: trimmed)
+            if isValidCoreMLBundle(at: cand) {
+                return cand
+            }
         }
-        if let env = ProcessInfo.processInfo.environment[envKey], !env.isEmpty, fm.fileExists(atPath: env) {
-            return URL(fileURLWithPath: env)
+        if let env = ProcessInfo.processInfo.environment[envKey], !env.isEmpty {
+            let cand = URL(fileURLWithPath: env)
+            if isValidCoreMLBundle(at: cand) {
+                return cand
+            }
         }
         var roots: [URL] = []
         if let res = Bundle.main.resourceURL {
@@ -164,6 +177,18 @@ enum NativeCoreMLRunner {
         return appSupport.appendingPathComponent("PlinthSplat/Models", isDirectory: true)
     }
 
+    static var defaultNeuralPoseVenvURL: URL {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport.appendingPathComponent("PlinthSplat/venv", isDirectory: true)
+    }
+
+    static var neuralPoseSetupCommand: String {
+        let escaped = defaultNeuralPoseVenvURL.path.replacingOccurrences(of: "'", with: "'\\''")
+        return "python3 -m venv '\(escaped)' && '\(escaped)/bin/pip' install torch torchvision transformers depth-anything-3"
+    }
+
     static var defaultBiRefNetInstallURL: URL {
         defaultModelsDirectory.appendingPathComponent(CoreMLModelKind.biRefNet.installFileName, isDirectory: true)
     }
@@ -172,9 +197,14 @@ enum NativeCoreMLRunner {
         findCoreMLModel(explicit: explicit, envKey: kind.envKey, defaultNames: kind.defaultSearchNames)
     }
 
+    static func installedModelSizeBytes(at url: URL) -> UInt64 {
+        guard isValidCoreMLBundle(at: url) else { return 0 }
+        return directoryOrFileSizeBytes(at: url)
+    }
+
     static func installedModelSizeBytes(for kind: CoreMLModelKind, explicit: String = "") -> UInt64? {
         guard let url = installedModelURL(for: kind, explicit: explicit) else { return nil }
-        return directoryOrFileSizeBytes(at: url)
+        return installedModelSizeBytes(at: url)
     }
 
     static func isRemovableModel(_ kind: CoreMLModelKind, url: URL) -> Bool {
@@ -203,22 +233,27 @@ enum NativeCoreMLRunner {
         return total
     }
 
-    static func removeInstalledModel(_ kind: CoreMLModelKind) throws {
+    static func removeInstalledModel(_ kind: CoreMLModelKind, resolvedURL: URL? = nil) throws {
         let fm = FileManager.default
         let modelsDir = defaultModelsDirectory
-        for name in kind.oldInstallNames {
-            let u = modelsDir.appendingPathComponent(name)
-            if fm.fileExists(atPath: u.path) {
-                try fm.removeItem(at: u)
-            }
+        guard let targetURL = resolvedURL ?? installedModelURL(for: kind),
+              isRemovableModel(kind, url: targetURL) else {
+            throw NativeCoreMLError.message("No managed \(kind.displayName) package found to remove.")
         }
-        let licDir = modelsDir.appendingPathComponent(kind.licenseDirName, isDirectory: true)
-        if fm.fileExists(atPath: licDir.path) {
-            try? fm.removeItem(at: licDir)
+        if fm.fileExists(atPath: targetURL.path) {
+            try fm.removeItem(at: targetURL)
+        }
+        let targetName = targetURL.lastPathComponent
+        let isCanonical = kind.oldInstallNames.contains(targetName) || targetName == kind.installFileName
+        if isCanonical {
+            let licDir = modelsDir.appendingPathComponent(kind.licenseDirName, isDirectory: true)
+            if fm.fileExists(atPath: licDir.path) {
+                try? fm.removeItem(at: licDir)
+            }
         }
         if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
             let cacheRoot = caches.appendingPathComponent("PlinthSplat/CoreML", isDirectory: true)
-            let stem = (kind.installFileName as NSString).deletingPathExtension
+            let stem = targetURL.deletingPathExtension().lastPathComponent
             if let items = try? fm.contentsOfDirectory(at: cacheRoot, includingPropertiesForKeys: nil) {
                 for item in items where item.lastPathComponent.hasPrefix("\(stem)_") {
                     try? fm.removeItem(at: item)
