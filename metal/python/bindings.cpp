@@ -64,6 +64,7 @@ struct PyRasterizer {
     igs_metal::MetalContext& ctx;
     igs_metal::MetalRasterizer rast;
     igs_metal::MetalBuffer out_chw;
+    igs_metal::MetalBuffer ext_out_mps;
     igs_metal::MetalBuffer dL_dpixels;
     igs_metal::MetalBuffer proj_grads;
     igs_metal::MetalBuffer g_xyz, g_sc, g_rot, g_op, g_dc, g_rest;
@@ -213,10 +214,9 @@ struct PyRasterizer {
         float scale_modifier,
         const py::tuple& out_t) {
         const auto out_ref = to_ext_ref(out_t);
-        igs_metal::MetalBuffer ext_out;
-        ext_out.wrap_external(reinterpret_cast<void*>(out_ref.mtl_buffer_ptr),
-                              out_ref.byte_offset, out_ref.size_bytes, ctx.mtl_device());
-        const auto t = rast.forward_training(cam, width, height, to_bg(bg), scale_modifier, ext_out, false);
+        ext_out_mps.wrap_external(reinterpret_cast<void*>(out_ref.mtl_buffer_ptr),
+                                  out_ref.byte_offset, out_ref.size_bytes, ctx.mtl_device());
+        const auto t = rast.forward_training(cam, width, height, to_bg(bg), scale_modifier, ext_out_mps, false);
         return timings_to_dict(t);
     }
 

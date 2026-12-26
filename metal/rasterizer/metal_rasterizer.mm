@@ -1018,6 +1018,7 @@ void MetalRasterizer::encode_forward_training_render_indirect(
     MetalBuffer* out_depth_buf,
     MetalBuffer* out_normal_buf) {
     last_fwd_used_slices_ = false;
+    last_fwd_out_chw_ = nullptr;
     const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
     const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
     RenderUniforms ru{};
@@ -1937,6 +1938,7 @@ void MetalRasterizer::encode_forward_training_render(
     encode_binning_and_sort_on_encoder(encoder, bu, sorted_keys, sorted_vals, passes);
     if (timings) timings->sort_passes = passes;
     last_fwd_used_slices_ = false;
+    last_fwd_out_chw_ = nullptr;
     if (tile_slicing_) {
         encode_forward_training_sliced(encoder, width, height, bg, *sorted_vals, out_chw_buf);
     } else {

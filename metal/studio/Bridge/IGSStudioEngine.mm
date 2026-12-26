@@ -144,7 +144,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-NSString* const kStudioErrorDomain = @"io.github.lanxinger.instantgs.studio";
+NSString* const kStudioErrorDomain = @"it.plinth.splat";
 
 void set_error(NSError* _Nullable * _Nullable err, NSInteger code, const std::string& msg) {
     if (!err) return;

@@ -35,7 +35,7 @@ struct InstantGSStudioApp: App {
                         appDelegate.pendingURLs.removeAll()
                         vm.ingestMultiple(urls: urls)
                     }
-                    // Also support CLI argument launch: InstantGSStudio.app/Contents/MacOS/InstantGSStudio <path>
+                    // Also support CLI argument launch: PlinthSplat.app/Contents/MacOS/PlinthSplat <path>
                     let args = Array(CommandLine.arguments.dropFirst())
                     if let pathArg = args.first(where: { !$0.hasPrefix("-") }),
                        FileManager.default.fileExists(atPath: pathArg) {

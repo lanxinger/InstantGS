@@ -230,6 +230,7 @@ def find_heic_extract_binary(explicit: Optional[str] = None) -> Optional[Path]:
     repo_root = Path(__file__).resolve().parent.parent.parent
     candidates = [
         repo_root / "build" / "instantgs-heic-extract",
+        repo_root / "build" / "PlinthSplat.app" / "Contents" / "MacOS" / "instantgs-heic-extract",
         repo_root / "build" / "InstantGSStudio.app" / "Contents" / "MacOS" / "instantgs-heic-extract",
         Path.cwd() / "build" / "instantgs-heic-extract",
         Path(__file__).resolve().parent / "instantgs-heic-extract",
@@ -491,6 +492,7 @@ def find_sfm_metal_binary(explicit: Optional[str] = None) -> Optional[Path]:
     repo_root = Path(__file__).resolve().parent.parent.parent
     candidates = [
         repo_root / "build" / "instantgs-sfm-metal",
+        repo_root / "build" / "PlinthSplat.app" / "Contents" / "MacOS" / "instantgs-sfm-metal",
         repo_root / "build" / "InstantGSStudio.app" / "Contents" / "MacOS" / "instantgs-sfm-metal",
         Path.cwd() / "build" / "instantgs-sfm-metal",
         Path(__file__).resolve().parent / "instantgs-sfm-metal",

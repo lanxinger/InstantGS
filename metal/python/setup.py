@@ -14,6 +14,11 @@ _NATIVE_FILES = (
     "CMakeLists.txt",
     "metal/cli/colmap_loader.h",
     "metal/cli/colmap_loader.mm",
+    "metal/cli/color_match.h",
+    "metal/cli/heic_capture.h",
+    "metal/cli/heic_capture.mm",
+    "metal/cli/plinth_align.h",
+    "metal/cli/plinth_align.mm",
     "metal/python/bindings.cpp",
     "metal/python/instantgs_metal/__init__.py",
 )
@@ -98,6 +103,8 @@ class CMakeBuild(build_ext):
             "-DINSTANTGS_BUILD_VIEWER=OFF",
             "-DINSTANTGS_BUILD_CLI=OFF",
             "-DINSTANTGS_BUILD_TESTS=OFF",
+            "-DINSTANTGS_BUILD_STUDIO=OFF",
+            "-DINSTANTGS_USE_COLMAP_SPARSE=OFF",
             f"-DPython3_EXECUTABLE={sys.executable}",
             f"-Dpybind11_DIR={pybind11.get_cmake_dir()}",
         ]
