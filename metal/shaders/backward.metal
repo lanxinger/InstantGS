@@ -1,5 +1,233 @@
 #include "shader_types.h"
 
+// Wave 16: Parallel front-to-back backward pass for sliced straggler tiles (> 512 splats).
+// Starts from entering (C_front, T_front) stored by join_slices_forward and tracks remaining
+// behind = dot(img_color - C_front, dL_dpix) — zero T division-back-out, zero n_contrib reads.
+kernel void backward_render_slices(
+    device const TileSlice* slices            [[buffer(0)]],
+    device const uint32_t* slice_active       [[buffer(1)]],
+    device const float4* slice_states         [[buffer(2)]],
+    device const uint32_t* point_list         [[buffer(3)]],
+    device const Mean2DConicOpacity* proj     [[buffer(4)]],
+    device const RGBOpacity* rgb_opacity      [[buffer(5)]],
+    device const float* rendered_chw          [[buffer(6)]],
+    device const float* dL_dpixels            [[buffer(7)]],
+    device atomic<float>* projected_grads     [[buffer(8)]],
+    constant BackwardRenderUniforms& u        [[buffer(9)]],
+    uint2 tg_id                               [[threadgroup_position_in_grid]],
+    uint2 local_xy                            [[thread_position_in_threadgroup]],
+    uint local_rank                           [[thread_index_in_threadgroup]],
+    uint sg_id                                [[simdgroup_index_in_threadgroup]],
+    uint lane                                 [[thread_index_in_simdgroup]])
+{
+    const uint32_t slice_idx = tg_id.x;
+    if (slice_active[slice_idx] == 0u) return;
+
+    constexpr uint32_t kSubBatch = 32u;
+
+    threadgroup float2 shared_xy[IGS_BLOCK_SIZE];
+    threadgroup packed_float3 shared_conic[IGS_BLOCK_SIZE];
+    threadgroup half4 shared_rgb[IGS_BLOCK_SIZE];
+    threadgroup uint32_t shared_gid[IGS_BLOCK_SIZE];
+    threadgroup float red[kSubBatch][4][IGS_PROJ_GRAD_FIELDS];
+    threadgroup uint32_t sg_touch_mask[4];
+    threadgroup uint32_t sg_geom_mask[4];
+
+    const TileSlice sl = slices[slice_idx];
+    const uint32_t num_splats = (sl.end > sl.begin) ? (sl.end - sl.begin) : 0u;
+    if (num_splats == 0u) return;
+
+    const uint32_t tx = sl.tile_id % u.grid_x;
+    const uint32_t ty = sl.tile_id / u.grid_x;
+    const uint32_t pix_x = tx * IGS_BLOCK_X + local_xy.x;
+    const uint32_t pix_y = ty * IGS_BLOCK_Y + local_xy.y;
+    const bool inside = (pix_x < u.width && pix_y < u.height);
+    const float2 pixf = float2(float(pix_x), float(pix_y));
+    const uint64_t plane = uint64_t(u.width) * uint64_t(u.height);
+    const uint64_t pix = uint64_t(pix_y) * uint64_t(u.width) + uint64_t(pix_x);
+
+    const float3 dL_dpix = inside
+        ? float3(dL_dpixels[pix], dL_dpixels[plane + pix], dL_dpixels[2u * plane + pix])
+        : float3(0.0f);
+    const bool active_pix = inside && (dL_dpix.x != 0.0f || dL_dpix.y != 0.0f || dL_dpix.z != 0.0f);
+    const float4 front = active_pix
+        ? slice_states[uint64_t(slice_idx) * uint64_t(IGS_BLOCK_SIZE) + uint64_t(local_rank)]
+        : float4(0.0f);
+    const float3 img_col = active_pix
+        ? float3(rendered_chw[pix], rendered_chw[plane + pix], rendered_chw[2u * plane + pix])
+        : float3(0.0f);
+
+    float T = active_pix ? front.w : 0.0f;
+    float behind = active_pix ? dot(img_col - front.xyz, dL_dpix) : 0.0f;
+    const float inv_conic_scale = 2.0f / IGS_LOG2E;
+
+    threadgroup uint32_t sg_alive[4];
+    {
+        const uint32_t a = simd_any(active_pix && T > IGS_STOP_TRANSMITTANCE) ? 1u : 0u;
+        if (lane == 0u) sg_alive[sg_id] = a;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (((sg_alive[0] | sg_alive[1]) | (sg_alive[2] | sg_alive[3])) == 0u) return;
+    }
+
+    for (uint32_t batch_start = 0u; batch_start < num_splats; batch_start += IGS_BLOCK_SIZE) {
+        const uint32_t batch_count = min(IGS_BLOCK_SIZE, num_splats - batch_start);
+        if (local_rank < batch_count) {
+            const uint32_t gid = point_list[sl.begin + batch_start + local_rank];
+            const Mean2DConicOpacity pg = proj[gid];
+            const RGBOpacity pc = rgb_opacity[gid];
+            shared_gid[local_rank] = gid;
+            shared_xy[local_rank] = float2(pg.x, pg.y);
+            shared_conic[local_rank] = packed_float3(pg.conic_a, pg.conic_b, pg.conic_c);
+            shared_rgb[local_rank] = half4(pc.r, pc.g, pc.b, pc.opacity_exp);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint32_t sub_base = 0u; sub_base < batch_count; sub_base += kSubBatch) {
+            const uint32_t sub_count = min(kSubBatch, batch_count - sub_base);
+            uint32_t my_mask = 0u;
+            uint32_t my_geom = 0u;
+
+            if (simd_any(active_pix && T > IGS_STOP_TRANSMITTANCE)) {
+                for (uint32_t k = 0u; k < sub_count; ++k) {
+                    const uint32_t j = sub_base + k;
+                    bool hit = false;
+                    bool geom_hit = false;
+                    float g_mx = 0.0f, g_my = 0.0f;
+                    float g_ca = 0.0f, g_cb = 0.0f, g_cc = 0.0f;
+                    float g_cr = 0.0f, g_cg = 0.0f, g_cb_col = 0.0f;
+                    float g_opw = 0.0f;
+                    float g_amx = 0.0f, g_amy = 0.0f;
+
+                    if (active_pix && T > IGS_STOP_TRANSMITTANCE) {
+                        const float2 xy = shared_xy[j];
+                        const float3 con = float3(shared_conic[j]);
+                        const float4 c = float4(shared_rgb[j]);
+                        const float dx = pixf.x - xy.x;
+                        const float dy = pixf.y - xy.y;
+                        const float power = c.w
+                            - (con.x * dx * dx + con.z * dy * dy + 2.0f * con.y * dx * dy);
+                        if (power >= IGS_MIN_ALPHA_LOG2) {
+                            hit = true;
+                            const float raw_alpha = exp2(power);
+                            const float alpha = min(IGS_MAX_ALPHA, raw_alpha);
+                            const float dch_dc = alpha * T;
+
+                            g_cr = dch_dc * dL_dpix.x;
+                            g_cg = dch_dc * dL_dpix.y;
+                            g_cb_col = dch_dc * dL_dpix.z;
+
+                            const float c_dot_g = dot(c.xyz, dL_dpix);
+                            behind -= dch_dc * c_dot_g;
+                            if (raw_alpha < IGS_MAX_ALPHA) {
+                                geom_hit = true;
+                                const float d_G = alpha * (T * c_dot_g - fast::divide(behind, max(1.0f - alpha, 1.0e-6f)));
+                                g_mx = d_G * (con.x * dx + con.y * dy);
+                                g_my = d_G * (con.y * dx + con.z * dy);
+                                g_amx = fabs(g_mx);
+                                g_amy = fabs(g_my);
+                                g_ca = d_G * dx * dx;
+                                g_cb = d_G * dx * dy;
+                                g_cc = d_G * dy * dy;
+                                g_opw = d_G;
+                            }
+                            T *= (1.0f - alpha);
+                        }
+                    }
+
+                    if (!simd_any(hit)) continue;
+
+                    const float s5 = simd_sum(g_cr);
+                    const float s6 = simd_sum(g_cg);
+                    const float s7 = simd_sum(g_cb_col);
+                    const bool any_g = simd_any(geom_hit);
+                    if (lane == 0u) {
+                        red[k][sg_id][5] = s5;
+                        red[k][sg_id][6] = s6;
+                        red[k][sg_id][7] = s7;
+                        my_mask |= (1u << k);
+                    }
+                    if (any_g) {
+                        const float s0 = simd_sum(g_mx);
+                        const float s1 = simd_sum(g_my);
+                        const float s2 = simd_sum(g_ca);
+                        const float s3 = simd_sum(g_cb);
+                        const float s4 = simd_sum(g_cc);
+                        const float s8 = simd_sum(g_opw);
+                        const float s9 = simd_sum(g_amx);
+                        const float s10 = simd_sum(g_amy);
+                        if (lane == 0u) {
+                            red[k][sg_id][0] = s0;
+                            red[k][sg_id][1] = s1;
+                            red[k][sg_id][2] = s2;
+                            red[k][sg_id][3] = s3;
+                            red[k][sg_id][4] = s4;
+                            red[k][sg_id][8] = s8;
+                            red[k][sg_id][9] = s9;
+                            red[k][sg_id][10] = s10;
+                            my_geom |= (1u << k);
+                        }
+                    }
+                }
+            }
+
+            if (lane == 0u) {
+                sg_touch_mask[sg_id] = my_mask;
+                sg_geom_mask[sg_id] = my_geom;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint32_t m0 = sg_touch_mask[0];
+            const uint32_t m1 = sg_touch_mask[1];
+            const uint32_t m2 = sg_touch_mask[2];
+            const uint32_t m3 = sg_touch_mask[3];
+            const uint32_t any_m = (m0 | m1) | (m2 | m3);
+
+            if (any_m != 0u) {
+                const uint32_t gm0 = sg_geom_mask[0];
+                const uint32_t gm1 = sg_geom_mask[1];
+                const uint32_t gm2 = sg_geom_mask[2];
+                const uint32_t gm3 = sg_geom_mask[3];
+                const uint32_t any_gm = (gm0 | gm1) | (gm2 | gm3);
+                const uint32_t total_work = sub_count * IGS_PROJ_GRAD_FIELDS;
+                for (uint32_t w = local_rank; w < total_work; w += IGS_BLOCK_SIZE) {
+                    const uint32_t k = (w * 5958u) >> 16u;
+                    const uint32_t f = w - k * IGS_PROJ_GRAD_FIELDS;
+                    const uint32_t bit = 1u << k;
+                    if ((any_m & bit) == 0u) continue;
+                    const bool is_color = (f == 5u || f == 6u || f == 7u);
+                    if (!is_color && (any_gm & bit) == 0u) continue;
+
+                    const uint32_t a0 = is_color ? m0 : gm0;
+                    const uint32_t a1 = is_color ? m1 : gm1;
+                    const uint32_t a2 = is_color ? m2 : gm2;
+                    const uint32_t a3 = is_color ? m3 : gm3;
+                    float total = 0.0f;
+                    if ((a0 & bit) != 0u) total += red[k][0][f];
+                    if ((a1 & bit) != 0u) total += red[k][1][f];
+                    if ((a2 & bit) != 0u) total += red[k][2][f];
+                    if ((a3 & bit) != 0u) total += red[k][3][f];
+
+                    if (total != 0.0f) {
+                        if (f == 0u || f == 1u || f == 9u || f == 10u) {
+                            total *= inv_conic_scale;
+                        } else if (f == 2u || f == 4u) {
+                            total *= -0.5f;
+                        } else if (f == 3u) {
+                            total = -total;
+                        }
+                        const uint32_t gid = shared_gid[sub_base + k];
+                        atomic_fetch_add_explicit(
+                            &projected_grads[uint64_t(gid) * uint64_t(IGS_PROJ_GRAD_FIELDS) + uint64_t(f)],
+                            total,
+                            memory_order_relaxed);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
 kernel void clear_float_buffer(
     device float* buf            [[buffer(0)]],
     constant uint32_t& count     [[buffer(1)]],

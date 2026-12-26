@@ -156,6 +156,7 @@ Example:
 | `--depth_decay` | `0.1` | Final-to-initial weight ratio for exponential decay toward `lambda_depth * depth_decay` over the run |
 | `--depth_scale` | `0` (auto) | Divisor converting raw depth values to scene units (e.g. `1000` for mm→m; `0` uses JSON `depth_unit_scale_factor` or defaults) |
 | `--async_pipeline` / `--no_async_pipeline` | on | Double-buffer `B=1` GPU training steps in flight (`--no_async_pipeline` forces sync) |
+| `--no_tile_slicing` | off (`ON`) | Disable parallel tile-list slicing (`> 512` splats/tile) for straggler tiles |
 | `--low_vram` / `--image_cache_mb N` | off (`0`) | Stream full-res images via bounded LRU cache (`--low_vram` = `384 MB`) |
 | `--densify_until_iter` | auto | Stop densification after iteration `N` (Quality mode scales to `min(iters*0.6, 15000)`) |
 | `--quality` / `--fast_preset` | auto (`>= 2500`) | Force Quality (Brush-inspired calmer Adam, `11×11` D-SSIM, scaled schedule, `cbm→1.0`) or Fast (legacy 1k) profile |
@@ -460,6 +461,17 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (`7,000` iters Quality `-r 1
   - Isolated `backward_render` (`P=100k`): `800×600` **`1.854 → 1.811 ms` (`-2.3%`)**, `1280×720` **`2.462 → 2.401 ms` (`-2.5%`)**.
   - Ablation note: `11×11` D-SSIM costs `6.83s` (`9.5%`) on `playroom 7k` vs `--fast_ssim` (`65.28s`) for **`+0.16 dB / +0.0013 SSIM`**. Enabling `--bilagrid` lowered uncalibrated holdout test PSNR on `train` (`20.61 → 20.26 dB`) and `drjohnson` (`29.32 → 27.16 dB`), so it remains opt-in.
 
+### Wave 16: Gossamer-Inspired Parallel Tile-List Slicing (`> 512` Splats/Tile)
+- Profiling real tile-list lengths on Apple M4 Pro showed extreme straggler skew: `train` hits **`44,824` splats** in a single quarter-res tile (**`16,730`** half, **`6,341`** full, median **`192`**), and `truck` hits **`10,819`** quarter (**`3,966`** half, **`1,752`** full, median **`145`**).
+- Added atomic zero-scan slice allocation (`build_tile_slices` + `prepare_slice_dispatch`), concurrent short-tile + parallel-slice forward (`render_forward_training_short` + `render_forward_slices` + `join_slices_forward`), and concurrent front-to-back slice backward (`backward_render_slices`, no `T` division-back-out, skips occluded trailing slices via `slice_active`), preserving exact `IGS_SLICE_LEN = 512` parity (`grad_cos = 1.000000`, `rel_l2 = 1.22e-04`, `max_img_err = 5.42e-05` with `MTL_SHADER_VALIDATION=1`). Toggle off with `--no_tile_slicing`.
+- **Verified M4 Pro A/B Benchmarks**:
+  - `truck 1k Fast -r 1`: **`13.29s (75.3 it/s) → 11.83s (84.5 it/s)`** (**`-11.0%` / `1.12×` faster**, `23.52 dB`, `+3.9 MB` RSS)
+  - `train 1k Fast -r 1`: **`15.41s (64.9 it/s) → 13.04s (76.7 it/s)`** (**`-15.4%` / `1.18×` faster**, `19.58 dB`, `+1.9 MB` RSS)
+  - `train 7k Quality -r 1`: **`118.89s → 114.70s` (`61.0 it/s`, `-3.5%`, `20.64 / 0.8033` self-eval)**
+  - `drjohnson 7k Quality -r 1`: **`100.91s → 98.45s` (`71.1 it/s`, `-2.4%`, `29.28 / 0.9021` self-eval)**
+  - `truck 7k Quality -r 1`: **`91.13s → 90.30s` (`77.5 it/s`, `-0.9%`, `24.31 / 0.8718` self-eval)**
+  - `playroom 7k Quality -r 1`: `71.89s → 72.28s` (`96.9 it/s`, `30.13 / 0.9028` self-eval; 0 tiles `> 512` at full res)
+
 ### Releases & Continuous Integration
 - Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.9.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.9.0-metal) (`instantgs-metal-v0.9.0-macos-arm64.tar.gz`, `InstantGSStudio-v0.9.0-macos-arm64.app.zip`, `InstantGS-v0.9.0-macos-arm64.app.zip`, `instantgs_metal-0.9.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
@@ -480,6 +492,7 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (`7,000` iters Quality `-r 1
 ./build/instantgs-metal-wave12-test
 ./build/instantgs-metal-wave13-test
 ./build/instantgs-metal-wave14-test
+./build/instantgs-metal-wave16-test
 ./build/instantgs-studio-test
 ```
 

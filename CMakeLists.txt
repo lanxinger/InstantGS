@@ -231,6 +231,13 @@ if(INSTANTGS_BUILD_TESTS)
     )
     target_compile_options(instantgs-metal-wave14-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(instantgs-metal-wave14-test PRIVATE instantgs_metal)
+
+    # Wave 16 verification executable (Gossamer-inspired parallel tile-list slicing for straggler tiles).
+    add_executable(instantgs-metal-wave16-test
+        metal/tests/test_wave16.mm
+    )
+    target_compile_options(instantgs-metal-wave16-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(instantgs-metal-wave16-test PRIVATE instantgs_metal)
 endif()
 
 if(INSTANTGS_BUILD_CLI)

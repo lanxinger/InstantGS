@@ -696,3 +696,33 @@ struct MeshProjectUniforms {
     float depth_eps, min_cos;
 };
 IGS_STATIC_ASSERT(sizeof(MeshProjectUniforms) == 128, "MeshProjectUniforms size");
+
+// --- Wave 16: Gossamer-inspired Tile-List Slicing for Straggler Tiles ---
+
+IGS_CONST uint32_t IGS_SLICE_LEN = 512;
+IGS_CONST uint32_t IGS_SLICE_CAP_DEFAULT = 12288;
+
+struct TileSlice {
+    uint32_t tile_id;
+    uint32_t begin;
+    uint32_t end;
+    uint32_t pad;
+};
+IGS_STATIC_ASSERT(sizeof(TileSlice) == 16, "TileSlice size");
+
+struct SliceBuildUniforms {
+    uint32_t num_tiles;
+    uint32_t slice_cap;
+    uint32_t slice_len;
+    uint32_t pad;
+};
+IGS_STATIC_ASSERT(sizeof(SliceBuildUniforms) == 16, "SliceBuildUniforms size");
+
+struct SliceMeta {
+    uint32_t counter;
+    uint32_t overflow;
+    uint32_t total_slices;
+    uint32_t pad;
+    DispatchArgs16 args_slices;
+};
+IGS_STATIC_ASSERT(sizeof(SliceMeta) == 32, "SliceMeta size");

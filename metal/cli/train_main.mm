@@ -40,7 +40,7 @@ constexpr const char* kUsage =
     "[--mip_splatting | --no_mip_splatting] [--mip_3d_filter_size F] [--filter_2d_var F] "
     "[--depths DIR|none] [--depth_mode inv|metric|pearson|pearson_disp] "
     "[--lambda_depth F] [--depth_decay F] [--depth_scale F] "
-    "[--async_pipeline | --no_async_pipeline] "
+    "[--async_pipeline | --no_async_pipeline] [--no_tile_slicing] "
     "[--bilagrid] [--bilagrid_lr F] [--bilagrid_tv F] "
     "[--2dgs] [--lambda_normal F] [--normal_from_iter N] [--lambda_distort F] [--distort_from_iter N] "
     "[--mcmc] [--mcmc_cap N] [--mcmc_noise_lr F] [--mcmc_grad_weight F] "
@@ -120,6 +120,7 @@ int main(int argc, char** argv) {
         int progressive_override = -1;
         bool batch_size_explicit = false;
         bool fp16_sh = true;
+        bool tile_slicing = true;
         bool lambda_depth_explicit = false;
         bool depths_flag_explicit = false;
         igs_metal::TrainConfig cfg;
@@ -232,6 +233,8 @@ int main(int argc, char** argv) {
                 cfg.async_pipeline = true;
             } else if (a == "--no_async_pipeline") {
                 cfg.async_pipeline = false;
+            } else if (a == "--no_tile_slicing") {
+                tile_slicing = false;
             } else if (a == "--max_gaussians") {
                 cfg.max_gaussians = static_cast<uint32_t>(std::max(1, std::stoi(next())));
             } else if (a == "--batch_size") {
@@ -345,6 +348,7 @@ int main(int argc, char** argv) {
         igs_metal::MetalRasterizer rast(ctx);
         rast.set_filter_2d_var(cfg.filter_2d_var);
         rast.set_2dgs(cfg.use_2dgs);
+        rast.set_tile_slicing(tile_slicing);
 
         std::printf("InstantGS Metal Trainer on %s\n", ctx.device_name().c_str());
         auto scene = igs_metal::load_scene(ctx, source_path, load_opts);
