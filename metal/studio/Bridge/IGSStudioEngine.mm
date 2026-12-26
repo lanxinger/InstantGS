@@ -23,6 +23,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "metal/cli/colmap_loader.h"
@@ -127,6 +128,19 @@ namespace fs = std::filesystem;
         _photoProject = YES;
         _photoViews = 32;
         _atlasRes = 2048;
+    }
+    return self;
+}
+@end
+
+@implementation IGSPhotoDiagnostic
+- (instancetype)init {
+    if ((self = [super init])) {
+        _imagePath = @"";
+        _fileName = @"";
+        _reason = @"";
+        _exposureGain = 1.0f;
+        _cameraIndex = -1;
     }
     return self;
 }
@@ -1000,6 +1014,288 @@ void populate_transforms_probe(
     res.detailSummary = [NSString stringWithFormat:@"transforms.json dataset · %ld views", (long)res.viewCount];
 }
 
+// ---- Wave 24: COLMAP sparse diagnostics & lightweight 3D preview helpers ----
+
+static void build_studio_frustum(OverlayVertex* out, const igs::CameraEntry& camera) {
+    OverlayVertex corners[5]{};
+    const double fx = std::max(1.0, camera.fx);
+    const double fy = std::max(1.0, camera.fy);
+    for (int i = 0; i < 5; ++i) {
+        const double x = (i == 1 || i == 2 ? 1.0 : -1.0) * camera.width / (2.0 * fx);
+        const double y = (i >= 2 ? 1.0 : -1.0) * camera.height / (2.0 * fy);
+        corners[i].x = static_cast<float>(camera.position[0]);
+        corners[i].y = static_cast<float>(camera.position[1]);
+        corners[i].z = static_cast<float>(camera.position[2]);
+        if (i != 4) {
+            const double* r0 = camera.rotation.data();
+            const double* r1 = camera.rotation.data() + 3;
+            const double* r2 = camera.rotation.data() + 6;
+            corners[i].r = static_cast<float>(r0[0] * x + r0[1] * y + r0[2]);
+            corners[i].g = static_cast<float>(r1[0] * x + r1[1] * y + r1[2]);
+            corners[i].b = static_cast<float>(r2[0] * x + r2[1] * y + r2[2]);
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        *out++ = corners[4];
+        *out++ = corners[i];
+        *out++ = corners[i];
+        *out++ = corners[(i + 1) % 4];
+    }
+}
+
+static bool find_sparse_dir_studio(const fs::path& root, fs::path& out_dir, bool& out_binary) {
+    for (const fs::path& cand : {root / "sparse" / "0", root / "sparse", root}) {
+        if (fs::is_regular_file(cand / "images.bin") && fs::is_regular_file(cand / "cameras.bin")) {
+            out_dir = cand; out_binary = true; return true;
+        }
+        if (fs::is_regular_file(cand / "images.txt") && fs::is_regular_file(cand / "cameras.txt")) {
+            out_dir = cand; out_binary = false; return true;
+        }
+    }
+    return false;
+}
+
+static std::array<double, 9> qvec_to_rotmat_studio(const double q[4]) {
+    const double w = q[0], x = q[1], y = q[2], z = q[3];
+    return {
+        1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z),       2.0 * (x * z + w * y),
+        2.0 * (x * y + w * z),       1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x),
+        2.0 * (x * z - w * y),       2.0 * (y * z + w * x),       1.0 - 2.0 * (x * x + y * y),
+    };
+}
+
+struct SparseCamSpec {
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    double fx = 1000.0;
+    double fy = 1000.0;
+};
+
+static bool read_colmap_cameras_studio(const fs::path& sparse_dir, bool is_bin,
+                                       std::unordered_map<uint32_t, SparseCamSpec>& out) {
+    out.clear();
+    if (is_bin) {
+        std::ifstream f(sparse_dir / "cameras.bin", std::ios::binary);
+        if (!f) return false;
+        uint64_t n = 0;
+        f.read(reinterpret_cast<char*>(&n), 8);
+        if (!f) return false;
+        static constexpr int kModelParams[] = {3, 4, 4, 5, 8, 12, 5, 5, 4, 5, 12};
+        for (uint64_t i = 0; i < n; ++i) {
+            uint32_t cid = 0; int32_t mid = 0; uint64_t w = 0, h = 0;
+            f.read(reinterpret_cast<char*>(&cid), 4);
+            f.read(reinterpret_cast<char*>(&mid), 4);
+            f.read(reinterpret_cast<char*>(&w), 8);
+            f.read(reinterpret_cast<char*>(&h), 8);
+            const int np = (mid >= 0 && mid < 11) ? kModelParams[mid] : 4;
+            std::vector<double> params(np, 0.0);
+            f.read(reinterpret_cast<char*>(params.data()), np * sizeof(double));
+            if (!f) return false;
+            SparseCamSpec s{};
+            s.width = static_cast<uint32_t>(std::max<uint64_t>(1, w));
+            s.height = static_cast<uint32_t>(std::max<uint64_t>(1, h));
+            s.fx = (np >= 1 && params[0] > 0.0) ? params[0] : double(s.width);
+            s.fy = (mid == 1 || mid == 4 || mid == 5 || mid == 6 || mid == 7 || mid == 10)
+                ? ((np >= 2 && params[1] > 0.0) ? params[1] : s.fx)
+                : s.fx;
+            out[cid] = s;
+        }
+        return !out.empty();
+    } else {
+        std::ifstream f(sparse_dir / "cameras.txt");
+        if (!f) return false;
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream iss(line);
+            uint32_t cid = 0; std::string model; uint64_t w = 0, h = 0;
+            if (!(iss >> cid >> model >> w >> h)) continue;
+            std::vector<double> params; double v = 0.0;
+            while (iss >> v) params.push_back(v);
+            SparseCamSpec s{};
+            s.width = static_cast<uint32_t>(std::max<uint64_t>(1, w));
+            s.height = static_cast<uint32_t>(std::max<uint64_t>(1, h));
+            s.fx = (!params.empty() && params[0] > 0.0) ? params[0] : double(s.width);
+            const bool two_f = (model == "PINHOLE" || model == "OPENCV" || model == "OPENCV_FISHEYE" ||
+                                model == "FULL_OPENCV" || model == "FOV");
+            s.fy = (two_f && params.size() >= 2 && params[1] > 0.0) ? params[1] : s.fx;
+            out[cid] = s;
+        }
+        return !out.empty();
+    }
+}
+
+struct RegisteredImageMeta {
+    uint32_t image_id = 0;
+    uint32_t camera_id = 0;
+    std::string name;
+    double qvec[4] = {1, 0, 0, 0};
+    double tvec[3] = {0, 0, 0};
+    NSInteger support_points = 0;
+};
+
+static bool read_colmap_images_studio(const fs::path& sparse_dir, bool is_bin,
+                                      std::vector<RegisteredImageMeta>& out) {
+    out.clear();
+    if (is_bin) {
+        std::ifstream f(sparse_dir / "images.bin", std::ios::binary);
+        if (!f) return false;
+        uint64_t n = 0;
+        f.read(reinterpret_cast<char*>(&n), 8);
+        if (!f) return false;
+        for (uint64_t i = 0; i < n; ++i) {
+            RegisteredImageMeta m{};
+            f.read(reinterpret_cast<char*>(&m.image_id), 4);
+            f.read(reinterpret_cast<char*>(m.qvec), 4 * sizeof(double));
+            f.read(reinterpret_cast<char*>(m.tvec), 3 * sizeof(double));
+            f.read(reinterpret_cast<char*>(&m.camera_id), 4);
+            char c = 0;
+            while (f.get(c) && c != '\0') m.name.push_back(c);
+            uint64_t npts = 0;
+            f.read(reinterpret_cast<char*>(&npts), 8);
+            if (!f) return false;
+            NSInteger sup = 0;
+            for (uint64_t j = 0; j < npts; ++j) {
+                double xy[2]; int64_t pid = -1;
+                f.read(reinterpret_cast<char*>(xy), 16);
+                f.read(reinterpret_cast<char*>(&pid), 8);
+                if (pid >= 0) ++sup;
+            }
+            m.support_points = sup;
+            out.push_back(std::move(m));
+        }
+    } else {
+        std::ifstream f(sparse_dir / "images.txt");
+        if (!f) return false;
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream iss(line);
+            RegisteredImageMeta m{};
+            if (!(iss >> m.image_id
+                  >> m.qvec[0] >> m.qvec[1] >> m.qvec[2] >> m.qvec[3]
+                  >> m.tvec[0] >> m.tvec[1] >> m.tvec[2]
+                  >> m.camera_id >> m.name)) continue;
+            std::string pts_line;
+            if (std::getline(f, pts_line)) {
+                std::istringstream piss(pts_line);
+                double x = 0.0, y = 0.0; int64_t pid = -1;
+                NSInteger sup = 0;
+                while (piss >> x >> y >> pid) {
+                    if (pid >= 0) ++sup;
+                }
+                m.support_points = sup;
+            }
+            out.push_back(std::move(m));
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const RegisteredImageMeta& a, const RegisteredImageMeta& b) {
+        return a.name < b.name;
+    });
+    return true;
+}
+
+static void read_colmap_points3d_studio(const fs::path& sparse_dir, bool is_bin,
+                                        std::vector<OverlayVertex>& out,
+                                        size_t max_pts = 150000) {
+    out.clear();
+    std::vector<OverlayVertex> all;
+    if (is_bin && fs::is_regular_file(sparse_dir / "points3D.bin")) {
+        std::ifstream f(sparse_dir / "points3D.bin", std::ios::binary);
+        if (f) {
+            uint64_t n = 0;
+            f.read(reinterpret_cast<char*>(&n), 8);
+            all.reserve(static_cast<size_t>(std::min<uint64_t>(n, 500000)));
+            for (uint64_t i = 0; i < n && f; ++i) {
+                uint64_t pid = 0; double xyz[3]; uint8_t rgb[3]; double err = 0.0; uint64_t tlen = 0;
+                f.read(reinterpret_cast<char*>(&pid), 8);
+                f.read(reinterpret_cast<char*>(xyz), 24);
+                f.read(reinterpret_cast<char*>(rgb), 3);
+                f.read(reinterpret_cast<char*>(&err), 8);
+                f.read(reinterpret_cast<char*>(&tlen), 8);
+                f.seekg(static_cast<std::streamoff>(tlen * 8u), std::ios::cur);
+                if (f) {
+                    all.push_back({static_cast<float>(xyz[0]), static_cast<float>(xyz[1]), static_cast<float>(xyz[2]),
+                                   rgb[0] / 255.0f, rgb[1] / 255.0f, rgb[2] / 255.0f});
+                }
+            }
+        }
+    } else if (fs::is_regular_file(sparse_dir / "points3D.txt")) {
+        std::ifstream f(sparse_dir / "points3D.txt");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream iss(line);
+            uint64_t pid = 0; double x = 0, y = 0, z = 0; int r = 180, g = 180, b = 180;
+            if (iss >> pid >> x >> y >> z >> r >> g >> b) {
+                all.push_back({static_cast<float>(x), static_cast<float>(y), static_cast<float>(z),
+                               r / 255.0f, g / 255.0f, b / 255.0f});
+            }
+        }
+    }
+    if (all.size() <= max_pts) {
+        out = std::move(all);
+    } else {
+        out.reserve(max_pts);
+        const double step = double(all.size()) / double(max_pts);
+        for (size_t i = 0; i < max_pts; ++i) {
+            out.push_back(all[static_cast<size_t>(i * step)]);
+        }
+    }
+}
+
+static std::unordered_map<std::string, std::string> load_cs_name_map_studio(const fs::path& dataset_dir) {
+    // Returns mapping: original_name -> registered_000001_name
+    std::unordered_map<std::string, std::string> out;
+    const fs::path map_path = dataset_dir / "_cs_name_map.json";
+    if (!fs::is_regular_file(map_path)) return out;
+    @autoreleasepool {
+        NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:map_path.c_str()]];
+        if (!data) return out;
+        NSDictionary* root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![root isKindOfClass:[NSDictionary class]]) return out;
+        for (NSString* k in root) {
+            id v = root[k];
+            if ([v isKindOfClass:[NSDictionary class]]) {
+                NSString* orig = v[@"orig_name"] ?: v[@"original_name"];
+                if ([orig isKindOfClass:[NSString class]] && orig.length > 0) {
+                    out[[orig UTF8String]] = [k UTF8String];
+                }
+            } else if ([v isKindOfClass:[NSString class]]) {
+                out[[(NSString*)v UTF8String]] = [k UTF8String];
+            }
+        }
+    }
+    return out;
+}
+
+static void load_plinth_exposure_map_studio(const fs::path& dataset_dir,
+                                            std::unordered_map<std::string, double>& by_name,
+                                            std::unordered_map<std::string, double>& by_stem) {
+    const fs::path cand = dataset_dir / "plinth_meta.json";
+    if (!fs::is_regular_file(cand)) return;
+    @autoreleasepool {
+        NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:cand.c_str()]];
+        if (!data) return;
+        NSDictionary* pm = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![pm isKindOfClass:[NSDictionary class]]) return;
+        NSDictionary* bn = [pm[@"by_name"] isKindOfClass:[NSDictionary class]] ? pm[@"by_name"] : nil;
+        for (NSString* k in bn) {
+            NSDictionary* e = bn[k];
+            if ([e isKindOfClass:[NSDictionary class]] && [e[@"has_exposure"] boolValue]) {
+                by_name[[k UTF8String]] = [e[@"ev100"] doubleValue];
+            }
+        }
+        NSDictionary* bs = [pm[@"by_stem"] isKindOfClass:[NSDictionary class]] ? pm[@"by_stem"] : nil;
+        for (NSString* k in bs) {
+            NSDictionary* e = bs[k];
+            if ([e isKindOfClass:[NSDictionary class]] && [e[@"has_exposure"] boolValue]) {
+                by_stem[[k UTF8String]] = [e[@"ev100"] doubleValue];
+            }
+        }
+    }
+}
+
 }  // namespace
 
 @implementation IGSStudioEngine {
@@ -1016,6 +1312,7 @@ void populate_transforms_probe(
     std::vector<std::string> _trainImagePaths;
     bool _useActiveTrainPP;
     bool _hasScene;
+    bool _hasSparsePreview;
     bool _preferFP16;
     std::string _sceneName;
     std::string _outputDir;
@@ -1024,9 +1321,24 @@ void populate_transforms_probe(
     NSInteger _cachedGTCamIndex;
     uint32_t _cachedGTW;
     uint32_t _cachedGTH;
+    // Wave 24: Overlay rendering pipelines, sparse point preview & cached diagnostics
+    std::vector<OverlayVertex> _sparsePoints;
+    bool _sparseDirty;
+    bool _frustumsDirty;
+    id<MTLRenderPipelineState> _cameraPSO;
+    id<MTLRenderPipelineState> _cameraSelectedPSO;
+    id<MTLRenderPipelineState> _pointPSO;
+    id<MTLDepthStencilState> _overlayDepthState;
+    id<MTLTexture> _overlayDepthTex;
+    id<MTLBuffer> _frustumBuf;
+    NSInteger _frustumCamCount;
+    id<MTLBuffer> _sparsePointBuf;
+    NSInteger _sparsePointCount;
+    std::unordered_map<std::string, NSInteger> _cachedSupportByName;
     std::atomic<bool> _hasSceneAtomic;
     std::atomic<bool> _isLiveAtomic;
     std::atomic<bool> _isEditingAtomic;
+    std::atomic<bool> _isSparsePreviewAtomic;
     std::atomic<bool> _compactFP16Atomic;
 }
 
@@ -1040,6 +1352,11 @@ void populate_transforms_probe(
             _orbitTarget = {0.0, 0.0, 0.0};
             _camIndex = 0;
             _hasScene = false;
+            _hasSparsePreview = false;
+            _sparseDirty = false;
+            _frustumsDirty = false;
+            _frustumCamCount = 0;
+            _sparsePointCount = 0;
             _preferFP16 = true;
             _cachedGTCamIndex = -1;
             _cachedGTW = 0;
@@ -1047,6 +1364,7 @@ void populate_transforms_probe(
             _hasSceneAtomic.store(false);
             _isLiveAtomic.store(false);
             _isEditingAtomic.store(false);
+            _isSparsePreviewAtomic.store(false);
             _compactFP16Atomic.store(false);
         } catch (const std::exception& e) {
             set_error(error, 1, e.what());
@@ -1073,6 +1391,7 @@ void populate_transforms_probe(
     _hasSceneAtomic.store(_hasScene, std::memory_order_relaxed);
     _isLiveAtomic.store(_live != nullptr, std::memory_order_relaxed);
     _isEditingAtomic.store(_live == nullptr && _edit.has_base, std::memory_order_relaxed);
+    _isSparsePreviewAtomic.store(_live == nullptr && !_edit.has_base && _hasSparsePreview, std::memory_order_relaxed);
     _compactFP16Atomic.store(_rast && _rast->is_compact_fp16(), std::memory_order_relaxed);
 }
 
@@ -1086,6 +1405,10 @@ void populate_transforms_probe(
 
 - (BOOL)isEditing {
     return _isEditingAtomic.load(std::memory_order_relaxed);
+}
+
+- (BOOL)isSparsePreviewOnly {
+    return _isSparsePreviewAtomic.load(std::memory_order_relaxed);
 }
 
 - (BOOL)compactFP16 {
@@ -1488,6 +1811,8 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         _sceneName = p.filename().string();
         _outputDir = p.parent_path().string();
         _hasScene = true;
+        _hasSparsePreview = false;
+        _frustumsDirty = true;
         _camIndex = 0;
 
         if (!_model.train_cameras.empty()) {
@@ -1636,6 +1961,8 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         _outputDir = _model.model_path;
         _sceneName = fs::path(srcPath).filename().string();
         _hasScene = true;
+        _hasSparsePreview = false;
+        _frustumsDirty = true;
         _camIndex = 0;
 
         if (!_model.train_cameras.empty()) {
@@ -1707,6 +2034,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     if (_live && !_live->is_finished()) {
         try {
             _live->step(std::max(1u, steps));
+            if (_live->iteration() % 20 == 0 || _live->is_finished()) _frustumsDirty = true;
         } catch (const std::exception& e) {
             set_error(error, 19, e.what());
             return nil;
@@ -1794,6 +2122,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
 
         _edit.init_from_owned(owned, cbm, _model.model_path);
         [self _uploadEditToRasterizer];
+        _frustumsDirty = true;
         [self _syncAtomics];
         return YES;
     } catch (const std::exception& e) {
@@ -1827,6 +2156,15 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     _cachedGTW = 0;
     _cachedGTH = 0;
     _hasScene = false;
+    _hasSparsePreview = false;
+    _sparsePoints.clear();
+    _sparseDirty = true;
+    _frustumsDirty = true;
+    _frustumBuf = nil;
+    _frustumCamCount = 0;
+    _sparsePointBuf = nil;
+    _sparsePointCount = 0;
+    _cachedSupportByName.clear();
     _sceneName.clear();
     _camIndex = 0;
     [self _syncAtomics];
@@ -2224,6 +2562,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     const auto nt = rotate_vec_by_mat3(Rlvl, _edit.cur.trans[0], _edit.cur.trans[1], _edit.cur.trans[2]);
     _edit.cur.trans = {nt[0], nt[1], nt[2]};
     _edit.recompute_bounds();
+    _frustumsDirty = true;
     [self _resetOrbitTargetFromEditBounds];
     [self _uploadEditToRasterizer];
 }
@@ -2247,6 +2586,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         _edit.cur.trans[2] -= mz / double(n);
     }
     _edit.recompute_bounds();
+    _frustumsDirty = true;
     [self _resetOrbitTargetFromEditBounds];
     [self _uploadEditToRasterizer];
 }
@@ -2260,6 +2600,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     _edit.cur.trans[1] *= factor;
     _edit.cur.trans[2] *= factor;
     _edit.recompute_bounds();
+    _frustumsDirty = true;
     [self _resetOrbitTargetFromEditBounds];
     [self _uploadEditToRasterizer];
 }
@@ -2273,6 +2614,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     const auto nt = rotate_vec_by_mat3(dR, _edit.cur.trans[0], _edit.cur.trans[1], _edit.cur.trans[2]);
     _edit.cur.trans = {nt[0], nt[1], nt[2]};
     _edit.recompute_bounds();
+    _frustumsDirty = true;
     [self _resetOrbitTargetFromEditBounds];
     [self _uploadEditToRasterizer];
 }
@@ -2313,6 +2655,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     _edit.cur = std::move(_edit.undo_stack.back());
     _edit.undo_stack.pop_back();
     _edit.recompute_bounds();
+    _frustumsDirty = true;
     [self _uploadEditToRasterizer];
 }
 
@@ -2323,6 +2666,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     _edit.cur = std::move(_edit.redo_stack.back());
     _edit.redo_stack.pop_back();
     _edit.recompute_bounds();
+    _frustumsDirty = true;
     [self _uploadEditToRasterizer];
 }
 
@@ -2710,6 +3054,491 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     return [self _makeExportResultPath:outP startT:t0
                                  count:static_cast<NSInteger>(_rast->gaussian_count())
                                summary:oss.str()];
+}
+
+// MARK: - Wave 24: Per-Photo Diagnostics, Sparse Preview, 3D Frustums & Picking
+
++ (NSArray<IGSPhotoDiagnostic *> *)inspectColmapDiagnosticsAtPath:(NSString *)datasetDir
+                                                  inputImagePaths:(nullable NSArray<NSString *> *)inputPaths
+                                                  sharpnessByName:(nullable NSDictionary<NSString *, NSNumber *> *)sharpnessByName
+                                            minFeatureDistByName:(nullable NSDictionary<NSString *, NSNumber *> *)minDistByName {
+    NSMutableArray<IGSPhotoDiagnostic*>* results = [NSMutableArray array];
+    if (!datasetDir || datasetDir.length == 0) return results;
+    const fs::path root([datasetDir UTF8String]);
+    fs::path sparseDir;
+    bool isBin = true;
+    const bool hasSparse = find_sparse_dir_studio(root, sparseDir, isBin);
+
+    std::vector<RegisteredImageMeta> regList;
+    if (hasSparse) {
+        read_colmap_images_studio(sparseDir, isBin, regList);
+    }
+
+    // Build lookup tables for registered images by filename & stem.
+    std::unordered_map<std::string, size_t> regByName;
+    std::unordered_map<std::string, size_t> regByStem;
+    for (size_t i = 0; i < regList.size(); ++i) {
+        const fs::path rp(regList[i].name);
+        regByName[rp.filename().string()] = i;
+        regByStem[rp.stem().string()] = i;
+    }
+
+    // Optional ColmapSparse original_name -> 000001.jpg mapping.
+    const auto csMap = load_cs_name_map_studio(root);
+
+    // Optional Plinth EXIF EV100 exposure map.
+    std::unordered_map<std::string, double> evByName;
+    std::unordered_map<std::string, double> evByStem;
+    load_plinth_exposure_map_studio(root, evByName, evByStem);
+
+    // Build candidate image list from inputPaths or datasetDir/images.
+    std::vector<std::string> allPaths;
+    if (inputPaths && inputPaths.count > 0) {
+        for (NSString* s in inputPaths) {
+            if (s.length > 0) allPaths.push_back([s UTF8String]);
+        }
+    } else {
+        fs::path imgDir = fs::is_directory(root / "images") ? (root / "images")
+                        : (fs::is_directory(root / "images_2") ? (root / "images_2") : root);
+        if (fs::is_directory(imgDir)) {
+            for (const auto& entry : fs::directory_iterator(imgDir)) {
+                if (!entry.is_regular_file()) continue;
+                const std::string ext = to_lower(entry.path().extension().string());
+                const std::string fn = entry.path().filename().string();
+                if (is_image_ext(ext) && !igs_metal::is_plinth_sidecar_depth_file(fn)) {
+                    allPaths.push_back(entry.path().string());
+                }
+            }
+            std::sort(allPaths.begin(), allPaths.end());
+        }
+    }
+    if (allPaths.empty() && !regList.empty()) {
+        for (const auto& m : regList) {
+            allPaths.push_back((root / "images" / m.name).string());
+        }
+    }
+
+    // Compute per-photo EV100 values (prefer plinth_meta.json, else probe EXIF directly on local file).
+    std::vector<double> evs(allPaths.size(), 0.0);
+    std::vector<uint8_t> hasEv(allPaths.size(), 0u);
+    std::vector<double> validEvs;
+    for (size_t i = 0; i < allPaths.size(); ++i) {
+        const fs::path p(allPaths[i]);
+        const std::string fn = p.filename().string();
+        const std::string st = p.stem().string();
+        double ev = 0.0;
+        bool ok = false;
+        if (auto it = evByName.find(fn); it != evByName.end()) { ev = it->second; ok = true; }
+        else if (auto it = evByStem.find(st); it != evByStem.end()) { ev = it->second; ok = true; }
+        else if (fs::is_regular_file(p)) {
+            const auto m = igs_metal::probe_heic_capture(p.string());
+            if (m.has_exposure && std::isfinite(m.ev100)) { ev = m.ev100; ok = true; }
+        }
+        if (ok) {
+            evs[i] = ev;
+            hasEv[i] = 1u;
+            validEvs.push_back(ev);
+        }
+    }
+    double evRef = 0.0;
+    bool hasEvSpread = false;
+    if (validEvs.size() >= 2) {
+        std::sort(validEvs.begin(), validEvs.end());
+        evRef = validEvs[validEvs.size() / 2u];
+        hasEvSpread = (validEvs.back() - validEvs.front()) >= 0.05;
+    }
+
+    // Optional 10th-percentile sharpness threshold when >= 8 scores are supplied.
+    double sharpThr = 15.0;
+    if (sharpnessByName && sharpnessByName.count >= 8) {
+        std::vector<double> sc;
+        sc.reserve(sharpnessByName.count);
+        for (NSString* k in sharpnessByName) sc.push_back([sharpnessByName[k] doubleValue]);
+        std::sort(sc.begin(), sc.end());
+        sharpThr = std::max(15.0, sc[sc.size() / 10u]);
+    }
+
+    for (size_t i = 0; i < allPaths.size(); ++i) {
+        const fs::path p(allPaths[i]);
+        const std::string fn = p.filename().string();
+        const std::string st = p.stem().string();
+        IGSPhotoDiagnostic* d = [[IGSPhotoDiagnostic alloc] init];
+        d.imagePath = [NSString stringWithUTF8String:allPaths[i].c_str()];
+        d.fileName = [NSString stringWithUTF8String:fn.c_str()];
+
+        float gain = 1.0f;
+        if (hasEv[i] && hasEvSpread) {
+            gain = std::clamp(static_cast<float>(std::exp2(evs[i] - evRef)), 0.35f, 2.85f);
+        }
+        d.exposureGain = gain;
+
+        // Resolve registration index (directly, by stem, or via ColmapSparse name map).
+        size_t regIdx = SIZE_MAX;
+        if (auto it = regByName.find(fn); it != regByName.end()) {
+            regIdx = it->second;
+        } else if (auto it = csMap.find(fn); it != csMap.end()) {
+            const fs::path mp(it->second);
+            if (auto it2 = regByName.find(mp.filename().string()); it2 != regByName.end()) regIdx = it2->second;
+        } else if (auto it = regByStem.find(st); it != regByStem.end()) {
+            regIdx = it->second;
+        }
+
+        if (regIdx != SIZE_MAX) {
+            const auto& m = regList[regIdx];
+            d.supportPoints = m.support_points;
+            d.cameraIndex = static_cast<NSInteger>(regIdx);
+            if (m.support_points < 40) {
+                d.status = 2; // doubtful
+                d.reason = @"few_points";
+            } else if (gain > 2.0f || gain < 0.5f) {
+                d.status = 2; // doubtful
+                d.reason = @"exposure";
+            } else {
+                d.status = 1; // used
+                d.reason = @"";
+            }
+        } else {
+            d.status = hasSparse ? 3 : 0; // leftOut if sparse exists, else waiting
+            d.cameraIndex = -1;
+            if (hasSparse) {
+                NSNumber* sh = sharpnessByName ? sharpnessByName[d.fileName] : nil;
+                NSNumber* md = minDistByName ? minDistByName[d.fileName] : nil;
+                if (sh && [sh doubleValue] < sharpThr) {
+                    d.reason = @"no_detail";
+                } else if (md && [md doubleValue] > 0.85) {
+                    d.reason = @"no_overlap";
+                } else {
+                    d.reason = @"unregistered";
+                }
+            }
+        }
+        [results addObject:d];
+    }
+    return results;
+}
+
+- (NSArray<IGSPhotoDiagnostic *> *)currentViewDiagnostics {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    NSMutableArray<IGSPhotoDiagnostic*>* out = [NSMutableArray array];
+    if (!_live) return out;
+    const auto& tv = _live->scene().train_views;
+    for (size_t i = 0; i < tv.size(); ++i) {
+        const auto& v = tv[i];
+        IGSPhotoDiagnostic* d = [[IGSPhotoDiagnostic alloc] init];
+        d.imagePath = [NSString stringWithUTF8String:v.image_path.c_str()];
+        const std::string fn = fs::path(v.image_path).filename().string();
+        d.fileName = [NSString stringWithUTF8String:fn.c_str()];
+        d.exposureGain = v.exif_exposure_gain;
+        d.cameraIndex = static_cast<NSInteger>(i);
+        NSInteger sup = 0;
+        if (auto it = _cachedSupportByName.find(fn); it != _cachedSupportByName.end()) sup = it->second;
+        d.supportPoints = sup;
+        if (sup > 0 && sup < 40) {
+            d.status = 2; d.reason = @"few_points";
+        } else if (d.exposureGain > 2.0f || d.exposureGain < 0.5f) {
+            d.status = 2; d.reason = @"exposure";
+        } else {
+            d.status = 1; d.reason = @"";
+        }
+        [out addObject:d];
+    }
+    return out;
+}
+
+- (BOOL)loadSparsePreviewAtColmapDir:(NSString *)dir error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    try {
+        const fs::path root([dir UTF8String]);
+        fs::path sparseDir;
+        bool isBin = true;
+        if (!find_sparse_dir_studio(root, sparseDir, isBin)) {
+            set_error(error, 50, "No COLMAP sparse reconstruction found at path.");
+            return NO;
+        }
+        std::unordered_map<uint32_t, SparseCamSpec> cams;
+        if (!read_colmap_cameras_studio(sparseDir, isBin, cams)) {
+            set_error(error, 51, "Failed reading COLMAP cameras file.");
+            return NO;
+        }
+        std::vector<RegisteredImageMeta> imgs;
+        if (!read_colmap_images_studio(sparseDir, isBin, imgs) || imgs.empty()) {
+            set_error(error, 52, "No registered images in COLMAP reconstruction.");
+            return NO;
+        }
+        std::vector<OverlayVertex> pts;
+        read_colmap_points3d_studio(sparseDir, isBin, pts, 150000);
+
+        igs::ModelFolder mf;
+        mf.model_path = root.string();
+        double meanPos[3] = {0, 0, 0};
+        _cachedSupportByName.clear();
+        _trainImagePaths.clear();
+        _trainPPs.clear();
+        for (size_t i = 0; i < imgs.size(); ++i) {
+            const auto& m = imgs[i];
+            const auto cit = cams.find(m.camera_id);
+            const SparseCamSpec spec = (cit != cams.end()) ? cit->second : SparseCamSpec{};
+            const auto R_w2c = qvec_to_rotmat_studio(m.qvec);
+            // c2w rotation = R_w2c^T, camera center = -R_w2c^T * t
+            std::array<double, 9> R_c2w = {
+                R_w2c[0], R_w2c[3], R_w2c[6],
+                R_w2c[1], R_w2c[4], R_w2c[7],
+                R_w2c[2], R_w2c[5], R_w2c[8],
+            };
+            std::array<double, 3> pos = {
+                -(R_c2w[0]*m.tvec[0] + R_c2w[1]*m.tvec[1] + R_c2w[2]*m.tvec[2]),
+                -(R_c2w[3]*m.tvec[0] + R_c2w[4]*m.tvec[1] + R_c2w[5]*m.tvec[2]),
+                -(R_c2w[6]*m.tvec[0] + R_c2w[7]*m.tvec[1] + R_c2w[8]*m.tvec[2]),
+            };
+            meanPos[0] += pos[0]; meanPos[1] += pos[1]; meanPos[2] += pos[2];
+
+            igs::CameraEntry e{};
+            e.id = static_cast<int>(m.image_id);
+            e.name = m.name;
+            e.width = static_cast<int>(spec.width);
+            e.height = static_cast<int>(spec.height);
+            e.fx = spec.fx;
+            e.fy = spec.fy;
+            e.position = pos;
+            e.rotation = R_c2w;
+            mf.train_cameras.push_back(std::move(e));
+
+            const fs::path fnPath = fs::path(m.name);
+            _cachedSupportByName[fnPath.filename().string()] = m.support_points;
+            _trainImagePaths.push_back((root / "images" / m.name).string());
+            _trainPPs.push_back({0.0f, 0.0f});
+        }
+        meanPos[0] /= double(imgs.size());
+        meanPos[1] /= double(imgs.size());
+        meanPos[2] /= double(imgs.size());
+        double maxDist = 0.5;
+        for (const auto& c : mf.train_cameras) {
+            const double dx = c.position[0] - meanPos[0];
+            const double dy = c.position[1] - meanPos[1];
+            const double dz = c.position[2] - meanPos[2];
+            maxDist = std::max(maxDist, std::sqrt(dx*dx + dy*dy + dz*dz));
+        }
+        mf.cameras_extent = maxDist * 1.1;
+
+        if (_live) { _live->trainer().flush_async(); _live.reset(); }
+        _edit.clear();
+        _cachedGTTex = nil;
+        _cachedGTCamIndex = -1;
+        _cachedGTW = 0;
+        _cachedGTH = 0;
+
+        _model = std::move(mf);
+        _sparsePoints = std::move(pts);
+        _sparseDirty = true;
+        _frustumsDirty = true;
+        _useActiveTrainPP = false;
+        _hasScene = true;
+        _hasSparsePreview = true;
+        _sceneName = root.filename().string();
+        _camIndex = 0;
+        _cam.reset(_model.train_cameras[0], _model.cameras_extent);
+        _cam.level_up(_model.train_cameras);
+        _orbitTarget = {meanPos[0], meanPos[1], meanPos[2]};
+        // Pull camera back along its view axis (-forward) from the centroid so all frustums & sparse points are framed.
+        const double fwd[3] = {_cam.pose.rotation[2], _cam.pose.rotation[5], _cam.pose.rotation[8]};
+        const double flen = std::sqrt(fwd[0]*fwd[0] + fwd[1]*fwd[1] + fwd[2]*fwd[2]);
+        const double back = std::max(1.0, _model.cameras_extent * 2.2);
+        if (flen > 1e-4) {
+            _cam.pose.position = {
+                _orbitTarget[0] - (fwd[0] / flen) * back,
+                _orbitTarget[1] - (fwd[1] / flen) * back,
+                _orbitTarget[2] - (fwd[2] / flen) * back,
+            };
+        }
+        [self _syncAtomics];
+        return YES;
+    } catch (const std::exception& e) {
+        set_error(error, 53, e.what());
+        return NO;
+    }
+}
+
+- (BOOL)_ensureOverlayPipelines {
+    if (_cameraPSO && _cameraSelectedPSO && _pointPSO && _overlayDepthState) return YES;
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)_ctx->mtl_device();
+    id<MTLLibrary> lib = (__bridge id<MTLLibrary>)_ctx->mtl_library();
+    if (!dev || !lib) return NO;
+
+    auto makePSO = [&](NSString* vsName, NSString* fsName) -> id<MTLRenderPipelineState> {
+        id<MTLFunction> vs = [lib newFunctionWithName:vsName];
+        id<MTLFunction> fs = [lib newFunctionWithName:fsName];
+        if (!vs || !fs) return nil;
+        MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
+        desc.vertexFunction = vs;
+        desc.fragmentFunction = fs;
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        NSError* err = nil;
+        return [dev newRenderPipelineStateWithDescriptor:desc error:&err];
+    };
+    if (!_cameraPSO) _cameraPSO = makePSO(@"camera_vert", @"color_frag");
+    if (!_cameraSelectedPSO) _cameraSelectedPSO = makePSO(@"camera_selected_vert", @"color_frag");
+    if (!_pointPSO) _pointPSO = makePSO(@"point_vert", @"color_frag");
+    if (!_overlayDepthState) {
+        MTLDepthStencilDescriptor* ds = [[MTLDepthStencilDescriptor alloc] init];
+        ds.depthCompareFunction = MTLCompareFunctionLessEqual;
+        ds.depthWriteEnabled = YES;
+        _overlayDepthState = [dev newDepthStencilStateWithDescriptor:ds];
+    }
+    return (_cameraPSO && _cameraSelectedPSO && _pointPSO && _overlayDepthState);
+}
+
+- (BOOL)renderOverlaysToCommandBuffer:(id<MTLCommandBuffer>)cb
+                              texture:(id<MTLTexture>)texture
+                                width:(uint32_t)width
+                               height:(uint32_t)height
+                      clearBackground:(BOOL)clearBG
+                          showCameras:(BOOL)showCameras
+                     showSparsePoints:(BOOL)showSparsePoints
+                       selectedCamera:(NSInteger)selectedCamera {
+    std::unique_lock<std::recursive_mutex> lk(_mu, std::try_to_lock);
+    if (!lk.owns_lock() || !cb || !texture || width == 0 || height == 0) return NO;
+    if (![self _ensureOverlayPipelines]) return NO;
+
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)_ctx->mtl_device();
+    if (!_overlayDepthTex || _overlayDepthTex.width != width || _overlayDepthTex.height != height) {
+        MTLTextureDescriptor* td = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                         width:width height:height mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget;
+        td.storageMode = MTLStorageModePrivate;
+        _overlayDepthTex = [dev newTextureWithDescriptor:td];
+        if (!_overlayDepthTex) return NO;
+    }
+
+    if (showSparsePoints && _sparseDirty) {
+        _sparsePointCount = static_cast<NSInteger>(_sparsePoints.size());
+        if (_sparsePointCount > 0) {
+            _sparsePointBuf = [dev newBufferWithBytes:_sparsePoints.data()
+                                               length:static_cast<size_t>(_sparsePointCount) * sizeof(OverlayVertex)
+                                              options:MTLResourceStorageModeShared];
+        } else {
+            _sparsePointBuf = nil;
+        }
+        _sparseDirty = false;
+    }
+
+    const NSInteger numCams = static_cast<NSInteger>(_model.train_cameras.size());
+    if (showCameras && (_frustumsDirty || _frustumCamCount != numCams || !_frustumBuf)) {
+        _frustumCamCount = numCams;
+        if (numCams > 0) {
+            std::vector<OverlayVertex> verts(static_cast<size_t>(numCams) * 16u);
+            for (NSInteger i = 0; i < numCams; ++i) {
+                const igs::CameraEntry e = [self _activeCameraEntryAtIndex:static_cast<size_t>(i)];
+                build_studio_frustum(verts.data() + static_cast<size_t>(i) * 16u, e);
+            }
+            _frustumBuf = [dev newBufferWithBytes:verts.data()
+                                           length:verts.size() * sizeof(OverlayVertex)
+                                          options:MTLResourceStorageModeShared];
+        } else {
+            _frustumBuf = nil;
+        }
+        _frustumsDirty = false;
+    }
+
+    const bool drawPts = showSparsePoints && _sparsePointBuf && _sparsePointCount > 0;
+    const bool drawCams = showCameras && _frustumBuf && _frustumCamCount > 0;
+    if (!drawPts && !drawCams && !clearBG) return NO;
+
+    MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = texture;
+    rpd.colorAttachments[0].loadAction = clearBG ? MTLLoadActionClear : MTLLoadActionLoad;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.05, 0.06, 0.08, 1.0);
+    rpd.depthAttachment.texture = _overlayDepthTex;
+    rpd.depthAttachment.loadAction = MTLLoadActionClear;
+    rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+    rpd.depthAttachment.clearDepth = 1.0;
+
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) return NO;
+
+    const IgsCamera ic = igs::camera_of(_cam.pose, static_cast<int>(width), static_cast<int>(height));
+    const double extent = std::max(0.25, _model.cameras_extent * ((!_live && _edit.has_base) ? double(_edit.cur.scale) : 1.0));
+    const float znear = static_cast<float>(std::max(0.005, 0.01 * extent));
+    const float zfar = static_cast<float>(std::max(znear + 10.0, 100.0 * extent));
+    ViewerOverlayUniforms u{};
+    std::memcpy(u.view, ic.view, sizeof(u.view));
+    u.proj_x = 1.0f / std::max(1e-4f, ic.tan_fovx);
+    u.proj_y = 1.0f / std::max(1e-4f, ic.tan_fovy);
+    u.proj_z = zfar / (zfar - znear);
+    u.proj_w = (-znear * zfar) / (zfar - znear);
+    u.pixel_x = 2.0f / float(width);
+    u.pixel_y = 2.0f / float(height);
+    u.point_size = 3.0f;
+    u.ellipsoid_scale = 1.0f;
+    u.camera_scale = std::max(0.02f, static_cast<float>(0.03 * extent));
+
+    [enc setDepthStencilState:_overlayDepthState];
+    if (drawPts) {
+        [enc setRenderPipelineState:_pointPSO];
+        [enc setVertexBuffer:_sparsePointBuf offset:0 atIndex:0];
+        [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                vertexStart:0 vertexCount:4
+              instanceCount:static_cast<NSUInteger>(_sparsePointCount)];
+    }
+    if (drawCams) {
+        [enc setRenderPipelineState:_cameraPSO];
+        [enc setVertexBuffer:_frustumBuf offset:0 atIndex:0];
+        [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeLine
+                vertexStart:0 vertexCount:static_cast<NSUInteger>(_frustumCamCount * 16)];
+        if (selectedCamera >= 0 && selectedCamera < _frustumCamCount) {
+            ViewerOverlayUniforms su = u;
+            su.camera_scale = u.camera_scale * 1.28f;
+            [enc setRenderPipelineState:_cameraSelectedPSO];
+            [enc setVertexBuffer:_frustumBuf offset:0 atIndex:0];
+            [enc setVertexBytes:&su length:sizeof(su) atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeLine
+                    vertexStart:static_cast<NSUInteger>(selectedCamera * 16)
+                    vertexCount:16];
+        }
+    }
+    [enc endEncoding];
+    return YES;
+}
+
+- (NSInteger)pickCameraAtScreenX:(float)px
+                               y:(float)py
+                           width:(uint32_t)width
+                          height:(uint32_t)height
+                        radiusPx:(float)radiusPx {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (_model.train_cameras.empty() || width == 0 || height == 0) return -1;
+    const IgsCamera ic = igs::camera_of(_cam.pose, static_cast<int>(width), static_cast<int>(height));
+    const float fx = 1.0f / std::max(1e-4f, ic.tan_fovx);
+    const float fy = 1.0f / std::max(1e-4f, ic.tan_fovy);
+    const float hw = 0.5f * float(width);
+    const float hh = 0.5f * float(height);
+
+    NSInteger bestIdx = -1;
+    float bestDist = radiusPx;
+    float bestZ = 1e30f;
+    for (size_t i = 0; i < _model.train_cameras.size(); ++i) {
+        const igs::CameraEntry e = [self _activeCameraEntryAtIndex:i];
+        const float wx = static_cast<float>(e.position[0]);
+        const float wy = static_cast<float>(e.position[1]);
+        const float wz = static_cast<float>(e.position[2]);
+        const float vx = ic.view[0]*wx + ic.view[4]*wy + ic.view[8]*wz  + ic.view[12];
+        const float vy = ic.view[1]*wx + ic.view[5]*wy + ic.view[9]*wz  + ic.view[13];
+        const float vz = ic.view[2]*wx + ic.view[6]*wy + ic.view[10]*wz + ic.view[14];
+        if (vz <= 0.05f) continue;
+        const float sx = (fx * (vx / vz) + 1.0f) * hw;
+        const float sy = (fy * (vy / vz) + 1.0f) * hh;
+        const float d = std::hypot(sx - px, sy - py);
+        if (d <= bestDist && (d < bestDist - 0.5f || vz < bestZ)) {
+            bestDist = d;
+            bestZ = vz;
+            bestIdx = static_cast<NSInteger>(i);
+        }
+    }
+    return bestIdx;
 }
 
 @end

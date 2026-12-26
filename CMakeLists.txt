@@ -526,6 +526,18 @@ if(INSTANTGS_BUILD_STUDIO)
             "-framework CoreMedia"
             "-framework CoreVideo"
         )
+
+        add_executable(instantgs-metal-wave24-test
+            metal/tests/test_wave24.mm
+        )
+        target_compile_options(instantgs-metal-wave24-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+        target_link_libraries(instantgs-metal-wave24-test PRIVATE
+            instantgs_studio_bridge
+            "-framework AVFoundation"
+            "-framework CoreMedia"
+            "-framework CoreVideo"
+            "-framework Vision"
+        )
     endif()
 endif()
 

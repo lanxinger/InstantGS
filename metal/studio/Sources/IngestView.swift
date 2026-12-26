@@ -85,15 +85,60 @@ struct PhotoArea: View {
 
     var body: some View {
         let paths = vm.displayPhotoPaths
+        let diags = vm.photoDiagnostics
+        let hasDiags = !diags.isEmpty
+        let problemIndices: [Int] = diags.enumerated().compactMap { $0.element.needsAttention ? $0.offset : nil }
+        let usedCount = diags.filter { $0.status == .used }.count
+        let doubtfulCount = diags.filter { $0.status == .doubtful }.count
+        let leftOutCount = diags.filter { $0.status == .leftOut }.count
+        let shownIndices: [Int] = {
+            if hasDiags {
+                return vm.showNeedsAttentionOnly ? problemIndices : Array(diags.indices)
+            }
+            return Array(paths.indices)
+        }()
         let pr = vm.probe
         let hasMasks = (pr?.hasMasks == true) || !vm.preprocessedMasksDir.isEmpty
         let masksDir = (vm.showMaskOverlay && pr != nil) ? vm.effectiveMasksDirForPreview(probe: pr!) : ""
 
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Text("\(paths.count.formatted()) \(paths.count == 1 ? "photo" : "photos")")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.primary)
+                if hasDiags {
+                    Picker("Show", selection: $vm.showNeedsAttentionOnly) {
+                        Text("All \(diags.count.formatted())").tag(false)
+                        Text("Needs Attention \(problemIndices.count.formatted())").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    .controlSize(.small)
+                    .disabled(problemIndices.isEmpty && !vm.showNeedsAttentionOnly)
+
+                    HStack(spacing: 8) {
+                        if usedCount > 0 {
+                            Label("\(usedCount)", systemImage: "checkmark.circle.fill")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.green)
+                                .help("\(usedCount) used")
+                        }
+                        if doubtfulCount > 0 {
+                            Label("\(doubtfulCount)", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.orange)
+                                .help("\(doubtfulCount) used with doubts")
+                        }
+                        if leftOutCount > 0 {
+                            Label("\(leftOutCount)", systemImage: "xmark.circle.fill")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.red)
+                                .help("\(leftOutCount) left out")
+                        }
+                    }
+                } else {
+                    Text("\(paths.count.formatted()) \(paths.count == 1 ? "photo" : "photos")")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.primary)
+                }
 
                 if pr?.hasSensorDepth == true {
                     metaLabel(pr?.hasMetricDepth == true ? "LiDAR" : "Depth", systemImage: "waveform.path.ecg")
@@ -135,7 +180,9 @@ struct PhotoArea: View {
             ScrollViewReader { reader in
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 96, maximum: 140), spacing: 6)], spacing: 6) {
-                        ForEach(Array(paths.enumerated()), id: \.offset) { idx, path in
+                        ForEach(shownIndices, id: \.self) { idx in
+                            let path = hasDiags ? diags[idx].imagePath : paths[idx]
+                            let diag: PhotoDiagnosticItem? = hasDiags ? diags[idx] : nil
                             Button {
                                 vm.selectPhoto(idx)
                             } label: {
@@ -143,12 +190,13 @@ struct PhotoArea: View {
                                     path: path,
                                     masksDir: masksDir,
                                     isSelected: vm.selectedPhotoIndex == idx,
-                                    longestSide: 320
+                                    longestSide: 320,
+                                    diagStatus: diag?.status
                                 )
                             }
                             .buttonStyle(.plain)
                             .id(idx)
-                            .help(URL(fileURLWithPath: path).lastPathComponent)
+                            .help(diag.map { "\($0.fileName) — \($0.statusTitle)" } ?? URL(fileURLWithPath: path).lastPathComponent)
                         }
                     }
                     .padding(10)
@@ -178,9 +226,13 @@ struct PhotoCard: View {
     let index: Int
 
     var body: some View {
+        let diags = vm.photoDiagnostics
+        let hasDiag = index < diags.count
+        let diag = hasDiag ? diags[index] : nil
         let paths = vm.displayPhotoPaths
-        let path = paths[index]
-        let name = URL(fileURLWithPath: path).lastPathComponent
+        let path = diag?.imagePath ?? paths[min(index, max(0, paths.count - 1))]
+        let totalCount = hasDiag ? diags.count : paths.count
+        let name = diag?.fileName ?? URL(fileURLWithPath: path).lastPathComponent
         let pr = vm.probe
         let masksDir = (vm.showMaskOverlay && pr != nil) ? vm.effectiveMasksDirForPreview(probe: pr!) : ""
 
@@ -216,12 +268,35 @@ struct PhotoCard: View {
                 path: path,
                 masksDir: masksDir,
                 isSelected: false,
-                longestSide: 640
+                longestSide: 640,
+                diagStatus: diag?.status
             )
             .id(path)
 
+            if let diag, let sym = diag.status.symbol {
+                Label(diag.statusTitle, systemImage: sym)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(diag.status.color)
+                if diag.supportPoints > 0 {
+                    let g = diag.exposureGain
+                    let expNote = abs(g - 1.0) > 0.02
+                        ? String(format: " · exposure %.2f×", g)
+                        : ""
+                    Text("Held in place by \(diag.supportPoints.formatted()) points\(expNote)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let adv = diag.advice {
+                    Text(adv)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             HStack {
-                Text("Photo \(index + 1) of \(paths.count)")
+                Text("Photo \(index + 1) of \(totalCount)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -235,7 +310,7 @@ struct PhotoCard: View {
             }
         }
         .padding(10)
-        .frame(width: 256)
+        .frame(width: 264)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
     }
 }
@@ -245,6 +320,7 @@ struct FastThumbnailTile: View {
     let masksDir: String
     let isSelected: Bool
     var longestSide: Int = 320
+    var diagStatus: PhotoDiagnosticStatus? = nil
 
     @State private var image: CGImage?
     @State private var maskImage: CGImage?
@@ -274,6 +350,16 @@ struct FastThumbnailTile: View {
                         .colorMultiply(Color(red: 0.15, green: 0.90, blue: 0.62))
                         .opacity(0.38)
                         .blendMode(.screen)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if let st = diagStatus, let sym = st.symbol {
+                    Image(systemName: sym)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(st.color)
+                        .padding(2)
+                        .background(Circle().fill(Color.black.opacity(0.65)))
+                        .padding(4)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 6))

@@ -38,6 +38,22 @@ vertex ColorVarying camera_vert(
     return out;
 }
 
+vertex ColorVarying camera_selected_vert(
+    device const OverlayVertex* vertices   [[buffer(0)]],
+    constant ViewerOverlayUniforms& u      [[buffer(1)]],
+    uint vid                               [[vertex_id]])
+{
+    const OverlayVertex v = vertices[vid];
+    const float3 origin = float3(v.x, v.y, v.z);
+    const float3 offset = float3(v.r, v.g, v.b);
+    const float3 p = transform_point_view(u, origin + u.camera_scale * offset);
+
+    ColorVarying out;
+    out.position = float4(u.proj_x * p.x, -u.proj_y * p.y, u.proj_z * p.z + u.proj_w, p.z);
+    out.color = float3(0.20f, 0.78f, 1.0f);
+    return out;
+}
+
 vertex ColorVarying point_vert(
     device const OverlayVertex* points     [[buffer(0)]],
     constant ViewerOverlayUniforms& u      [[buffer(1)]],

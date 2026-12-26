@@ -114,6 +114,10 @@ struct InstantGSStudioApp: App {
                     .keyboardShortcut("g", modifiers: .command)
                     .disabled(!vm.snapshot.splitGTAvailable)
 
+                Toggle("Show Cameras", isOn: $vm.showCameras)
+                    .keyboardShortcut("k", modifiers: .command)
+                    .disabled(vm.snapshot.cameraCount == 0)
+
                 Divider()
 
                 Toggle("Show Live Charts", isOn: $vm.showChartsStrip)

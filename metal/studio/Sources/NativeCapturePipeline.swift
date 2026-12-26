@@ -50,6 +50,8 @@ struct NativePrepResult {
     let recommendOptPoses: Bool
     let needsPythonNeuralFallback: Bool
     let fallbackReason: String?
+    var sharpnessByName: [String: Double] = [:]
+    var minFeatureDistByName: [String: Double] = [:]
 }
 
 enum NativePipelineError: LocalizedError {
@@ -226,6 +228,143 @@ enum NativeCapturePipeline {
         }
     }
 
+    private struct ScannedVideoFrame {
+        let time: CMTime
+        let way: Float
+        let sharpness: Float
+    }
+
+    static func selectMotionSpacedFrames(
+        frames: [(time: CMTime, way: Float, sharpness: Float)],
+        maxFrames: Int,
+        minFrames: Int = 60
+    ) -> [Int] {
+        guard let totalWay = frames.last?.way, totalWay > 0 else {
+            return frames.isEmpty ? [] : [0]
+        }
+        let spacing: Float = 0.05
+        let smallestSpacing: Float = 0.015
+        let hi = max(1, maxFrames)
+        let lo = min(hi, minFrames)
+        let count = min(hi, max(lo, Int(totalWay / spacing)), max(2, Int(totalWay / smallestSpacing)))
+        let step = totalWay / Float(count)
+
+        var chosen: [Int] = []
+        var i = 0
+        for k in 0...count {
+            let place = Float(k) * step
+            while i < frames.count && frames[i].way < place - 0.5 * step { i += 1 }
+            var best: Int?
+            var j = i
+            while j < frames.count && frames[j].way <= place + 0.5 * step {
+                if let b = best {
+                    if frames[j].sharpness > frames[b].sharpness { best = j }
+                } else {
+                    best = j
+                }
+                j += 1
+            }
+            if best == nil && i < frames.count { best = i }
+            if let b = best, (chosen.last.map { $0 < b } ?? true) {
+                chosen.append(b)
+            }
+        }
+        let filtered = chosen.filter { idx in
+            var best = frames[idx].sharpness
+            for dir in [-1, 1] {
+                var j = idx + dir
+                while frames.indices.contains(j) && abs(frames[j].way - frames[idx].way) < spacing {
+                    best = max(best, frames[j].sharpness)
+                    j += dir
+                }
+            }
+            return frames[idx].sharpness > 0.5 * best
+        }
+        return filtered.count >= 2 ? filtered : chosen
+    }
+
+    private static func yPlaneMotionGrid(base: UnsafePointer<UInt8>, width: Int, height: Int, stride: Int, gw: Int = 64, gh: Int = 36) -> [Int32] {
+        var grid = [Int32](repeating: 0, count: gw * gh)
+        for gy in 0..<gh {
+            let sy = min(height - 1, (gy * height) / gh)
+            let row = base.advanced(by: sy * stride)
+            let dst = gy * gw
+            for gx in 0..<gw {
+                let sx = min(width - 1, (gx * width) / gw)
+                grid[dst + gx] = Int32(row[sx])
+            }
+        }
+        return grid
+    }
+
+    private static func yPlaneLaplacianVariance(base: UnsafePointer<UInt8>, width: Int, height: Int, stride: Int) -> Float {
+        guard width >= 4 && height >= 4 else { return 0 }
+        let step = max(1, min(width, height) / 240)
+        var sum = 0.0
+        var sumSq = 0.0
+        var count = 0.0
+        var y = step
+        while y < height - step {
+            let rowC = base.advanced(by: y * stride)
+            let rowU = base.advanced(by: (y - step) * stride)
+            let rowD = base.advanced(by: (y + step) * stride)
+            var x = step
+            while x < width - step {
+                let lap = 4.0 * Double(rowC[x]) - Double(rowU[x]) - Double(rowD[x]) - Double(rowC[x - step]) - Double(rowC[x + step])
+                sum += lap
+                sumSq += lap * lap
+                count += 1.0
+                x += step
+            }
+            y += step
+        }
+        guard count > 0 else { return 0 }
+        let mean = sum / count
+        return Float(max(0.0, sumSq / count - mean * mean))
+    }
+
+    private static func estimateGridTravel(prev: [Int32], cur: [Int32], gw: Int = 64, gh: Int = 36) -> Float {
+        func sad(dx: Int, dy: Int) -> Int64 {
+            var total: Int64 = 0
+            var n: Int64 = 0
+            let y0 = max(0, -dy), y1 = min(gh, gh - dy)
+            let x0 = max(0, -dx), x1 = min(gw, gw - dx)
+            for y in y0..<y1 {
+                let rP = y * gw
+                let rC = (y + dy) * gw
+                for x in x0..<x1 {
+                    total += Int64(abs(prev[rP + x] - cur[rC + x + dx]))
+                    n += 1
+                }
+            }
+            return n > 0 ? (total * 1000 / n) : Int64.max
+        }
+        let zeroSAD = sad(dx: 0, dy: 0)
+        if zeroSAD < 1500 { return 0.0 } // nearly identical frame
+        var bestDx = 0, bestDy = 0, bestSAD = zeroSAD
+        // Coarse search [-6..6] x [-4..4] step 2
+        for dy in stride(from: -4, through: 4, by: 2) {
+            for dx in stride(from: -6, through: 6, by: 2) {
+                if dx == 0 && dy == 0 { continue }
+                let s = sad(dx: dx, dy: dy)
+                if s < bestSAD { bestSAD = s; bestDx = dx; bestDy = dy }
+            }
+        }
+        // Fine ±1 refinement
+        let cdx = bestDx, cdy = bestDy
+        for dy in (cdy - 1)...(cdy + 1) {
+            for dx in (cdx - 1)...(cdx + 1) {
+                guard abs(dx) <= 6 && abs(dy) <= 4 else { continue }
+                let s = sad(dx: dx, dy: dy)
+                if s < bestSAD { bestSAD = s; bestDx = dx; bestDy = dy }
+            }
+        }
+        if bestDx == 0 && bestDy == 0 { return 0.0 }
+        // Require at least 5% SAD reduction vs zero-shift to reject pure flicker/noise.
+        if Double(bestSAD) >= Double(zeroSAD) * 0.95 { return 0.0 }
+        return Float(hypot(Double(bestDx), Double(bestDy)) / Double(gw))
+    }
+
     static func extractSharpVideoFrames(
         videoURL: URL,
         outDir: URL,
@@ -242,38 +381,97 @@ enum NativeCapturePipeline {
         try fm.createDirectory(at: imgDir, withIntermediateDirectories: true)
 
         let asset = AVURLAsset(url: videoURL)
-        let durSem = DispatchSemaphore(value: 0)
+        let metaSem = DispatchSemaphore(value: 0)
         var durCM = CMTime.zero
+        var videoTrack: AVAssetTrack?
+        var natSize = CGSize.zero
         Task {
             durCM = (try? await asset.load(.duration)) ?? .zero
-            durSem.signal()
+            if let t = try? await asset.loadTracks(withMediaType: .video).first {
+                videoTrack = t
+                natSize = (try? await t.load(.naturalSize)) ?? .zero
+            }
+            metaSem.signal()
         }
-        durSem.wait()
+        metaSem.wait()
         let durSec = CMTimeGetSeconds(durCM)
         guard durSec.isFinite && durSec > 0.05 else {
             throw NativePipelineError.message("Video duration could not be read from \(videoURL.lastPathComponent)")
         }
-        let targetBins = max(2, min(maxFrames, Int(ceil(durSec * max(0.25, fps)))))
-        let samplesPerBin = max(1, min(3, Int(ceil((durSec * 6.0) / Double(targetBins)))))
+
+        // Fast single-pass Y-plane motion & sharpness scan (640 px max) via AVAssetReader.
+        var selectedTimes: [CMTime] = []
+        var totalWay: Float = 0.0
+        var scannedCount = 0
+        if let track = videoTrack, natSize.width > 0, natSize.height > 0,
+           let reader = try? AVAssetReader(asset: asset) {
+            let scale = min(1.0, 640.0 / max(natSize.width, natSize.height))
+            let rw = max(16, Int(natSize.width * scale / 2.0) * 2)
+            let rh = max(16, Int(natSize.height * scale / 2.0) * 2)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                kCVPixelBufferWidthKey as String: rw,
+                kCVPixelBufferHeightKey as String: rh,
+            ])
+            output.alwaysCopiesSampleData = false
+            if reader.canAdd(output) {
+                reader.add(output)
+                if reader.startReading() {
+                    onStatus("Scanning video motion & sharpness…")
+                    var scanned: [(time: CMTime, way: Float, sharpness: Float)] = []
+                    var prevGrid: [Int32]?
+                    var way: Float = 0.0
+                    while let sample = output.copyNextSampleBuffer() {
+                        if cancelToken.isCancelled {
+                            reader.cancelReading()
+                            throw NativePipelineError.message("Cancelled")
+                        }
+                        autoreleasepool {
+                            guard let pb = CMSampleBufferGetImageBuffer(sample) else { return }
+                            CVPixelBufferLockBaseAddress(pb, .readOnly)
+                            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+                            guard let base = CVPixelBufferGetBaseAddressOfPlane(pb, 0) else { return }
+                            let w = CVPixelBufferGetWidthOfPlane(pb, 0)
+                            let h = CVPixelBufferGetHeightOfPlane(pb, 0)
+                            let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+                            let ptr = base.assumingMemoryBound(to: UInt8.self)
+                            let grid = yPlaneMotionGrid(base: ptr, width: w, height: h, stride: stride)
+                            let sharp = yPlaneLaplacianVariance(base: ptr, width: w, height: h, stride: stride)
+                            if let prev = prevGrid {
+                                way += estimateGridTravel(prev: prev, cur: grid)
+                            }
+                            prevGrid = grid
+                            let ts = CMSampleBufferGetPresentationTimeStamp(sample)
+                            scanned.append((time: ts, way: way, sharpness: sharp))
+                            if scanned.count % 30 == 1 {
+                                let pct = Int(min(100.0, (CMTimeGetSeconds(ts) / max(durSec, 0.01)) * 100.0))
+                                onStatus("Scanning video motion (\(pct)%)…")
+                            }
+                        }
+                    }
+                    reader.cancelReading()
+                    scannedCount = scanned.count
+                    totalWay = way
+                    if scanned.count >= 2 && totalWay >= 0.03 {
+                        let idxs = selectMotionSpacedFrames(frames: scanned, maxFrames: maxFrames, minFrames: min(maxFrames, 60))
+                        selectedTimes = idxs.map { scanned[$0].time }
+                    }
+                }
+            }
+        }
+
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.requestedTimeToleranceBefore = .zero
         gen.requestedTimeToleranceAfter = .zero
 
-        onStatus("Extracting \(targetBins) sharp frames via AVFoundation…")
-        onLog("[native] AVFoundation video extraction: \(String(format: "%.2fs", durSec)), \(targetBins) bins × \(samplesPerBin) samples")
-
         var saved = 0
-        for b in 0..<targetBins {
-            if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
-            let t0 = (Double(b) / Double(targetBins)) * durSec
-            let t1 = (Double(b + 1) / Double(targetBins)) * durSec
-            var bestCG: CGImage?
-            var bestScore = -1.0
-            for s in 0..<samplesPerBin {
-                let frac = (Double(s) + 0.5) / Double(samplesPerBin)
-                let t = min(max(0.0, t0 + (t1 - t0) * frac), max(0.0, durSec - 0.01))
-                let cm = CMTime(seconds: t, preferredTimescale: 600)
+        if selectedTimes.count >= 2 {
+            onLog(String(format: "[native] Motion-spaced video extraction: total_travel=%.2f widths, scanned=%d -> selected=%d sharp frames",
+                         totalWay, scannedCount, selectedTimes.count))
+            onStatus("Extracting \(selectedTimes.count) motion-spaced frames…")
+            for (idx, cm) in selectedTimes.enumerated() {
+                if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
                 let sem = DispatchSemaphore(value: 0)
                 var got: CGImage?
                 gen.generateCGImageAsynchronously(for: cm) { cg, _, _ in
@@ -282,20 +480,51 @@ enum NativeCapturePipeline {
                 }
                 sem.wait()
                 if let cg = got {
-                    let score = (samplesPerBin == 1) ? 1.0 : laplacianVariance(cg: cg)
-                    if score > bestScore {
-                        bestScore = score
-                        bestCG = cg
-                    }
+                    saved += 1
+                    try saveJPEG(cg, to: imgDir.appendingPathComponent(String(format: "frame_%05d.jpg", saved)), quality: 0.95)
+                }
+                if saved % 10 == 0 || idx + 1 == selectedTimes.count {
+                    onStatus("Extracted \(saved)/\(selectedTimes.count) motion-spaced frames…")
                 }
             }
-            if let cg = bestCG {
-                saved += 1
-                let dst = imgDir.appendingPathComponent(String(format: "frame_%05d.jpg", saved))
-                try saveJPEG(cg, to: dst, quality: 0.95)
-            }
-            if saved % 10 == 0 || b + 1 == targetBins {
-                onStatus("Extracted \(saved)/\(targetBins) frames…")
+        } else {
+            // Fallback for short or stationary clips: uniform time-binned sharpest frame selection.
+            let targetBins = max(2, min(maxFrames, Int(ceil(durSec * max(0.25, fps)))))
+            let samplesPerBin = max(1, min(3, Int(ceil((durSec * 6.0) / Double(targetBins)))))
+            onStatus("Extracting \(targetBins) sharp frames via AVFoundation…")
+            onLog("[native] Time-binned video extraction (travel=\(String(format: "%.3f", totalWay))): \(String(format: "%.2fs", durSec)), \(targetBins) bins × \(samplesPerBin) samples")
+            for b in 0..<targetBins {
+                if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
+                let t0 = (Double(b) / Double(targetBins)) * durSec
+                let t1 = (Double(b + 1) / Double(targetBins)) * durSec
+                var bestCG: CGImage?
+                var bestScore = -1.0
+                for s in 0..<samplesPerBin {
+                    let frac = (Double(s) + 0.5) / Double(samplesPerBin)
+                    let t = min(max(0.0, t0 + (t1 - t0) * frac), max(0.0, durSec - 0.01))
+                    let cm = CMTime(seconds: t, preferredTimescale: 600)
+                    let sem = DispatchSemaphore(value: 0)
+                    var got: CGImage?
+                    gen.generateCGImageAsynchronously(for: cm) { cg, _, _ in
+                        got = cg
+                        sem.signal()
+                    }
+                    sem.wait()
+                    if let cg = got {
+                        let score = (samplesPerBin == 1) ? 1.0 : laplacianVariance(cg: cg)
+                        if score > bestScore {
+                            bestScore = score
+                            bestCG = cg
+                        }
+                    }
+                }
+                if let cg = bestCG {
+                    saved += 1
+                    try saveJPEG(cg, to: imgDir.appendingPathComponent(String(format: "frame_%05d.jpg", saved)), quality: 0.95)
+                }
+                if saved % 10 == 0 || b + 1 == targetBins {
+                    onStatus("Extracted \(saved)/\(targetBins) frames…")
+                }
             }
         }
         guard saved >= 2 else {
@@ -312,7 +541,7 @@ enum NativeCapturePipeline {
         cancelToken: NativePipelineCancelToken,
         onStatus: @escaping (String) -> Void,
         onLog: @escaping (String) -> Void
-    ) throws -> (workDir: URL, imageCount: Int) {
+    ) throws -> (workDir: URL, imageCount: Int, sharpnessByName: [String: Double]) {
         let fm = FileManager.default
         let workDir = outDir.appendingPathComponent("sfm_work", isDirectory: true)
         let imgDir = workDir.appendingPathComponent("images", isDirectory: true)
@@ -331,10 +560,12 @@ enum NativeCapturePipeline {
             throw NativePipelineError.message("Need at least 2 images in \(srcDir.path)")
         }
 
+        var sharpnessByName: [String: Double] = [:]
         if blurFilter && discovered.count >= 8 {
             onStatus("Filtering blurry photos…")
             let scored: [(URL, Double)] = discovered.map { u in
                 let score = NativeCoreMLRunner.loadOrientedCGImage(from: u).map(laplacianVariance) ?? 0
+                sharpnessByName[u.lastPathComponent] = score
                 return (u, score)
             }
             let sortedScores = scored.map { $0.1 }.sorted()
@@ -366,6 +597,7 @@ enum NativeCapturePipeline {
                 let dstName = "\(stem).\(dstExt)"
                 let dstImg = imgDir.appendingPathComponent(dstName)
                 let dstDep = depDir.appendingPathComponent("\(stem).npy")
+                if let sc = sharpnessByName[u.lastPathComponent] { sharpnessByName[dstName] = sc }
                 entries.append([
                     "src": u.path,
                     "dst_image": dstImg.path,
@@ -390,7 +622,7 @@ enum NativeCapturePipeline {
                deps.filter({ $0.pathExtension == "npy" }).isEmpty {
                 try? fm.removeItem(at: depDir)
             }
-            return (workDir, discovered.count)
+            return (workDir, discovered.count, sharpnessByName)
         }
 
         // Fallback if instantgs-heic-extract is not bundled: copy/transcode via ImageIO with unique names
@@ -399,14 +631,18 @@ enum NativeCapturePipeline {
             if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
             let stem = String(format: "img_%05d", idx + 1)
             let ext = u.pathExtension.lowercased()
+            let dstName: String
             if ["heic", "heif"].contains(ext), let cg = NativeCoreMLRunner.loadOrientedCGImage(from: u) {
-                try saveJPEG(cg, to: imgDir.appendingPathComponent("\(stem).jpg"))
+                dstName = "\(stem).jpg"
+                try saveJPEG(cg, to: imgDir.appendingPathComponent(dstName))
             } else {
                 let dstExt = ext.isEmpty ? "jpg" : ext
-                try fm.copyItem(at: u, to: imgDir.appendingPathComponent("\(stem).\(dstExt)"))
+                dstName = "\(stem).\(dstExt)"
+                try fm.copyItem(at: u, to: imgDir.appendingPathComponent(dstName))
             }
+            if let sc = sharpnessByName[u.lastPathComponent] { sharpnessByName[dstName] = sc }
         }
-        return (workDir, discovered.count)
+        return (workDir, discovered.count, sharpnessByName)
     }
 
     private static func remapPlinthAfterColmapSparse(workDir: URL, nameMapURL: URL) {
@@ -760,7 +996,7 @@ enum NativeCapturePipeline {
         cancelToken: NativePipelineCancelToken,
         onStatus: @escaping (String) -> Void,
         onLog: @escaping (String) -> Void
-    ) throws -> (reg: Int, tag: String) {
+    ) throws -> (reg: Int, tag: String, minDistByName: [String: Double]) {
         let fm = FileManager.default
         let caps = probeColmapCapabilities(colmap: colmapBin)
         let glomap = findGlomapBinary()
@@ -784,13 +1020,54 @@ enum NativeCapturePipeline {
         let feRC = try runSubprocess(executable: colmapBin, arguments: feArgs, cancelToken: cancelToken, onLine: onLog)
         guard feRC == 0 else { throw NativePipelineError.message("COLMAP feature_extractor failed (\(feRC))") }
 
-        let useSeq = (matcher == "sequential") || (matcher == "auto" && ordered && nFrames > 120)
-        let mCmd = useSeq ? "sequential_matcher" : "exhaustive_matcher"
-        onStatus("Matching features (\(caps.isMetal ? "Metal" : "CPU"))…")
-        var mArgs = [mCmd, "--database_path", dbURL.path]
-        if caps.isMetal { mArgs += ["--FeatureMatching.use_gpu", "1", "--FeatureMatching.guided_matching", "1"] }
-        let mRC = try runSubprocess(executable: colmapBin, arguments: mArgs, cancelToken: cancelToken, onLine: onLog)
-        guard mRC == 0 else { throw NativePipelineError.message("COLMAP \(mCmd) failed (\(mRC))") }
+        var minDistByName: [String: Double] = [:]
+        var usedVisionPairs = false
+        if matcher == "auto" && !ordered && nFrames > 32 {
+            let urls = NativeCoreMLRunner.discoverImages(in: imgDir).map { $0.url }
+            if urls.count > 32 {
+                do {
+                    onStatus("Computing Apple Vision top-24 pair retrieval…")
+                    let vis = try NativeCoreMLRunner.computeVisionTopKPairs(
+                        imageURLs: urls, topK: 24,
+                        shouldCancel: { cancelToken.isCancelled },
+                        onProgress: { _, _, msg in onStatus(msg) }
+                    )
+                    minDistByName = vis.minDistByName
+                    if !vis.pairs.isEmpty {
+                        let pairsFile = workDir.appendingPathComponent("vision_pairs.txt")
+                        let content = vis.pairs.map { "\($0.0) \($0.1)" }.joined(separator: "\n") + "\n"
+                        try content.write(to: pairsFile, atomically: true, encoding: .utf8)
+                        onLog("[native] Vision top-24 retrieval generated \(vis.pairs.count) pairs (vs \(nFrames * (nFrames - 1) / 2) exhaustive)")
+                        onStatus("Matching Vision-retrieved pairs (\(caps.isMetal ? "Metal" : "CPU"))…")
+                        var miArgs = [
+                            "matches_importer",
+                            "--database_path", dbURL.path,
+                            "--match_list_path", pairsFile.path,
+                            "--match_type", "pairs",
+                        ]
+                        if caps.isMetal { miArgs += ["--FeatureMatching.use_gpu", "1", "--FeatureMatching.guided_matching", "1"] }
+                        let miRC = try runSubprocess(executable: colmapBin, arguments: miArgs, cancelToken: cancelToken, onLine: onLog)
+                        if miRC == 0 {
+                            usedVisionPairs = true
+                        } else {
+                            onLog("[native] WARNING: matches_importer exited \(miRC); falling back to exhaustive_matcher")
+                        }
+                    }
+                } catch {
+                    if cancelToken.isCancelled { throw error }
+                    onLog("[native] WARNING: Vision pair retrieval failed (\(error.localizedDescription)); falling back to exhaustive_matcher")
+                }
+            }
+        }
+        if !usedVisionPairs {
+            let useSeq = (matcher == "sequential") || (matcher == "auto" && ordered && nFrames > 120)
+            let mCmd = useSeq ? "sequential_matcher" : "exhaustive_matcher"
+            onStatus("Matching features (\(caps.isMetal ? "Metal" : "CPU"))…")
+            var mArgs = [mCmd, "--database_path", dbURL.path]
+            if caps.isMetal { mArgs += ["--FeatureMatching.use_gpu", "1", "--FeatureMatching.guided_matching", "1"] }
+            let mRC = try runSubprocess(executable: colmapBin, arguments: mArgs, cancelToken: cancelToken, onLine: onLog)
+            guard mRC == 0 else { throw NativePipelineError.message("COLMAP \(mCmd) failed (\(mRC))") }
+        }
 
         let useGlobal = (backend == "colmap-metal" && caps.hasGlobal) || (backend == "auto" && caps.hasGlobal && glomap == nil)
         let useGlomap = !useGlobal && (backend == "glomap" || (backend == "auto" && glomap != nil))
@@ -824,7 +1101,7 @@ enum NativeCapturePipeline {
         guard mapRC == 0 else { throw NativePipelineError.message("\(tag) failed (\(mapRC))") }
         let reg = selectLargestSparseComponent(sparseDir: sparseDir)
         guard reg >= 2 else { throw NativePipelineError.message("\(tag) registered < 2 views (\(reg))") }
-        return (reg, tag)
+        return (reg, usedVisionPairs ? (tag + "+VisionPairs") : tag, minDistByName)
     }
 
     static func runNativePreparation(
@@ -913,6 +1190,8 @@ enum NativeCapturePipeline {
         let workDir: URL
         let nImgs: Int
         let ordered: Bool
+        var sharpnessByName: [String: Double] = [:]
+        var minFeatureDistByName: [String: Double] = [:]
         if isVideo {
             let res = try extractSharpVideoFrames(
                 videoURL: src, outDir: outDir, fps: preprocess.videoFPS,
@@ -927,6 +1206,7 @@ enum NativeCapturePipeline {
                 onStatus: onStatus, onLog: onLog
             )
             workDir = res.workDir; nImgs = res.imageCount; ordered = false
+            sharpnessByName = res.sharpnessByName
         }
 
         // 3. Turntable mode: mask BEFORE posing (CoreML BiRefNet or built-in Apple Vision)
@@ -1036,6 +1316,7 @@ enum NativeCapturePipeline {
                         ordered: ordered, maskPath: mPath,
                         cancelToken: cancelToken, onStatus: onStatus, onLog: onLog
                     )
+                    if !res.minDistByName.isEmpty { minFeatureDistByName = res.minDistByName }
                     if res.reg >= minRequired || preprocess.poseBackend != .auto {
                         regViews = res.reg; usedTag = res.tag; finalMasksDir = prePoseMasks; break
                     }
@@ -1131,7 +1412,9 @@ enum NativeCapturePipeline {
             datasetDir: workDir, depthsDir: depthsDir, depthMode: depthMode, masksDir: finalMasksDir,
             captureKind: kind, imageCount: nImgs, registeredViews: regViews,
             hasGravity: hasGravity, recommendOptPoses: false,
-            needsPythonNeuralFallback: false, fallbackReason: nil
+            needsPythonNeuralFallback: false, fallbackReason: nil,
+            sharpnessByName: sharpnessByName,
+            minFeatureDistByName: minFeatureDistByName
         )
     }
 }
