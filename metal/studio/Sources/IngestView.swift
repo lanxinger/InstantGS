@@ -124,8 +124,8 @@ struct PhotoArea: View {
             return Array(paths.indices)
         }()
         let pr = vm.probe
-        let hasMasks = (pr?.hasMasks == true) || !vm.preprocessedMasksDir.isEmpty
-        let masksDir = (vm.showMaskOverlay && pr != nil) ? vm.effectiveMasksDirForPreview(probe: pr!) : ""
+        let masksDir = pr.map { vm.effectiveMasksDirForPreview(probe: $0) } ?? ""
+        let hasMasks = !masksDir.isEmpty || (pr?.hasMasks == true && vm.captureMode == .object)
 
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -180,11 +180,14 @@ struct PhotoArea: View {
 
                 Spacer()
 
-                if hasMasks {
-                    Toggle("Mask Overlay", isOn: $vm.showMaskOverlay)
-                        .toggleStyle(.checkbox)
-                        .font(PlinthDesign.bodyFont(11))
-                        .controlSize(.small)
+                if !masksDir.isEmpty {
+                    PlinthSegmentedPicker(
+                        selection: $vm.maskPreviewMode,
+                        items: Array(MaskPreviewMode.allCases),
+                        label: { $0.rawValue },
+                        compact: true
+                    )
+                    .frame(width: 174)
                 }
 
                 if !vm.metricsHistory.isEmpty {
@@ -214,7 +217,8 @@ struct PhotoArea: View {
                                     masksDir: masksDir,
                                     isSelected: vm.selectedPhotoIndex == idx,
                                     longestSide: 320,
-                                    diagStatus: diag?.status
+                                    diagStatus: diag?.status,
+                                    maskPreviewMode: vm.maskPreviewMode
                                 )
                             }
                             .buttonStyle(.plain)
@@ -251,7 +255,7 @@ struct PhotoCard: View {
         let totalCount = hasDiag ? diags.count : paths.count
         let name = diag?.fileName ?? URL(fileURLWithPath: path).lastPathComponent
         let pr = vm.probe
-        let masksDir = (vm.showMaskOverlay && pr != nil) ? vm.effectiveMasksDirForPreview(probe: pr!) : ""
+        let masksDir = pr.map { vm.effectiveMasksDirForPreview(probe: $0) } ?? ""
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 4) {
@@ -290,9 +294,19 @@ struct PhotoCard: View {
                 masksDir: masksDir,
                 isSelected: false,
                 longestSide: 640,
-                diagStatus: diag?.status
+                diagStatus: diag?.status,
+                maskPreviewMode: vm.maskPreviewMode
             )
-            .id(path)
+            .id("\(path)|\(vm.maskPreviewMode.rawValue)")
+
+            if !masksDir.isEmpty {
+                PlinthSegmentedPicker(
+                    selection: $vm.maskPreviewMode,
+                    items: Array(MaskPreviewMode.allCases),
+                    label: { $0.rawValue },
+                    compact: true
+                )
+            }
 
             if let diag, let sym = diag.status.symbol {
                 Label(diag.statusTitle, systemImage: sym)
@@ -340,15 +354,102 @@ struct PhotoCard: View {
     }
 }
 
+/// Full-viewport pre-training inspector for inspecting photos, cutouts, and masks clearly.
+struct PreTrainingPhotoPreview: View {
+    @ObservedObject var vm: StudioViewModel
+    let index: Int
+
+    var body: some View {
+        let diags = vm.photoDiagnostics
+        let hasDiag = index < diags.count
+        let diag = hasDiag ? diags[index] : nil
+        let paths = vm.displayPhotoPaths
+        let path = diag?.imagePath ?? paths[min(index, max(0, paths.count - 1))]
+        let totalCount = hasDiag ? diags.count : paths.count
+        let name = diag?.fileName ?? URL(fileURLWithPath: path).lastPathComponent
+        let pr = vm.probe
+        let masksDir = pr.map { vm.effectiveMasksDirForPreview(probe: $0) } ?? ""
+
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button("Previous Photo", systemImage: "chevron.left") {
+                    vm.stepPhoto(-1)
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(PlinthIconButtonStyle(size: 26))
+                .help("Previous photo (⌘←)")
+
+                Button("Next Photo", systemImage: "chevron.right") {
+                    vm.stepPhoto(1)
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(PlinthIconButtonStyle(size: 26))
+                .help("Next photo (⌘→)")
+
+                Text(name)
+                    .font(PlinthDesign.bodyMediumFont(12))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Text("\(index + 1) of \(totalCount)")
+                    .font(PlinthDesign.monoFont(11))
+                    .foregroundStyle(.white.opacity(0.55))
+
+                Spacer()
+
+                if !masksDir.isEmpty {
+                    PlinthSegmentedPicker(
+                        selection: $vm.maskPreviewMode,
+                        items: Array(MaskPreviewMode.allCases),
+                        label: { $0.rawValue },
+                        compact: true
+                    )
+                    .frame(width: 186)
+                }
+
+                Button("Close Preview", systemImage: "xmark") {
+                    vm.selectPhoto(nil)
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(PlinthIconButtonStyle(size: 26))
+                .keyboardShortcut(.cancelAction)
+                .help("Close preview")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.black.opacity(0.32))
+
+            GeometryReader { _ in
+                FastThumbnailTile(
+                    path: path,
+                    masksDir: masksDir,
+                    isSelected: false,
+                    longestSide: 1400,
+                    diagStatus: diag?.status,
+                    maskPreviewMode: vm.maskPreviewMode,
+                    contentMode: .fit,
+                    aspectRatio: nil
+                )
+                .padding(18)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .background(PlinthDesign.viewportBackground)
+    }
+}
+
 struct FastThumbnailTile: View {
     let path: String
     let masksDir: String
     let isSelected: Bool
     var longestSide: Int = 320
     var diagStatus: PhotoDiagnosticStatus? = nil
+    var maskPreviewMode: MaskPreviewMode = .photo
+    var contentMode: ContentMode = .fill
+    var aspectRatio: CGFloat? = 4 / 3
 
     @State private var image: CGImage?
-    @State private var maskImage: CGImage?
     @State private var loadedKey: String = ""
 
     private static let queue: OperationQueue = {
@@ -360,80 +461,162 @@ struct FastThumbnailTile: View {
     }()
 
     var body: some View {
-        Color.secondary.opacity(0.12)
-            .aspectRatio(4 / 3, contentMode: .fit)
-            .overlay {
-                if let image {
-                    Image(decorative: image, scale: 1)
-                        .resizable()
-                        .scaledToFill()
+        Group {
+            if let aspectRatio {
+                Color.secondary.opacity(0.12)
+                    .aspectRatio(aspectRatio, contentMode: .fit)
+                    .overlay { renderedImage }
+                    .clipShape(RoundedRectangle(cornerRadius: PlinthDesign.smallCornerRadius, style: .continuous))
+                    .overlay(alignment: .topTrailing) { diagBadge }
+                    .overlay { selectionBorder }
+            } else {
+                ZStack {
+                    renderedImage
                 }
-                if let maskImage {
-                    Image(decorative: maskImage, scale: 1)
-                        .resizable()
-                        .scaledToFill()
-                        .colorMultiply(Color(red: 0.15, green: 0.90, blue: 0.62))
-                        .opacity(0.38)
-                        .blendMode(.screen)
-                }
+                .clipShape(RoundedRectangle(cornerRadius: PlinthDesign.smallCornerRadius, style: .continuous))
+                .overlay(alignment: .topTrailing) { diagBadge }
             }
-            .overlay(alignment: .topTrailing) {
-                if let st = diagStatus, let sym = st.symbol {
-                    Image(systemName: sym)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(st.color)
-                        .padding(2)
-                        .background(Circle().fill(Color.black.opacity(0.65)))
-                        .padding(4)
-                }
+        }
+        .contentShape(Rectangle())
+        .task(id: "\(path)|\(masksDir)|\(longestSide)|\(maskPreviewMode.rawValue)") {
+            let p = path
+            let md = masksDir
+            let maxPx = longestSide
+            let mode = maskPreviewMode
+            let key = "\(p)|\(md)|\(maxPx)|\(mode.rawValue)"
+            if loadedKey != key {
+                image = nil
             }
-            .clipShape(RoundedRectangle(cornerRadius: PlinthDesign.smallCornerRadius, style: .continuous))
-            .overlay {
-                if isSelected {
-                    RoundedRectangle(cornerRadius: PlinthDesign.smallCornerRadius, style: .continuous)
-                        .strokeBorder(PlinthDesign.purple, lineWidth: 3)
-                } else if maskImage != nil {
-                    RoundedRectangle(cornerRadius: PlinthDesign.smallCornerRadius, style: .continuous)
-                        .strokeBorder(PlinthDesign.teal.opacity(0.75), lineWidth: 1.5)
-                }
-            }
-            .contentShape(Rectangle())
-            .task(id: "\(path)|\(masksDir)|\(longestSide)") {
-                let p = path
-                let md = masksDir
-                let maxPx = longestSide
-                let key = "\(p)|\(md)|\(maxPx)"
-                if loadedKey != key {
-                    image = nil
-                    maskImage = nil
-                }
-                let loaded = await withCheckedContinuation { (cont: CheckedContinuation<(CGImage?, CGImage?), Never>) in
-                    Self.queue.addOperation {
-                        let base = Self.loadCGThumb(path: p, maxPixel: maxPx)
-                        var mThumb: CGImage? = nil
-                        if !md.isEmpty {
-                            let url = URL(fileURLWithPath: p)
-                            let stem = url.deletingPathExtension().lastPathComponent
-                            let name = url.lastPathComponent
-                            let fm = FileManager.default
-                            let cands = [
-                                "\(md)/\(stem).png",
-                                "\(md)/\(name).png",
-                                "\(md)/\(stem).jpg",
-                                "\(md)/\(name)",
-                            ]
-                            if let mPath = cands.first(where: { fm.isReadableFile(atPath: $0) }) {
-                                mThumb = Self.loadCGThumb(path: mPath, maxPixel: maxPx)
-                            }
-                        }
-                        cont.resume(returning: (base, mThumb))
+            let loaded = await withCheckedContinuation { (cont: CheckedContinuation<CGImage?, Never>) in
+                Self.queue.addOperation {
+                    if md.isEmpty || mode == .photo {
+                        cont.resume(returning: Self.loadCGThumb(path: p, maxPixel: maxPx))
+                        return
                     }
+                    let mPath = Self.resolveMaskPath(imagePath: p, masksDir: md)
+                    let mThumb = mPath.flatMap { Self.loadCGThumb(path: $0, maxPixel: maxPx) }
+                    if mode == .mask {
+                        cont.resume(returning: mThumb ?? Self.loadCGThumb(path: p, maxPixel: maxPx))
+                        return
+                    }
+                    // .cutout
+                    guard let base = Self.loadCGThumb(path: p, maxPixel: maxPx) else {
+                        cont.resume(returning: nil)
+                        return
+                    }
+                    guard let mThumb else {
+                        cont.resume(returning: base)
+                        return
+                    }
+                    cont.resume(returning: Self.compositeCutout(image: base, mask: mThumb) ?? base)
                 }
-                guard !Task.isCancelled else { return }
-                loadedKey = key
-                image = loaded.0
-                maskImage = loaded.1
             }
+            guard !Task.isCancelled else { return }
+            loadedKey = key
+            image = loaded
+        }
+    }
+
+    @ViewBuilder
+    private var renderedImage: some View {
+        if let image {
+            Image(decorative: image, scale: 1)
+                .resizable()
+                .aspectRatio(contentMode: contentMode)
+        }
+    }
+
+    @ViewBuilder
+    private var diagBadge: some View {
+        if let st = diagStatus, let sym = st.symbol {
+            Image(systemName: sym)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(st.color)
+                .padding(2)
+                .background(Circle().fill(Color.black.opacity(0.65)))
+                .padding(4)
+        }
+    }
+
+    @ViewBuilder
+    private var selectionBorder: some View {
+        if isSelected {
+            RoundedRectangle(cornerRadius: PlinthDesign.smallCornerRadius, style: .continuous)
+                .strokeBorder(PlinthDesign.purple, lineWidth: 3)
+        }
+    }
+
+    private static func resolveMaskPath(imagePath: String, masksDir: String) -> String? {
+        let url = URL(fileURLWithPath: imagePath)
+        let stem = url.deletingPathExtension().lastPathComponent
+        let name = url.lastPathComponent
+        let fm = FileManager.default
+        let cands = [
+            "\(masksDir)/\(stem).png",
+            "\(masksDir)/\(name).png",
+            "\(masksDir)/\(stem).jpg",
+            "\(masksDir)/\(name)",
+        ]
+        return cands.first(where: { fm.isReadableFile(atPath: $0) })
+    }
+
+    private static func compositeCutout(image: CGImage, mask: CGImage) -> CGImage? {
+        let w = image.width
+        let h = image.height
+        guard w > 0, h > 0 else { return nil }
+        let count = w * h
+
+        var rgba = [UInt8](repeating: 0, count: count * 4)
+        guard let imgCtx = CGContext(
+            data: &rgba,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else { return nil }
+        imgCtx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        var gray = [UInt8](repeating: 255, count: count)
+        guard let maskCtx = CGContext(
+            data: &gray,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue).rawValue
+        ) else { return nil }
+        maskCtx.interpolationQuality = .medium
+        maskCtx.draw(mask, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let cell = max(8, min(w, h) / 22)
+        for y in 0..<h {
+            let cy = (y / cell) & 1
+            let row = y * w
+            for x in 0..<w {
+                let i = row + x
+                let a = Int(gray[i])
+                if a >= 254 { continue }
+                let light = (((x / cell) & 1) ^ cy) == 0
+                let bgR = light ? 38 : 27
+                let bgG = light ? 44 : 31
+                let bgB = light ? 52 : 36
+                let off = i * 4
+                if a <= 1 {
+                    rgba[off] = UInt8(bgR)
+                    rgba[off + 1] = UInt8(bgG)
+                    rgba[off + 2] = UInt8(bgB)
+                } else {
+                    let inv = 255 - a
+                    rgba[off] = UInt8((Int(rgba[off]) * a + bgR * inv + 127) / 255)
+                    rgba[off + 1] = UInt8((Int(rgba[off + 1]) * a + bgG * inv + 127) / 255)
+                    rgba[off + 2] = UInt8((Int(rgba[off + 2]) * a + bgB * inv + 127) / 255)
+                }
+            }
+        }
+        return imgCtx.makeImage()
     }
 
     private static func loadCGThumb(path: String, maxPixel: Int) -> CGImage? {

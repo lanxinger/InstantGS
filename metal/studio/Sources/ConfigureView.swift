@@ -69,7 +69,7 @@ struct ConfigureInspectorView: View {
                                             : "Uses full background to align photos, then masks during training.")
                                 )
 
-                                HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 6) {
                                     Button {
                                         vm.runBiRefNetAutoMaskOnly()
                                     } label: {
@@ -77,14 +77,21 @@ struct ConfigureInspectorView: View {
                                             ? "Generating Masks…"
                                             : (hasMasks ? "Regenerate Masks" : "Preview Masks")
                                         Text(title)
+                                            .frame(maxWidth: .infinity)
                                     }
                                     .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                                     .disabled(vm.isPreprocessing || pr?.isVideo == true || vm.snapshot.isLiveTraining || vm.isRunningTraining || vm.isLoadingScene)
 
                                     if hasMasks {
-                                        let badgeText = vm.lastMaskBackendLabel.isEmpty ? "Masks ready" : vm.lastMaskBackendLabel
-                                        PlinthBadge(text: badgeText, icon: "checkmark.circle.fill", color: PlinthDesign.success)
+                                        let readyText = vm.lastMaskBackendLabel.isEmpty
+                                            ? "Masks ready"
+                                            : "Masks ready (\(vm.lastMaskBackendLabel))"
+                                        Label(readyText, systemImage: "checkmark.circle.fill")
+                                            .font(PlinthDesign.bodyFont(11))
+                                            .foregroundStyle(PlinthDesign.success)
                                     }
+
+                                    biRefNetDownloadControl
                                 }
                             }
                             .padding(.top, 2)
@@ -406,8 +413,14 @@ struct ConfigureInspectorView: View {
                 HStack(spacing: 6) {
                     TextField("BiRefNet CoreML .mlpackage (optional)", text: $vm.preprocess.maskCoremlPath)
                         .plinthTextFieldStyle(compact: true)
+                        .onChange(of: vm.preprocess.maskCoremlPath) { _, _ in
+                            vm.refreshBiRefNetAvailability()
+                        }
                     Button("Choose…") { vm.pickCoreMLModel(forMask: true) }
                         .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
+                }
+                if !vm.hasBiRefNetCoreML || vm.isDownloadingBiRefNet {
+                    biRefNetDownloadControl
                 }
             }
             if vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true {
@@ -708,6 +721,44 @@ struct ConfigureInspectorView: View {
                 }
                 .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
             }
+        }
+    }
+
+    @ViewBuilder
+    private var biRefNetDownloadControl: some View {
+        if vm.isDownloadingBiRefNet {
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: min(max(vm.biRefNetDownloadProgress, 0), 1))
+                    .tint(PlinthDesign.purple)
+                HStack(spacing: 6) {
+                    Text(vm.biRefNetDownloadStatus.isEmpty ? "Downloading BiRefNet CoreML…" : vm.biRefNetDownloadStatus)
+                        .font(PlinthDesign.bodyFont(10.5))
+                        .foregroundStyle(PlinthDesign.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer()
+                    Button("Cancel") {
+                        vm.cancelBiRefNetDownload()
+                    }
+                    .buttonStyle(PlinthToolbarButtonStyle())
+                }
+            }
+        } else if !vm.hasBiRefNetCoreML {
+            VStack(alignment: .leading, spacing: 3) {
+                Button {
+                    vm.downloadBiRefNetCoreML()
+                } label: {
+                    Label("Download BiRefNet CoreML (\(NativeCoreMLRunner.biRefNetArchiveSizeMB) MB)", systemImage: "arrow.down.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
+                .disabled(vm.isPreprocessing)
+                gossamerNote("Optional — uses Apple Vision until downloaded.")
+            }
+        } else {
+            Label("BiRefNet CoreML ready", systemImage: "cpu")
+                .font(PlinthDesign.bodyFont(10.5))
+                .foregroundStyle(PlinthDesign.secondaryText)
         }
     }
 

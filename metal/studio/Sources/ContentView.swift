@@ -134,9 +134,17 @@ private struct SceneArea: View {
     @ObservedObject var vm: StudioViewModel
 
     var body: some View {
+        let maxCount = !vm.photoDiagnostics.isEmpty ? vm.photoDiagnostics.count : vm.displayPhotoPaths.count
+        let selectedIdx: Int? = {
+            if let idx = vm.selectedPhotoIndex, idx >= 0, idx < maxCount { return idx }
+            return nil
+        }()
+
         ZStack {
             if vm.hasScene {
                 MetalViewportView(vm: vm)
+            } else if let idx = selectedIdx, !vm.isLoadingScene && !vm.isPreprocessing {
+                PreTrainingPhotoPreview(vm: vm, index: idx)
             } else {
                 PlinthDesign.viewportBackground
                     .overlay {
@@ -158,8 +166,7 @@ private struct SceneArea: View {
             }
         }
         .overlay(alignment: .bottomLeading) {
-            let maxCount = !vm.photoDiagnostics.isEmpty ? vm.photoDiagnostics.count : vm.displayPhotoPaths.count
-            if let idx = vm.selectedPhotoIndex, idx >= 0, idx < maxCount {
+            if vm.hasScene, let idx = selectedIdx {
                 PhotoCard(vm: vm, index: idx)
                     .padding(10)
             }
