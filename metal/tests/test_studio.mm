@@ -82,6 +82,8 @@ int main() {
             check([eng startTrainingWithConfig:cfg error:&err],
                   err ? [err.localizedDescription UTF8String] : "startTraining failed");
             check(eng.isLiveTraining, "engine must report live training");
+            NSArray<NSString*>* livePaths = [eng trainViewImagePaths];
+            check(livePaths.count > 0, "trainViewImagePaths must be non-empty during live training");
 
             IGSTrainingSnapshot* snap = [eng stepTraining:100];
             check(snap.isFinished && snap.iteration == 100, "should reach iter 100");
@@ -164,6 +166,8 @@ int main() {
             // 7. Live -> Edit handoff + edit operations + undo/redo + GPU Morton decimation
             check([eng handoffLiveToEdit:&err], err ? [err.localizedDescription UTF8String] : "handoff failed");
             check(eng.isEditing && !eng.isLiveTraining, "must be in Edit mode after handoff");
+            check([eng trainViewImagePaths].count == livePaths.count,
+                  "trainViewImagePaths must be preserved after handoffLiveToEdit");
 
             IGSSceneBounds* b0 = [eng sceneBounds];
             [eng autoLevelPCA];

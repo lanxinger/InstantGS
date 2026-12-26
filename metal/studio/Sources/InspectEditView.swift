@@ -1,34 +1,180 @@
 import SwiftUI
 
+struct ReadySidebarView: View {
+    @ObservedObject var vm: StudioViewModel
+
+    var body: some View {
+        let s = vm.snapshot
+        let isOpenedScene = (vm.probe?.isTrainedScene == true)
+
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(isOpenedScene ? (s.sceneName.isEmpty ? "Scene Ready" : s.sceneName) : "Your splat is ready")
+                    .font(.title2.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                let camCount = max(Int(s.cameraCount), vm.displayPhotoPaths.count)
+                if camCount > 0 && !isOpenedScene {
+                    Text("\(Int(s.aliveCount).formatted()) splats from \(camCount.formatted()) photos")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("\(Int(s.aliveCount).formatted()) splats")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Picker("Panel", selection: $vm.readyTab) {
+                ForEach(ReadySidebarTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            switch vm.readyTab {
+            case .summary:
+                summaryContent
+            case .edit:
+                InspectEditInspectorView(vm: vm)
+            case .export:
+                ExportStudioInspectorView(vm: vm)
+            }
+        }
+        .padding(18)
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    @ViewBuilder
+    private var summaryContent: some View {
+        let s = vm.snapshot
+        let isOpenedScene = (vm.probe?.isTrainedScene == true)
+
+        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 6) {
+            if let e = vm.evalResult {
+                detailGridRow("Photo match", String(format: "%.2f dB", e.trainPSNR))
+                detailGridRow("Train SSIM", String(format: "%.4f", e.trainSSIM))
+                if e.testViews > 0 {
+                    detailGridRow("Test PSNR", String(format: "%.2f dB", e.testPSNR))
+                    detailGridRow("Test SSIM", String(format: "%.4f", e.testSSIM))
+                }
+            } else if s.psnr > 0 {
+                detailGridRow("Photo match", String(format: "%.1f dB", s.psnr))
+            }
+            if let lastEval = vm.evalCurveHistory.last, vm.evalResult == nil {
+                detailGridRow("Test PSNR", String(format: "%.2f dB", lastEval.testPSNR))
+                detailGridRow("Test SSIM", String(format: "%.4f", lastEval.testSSIM))
+            }
+            detailGridRow("SH degree", "L\(s.shDegree)")
+            if s.elapsedSec > 0 {
+                detailGridRow("Time", Duration.seconds(s.elapsedSec).formatted(.units(allowed: [.minutes, .seconds], width: .abbreviated)))
+            }
+            detailGridRow("Memory", String(format: "%.0f MB", s.memoryMB))
+        }
+        .font(.callout)
+
+        if s.isLiveTraining {
+            Button {
+                vm.runEvaluation()
+            } label: {
+                HStack {
+                    if vm.isEvaluating { ProgressView().controlSize(.small) }
+                    Text(vm.isEvaluating ? "Evaluating…" : "Evaluate Train / Test")
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .controlSize(.small)
+            .disabled(vm.isEvaluating)
+        }
+
+        HStack(spacing: 8) {
+            if !vm.metricsHistory.isEmpty {
+                Toggle("Charts", isOn: $vm.showChartsStrip)
+                    .toggleStyle(.checkbox)
+            }
+            Spacer()
+            Toggle("Logs", isOn: $vm.showLogDrawer)
+                .toggleStyle(.checkbox)
+        }
+        .font(.callout)
+
+        Spacer()
+
+        gossamerNote("Click a photo to look through it. Drag to orbit, pinch to zoom, scroll to pan.")
+
+        VStack(spacing: 8) {
+            Button {
+                vm.readyTab = .export
+            } label: {
+                Text("Export…")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.blue)
+            .keyboardShortcut(.defaultAction)
+
+            Button {
+                if s.isLiveTraining {
+                    vm.handoffToEdit()
+                } else {
+                    vm.readyTab = .edit
+                }
+            } label: {
+                Text("Edit Scene")
+                    .frame(maxWidth: .infinity)
+            }
+            .disabled(vm.isProcessingEdit)
+
+            if !isOpenedScene {
+                Button {
+                    vm.changeSettings()
+                } label: {
+                    Text("Change Settings and Redo")
+                        .frame(maxWidth: .infinity)
+                }
+            }
+
+            Button {
+                vm.startOver()
+            } label: {
+                Text("New Splat")
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .controlSize(.large)
+    }
+}
+
 struct InspectEditInspectorView: View {
     @ObservedObject var vm: StudioViewModel
+    @State private var showBoxCrop = false
+    @State private var showSphereCrop = false
 
     var body: some View {
         let isEditing = vm.snapshot.isEditing
 
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 12) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if vm.snapshot.isLiveTraining {
-                        inspectorCard("Edit Mode Locked", icon: "lock.fill") {
-                            Text("Hand off the live training session to Edit Scene to bake the 3D Mip filter and enable cropping, leveling, and GPU decimation.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 8) {
+                            gossamerNote("Hand off the live session to bake the 3D Mip filter and enable cropping, leveling, and decimation.")
                             Button {
                                 vm.handoffToEdit()
                             } label: {
-                                Label("Hand Off to Edit Scene", systemImage: "arrow.right.circle.fill")
+                                Text("Hand Off to Edit Scene")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(Color.igsAccent)
-                            .foregroundStyle(.black)
-                            .controlSize(.regular)
+                            .tint(.blue)
+                            .disabled(vm.isProcessingEdit)
                         }
+                        Divider()
                     }
 
-                    // Viewport display
-                    inspectorCard("Viewport Controls", icon: "eye") {
+                    // Viewport
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Display")
+                            .font(.headline)
                         HStack {
                             Text("Splat Scale")
                                 .font(.caption)
@@ -61,17 +207,15 @@ struct InspectEditInspectorView: View {
                         }
                     }
 
-                    // Scene transform
-                    inspectorCard("Transform & Level", icon: "move.3d") {
+                    Divider()
+
+                    // Transform & Level
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Transform")
+                            .font(.headline)
                         HStack(spacing: 8) {
-                            Button { vm.autoLevel() } label: {
-                                Label("Auto-Level", systemImage: "level")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            Button { vm.recenter() } label: {
-                                Label("Recenter", systemImage: "dot.scope")
-                                    .frame(maxWidth: .infinity)
-                            }
+                            Button("Auto-Level") { vm.autoLevel() }.frame(maxWidth: .infinity)
+                            Button("Recenter") { vm.recenter() }.frame(maxWidth: .infinity)
                         }
                         .controlSize(.small)
                         .disabled(!isEditing)
@@ -92,58 +236,61 @@ struct InspectEditInspectorView: View {
                         .disabled(!isEditing)
                     }
 
-                    // Box crop
-                    inspectorCard("AABB Box Crop", icon: "crop") {
-                        let pad = max(0.5, vm.bounds.extent * 0.15)
-                        axisSlider("X min", value: $vm.cropMinX, range: (vm.bounds.minX - pad)...vm.bounds.maxX)
-                        axisSlider("X max", value: $vm.cropMaxX, range: vm.bounds.minX...(vm.bounds.maxX + pad))
-                        axisSlider("Y min", value: $vm.cropMinY, range: (vm.bounds.minY - pad)...vm.bounds.maxY)
-                        axisSlider("Y max", value: $vm.cropMaxY, range: vm.bounds.minY...(vm.bounds.maxY + pad))
-                        axisSlider("Z min", value: $vm.cropMinZ, range: (vm.bounds.minZ - pad)...vm.bounds.maxZ)
-                        axisSlider("Z max", value: $vm.cropMaxZ, range: vm.bounds.minZ...(vm.bounds.maxZ + pad))
-                        Picker("", selection: $vm.keepInsideBox) {
-                            Text("Keep Inside").tag(true)
-                            Text("Delete Inside").tag(false)
-                        }
-                        .pickerStyle(.segmented)
-                        Button {
-                            vm.applyBoxCrop()
-                        } label: {
-                            Label("Apply Box Crop", systemImage: "scissors")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .controlSize(.small)
-                        .disabled(!isEditing)
-                    }
+                    Divider()
 
-                    // Sphere crop
-                    inspectorCard("Sphere Crop", icon: "circle.dashed") {
-                        axisSlider("Radius", value: $vm.sphereRadius, range: 0.05...max(0.5, vm.bounds.extent * 1.2))
-                        Picker("", selection: $vm.keepInsideSphere) {
-                            Text("Keep Inside").tag(true)
-                            Text("Delete Inside").tag(false)
-                        }
-                        .pickerStyle(.segmented)
-                        Button {
-                            vm.applySphereCrop()
-                        } label: {
-                            Label("Apply Sphere Crop", systemImage: "scissors")
+                    DisclosureGroup("AABB Box Crop", isExpanded: $showBoxCrop) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            let pad = max(0.5, vm.bounds.extent * 0.15)
+                            axisSlider("X min", value: $vm.cropMinX, range: (vm.bounds.minX - pad)...vm.bounds.maxX)
+                            axisSlider("X max", value: $vm.cropMaxX, range: vm.bounds.minX...(vm.bounds.maxX + pad))
+                            axisSlider("Y min", value: $vm.cropMinY, range: (vm.bounds.minY - pad)...vm.bounds.maxY)
+                            axisSlider("Y max", value: $vm.cropMaxY, range: vm.bounds.minY...(vm.bounds.maxY + pad))
+                            axisSlider("Z min", value: $vm.cropMinZ, range: (vm.bounds.minZ - pad)...vm.bounds.maxZ)
+                            axisSlider("Z max", value: $vm.cropMaxZ, range: vm.bounds.minZ...(vm.bounds.maxZ + pad))
+                            Picker("", selection: $vm.keepInsideBox) {
+                                Text("Keep Inside").tag(true)
+                                Text("Delete Inside").tag(false)
+                            }
+                            .pickerStyle(.segmented)
+                            Button("Apply Box Crop") { vm.applyBoxCrop() }
                                 .frame(maxWidth: .infinity)
+                                .controlSize(.small)
+                                .disabled(!isEditing)
                         }
-                        .controlSize(.small)
-                        .disabled(!isEditing)
+                        .padding(.top, 6)
                     }
+                    .font(.subheadline.weight(.medium))
+
+                    DisclosureGroup("Sphere Crop", isExpanded: $showSphereCrop) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            axisSlider("Radius", value: $vm.sphereRadius, range: 0.05...max(0.5, vm.bounds.extent * 1.2))
+                            Picker("", selection: $vm.keepInsideSphere) {
+                                Text("Keep Inside").tag(true)
+                                Text("Delete Inside").tag(false)
+                            }
+                            .pickerStyle(.segmented)
+                            Button("Apply Sphere Crop") { vm.applySphereCrop() }
+                                .frame(maxWidth: .infinity)
+                                .controlSize(.small)
+                                .disabled(!isEditing)
+                        }
+                        .padding(.top, 6)
+                    }
+                    .font(.subheadline.weight(.medium))
+
+                    Divider()
 
                     // GPU Morton Decimation
-                    inspectorCard("GPU Morton Decimation", icon: "arrow.down.right.and.arrow.up.left") {
-                        infoRow("Current Splats", formatCount(Int(vm.snapshot.aliveCount)))
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Decimate")
+                            .font(.headline)
                         let maxT = max(1000, Int(vm.snapshot.aliveCount))
                         HStack {
-                            Text("Target")
+                            Text("Target splats")
                                 .font(.caption)
                             Spacer()
                             Text(formatCount(vm.decimateEditTarget))
-                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .font(.caption.monospacedDigit().weight(.medium))
                         }
                         Slider(
                             value: Binding(
@@ -153,49 +300,36 @@ struct InspectEditInspectorView: View {
                             in: 1000...Double(maxT),
                             step: max(500, Double(maxT) / 100.0)
                         )
-                        Button {
-                            vm.decimateInPlace()
-                        } label: {
-                            Label("Decimate Scene (GPU)", systemImage: "bolt")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .controlSize(.small)
-                        .disabled(!isEditing || vm.isProcessingEdit || vm.decimateEditTarget >= vm.snapshot.aliveCount)
+                        Button("Decimate Scene (GPU)") { vm.decimateInPlace() }
+                            .frame(maxWidth: .infinity)
+                            .controlSize(.small)
+                            .disabled(!isEditing || vm.isProcessingEdit || vm.decimateEditTarget >= vm.snapshot.aliveCount)
                     }
 
                     // History
-                    inspectorCard("History", icon: "clock.arrow.circlepath") {
-                        HStack(spacing: 8) {
-                            Button { vm.undo() } label: {
-                                Label("Undo", systemImage: "arrow.uturn.backward")
-                                    .frame(maxWidth: .infinity)
-                            }
+                    HStack(spacing: 8) {
+                        Button("Undo") { vm.undo() }
+                            .frame(maxWidth: .infinity)
                             .disabled(!vm.snapshot.canUndo)
-                            Button { vm.redo() } label: {
-                                Label("Redo", systemImage: "arrow.uturn.forward")
-                                    .frame(maxWidth: .infinity)
-                            }
+                        Button("Redo") { vm.redo() }
+                            .frame(maxWidth: .infinity)
                             .disabled(!vm.snapshot.canRedo)
-                        }
-                        .controlSize(.small)
                     }
+                    .controlSize(.small)
                 }
-                .padding(14)
+                .padding(.trailing, 2)
             }
+            .scrollBounceBehavior(.basedOnSize)
 
-            Divider()
             Button {
-                vm.stage = .export
+                vm.readyTab = .export
             } label: {
-                Label("Continue to Export Studio", systemImage: "square.and.arrow.up")
+                Text("Continue to Export…")
                     .frame(maxWidth: .infinity)
-                    .fontWeight(.semibold)
             }
             .buttonStyle(.borderedProminent)
-            .tint(Color.igsAccent)
-            .foregroundStyle(.black)
+            .tint(.blue)
             .controlSize(.large)
-            .padding(14)
         }
     }
 
@@ -204,12 +338,12 @@ struct InspectEditInspectorView: View {
         let hi = max(lo + 0.01, range.upperBound)
         return HStack(spacing: 8) {
             Text(label)
-                .font(.caption2)
+                .font(.caption)
                 .foregroundStyle(.secondary)
                 .frame(width: 40, alignment: .leading)
             Slider(value: value, in: lo...hi)
             Text(String(format: "%.2f", value.wrappedValue))
-                .font(.caption2.monospacedDigit())
+                .font(.caption.monospacedDigit())
                 .frame(width: 44, alignment: .trailing)
         }
     }

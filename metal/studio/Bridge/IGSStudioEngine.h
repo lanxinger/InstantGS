@@ -162,6 +162,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)handoffLiveToEdit:(NSError * _Nullable * _Nullable)error;
 - (void)setCompactFP16:(BOOL)enabled;
 - (void)closeScene;
+- (NSArray<NSString *> *)trainViewImagePaths;
 
 // Rendering & Camera
 // renderMode: 0 = RGB Splats, 1 = Turbo Depth

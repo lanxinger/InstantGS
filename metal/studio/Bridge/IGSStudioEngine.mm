@@ -540,7 +540,7 @@ bool tool_available(const char* name) {
     return false;
 }
 
-void collect_preview_images(const fs::path& dir, std::vector<std::string>& out, size_t max_count = 16) {
+void collect_preview_images(const fs::path& dir, std::vector<std::string>& out, size_t max_count = 512) {
     if (!fs::is_directory(dir) || out.size() >= max_count) return;
     std::vector<fs::path> imgs;
     for (const auto& e : fs::directory_iterator(dir)) {
@@ -890,7 +890,7 @@ void populate_transforms_probe(
             if ([frames isKindOfClass:[NSArray class]]) {
                 NSArray* arr = (NSArray*)frames;
                 res.viewCount = static_cast<NSInteger>(arr.count);
-                const size_t want = std::min<size_t>(arr.count, 16);
+                const size_t want = std::min<size_t>(arr.count, 512);
                 for (size_t i = 0; i < want; ++i) {
                     const size_t idx = (want == 1) ? 0 : (i * (arr.count - 1)) / (want - 1);
                     id f = arr[idx];
@@ -929,6 +929,7 @@ void populate_transforms_probe(
     std::array<double, 3> _orbitTarget;
     NSInteger _camIndex;
     std::vector<std::array<float, 2>> _trainPPs;
+    std::vector<std::string> _trainImagePaths;
     bool _useActiveTrainPP;
     bool _hasScene;
     bool _preferFP16;
@@ -1285,6 +1286,7 @@ void populate_transforms_probe(
         if (mf.cameras_extent <= 0.0) mf.cameras_extent = diag * 0.6;
         _model = std::move(mf);
         _trainPPs.clear();
+        _trainImagePaths.clear();
         _useActiveTrainPP = !_model.train_cameras.empty();
         _sceneName = p.filename().string();
         _outputDir = p.parent_path().string();
@@ -1423,9 +1425,12 @@ void populate_transforms_probe(
         }
         _model = std::move(mf);
         _trainPPs.clear();
+        _trainImagePaths.clear();
         _trainPPs.reserve(_live->scene().train_views.size());
+        _trainImagePaths.reserve(_live->scene().train_views.size());
         for (const auto& v : _live->scene().train_views) {
             _trainPPs.push_back({v.camera.cx_offset_frac, v.camera.cy_offset_frac});
+            _trainImagePaths.push_back(v.image_path);
         }
         _useActiveTrainPP = !_model.train_cameras.empty();
         _outputDir = _model.model_path;
@@ -1614,6 +1619,9 @@ void populate_transforms_probe(
     }
     _edit.clear();
     _model = igs::ModelFolder{};
+    _trainPPs.clear();
+    _trainImagePaths.clear();
+    _useActiveTrainPP = false;
     _cachedGTTex = nil;
     _cachedGTCamIndex = -1;
     _cachedGTW = 0;
@@ -1622,6 +1630,23 @@ void populate_transforms_probe(
     _sceneName.clear();
     _camIndex = 0;
     [self _syncAtomics];
+}
+
+- (NSArray<NSString *> *)trainViewImagePaths {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (_live) {
+        const auto& tv = _live->scene().train_views;
+        NSMutableArray<NSString*>* out = [NSMutableArray arrayWithCapacity:tv.size()];
+        for (const auto& v : tv) {
+            [out addObject:[NSString stringWithUTF8String:v.image_path.c_str()]];
+        }
+        return out;
+    }
+    NSMutableArray<NSString*>* out = [NSMutableArray arrayWithCapacity:_trainImagePaths.size()];
+    for (const auto& p : _trainImagePaths) {
+        [out addObject:[NSString stringWithUTF8String:p.c_str()]];
+    }
+    return out;
 }
 
 - (BOOL)renderToTexture:(id<MTLTexture>)texture

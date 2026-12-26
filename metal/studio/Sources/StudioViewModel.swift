@@ -14,6 +14,26 @@ extension IGSSceneBounds: @unchecked Sendable {}
 extension IGSMeshExportConfig: @unchecked Sendable {}
 extension IGSExportResult: @unchecked Sendable {}
 
+private final class SessionEpochBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64 = 0
+
+    func set(_ newValue: UInt64) -> UInt64 {
+        lock.lock()
+        value = newValue
+        let v = value
+        lock.unlock()
+        return v
+    }
+
+    func get() -> UInt64 {
+        lock.lock()
+        let v = value
+        lock.unlock()
+        return v
+    }
+}
+
 @MainActor
 final class StudioViewModel: ObservableObject {
     let engine: IGSStudioEngine
@@ -21,14 +41,19 @@ final class StudioViewModel: ObservableObject {
 
     // Navigation & layout
     @Published var stage: PipelineStage = .ingest
+    @Published var readyTab: ReadySidebarTab = .summary
+    @Published var showLiveExportSheet: Bool = false
     @Published var showLogDrawer: Bool = false
-    @Published var showChartsStrip: Bool = true
+    @Published var showChartsStrip: Bool = false
     @Published var statusMessage: String = "Ready"
     @Published var lastError: String?
 
     // Input & preprocessing
     @Published var selectedURL: URL?
     @Published var probe: IGSProbeResult?
+    @Published var selectedPhotoIndex: Int? = nil
+    @Published var showMaskOverlay: Bool = true
+    @Published var trainPhotoPaths: [String] = []
     @Published var localSamples: [LocalDatasetItem] = []
     @Published var preprocess = PreprocessOptions()
     @Published var isPreprocessing: Bool = false
@@ -54,6 +79,17 @@ final class StudioViewModel: ObservableObject {
     private var trainingEpoch: UInt64 = 0
     private var trainingSessionEpoch: UInt64 = 0
     private var trainingBatchInFlight: Bool = false
+    private let sessionEpochBox = SessionEpochBox()
+
+    @discardableResult
+    private func bumpSessionEpoch() -> UInt64 {
+        trainingSessionEpoch &+= 1
+        return sessionEpochBox.set(trainingSessionEpoch)
+    }
+
+    nonisolated private func currentLatestSessionEpoch() -> UInt64 {
+        sessionEpochBox.get()
+    }
 
     // Viewport state
     @Published var renderMode: Int = 0      // 0 = RGB, 1 = Depth
@@ -109,6 +145,91 @@ final class StudioViewModel: ObservableObject {
     }
 
     var hasScene: Bool { engine.hasScene }
+
+    var displayPhotoPaths: [String] {
+        !trainPhotoPaths.isEmpty ? trainPhotoPaths : (probe?.previewImagePaths ?? [])
+    }
+
+    var isWorkingPhase: Bool {
+        isLoadingScene || isPreprocessing || (snapshot.isLiveTraining && !snapshot.isFinished)
+    }
+
+    var isReadyPhase: Bool {
+        hasScene && !isLoadingScene && (hasFinishedTraining || snapshot.isFinished || snapshot.isEditing)
+    }
+
+    func selectPhoto(_ index: Int?) {
+        selectedPhotoIndex = index
+        if let i = index, hasScene, i >= 0, i < Int(snapshot.cameraCount) {
+            engine.jump(toCameraIndex: i)
+            snapshot = engine.currentSnapshot()
+            bumpViewport()
+        }
+    }
+
+    func stepPhoto(_ delta: Int) {
+        let count = max(displayPhotoPaths.count, Int(snapshot.cameraCount))
+        guard count > 0 else { return }
+        let cur = selectedPhotoIndex ?? (hasScene ? Int(snapshot.currentCameraIndex) : 0)
+        let next = ((cur + delta) % count + count) % count
+        selectPhoto(next)
+    }
+
+    func resetCameraOverview() {
+        selectedPhotoIndex = nil
+        if hasScene {
+            engine.resetCamera()
+            snapshot = engine.currentSnapshot()
+            bumpViewport()
+        }
+    }
+
+    func cancelWork() {
+        if isPreprocessing {
+            cancelPreprocess()
+        }
+        isLoadingScene = false
+        isRunningTraining = false
+        isEvaluating = false
+        showLiveExportSheet = false
+        trainingEpoch &+= 1
+        let cancelEpoch = bumpSessionEpoch()
+        let eng = engine
+        eng.closeScene()
+        workerQueue.async { [weak self] in
+            guard let self, cancelEpoch == self.currentLatestSessionEpoch() else { return }
+            eng.closeScene()
+        }
+        trainPhotoPaths = []
+        selectedPhotoIndex = nil
+        splitGT = false
+        hasFinishedTraining = false
+        snapshot = IGSTrainingSnapshot()
+        stage = .configure
+        statusMessage = "Ready"
+        bumpViewport()
+    }
+
+    func changeSettings() {
+        cancelWork()
+    }
+
+    func startOver() {
+        cancelWork()
+        inputEpoch &+= 1
+        selectedURL = nil
+        probe = nil
+        preprocessedDepthsDir = ""
+        preprocessedMasksDir = ""
+        evalResult = nil
+        metricsHistory = []
+        evalCurveHistory = []
+        lastRecordedEvalIter = 0
+        artifacts = []
+        lastError = nil
+        stage = .ingest
+        statusMessage = "Ready"
+    }
 
     func bumpViewport() {
         viewportRevision &+= 1
@@ -300,6 +421,13 @@ final class StudioViewModel: ObservableObject {
         exportSelection.baseName = url.deletingPathExtension().lastPathComponent
         preprocessedDepthsDir = ""
         preprocessedMasksDir = ""
+        trainPhotoPaths = []
+        selectedPhotoIndex = nil
+        hasFinishedTraining = false
+        evalResult = nil
+        metricsHistory = []
+        evalCurveHistory = []
+        lastRecordedEvalIter = 0
         params.depthsDir = ""
         params.masksDir = ""
 
@@ -317,6 +445,14 @@ final class StudioViewModel: ObservableObject {
         if pr.isTrainedScene {
             loadTrainedScene(url: url)
         } else {
+            if hasScene {
+                isRunningTraining = false
+                trainingEpoch &+= 1
+                bumpSessionEpoch()
+                engine.closeScene()
+                snapshot = IGSTrainingSnapshot()
+            }
+            splitGT = false
             stage = .configure
         }
     }
@@ -325,21 +461,24 @@ final class StudioViewModel: ObservableObject {
         isLoadingScene = true
         isRunningTraining = false
         trainingEpoch &+= 1
-        trainingSessionEpoch &+= 1
+        let loadEpoch = bumpSessionEpoch()
         lastError = nil
         statusMessage = "Opening \(url.lastPathComponent)..."
         let eng = engine
         workerQueue.async { [weak self] in
+            guard let self else { return }
+            if loadEpoch != self.currentLatestSessionEpoch() { return }
             var loadErr: String?
             do {
                 try eng.loadTrainedScene(atPath: url.path)
             } catch {
                 loadErr = error.localizedDescription
             }
+            if loadEpoch != self.currentLatestSessionEpoch() { return }
             let snap = eng.currentSnapshot()
             let b = eng.sceneBounds()
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, loadEpoch == self.trainingSessionEpoch else { return }
                 self.isLoadingScene = false
                 if loadErr == nil {
                     self.snapshot = snap
@@ -347,8 +486,11 @@ final class StudioViewModel: ObservableObject {
                     self.applyBounds(b)
                     self.hasFinishedTraining = true
                     self.splitGT = false
+                    self.trainPhotoPaths = []
+                    self.selectedPhotoIndex = nil
                     self.evalResult = nil
                     self.metricsHistory = []
+                    self.readyTab = .summary
                     self.stage = .edit
                     self.statusMessage = "Opened \(url.lastPathComponent) (\(formatCount(Int(snap.gaussianCount))) splats)"
                     self.log(.success, self.statusMessage)
@@ -830,7 +972,7 @@ final class StudioViewModel: ObservableObject {
         isLoadingScene = true
         isRunningTraining = false
         trainingEpoch &+= 1
-        trainingSessionEpoch &+= 1
+        let startEpoch = bumpSessionEpoch()
         hasFinishedTraining = false
         evalResult = nil
         metricsHistory = []
@@ -888,19 +1030,26 @@ final class StudioViewModel: ObservableObject {
 
         let eng = engine
         workerQueue.async { [weak self] in
+            guard let self else { return }
+            if startEpoch != self.currentLatestSessionEpoch() { return }
             var startErr: String?
             do {
                 try eng.startTraining(with: cfg)
             } catch {
                 startErr = error.localizedDescription
             }
+            if startEpoch != self.currentLatestSessionEpoch() { return }
             let snap = eng.currentSnapshot()
+            let photoPaths = eng.trainViewImagePaths()
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, startEpoch == self.trainingSessionEpoch else { return }
                 self.isLoadingScene = false
                 if startErr == nil {
                     self.snapshot = snap
                     self.compactFP16 = snap.compactFP16
+                    self.trainPhotoPaths = photoPaths
+                    self.selectedPhotoIndex = nil
+                    self.readyTab = .summary
                     self.exportSelection.outputDir = cfg.outputDir
                     self.isRunningTraining = true
                     self.log(.success, "Live training started (\(cfg.iterations) iters, \(snap.cameraCount) cameras, \(formatCount(Int(snap.gaussianCount))) initial pts)")
@@ -1057,7 +1206,7 @@ final class StudioViewModel: ObservableObject {
         }
         isRunningTraining = false
         trainingEpoch &+= 1
-        trainingSessionEpoch &+= 1
+        bumpSessionEpoch()
         isProcessingEdit = true
         statusMessage = "Handing off to Edit Scene..."
         let eng = engine
@@ -1070,6 +1219,7 @@ final class StudioViewModel: ObservableObject {
             }
             let snap = eng.currentSnapshot()
             let b = eng.sceneBounds()
+            let photoPaths = eng.trainViewImagePaths()
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isProcessingEdit = false
@@ -1077,8 +1227,10 @@ final class StudioViewModel: ObservableObject {
                     self.snapshot = snap
                     self.compactFP16 = snap.compactFP16
                     self.splitGT = false
+                    self.trainPhotoPaths = photoPaths
                     self.applyBounds(b)
                     self.hasFinishedTraining = true
+                    self.readyTab = .edit
                     self.stage = .edit
                     self.statusMessage = "Editing \(formatCount(Int(snap.aliveCount))) splats"
                     self.log(.success, "Handed off live session to Edit Scene (3D Mip & 2DGS baked)")

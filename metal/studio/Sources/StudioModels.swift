@@ -51,6 +51,14 @@ enum PipelineStage: String, CaseIterable, Identifiable {
     }
 }
 
+enum ReadySidebarTab: String, CaseIterable, Identifiable {
+    case summary = "Summary"
+    case edit = "Edit"
+    case export = "Export"
+
+    var id: String { rawValue }
+}
+
 enum TrainingPreset: String, CaseIterable, Identifiable {
     case fastPreview
     case balanced3DGS
@@ -413,11 +421,11 @@ struct LocalDatasetItem: Identifiable {
 }
 
 extension Color {
-    static let igsAccent = Color(red: 0.28, green: 0.88, blue: 0.74)
-    static let igsAccentBlue = Color(red: 0.26, green: 0.70, blue: 0.98)
-    static let igsSurface = Color(nsColor: .controlBackgroundColor).opacity(0.55)
-    static let igsCard = Color.white.opacity(0.055)
-    static let igsCardBorder = Color.white.opacity(0.10)
+    static let igsAccent = Color.accentColor
+    static let igsAccentBlue = Color.blue
+    static let igsSurface = Color(nsColor: .controlBackgroundColor)
+    static let igsCard = Color(nsColor: .controlBackgroundColor)
+    static let igsCardBorder = Color(nsColor: .separatorColor).opacity(0.6)
 }
 
 func formatBytes(_ bytes: UInt64) -> String {

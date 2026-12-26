@@ -9,7 +9,6 @@ struct MetalViewportView: View {
     var body: some View {
         ZStack {
             MetalViewportRepresentable(vm: vm)
-                .ignoresSafeArea()
 
             // Draggable Split-GT divider handle
             if vm.splitGT && vm.snapshot.splitGTAvailable && vm.renderMode == 0 {
@@ -19,16 +18,15 @@ struct MetalViewportView: View {
                         Rectangle()
                             .fill(Color.white.opacity(0.85))
                             .frame(width: 2)
-                            .shadow(color: .black.opacity(0.6), radius: 3)
+                            .shadow(color: .black.opacity(0.55), radius: 2)
                         Circle()
-                            .fill(.ultraThinMaterial)
-                            .frame(width: 28, height: 28)
+                            .fill(.regularMaterial)
+                            .frame(width: 26, height: 26)
                             .overlay(
                                 Image(systemName: "arrow.left.and.right")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(.white)
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.primary)
                             )
-                            .overlay(Circle().stroke(Color.white.opacity(0.45), lineWidth: 1))
                     }
                     .position(x: x, y: geo.size.height * 0.5)
                     .gesture(
@@ -40,183 +38,88 @@ struct MetalViewportView: View {
                             }
                     )
 
-                    // Left / Right labels
                     HStack {
-                        pillLabel("Ground Truth")
+                        Text("Ground Truth")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.regularMaterial, in: Capsule())
                         Spacer()
-                        pillLabel("InstantGS Render")
+                        Text("Render")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.regularMaterial, in: Capsule())
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 52)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 12)
                     .allowsHitTesting(false)
                 }
             }
-
-            // Top-left live status badge
-            VStack {
-                HStack {
-                    topBadge
-                    Spacer()
-                    if vm.isLoadingScene || vm.isProcessingEdit {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text(vm.statusMessage)
-                                .font(.caption.weight(.medium))
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
-                    }
+        }
+        .background(Color.black)
+        .overlay(alignment: .topLeading) {
+            if vm.isLoadingScene || vm.isProcessingEdit {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(vm.statusMessage)
+                        .font(.callout)
                 }
-                .padding(12)
-                Spacer()
-                bottomHUD
-                    .padding(.bottom, 14)
-                    .padding(.horizontal, 14)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                .padding(10)
             }
         }
-        .background(Color(red: 0.05, green: 0.06, blue: 0.08))
-    }
-
-    private func pillLabel(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(.white.opacity(0.92))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(.black.opacity(0.55), in: Capsule())
-    }
-
-    private var topBadge: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(vm.isRunningTraining ? Color.igsAccent : Color.igsAccentBlue)
-                .frame(width: 7, height: 7)
-                .shadow(color: vm.isRunningTraining ? .igsAccent : .clear, radius: 4)
-            Text("Metal 4.1")
-                .font(.caption.weight(.semibold))
-            Text("·")
-                .foregroundStyle(.secondary)
-            Text(vm.engine.deviceName)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        .overlay(alignment: .topTrailing) {
             if vm.hasScene {
-                Text("·")
-                    .foregroundStyle(.secondary)
-                Text("\(formatCount(Int(vm.snapshot.aliveCount))) splats")
-                    .font(.caption.monospacedDigit().weight(.medium))
-                if vm.frameMs > 0 {
-                    Text("·")
-                        .foregroundStyle(.secondary)
-                    Text(String(format: "%.1f ms", vm.frameMs))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(Color.igsAccent)
-                }
-            }
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
-    }
+                HStack(spacing: 6) {
+                    Picker("View", selection: $vm.renderMode) {
+                        Text("RGB").tag(0)
+                        Text("Depth").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 104)
+                    .onChange(of: vm.renderMode) { _, _ in vm.bumpViewport() }
 
-    private var bottomHUD: some View {
-        HStack(spacing: 10) {
-            // Render mode
-            Picker("", selection: $vm.renderMode) {
-                Label("RGB", systemImage: "photo").tag(0)
-                Label("Depth", systemImage: "waveform.path.ecg.rectangle").tag(1)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 132)
-            .onChange(of: vm.renderMode) { _, _ in vm.bumpViewport() }
+                    if vm.snapshot.splitGTAvailable {
+                        Toggle("Split GT", isOn: $vm.splitGT)
+                            .toggleStyle(.button)
+                            .help("Compare against Ground Truth (⌘G)")
+                            .onChange(of: vm.splitGT) { _, _ in vm.bumpViewport() }
+                    }
 
-            Divider().frame(height: 18)
+                    if !vm.snapshot.isLiveTraining {
+                        Button(vm.compactFP16 ? "FP16" : "FP32") {
+                            vm.toggleFP16()
+                        }
+                        .help("Toggle compact 24B FP16 inference layout")
+                    }
 
-            // Split-GT toggle
-            if vm.snapshot.splitGTAvailable {
-                Toggle(isOn: $vm.splitGT) {
-                    Label("Split GT", systemImage: "rectangle.split.2x1")
-                        .font(.caption.weight(.medium))
-                }
-                .toggleStyle(.button)
-                .controlSize(.small)
-                .onChange(of: vm.splitGT) { _, _ in vm.bumpViewport() }
-            }
+                    Toggle("Turntable", systemImage: "arrow.trianglehead.2.clockwise.rotate.90", isOn: $vm.turntable)
+                        .toggleStyle(.button)
+                        .labelStyle(.iconOnly)
+                        .help("Turntable orbit")
 
-            // Turntable toggle
-            Toggle(isOn: $vm.turntable) {
-                Image(systemName: "arrow.trianglehead.2.clockwise.rotate.90")
-            }
-            .toggleStyle(.button)
-            .controlSize(.small)
-            .help("Turntable orbit")
+                    Button("Show Everything", systemImage: "arrow.up.left.and.arrow.down.right") {
+                        vm.resetCameraOverview()
+                    }
+                    .labelStyle(.iconOnly)
+                    .help("Reset camera view (⌘0)")
 
-            // FP16 compact toggle (Edit/View mode only)
-            if !vm.snapshot.isLiveTraining && vm.hasScene {
-                Button {
-                    vm.toggleFP16()
-                } label: {
-                    Text(vm.compactFP16 ? "FP16" : "FP32")
-                        .font(.caption2.weight(.bold).monospaced())
-                        .foregroundStyle(vm.compactFP16 ? Color.igsAccent : Color.primary)
+                    Button("Snapshot", systemImage: "camera") {
+                        vm.saveSnapshotPNG()
+                    }
+                    .labelStyle(.iconOnly)
+                    .help("Save 1080p PNG snapshot (⇧⌘S)")
                 }
                 .controlSize(.small)
-                .help("Toggle compact 24B FP16 inference layout")
+                .padding(6)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                .padding(10)
             }
-
-            if vm.snapshot.cameraCount > 0 {
-                Divider().frame(height: 18)
-                HStack(spacing: 4) {
-                    Button {
-                        vm.engine.stepCameraDelta(-1)
-                        vm.snapshot = vm.engine.currentSnapshot()
-                        vm.bumpViewport()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                    }
-                    .controlSize(.small)
-                    Text("\(vm.snapshot.currentCameraIndex + 1)/\(vm.snapshot.cameraCount)")
-                        .font(.caption.monospacedDigit())
-                        .frame(minWidth: 50)
-                    Button {
-                        vm.engine.stepCameraDelta(1)
-                        vm.snapshot = vm.engine.currentSnapshot()
-                        vm.bumpViewport()
-                    } label: {
-                        Image(systemName: "chevron.right")
-                    }
-                    .controlSize(.small)
-                }
-            }
-
-            Divider().frame(height: 18)
-
-            Button {
-                vm.engine.resetCamera()
-                vm.snapshot = vm.engine.currentSnapshot()
-                vm.bumpViewport()
-            } label: {
-                Image(systemName: "scope")
-            }
-            .controlSize(.small)
-            .help("Reset camera (R)")
-
-            Button {
-                vm.saveSnapshotPNG()
-            } label: {
-                Image(systemName: "camera.fill")
-            }
-            .controlSize(.small)
-            .help("Save 1080p PNG snapshot")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
-        .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
     }
 }
 
@@ -231,7 +134,7 @@ struct MetalViewportRepresentable: NSViewRepresentable {
         view.isPaused = false
         view.enableSetNeedsDisplay = false
         view.preferredFramesPerSecond = 60
-        view.clearColor = MTLClearColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 1.0)
+        view.clearColor = MTLClearColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
         view.delegate = context.coordinator
         return view
     }
@@ -319,7 +222,6 @@ struct MetalViewportRepresentable: NSViewRepresentable {
             guard w > 0, h > 0 else { return }
 
             guard vm.hasScene else {
-                // Present clear dark slate when no scene is loaded
                 if let rpd = view.currentRenderPassDescriptor,
                    let cb = vm.engine.commandQueue.makeCommandBuffer(),
                    let enc = cb.makeRenderCommandEncoder(descriptor: rpd) {
@@ -383,7 +285,6 @@ struct MetalViewportRepresentable: NSViewRepresentable {
             if vm.splitGT && vm.renderMode == 0,
                let gtTex = vm.engine.gtTextureForCurrentCamera(withWidth: UInt32(w), height: UInt32(h)) {
                 let splitX = max(1, min(w - 1, Int(Double(w) * vm.splitPosition)))
-                // Right side: InstantGS render
                 blit.copy(
                     from: splatTex,
                     sourceSlice: 0,
@@ -395,7 +296,6 @@ struct MetalViewportRepresentable: NSViewRepresentable {
                     destinationLevel: 0,
                     destinationOrigin: MTLOrigin(x: splitX, y: 0, z: 0)
                 )
-                // Left side: viewport-resampled GT texture (exact framing & full coverage)
                 blit.copy(
                     from: gtTex,
                     sourceSlice: 0,
@@ -452,7 +352,8 @@ final class InteractiveMTKView: MTKView {
         let dx = Float(p.x - lastMouse.x)
         let dy = Float(lastMouse.y - p.y)
         lastMouse = p
-        if event.modifierFlags.contains(.option) {
+        let flags = event.modifierFlags
+        if flags.contains(.option) || flags.contains(.shift) {
             vm.engine.panDeltaX(dx, dy: dy)
         } else {
             vm.engine.orbitDeltaX(dx, dy: dy)
@@ -480,14 +381,18 @@ final class InteractiveMTKView: MTKView {
     override func rightMouseDragged(with event: NSEvent) {
         guard let vm else { return }
         let p = convert(event.locationInWindow, from: nil)
-        vm.engine.orbitDeltaX(Float(p.x - lastMouse.x) * 0.75, dy: Float(lastMouse.y - p.y) * 0.75)
+        vm.engine.panDeltaX(Float(p.x - lastMouse.x), dy: Float(lastMouse.y - p.y))
         lastMouse = p
         vm.bumpViewport()
     }
 
     override func scrollWheel(with event: NSEvent) {
         guard let vm else { return }
-        vm.engine.zoomDelta(Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.12 : 0.8))
+        if event.hasPreciseScrollingDeltas {
+            vm.engine.panDeltaX(Float(event.scrollingDeltaX), dy: Float(event.scrollingDeltaY))
+        } else {
+            vm.engine.zoomDelta(Float(event.scrollingDeltaY) * 0.8)
+        }
         vm.bumpViewport()
     }
 
@@ -502,17 +407,11 @@ final class InteractiveMTKView: MTKView {
         guard let vm else { return }
         switch event.charactersIgnoringModifiers?.lowercased() {
         case "r":
-            vm.engine.resetCamera()
-            vm.snapshot = vm.engine.currentSnapshot()
-            vm.bumpViewport()
+            vm.resetCameraOverview()
         case "[":
-            vm.engine.stepCameraDelta(-1)
-            vm.snapshot = vm.engine.currentSnapshot()
-            vm.bumpViewport()
+            vm.stepPhoto(-1)
         case "]":
-            vm.engine.stepCameraDelta(1)
-            vm.snapshot = vm.engine.currentSnapshot()
-            vm.bumpViewport()
+            vm.stepPhoto(1)
         case " ":
             vm.togglePauseTraining()
         default:
