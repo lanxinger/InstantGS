@@ -1535,7 +1535,7 @@ final class StudioViewModel: ObservableObject {
             "--pose-backend", preprocess.poseBackend.rawValue,
             "--min-reg-frac", String(format: "%.2f", preprocess.minRegFrac),
             "--camera-model", preprocess.sfmCameraModel.rawValue,
-            "--matcher", preprocess.sfmMatcher.rawValue,
+            "--matcher", (preprocess.sfmMatcher == .visionPairs ? "auto" : preprocess.sfmMatcher.rawValue),
             "--video-fps", "\(preprocess.videoFPS)",
             "--max-frames", "\(preprocess.maxFrames)",
             "--photo-max-frames", "\(preprocess.photoMaxFrames)",

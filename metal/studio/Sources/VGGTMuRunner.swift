@@ -146,13 +146,15 @@ enum VGGTMuRunner {
         let allTokens = try MLMultiArray(shape: [1, n, patchesPerFrame, tokenDim] as [NSNumber], dataType: .float32)
         let dstBase = allTokens.dataPointer.bindMemory(to: Float.self, capacity: n * patchesPerFrame * tokenDim)
         let frameStride = patchesPerFrame * tokenDim
+        var cropSizes = [(Int, Int)](repeating: (targetW, targetH), count: n)
 
         for i in 0..<n {
             if shouldCancel?() == true { throw VGGTMuError.message("VGGT-μ cancelled") }
             if i == 0 || (i + 1) % 8 == 0 || i + 1 == n {
                 onStatus?("VGGT-μ encoding \(i + 1)/\(n)…")
             }
-            let imgArr = try preprocessImageToCHW(url: imageURLs[i], targetW: targetW, targetH: targetH)
+            let (imgArr, cw, ch) = try preprocessImageToCHW(url: imageURLs[i], targetW: targetW, targetH: targetH)
+            cropSizes[i] = (cw, ch)
             let input = try MLDictionaryFeatureProvider(dictionary: ["image": imgArr])
             let out = try encModel.prediction(from: input)
             guard let tokOut = out.featureValue(for: "tokens")?.multiArrayValue else {
@@ -261,10 +263,12 @@ enum VGGTMuRunner {
         cameras.reserveCapacity(n)
         for i in 0..<n {
             let (ow, oh) = origSizes[i]
+            let (cw, ch) = cropSizes[i]
             let fxAtRes = Double(targetW) * 0.5 / tan(fovW[i] * 0.5)
             let fyAtRes = Double(targetH) * 0.5 / tan(fovH[i] * 0.5)
-            let fx = fxAtRes * Double(ow) / Double(targetW)
-            let fy = fyAtRes * Double(oh) / Double(targetH)
+            // Invert the center-crop + resize transform using cropped dimensions (not full original dimensions).
+            let fx = fxAtRes * Double(cw) / Double(targetW)
+            let fy = fyAtRes * Double(ch) / Double(targetH)
             let R = absR[i] // 3x3 row-major w2c
             let t = absT[i] // 3 w2c
             // c2w: R^T, c = -R^T t
@@ -554,13 +558,15 @@ enum VGGTMuRunner {
             }
         }
 
-        // 3. Rotation averaging: cost matrix blocks C[i, j] (3x3)
-        var upperCount = 0
-        for i in 0..<n { for j in (i+1)..<n where valid[i*n+j] { upperCount += 1 } }
-        let normDiv = Double(max(1, upperCount))
+        // 3. Rotation averaging: cost matrix blocks C[i, j] (3x3) over all accepted directed edges.
+        var directedCount = 0
+        for i in 0..<n {
+            for j in 0..<n where i != j && valid[i*n+j] { directedCount += 1 }
+        }
+        let normDiv = Double(max(1, directedCount))
         var cost = [[Double]](repeating: [Double](repeating: 0, count: 9), count: n * n)
         for i in 0..<n {
-            for j in (i+1)..<n where valid[i*n+j] {
+            for j in 0..<n where i != j && valid[i*n+j] {
                 let pr = precR[i*n+j]
                 let tr = pr[0] + pr[4] + pr[8]
                 var w = [Double](repeating: 0, count: 9)
@@ -570,7 +576,6 @@ enum VGGTMuRunner {
                     }
                 }
                 let block = mat3Mul(w, relR[i*n+j])
-                // Match solver.py: cost = (cost + cost^T)/2 / upper_sum, then permuted
                 let bt = mat3T(block)
                 for k in 0..<9 {
                     let v = 0.5 * block[k] / normDiv
@@ -678,7 +683,7 @@ enum VGGTMuRunner {
         return (max(1, w), max(1, h))
     }
 
-    private static func preprocessImageToCHW(url: URL, targetW: Int, targetH: Int) throws -> MLMultiArray {
+    private static func preprocessImageToCHW(url: URL, targetW: Int, targetH: Int) throws -> (MLMultiArray, Int, Int) {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
               let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
             throw VGGTMuError.message("Failed decoding image \(url.lastPathComponent)")
@@ -719,7 +724,7 @@ enum VGGTMuRunner {
             ptr[1 * plane + p] = Float(rgba[p * 4 + 1]) * inv255
             ptr[2 * plane + p] = Float(rgba[p * 4 + 2]) * inv255
         }
-        return arr
+        return (arr, cropped.width, cropped.height)
     }
 
     private static func copyFloatArray(_ src: MLMultiArray, to dst: UnsafeMutablePointer<Float>, count: Int) {

@@ -569,6 +569,8 @@ int run_sparse_reconstruct(
         std::string pub_name;
         uint32_t w = 0;
         uint32_t h = 0;
+        double scale_x = 1.0;
+        double scale_y = 1.0;
         double f = 0.0;
         std::string lens_group_key;
     };
@@ -618,7 +620,10 @@ int run_sparse_reconstruct(
                 return 1;
             }
             const double sx = double(nw) / double(std::max(1u, w));
+            const double sy = double(nh) / double(std::max(1u, h));
             it.used_path = dst;
+            it.scale_x = sx;
+            it.scale_y = sy;
             if (pm.focal_px > 1.0) it.f = pm.focal_px * sx;
             w = nw;
             h = nh;
@@ -671,7 +676,8 @@ int run_sparse_reconstruct(
         for (size_t i = 0; i < items.size(); ++i) {
             c_rough_poses[i] = rough_entries[i].pose;
             if (rough_entries[i].has_intrinsics) {
-                items[i].f = 0.5 * (rough_entries[i].fx + rough_entries[i].fy);
+                items[i].f = 0.5 * (rough_entries[i].fx * items[i].scale_x +
+                                    rough_entries[i].fy * items[i].scale_y);
             }
         }
     }

@@ -1526,6 +1526,7 @@ enum NativeCapturePipeline {
                         let pyRC = try runSubprocess(
                             executable: URL(fileURLWithPath: py),
                             arguments: [script.path, workDir.path, "-o", roughJSON.path, "--backend", "vggtmu",
+                                        "--images-dir", srcImgDir.path,
                                         "--top-k", String(min(20, max(2, imgURLs.count - 1))),
                                         "--pairs-out", pairsFile.path],
                             cancelToken: cancelToken,

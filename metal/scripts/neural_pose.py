@@ -785,10 +785,15 @@ def main() -> int:
     ap.add_argument("--conf-percentile", type=float, default=25.0)
     ap.add_argument("--top-k", type=int, default=20, help="Nearest-camera pairs per view for vggtmu")
     ap.add_argument("--pairs-out", type=Path, default=None, help="Optional text pairs output path for vggtmu")
+    ap.add_argument("--images-dir", type=Path, default=None, help="Optional images directory override (e.g. masked turntable frames) for vggtmu")
     args = ap.parse_args()
 
     if args.backend == "vggtmu":
-        imgs = _list_work_images(args.work_dir.resolve())
+        img_root = args.images_dir.resolve() if args.images_dir else (args.work_dir.resolve() / "images")
+        exts = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
+        imgs = [p for p in sorted(img_root.iterdir(), key=lambda x: x.name) if p.is_file() and p.suffix.lower() in exts]
+        if len(imgs) < 2:
+            raise RuntimeError(f"Need at least 2 images in {img_root}, found {len(imgs)}")
         export_vggtmu_rough_cameras(
             imgs,
             args.out.resolve(),
