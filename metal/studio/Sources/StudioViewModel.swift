@@ -1517,6 +1517,7 @@ final class StudioViewModel: ObservableObject {
         if captureMode == .object,
            let pr = probe,
            !pr.hasMasks,
+           !params.alphaMasks,
            effectiveMasksDirForPreview(probe: pr).isEmpty,
            params.masksDir.trimmingCharacters(in: .whitespacesAndNewlines) != "none" {
             runMaskGeneration(thenStartTraining: true)
