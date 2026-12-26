@@ -237,6 +237,7 @@ struct FastThumbnailTile: View {
 
     @State private var image: CGImage?
     @State private var maskImage: CGImage?
+    @State private var loadedKey: String = ""
 
     private static let queue: OperationQueue = {
         let q = OperationQueue()
@@ -279,6 +280,11 @@ struct FastThumbnailTile: View {
                 let p = path
                 let md = masksDir
                 let maxPx = longestSide
+                let key = "\(p)|\(md)|\(maxPx)"
+                if loadedKey != key {
+                    image = nil
+                    maskImage = nil
+                }
                 let loaded = await withCheckedContinuation { (cont: CheckedContinuation<(CGImage?, CGImage?), Never>) in
                     Self.queue.addOperation {
                         let base = Self.loadCGThumb(path: p, maxPixel: maxPx)
@@ -301,6 +307,8 @@ struct FastThumbnailTile: View {
                         cont.resume(returning: (base, mThumb))
                     }
                 }
+                guard !Task.isCancelled else { return }
+                loadedKey = key
                 image = loaded.0
                 maskImage = loaded.1
             }

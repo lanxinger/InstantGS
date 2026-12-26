@@ -55,6 +55,8 @@ struct InstantGSStudioApp: App {
                 Button("Export…") {
                     if vm.isReadyPhase {
                         vm.readyTab = .export
+                    } else if vm.hasScene {
+                        vm.showLiveExportSheet = true
                     }
                     vm.stage = .export
                 }

@@ -55,8 +55,13 @@ struct WorkingSidebarView: View {
                     detailGridRow("Iteration", "\(s.iteration) / \(s.maxIterations)")
                     detailGridRow("Loss", String(format: "%.4f", s.loss))
                     detailGridRow("Train PSNR", String(format: "%.2f dB", s.psnr))
-                    if let lastEval = vm.evalCurveHistory.last {
-                        detailGridRow("Test PSNR", String(format: "%.2f dB", lastEval.testPSNR))
+                    if let e = vm.evalResult {
+                        detailGridRow("Eval Train", String(format: "%.2f dB / %.4f", e.trainPSNR, e.trainSSIM))
+                        if e.testViews > 0 {
+                            detailGridRow("Eval Test", String(format: "%.2f dB / %.4f", e.testPSNR, e.testSSIM))
+                        }
+                    } else if let lastEval = vm.evalCurveHistory.last {
+                        detailGridRow("Test PSNR", String(format: "%.2f dB / %.4f", lastEval.testPSNR, lastEval.testSSIM))
                     }
                     detailGridRow("Speed", String(format: "%.1f it/s", s.itersPerSec))
                     detailGridRow("Memory", String(format: "%.0f MB", s.memoryMB))
@@ -102,6 +107,14 @@ struct WorkingSidebarView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .disabled(vm.isEvaluating)
+
+                    Button {
+                        vm.showLiveExportSheet = true
+                    } label: {
+                        Text("Export Checkpoint…")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(!vm.hasScene || vm.isExporting)
                 }
 
                 Button {

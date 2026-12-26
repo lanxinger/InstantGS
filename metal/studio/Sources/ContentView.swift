@@ -57,6 +57,21 @@ struct ContentView: View {
         } message: {
             Text(vm.lastError ?? "")
         }
+        .sheet(isPresented: $vm.showLiveExportSheet) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Export Current Splat")
+                        .font(.title3.weight(.semibold))
+                    Spacer()
+                    Button("Done") { vm.showLiveExportSheet = false }
+                        .keyboardShortcut(.cancelAction)
+                }
+                Divider()
+                ExportStudioInspectorView(vm: vm)
+            }
+            .padding(18)
+            .frame(width: 340, height: 560)
+        }
     }
 }
 
