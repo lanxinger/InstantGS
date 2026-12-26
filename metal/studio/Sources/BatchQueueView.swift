@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct BatchQueueView: View {
     @ObservedObject var vm: StudioViewModel
     @State private var dropTargeted = false
+    @State private var showLocalModelsSheet = false
     @State private var batchCaptureMode: CaptureMode = .object
     @State private var batchPreset: TrainingPreset = .standard
     @State private var batchTurntable = false
@@ -28,7 +29,10 @@ struct BatchQueueView: View {
                 }
                 Spacer()
                 Button {
-                    vm.openModelsSheet()
+                    vm.modelsSheetHighlight = nil
+                    vm.modelsSheetBanner = nil
+                    vm.refreshModelAvailability()
+                    showLocalModelsSheet = true
                 } label: {
                     Label("\(installedCount)/\(CoreMLModelKind.allCases.count) Models", systemImage: "square.and.arrow.down")
                 }
@@ -241,6 +245,9 @@ struct BatchQueueView: View {
         }
         .padding(18)
         .frame(width: 700, height: 450)
+        .sheet(isPresented: $showLocalModelsSheet) {
+            ModelsManagerView(vm: vm)
+        }
         .onAppear {
             vm.refreshModelAvailability()
         }

@@ -61,6 +61,7 @@ final class StudioViewModel: ObservableObject {
     @Published var isMaskingPreview: Bool = false
     @Published var preprocessedDepthsDir: String = ""
     @Published var preprocessedMasksDir: String = ""
+    @Published var masksRevision: UInt64 = 0
     @Published var lastMaskBackendLabel: String = ""
     @Published var installedModels: [CoreMLModelKind: URL] = [:]
     @Published var installedModelSizes: [CoreMLModelKind: UInt64] = [:]
@@ -1291,6 +1292,7 @@ final class StudioViewModel: ObservableObject {
                         return
                     }
                     self.preprocessedMasksDir = maskURL.path
+                    self.masksRevision &+= 1
                     self.lastMaskBackendLabel = backendLabel
                     if self.captureMode == .object {
                         self.params.masksDir = maskURL.path
@@ -1472,6 +1474,7 @@ final class StudioViewModel: ObservableObject {
                         }
                         if let mURL = prep.masksDir {
                             self.preprocessedMasksDir = mURL.path
+                            self.masksRevision &+= 1
                             self.params.masksDir = mURL.path
                         }
                         if prep.recommendOptPoses { self.params.optPoses = true }
@@ -1639,6 +1642,7 @@ final class StudioViewModel: ObservableObject {
                             if maskPath.hasSuffix("_birefnet_masks") || maskPath.hasSuffix("/masks") {
                                 self.preprocessedMasksDir = maskPath
                             }
+                            self.masksRevision &+= 1
                             self.params.masksDir = maskPath
                         }
                         if let recOpt = obj["recommend_opt_poses"] as? Bool, recOpt {
