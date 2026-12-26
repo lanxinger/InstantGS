@@ -99,7 +99,9 @@ def postprocess_matte(
     soft: bool = False,
 ) -> np.ndarray:
     """Resizes a [0, 1] probability matte to (orig_w, orig_h) and produces a uint8 mask."""
-    arr = np.asarray(matte, dtype=np.float32).squeeze()
+    arr = np.asarray(matte, dtype=np.float32)
+    if arr.ndim != 2:
+        arr = arr.squeeze()
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D probability matte, got shape {arr.shape}")
     arr = np.where(np.isfinite(arr), arr, 0.0)

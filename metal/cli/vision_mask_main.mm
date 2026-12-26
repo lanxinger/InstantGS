@@ -201,8 +201,8 @@ int main(int argc, const char* argv[]) {
                         std::fprintf(stderr, "[vision_mask] WARNING: no foreground instances detected in %s; writing all-foreground fallback\n",
                                      paths[i].c_str());
                         CGImageRelease(cg);
-                        std::vector<float> fallback(1, 1.0f);
-                        if (!write_f32_matte(dst, 1, 1, fallback)) return 1;
+                        std::vector<float> fallback(4, 1.0f);
+                        if (!write_f32_matte(dst, 2, 2, fallback)) return 1;
                         continue;
                     }
 
