@@ -24,6 +24,7 @@
 
 #include "metal/cli/colmap_loader.h"
 #include "metal/cli/heic_capture.h"
+#include "metal/cli/plinth_align.h"
 #include "metal/common/exporters.h"
 #include "metal/common/mesh_export.h"
 #include "metal/rasterizer/metal_rasterizer.h"
@@ -1114,15 +1115,86 @@ bool colmap_metal_cli_available() {
     return tool_available("colmap-metal");
 }
 
+static bool coreml_model_available(const char* env_key, const std::vector<std::string>& filenames) {
+    if (const char* env = std::getenv(env_key)) {
+        if (env[0] != '\0' && fs::exists(env)) return true;
+    }
+    std::vector<fs::path> roots;
+    if (NSString* resPath = [[NSBundle mainBundle] resourcePath]) {
+        roots.emplace_back(fs::path([resPath UTF8String]) / "Models");
+    }
+    NSString* home = NSHomeDirectory();
+    if (home) {
+        roots.emplace_back(fs::path([home UTF8String]) / "Library" / "Application Support" / "PlinthSplat" / "Models");
+    }
+    for (const auto& r : roots) {
+        for (const auto& fn : filenames) {
+            if (fs::exists(r / fn)) return true;
+        }
+    }
+    return false;
+}
+
 + (NSDictionary<NSString *, NSNumber *> *)detectLocalTools {
     return @{
+        @"native_pipeline": @(YES),
+        @"vision_mask": @(YES),
+        @"heic_extract": @(bundled_tool_available("instantgs-heic-extract")),
         @"colmap_sparse": @(bundled_tool_available("instantgs-sfm-metal")),
         @"colmap_metal": @(colmap_metal_cli_available()),
+        @"coreml_birefnet": @(coreml_model_available("PLINTH_BIREFNET_COREML", {"BiRefNet.mlpackage", "BiRefNet.mlmodelc", "birefnet.mlpackage", "birefnet.mlmodelc"})),
+        @"coreml_da3": @(coreml_model_available("PLINTH_DA3_COREML", {"DA3MONO.mlpackage", "DA3MONO.mlmodelc", "DA3.mlpackage", "DA3.mlmodelc", "da3.mlpackage", "da3.mlmodelc"})),
         @"glomap": @(tool_available("glomap")),
         @"colmap": @(tool_available("colmap")),
         @"ffmpeg": @(tool_available("ffmpeg")),
         @"sips": @(tool_available("sips")),
     };
+}
+
++ (nullable NSDictionary<NSString *, id> *)alignColmapAtPath:(NSString *)workDir
+                                             plinthMetaPath:(NSString *)metaPath
+                                                      error:(NSError * _Nullable * _Nullable)error {
+    try {
+        const auto res = igs_metal::align_colmap_with_plinth_meta(
+            workDir ? std::string([workDir UTF8String]) : "",
+            metaPath ? std::string([metaPath UTF8String]) : "");
+        if (!res.ok) {
+            set_error(error, 30, res.message.empty() ? "Plinth COLMAP alignment failed." : res.message);
+            return nil;
+        }
+        return @{
+            @"has_depths": @(res.has_depths),
+            @"depth_mode": [NSString stringWithUTF8String:res.depth_mode.c_str()],
+            @"has_gravity": @(res.has_gravity),
+            @"metric_aligned": @(res.metric_aligned),
+            @"scale": @(res.scale),
+            @"aligned_views": @(res.aligned_views),
+        };
+    } catch (const std::exception& e) {
+        set_error(error, 31, e.what());
+        return nil;
+    }
+}
+
++ (BOOL)writeNpyFloat32:(NSData *)floatData
+                  width:(uint32_t)width
+                 height:(uint32_t)height
+                 toPath:(NSString *)path
+                  error:(NSError * _Nullable * _Nullable)error {
+    if (!floatData || !path || width == 0u || height == 0u) {
+        set_error(error, 32, "Invalid float32 .npy arguments.");
+        return NO;
+    }
+    const size_t expected = size_t(width) * size_t(height) * sizeof(float);
+    if (floatData.length != expected) {
+        set_error(error, 33, "float32 .npy buffer size mismatch.");
+        return NO;
+    }
+    if (!igs_metal::write_npy_f32([path UTF8String], static_cast<const float*>(floatData.bytes), width, height)) {
+        set_error(error, 34, std::string("Failed writing .npy file: ") + [path UTF8String]);
+        return NO;
+    }
+    return YES;
 }
 
 + (IGSProbeResult *)probeInputAtPath:(NSString *)path {

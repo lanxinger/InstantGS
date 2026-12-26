@@ -1,0 +1,1119 @@
+import AVFoundation
+import CoreGraphics
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+final class NativePipelineCancelToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var activeProcess: Process?
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func setProcess(_ proc: Process?) {
+        lock.lock()
+        let already = cancelled
+        activeProcess = proc
+        lock.unlock()
+        if already, let p = proc, p.isRunning {
+            p.terminate()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let p = activeProcess
+        lock.unlock()
+        if let p = p, p.isRunning {
+            let pid = p.processIdentifier
+            if pid > 0 { kill(pid, SIGTERM) }
+            p.terminate()
+        }
+    }
+}
+
+struct NativePrepResult {
+    let datasetDir: URL
+    let depthsDir: URL?
+    let depthMode: String?
+    let masksDir: URL?
+    let captureKind: String
+    let imageCount: Int
+    let registeredViews: Int
+    let hasGravity: Bool
+    let recommendOptPoses: Bool
+    let needsPythonNeuralFallback: Bool
+    let fallbackReason: String?
+}
+
+enum NativePipelineError: LocalizedError {
+    case message(String)
+    var errorDescription: String? {
+        switch self { case .message(let m): return m }
+    }
+}
+
+enum NativeCapturePipeline {
+    private static let colmapSparseModels: Set<String> = ["PINHOLE", "SIMPLE_RADIAL", "RADIAL", "OPENCV"]
+
+    static func findBundledBinary(_ name: String) -> URL? {
+        let fm = FileManager.default
+        var cands: [URL] = []
+        if let execURL = Bundle.main.executableURL {
+            cands.append(execURL.deletingLastPathComponent().appendingPathComponent(name))
+        }
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+        cands.append(cwd.appendingPathComponent("build/\(name)"))
+        return cands.first { fm.isExecutableFile(atPath: $0.path) }
+    }
+
+    static func findColmapBinary() -> URL? {
+        let fm = FileManager.default
+        let env = ProcessInfo.processInfo.environment
+        var cands: [String] = []
+        if let e = env["COLMAP_BIN"], !e.isEmpty { cands.append(e) }
+        if let cm = env["COLMAP_METAL_DIR"], !cm.isEmpty {
+            cands.append(cm + "/build-mac/mvs-ON/src/colmap/exe/colmap")
+            cands.append(cm + "/build/src/colmap/exe/colmap")
+        }
+        if let bundled = findBundledBinary("colmap") { cands.append(bundled.path) }
+        let home = NSHomeDirectory()
+        cands.append(home + "/GIT/colmap-metal/build-mac/mvs-ON/src/colmap/exe/colmap")
+        cands.append(home + "/GIT/colmap-metal/build/src/colmap/exe/colmap")
+        cands.append("/opt/homebrew/bin/colmap")
+        cands.append("/usr/local/bin/colmap")
+        if let found = cands.first(where: { fm.isExecutableFile(atPath: $0) }) {
+            return URL(fileURLWithPath: found)
+        }
+        if let pathEnv = env["PATH"] {
+            for d in pathEnv.split(separator: ":") {
+                let p = "\(d)/colmap"
+                if fm.isExecutableFile(atPath: p) { return URL(fileURLWithPath: p) }
+            }
+        }
+        return nil
+    }
+
+    static func findGlomapBinary() -> URL? {
+        let fm = FileManager.default
+        for p in ["/opt/homebrew/bin/glomap", "/usr/local/bin/glomap"] {
+            if fm.isExecutableFile(atPath: p) { return URL(fileURLWithPath: p) }
+        }
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for d in pathEnv.split(separator: ":") {
+                let p = "\(d)/glomap"
+                if fm.isExecutableFile(atPath: p) { return URL(fileURLWithPath: p) }
+            }
+        }
+        return nil
+    }
+
+    private static func probeColmapCapabilities(colmap: URL) -> (isMetal: Bool, hasGlobal: Bool) {
+        let proc = Process()
+        proc.executableURL = colmap
+        proc.arguments = ["-h"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        do {
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            let text = String(data: data, encoding: .utf8) ?? ""
+            return (text.contains("with Metal"), text.contains("global_mapper"))
+        } catch {
+            return (false, false)
+        }
+    }
+
+    @discardableResult
+    private static func runSubprocess(
+        executable: URL,
+        arguments: [String],
+        cancelToken: NativePipelineCancelToken,
+        onLine: ((String) -> Void)? = nil
+    ) throws -> Int32 {
+        if cancelToken.isCancelled {
+            throw NativePipelineError.message("Cancelled")
+        }
+        let proc = Process()
+        proc.executableURL = executable
+        proc.arguments = arguments
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        var leftover = ""
+        let lineLock = NSLock()
+        pipe.fileHandleForReading.readabilityHandler = { fh in
+            let data = fh.availableData
+            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+            lineLock.lock()
+            leftover += chunk
+            let parts = leftover.components(separatedBy: "\n")
+            leftover = parts.last ?? ""
+            let complete = Array(parts.dropLast())
+            lineLock.unlock()
+            for line in complete where !line.isEmpty {
+                onLine?(line)
+            }
+        }
+        cancelToken.setProcess(proc)
+        defer {
+            cancelToken.setProcess(nil)
+            pipe.fileHandleForReading.readabilityHandler = nil
+        }
+        try proc.run()
+        proc.waitUntilExit()
+        lineLock.lock()
+        let rem = leftover
+        leftover = ""
+        lineLock.unlock()
+        if !rem.isEmpty { onLine?(rem) }
+        return proc.terminationStatus
+    }
+
+    private static func laplacianVariance(cg: CGImage) -> Double {
+        let maxSide = max(cg.width, cg.height)
+        let scale = maxSide > 640 ? (640.0 / Double(maxSide)) : 1.0
+        let w = max(8, Int(Double(cg.width) * scale))
+        let h = max(8, Int(Double(cg.height) * scale))
+        var gray = [UInt8](repeating: 0, count: w * h)
+        guard let ctx = CGContext(
+            data: &gray,
+            width: w, height: h,
+            bitsPerComponent: 8, bytesPerRow: w,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue).rawValue
+        ) else { return 0 }
+        ctx.interpolationQuality = .low
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        if w < 3 || h < 3 { return 0 }
+        var sum = 0.0
+        var sumSq = 0.0
+        var count = 0.0
+        for y in 1..<(h - 1) {
+            let row = y * w
+            for x in 1..<(w - 1) {
+                let lap = 4.0 * Double(gray[row + x])
+                    - Double(gray[(y - 1) * w + x])
+                    - Double(gray[(y + 1) * w + x])
+                    - Double(gray[row + x - 1])
+                    - Double(gray[row + x + 1])
+                sum += lap
+                sumSq += lap * lap
+                count += 1.0
+            }
+        }
+        guard count > 0 else { return 0 }
+        let mean = sum / count
+        return max(0.0, sumSq / count - mean * mean)
+    }
+
+    private static func saveJPEG(_ cg: CGImage, to url: URL, quality: CGFloat = 0.95) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw NativePipelineError.message("Failed creating JPEG destination \(url.path)")
+        }
+        CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        if !CGImageDestinationFinalize(dest) {
+            throw NativePipelineError.message("Failed writing JPEG \(url.path)")
+        }
+    }
+
+    static func extractSharpVideoFrames(
+        videoURL: URL,
+        outDir: URL,
+        fps: Double,
+        maxFrames: Int,
+        cancelToken: NativePipelineCancelToken,
+        onStatus: @escaping (String) -> Void,
+        onLog: @escaping (String) -> Void
+    ) throws -> (workDir: URL, frameCount: Int) {
+        let fm = FileManager.default
+        let workDir = outDir.appendingPathComponent("video_work", isDirectory: true)
+        let imgDir = workDir.appendingPathComponent("images", isDirectory: true)
+        if fm.fileExists(atPath: imgDir.path) { try? fm.removeItem(at: imgDir) }
+        try fm.createDirectory(at: imgDir, withIntermediateDirectories: true)
+
+        let asset = AVURLAsset(url: videoURL)
+        let durSec = CMTimeGetSeconds(asset.duration)
+        guard durSec.isFinite && durSec > 0.05 else {
+            throw NativePipelineError.message("Video duration could not be read from \(videoURL.lastPathComponent)")
+        }
+        let targetBins = max(2, min(maxFrames, Int(ceil(durSec * max(0.25, fps)))))
+        let samplesPerBin = max(1, min(3, Int(ceil((durSec * 6.0) / Double(targetBins)))))
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.requestedTimeToleranceBefore = .zero
+        gen.requestedTimeToleranceAfter = .zero
+
+        onStatus("Extracting \(targetBins) sharp frames via AVFoundation…")
+        onLog("[native] AVFoundation video extraction: \(String(format: "%.2fs", durSec)), \(targetBins) bins × \(samplesPerBin) samples")
+
+        var saved = 0
+        for b in 0..<targetBins {
+            if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
+            let t0 = (Double(b) / Double(targetBins)) * durSec
+            let t1 = (Double(b + 1) / Double(targetBins)) * durSec
+            var bestCG: CGImage?
+            var bestScore = -1.0
+            for s in 0..<samplesPerBin {
+                let frac = (Double(s) + 0.5) / Double(samplesPerBin)
+                let t = min(max(0.0, t0 + (t1 - t0) * frac), max(0.0, durSec - 0.01))
+                let cm = CMTime(seconds: t, preferredTimescale: 600)
+                let sem = DispatchSemaphore(value: 0)
+                var got: CGImage?
+                gen.generateCGImageAsynchronously(for: cm) { cg, _, _ in
+                    got = cg
+                    sem.signal()
+                }
+                sem.wait()
+                if let cg = got {
+                    let score = (samplesPerBin == 1) ? 1.0 : laplacianVariance(cg: cg)
+                    if score > bestScore {
+                        bestScore = score
+                        bestCG = cg
+                    }
+                }
+            }
+            if let cg = bestCG {
+                saved += 1
+                let dst = imgDir.appendingPathComponent(String(format: "frame_%05d.jpg", saved))
+                try saveJPEG(cg, to: dst, quality: 0.95)
+            }
+            if saved % 10 == 0 || b + 1 == targetBins {
+                onStatus("Extracted \(saved)/\(targetBins) frames…")
+            }
+        }
+        guard saved >= 2 else {
+            throw NativePipelineError.message("Video yielded fewer than 2 frames (\(saved))")
+        }
+        return (workDir, saved)
+    }
+
+    private static func prepareUnposedImages(
+        srcDir: URL,
+        outDir: URL,
+        maxFrames: Int,
+        blurFilter: Bool,
+        cancelToken: NativePipelineCancelToken,
+        onStatus: @escaping (String) -> Void,
+        onLog: @escaping (String) -> Void
+    ) throws -> (workDir: URL, imageCount: Int) {
+        let fm = FileManager.default
+        let workDir = outDir.appendingPathComponent("sfm_work", isDirectory: true)
+        let imgDir = workDir.appendingPathComponent("images", isDirectory: true)
+        let depDir = workDir.appendingPathComponent("depths", isDirectory: true)
+        let metaURL = workDir.appendingPathComponent("plinth_meta.json")
+        if fm.fileExists(atPath: workDir.path) { try? fm.removeItem(at: workDir) }
+        try fm.createDirectory(at: imgDir, withIntermediateDirectories: true)
+
+        let searchDir: URL = {
+            let sub = srcDir.appendingPathComponent("images", isDirectory: true)
+            var isDir: ObjCBool = false
+            return (fm.fileExists(atPath: sub.path, isDirectory: &isDir) && isDir.boolValue) ? sub : srcDir
+        }()
+        var discovered = NativeCoreMLRunner.discoverImages(in: searchDir).map { $0.url }
+        guard discovered.count >= 2 else {
+            throw NativePipelineError.message("Need at least 2 images in \(srcDir.path)")
+        }
+
+        if blurFilter && discovered.count >= 8 {
+            onStatus("Filtering blurry photos…")
+            let scored: [(URL, Double)] = discovered.map { u in
+                let score = NativeCoreMLRunner.loadOrientedCGImage(from: u).map(laplacianVariance) ?? 0
+                return (u, score)
+            }
+            let sortedScores = scored.map { $0.1 }.sorted()
+            let thr = sortedScores[max(0, Int(Double(sortedScores.count) * 0.15))]
+            let kept = scored.filter { $0.1 >= thr }.map { $0.0 }
+            if kept.count >= 2 {
+                onLog("[native] Blur filter dropped \(discovered.count - kept.count) outlier images")
+                discovered = kept
+            }
+        }
+        if maxFrames > 0 && discovered.count > maxFrames {
+            var sampled: [URL] = []
+            for i in 0..<maxFrames {
+                let idx = Int(Double(i) * Double(discovered.count - 1) / Double(max(1, maxFrames - 1)))
+                sampled.append(discovered[idx])
+            }
+            discovered = sampled
+        }
+
+        if let heicTool = findBundledBinary("instantgs-heic-extract") {
+            onStatus("Staging \(discovered.count) photos & extracting HEIC depth/gravity…")
+            try fm.createDirectory(at: depDir, withIntermediateDirectories: true)
+            var items: [[String: String]] = []
+            for (idx, u) in discovered.enumerated() {
+                let stem = String(format: "img_%05d", idx + 1)
+                let isHEIC = ["heic", "heif"].contains(u.pathExtension.lowercased())
+                let dstName = isHEIC ? "\(stem).jpg" : u.lastPathComponent
+                let dstJPEG = imgDir.appendingPathComponent(dstName)
+                let dstNpy = depDir.appendingPathComponent("\(URL(fileURLWithPath: dstName).deletingPathExtension().lastPathComponent).npy")
+                items.append([
+                    "src": u.path,
+                    "dst_jpeg": dstJPEG.path,
+                    "dst_depth_npy": dstNpy.path,
+                    "stem": URL(fileURLWithPath: dstName).deletingPathExtension().lastPathComponent,
+                    "image_name": dstName,
+                ])
+            }
+            let manifestURL = workDir.appendingPathComponent("_heic_manifest.json")
+            let mData = try JSONSerialization.data(withJSONObject: ["items": items], options: [])
+            try mData.write(to: manifestURL)
+            let rc = try runSubprocess(
+                executable: heicTool,
+                arguments: ["--batch", manifestURL.path, "--out-meta", metaURL.path, "--quality", "95"],
+                cancelToken: cancelToken,
+                onLine: onLog
+            )
+            try? fm.removeItem(at: manifestURL)
+            if rc != 0 {
+                throw NativePipelineError.message("instantgs-heic-extract failed with status \(rc)")
+            }
+            if let deps = try? fm.contentsOfDirectory(at: depDir, includingPropertiesForKeys: nil),
+               deps.filter({ $0.pathExtension == "npy" }).isEmpty {
+                try? fm.removeItem(at: depDir)
+            }
+            return (workDir, discovered.count)
+        }
+
+        // Fallback if instantgs-heic-extract is not bundled: copy/transcode via ImageIO
+        onStatus("Staging \(discovered.count) photos…")
+        for (idx, u) in discovered.enumerated() {
+            if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
+            let ext = u.pathExtension.lowercased()
+            if ["heic", "heif"].contains(ext), let cg = NativeCoreMLRunner.loadOrientedCGImage(from: u) {
+                try saveJPEG(cg, to: imgDir.appendingPathComponent(String(format: "img_%05d.jpg", idx + 1)))
+            } else {
+                try fm.copyItem(at: u, to: imgDir.appendingPathComponent(u.lastPathComponent))
+            }
+        }
+        return (workDir, discovered.count)
+    }
+
+    private static func remapPlinthAfterColmapSparse(workDir: URL, nameMapURL: URL) {
+        let fm = FileManager.default
+        guard let data = try? Data(contentsOf: nameMapURL),
+              let nameMap = try? JSONSerialization.jsonObject(with: data) as? [String: [String: String]] else { return }
+
+        let depDir = workDir.appendingPathComponent("depths", isDirectory: true)
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: depDir.path, isDirectory: &isDir), isDir.boolValue {
+            let staged = workDir.appendingPathComponent("_depths_cs_remap", isDirectory: true)
+            try? fm.removeItem(at: staged)
+            try? fm.createDirectory(at: staged, withIntermediateDirectories: true)
+            var copied = 0
+            for (pubName, info) in nameMap {
+                let origStem = info["orig_stem"] ?? ""
+                let pubStem = URL(fileURLWithPath: pubName).deletingPathExtension().lastPathComponent
+                let src = depDir.appendingPathComponent("\(origStem).npy")
+                if fm.fileExists(atPath: src.path) {
+                    try? fm.copyItem(at: src, to: staged.appendingPathComponent("\(pubStem).npy"))
+                    copied += 1
+                }
+            }
+            if copied > 0 {
+                let old = workDir.appendingPathComponent("_depths_pre_cs", isDirectory: true)
+                try? fm.removeItem(at: old)
+                try? fm.moveItem(at: depDir, to: old)
+                try? fm.moveItem(at: staged, to: depDir)
+                try? fm.removeItem(at: old)
+            } else {
+                try? fm.removeItem(at: staged)
+            }
+        }
+
+        let metaURL = workDir.appendingPathComponent("plinth_meta.json")
+        guard let mData = try? Data(contentsOf: metaURL),
+              var pm = try? JSONSerialization.jsonObject(with: mData) as? [String: Any] else { return }
+        let origByName = (pm["by_name"] as? [String: [String: Any]]) ?? [:]
+        let origByStem = (pm["by_stem"] as? [String: [String: Any]]) ?? [:]
+        var newByName: [String: [String: Any]] = [:]
+        var newByStem: [String: [String: Any]] = [:]
+        for (pubName, info) in nameMap {
+            let origName = info["orig_name"] ?? ""
+            let origStem = info["orig_stem"] ?? ""
+            let pubStem = URL(fileURLWithPath: pubName).deletingPathExtension().lastPathComponent
+            guard var entry = origByName[origName] ?? origByStem[origStem] else { continue }
+            entry["image_name"] = pubName
+            entry["stem"] = pubStem
+            if (entry["has_depth"] as? Bool) == true,
+               fm.fileExists(atPath: depDir.appendingPathComponent("\(pubStem).npy").path) {
+                entry["depth_name"] = "\(pubStem).npy"
+            }
+            newByName[pubName] = entry
+            newByStem[pubStem] = entry
+        }
+        pm["by_name"] = newByName
+        pm["by_stem"] = newByStem
+        if let outData = try? JSONSerialization.data(withJSONObject: pm, options: [.prettyPrinted, .sortedKeys]) {
+            try? outData.write(to: metaURL, options: .atomic)
+        }
+    }
+
+    private static func remapMasksAfterColmapSparse(workDir: URL, srcMaskDir: URL) -> URL {
+        let fm = FileManager.default
+        let nmURL = workDir.appendingPathComponent("_cs_name_map.json")
+        guard let data = try? Data(contentsOf: nmURL),
+              let nameMap = try? JSONSerialization.jsonObject(with: data) as? [String: [String: String]] else {
+            return srcMaskDir
+        }
+        let dstMasks = workDir.appendingPathComponent("masks", isDirectory: true)
+        let sameDir = srcMaskDir.standardizedFileURL.resolvingSymlinksInPath() == dstMasks.standardizedFileURL.resolvingSymlinksInPath()
+        let staged = workDir.appendingPathComponent("_masks_cs_remap", isDirectory: true)
+        try? fm.removeItem(at: staged)
+        try? fm.createDirectory(at: staged, withIntermediateDirectories: true)
+
+        var byStem: [String: URL] = [:]
+        for item in NativeCoreMLRunner.discoverImages(in: srcMaskDir) {
+            byStem[item.url.lastPathComponent.lowercased()] = item.url
+            byStem[item.url.deletingPathExtension().lastPathComponent.lowercased()] = item.url
+        }
+        var copied = 0
+        for (pubName, info) in nameMap {
+            let origName = (info["orig_name"] ?? "").lowercased()
+            let origStem = (info["orig_stem"] ?? "").lowercased()
+            let pubStem = URL(fileURLWithPath: pubName).deletingPathExtension().lastPathComponent
+            guard let mp = byStem[origName] ?? byStem[origStem] ?? byStem["\(origName).png"] else { continue }
+            let dst = staged.appendingPathComponent("\(pubStem).\(mp.pathExtension)")
+            if sameDir {
+                try? fm.copyItem(at: mp, to: dst)
+            } else {
+                try? fm.createSymbolicLink(at: dst, withDestinationURL: mp)
+                if !fm.fileExists(atPath: dst.path) { try? fm.copyItem(at: mp, to: dst) }
+            }
+            copied += 1
+        }
+        if copied == 0 {
+            try? fm.removeItem(at: staged)
+            return srcMaskDir
+        }
+        let old = workDir.appendingPathComponent("_masks_pre_cs", isDirectory: true)
+        try? fm.removeItem(at: old)
+        if fm.fileExists(atPath: dstMasks.path) { try? fm.moveItem(at: dstMasks, to: old) }
+        try? fm.moveItem(at: staged, to: dstMasks)
+        try? fm.removeItem(at: old)
+        return dstMasks
+    }
+
+    private static func stageColmapMasks(imgDir: URL, maskDir: URL, outDir: URL, invert: Bool) throws -> URL {
+        let fm = FileManager.default
+        try? fm.removeItem(at: outDir)
+        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+        var byStem: [String: URL] = [:]
+        for item in NativeCoreMLRunner.discoverImages(in: maskDir) {
+            byStem[item.url.lastPathComponent.lowercased()] = item.url
+            byStem[item.url.deletingPathExtension().lastPathComponent.lowercased()] = item.url
+        }
+        for item in NativeCoreMLRunner.discoverImages(in: imgDir) {
+            let imgURL = item.url
+            guard let imgCG = NativeCoreMLRunner.loadOrientedCGImage(from: imgURL) else { continue }
+            let w = imgCG.width, h = imgCG.height
+            let dst = outDir.appendingPathComponent("\(imgURL.lastPathComponent).png")
+            let mp = byStem[imgURL.lastPathComponent.lowercased()] ?? byStem[imgURL.deletingPathExtension().lastPathComponent.lowercased()]
+            var out = [UInt8](repeating: 255, count: w * h)
+            if let mp = mp, let mCG = NativeCoreMLRunner.loadOrientedCGImage(from: mp) {
+                var gray = [UInt8](repeating: 0, count: w * h)
+                if let ctx = CGContext(
+                    data: &gray, width: w, height: h,
+                    bitsPerComponent: 8, bytesPerRow: w,
+                    space: CGColorSpaceCreateDeviceGray(),
+                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue).rawValue
+                ) {
+                    ctx.interpolationQuality = .none
+                    ctx.draw(mCG, in: CGRect(x: 0, y: 0, width: w, height: h))
+                    for i in 0..<(w * h) {
+                        let v = invert ? (255 - gray[i]) : gray[i]
+                        out[i] = v > 127 ? 255 : 0
+                    }
+                }
+            }
+            try NativeCoreMLRunner.saveGrayscalePNG(out, width: w, height: h, to: dst)
+        }
+        return outDir
+    }
+
+    private static func createMaskedSfmImages(imgDir: URL, maskDir: URL, outDir: URL, invert: Bool) throws -> URL {
+        let fm = FileManager.default
+        try? fm.removeItem(at: outDir)
+        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+        var byStem: [String: URL] = [:]
+        for item in NativeCoreMLRunner.discoverImages(in: maskDir) {
+            byStem[item.url.lastPathComponent.lowercased()] = item.url
+            byStem[item.url.deletingPathExtension().lastPathComponent.lowercased()] = item.url
+        }
+        for item in NativeCoreMLRunner.discoverImages(in: imgDir) {
+            let imgURL = item.url
+            let dst = outDir.appendingPathComponent(imgURL.lastPathComponent)
+            guard let mp = byStem[imgURL.lastPathComponent.lowercased()] ?? byStem[imgURL.deletingPathExtension().lastPathComponent.lowercased()],
+                  let imgCG = NativeCoreMLRunner.loadOrientedCGImage(from: imgURL),
+                  let mCG = NativeCoreMLRunner.loadOrientedCGImage(from: mp) else {
+                try? fm.copyItem(at: imgURL, to: dst)
+                continue
+            }
+            let w = imgCG.width, h = imgCG.height
+            var rgba = [UInt8](repeating: 0, count: w * h * 4)
+            var mask = [UInt8](repeating: 0, count: w * h)
+            if let rCtx = CGContext(
+                data: &rgba, width: w, height: h,
+                bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            ), let mCtx = CGContext(
+                data: &mask, width: w, height: h,
+                bitsPerComponent: 8, bytesPerRow: w,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue).rawValue
+            ) {
+                rCtx.draw(imgCG, in: CGRect(x: 0, y: 0, width: w, height: h))
+                mCtx.interpolationQuality = .none
+                mCtx.draw(mCG, in: CGRect(x: 0, y: 0, width: w, height: h))
+                for i in 0..<(w * h) {
+                    let raw = invert ? (255 - mask[i]) : mask[i]
+                    let a = Float(raw) / 255.0
+                    let off = i * 4
+                    rgba[off + 0] = UInt8(max(0, min(255, Int(Float(rgba[off + 0]) * a + 128.0 * (1.0 - a)))))
+                    rgba[off + 1] = UInt8(max(0, min(255, Int(Float(rgba[off + 1]) * a + 128.0 * (1.0 - a)))))
+                    rgba[off + 2] = UInt8(max(0, min(255, Int(Float(rgba[off + 2]) * a + 128.0 * (1.0 - a)))))
+                }
+                if let outCG = rCtx.makeImage() {
+                    try saveJPEG(outCG, to: dst, quality: 0.95)
+                    continue
+                }
+            }
+            try? fm.copyItem(at: imgURL, to: dst)
+        }
+        return outDir
+    }
+
+    private static func restoreUnmaskedImages(workDir: URL, origImgDir: URL, nameMapURL: URL) {
+        let fm = FileManager.default
+        guard let data = try? Data(contentsOf: nameMapURL),
+              let nameMap = try? JSONSerialization.jsonObject(with: data) as? [String: [String: String]] else { return }
+        let pubDir = workDir.appendingPathComponent("images", isDirectory: true)
+        for (pubName, info) in nameMap {
+            guard let origName = info["orig_name"] else { continue }
+            let src = origImgDir.appendingPathComponent(origName)
+            let pub = pubDir.appendingPathComponent(pubName)
+            guard fm.fileExists(atPath: src.path), fm.fileExists(atPath: pub.path),
+                  let pubCG = NativeCoreMLRunner.loadOrientedCGImage(from: pub),
+                  let srcCG = NativeCoreMLRunner.loadOrientedCGImage(from: src) else { continue }
+            if srcCG.width == pubCG.width && srcCG.height == pubCG.height &&
+                ["jpg", "jpeg"].contains(src.pathExtension.lowercased()) {
+                try? fm.removeItem(at: pub)
+                try? fm.copyItem(at: src, to: pub)
+            } else {
+                let w = pubCG.width, h = pubCG.height
+                if let ctx = CGContext(
+                    data: nil, width: w, height: h,
+                    bitsPerComponent: 8, bytesPerRow: 0,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                ) {
+                    ctx.interpolationQuality = .high
+                    ctx.draw(srcCG, in: CGRect(x: 0, y: 0, width: w, height: h))
+                    if let scaled = ctx.makeImage() {
+                        try? saveJPEG(scaled, to: pub, quality: 0.95)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func countRegisteredImages(sparse0: URL) -> Int {
+        let bin = sparse0.appendingPathComponent("images.bin")
+        if let fh = try? FileHandle(forReadingFrom: bin),
+           let d = try? fh.read(upToCount: 8), d.count == 8 {
+            try? fh.close()
+            return Int(d.withUnsafeBytes { $0.load(as: UInt64.self) })
+        }
+        let txt = sparse0.appendingPathComponent("images.txt")
+        if let content = try? String(contentsOf: txt, encoding: .utf8) {
+            let lines = content.split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("#") && !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            return lines.count / 2
+        }
+        return 0
+    }
+
+    private static func selectLargestSparseComponent(sparseDir: URL) -> Int {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(at: sparseDir, includingPropertiesForKeys: [.isDirectoryKey]) else { return 0 }
+        var bestURL: URL?
+        var bestCount = 0
+        for e in entries where e.lastPathComponent.allSatisfy({ $0.isNumber }) {
+            let c = countRegisteredImages(sparse0: e)
+            if c > bestCount { bestCount = c; bestURL = e }
+        }
+        guard let best = bestURL else { return 0 }
+        let zero = sparseDir.appendingPathComponent("0", isDirectory: true)
+        if best.lastPathComponent != "0" {
+            let tmp = sparseDir.appendingPathComponent("_best_tmp", isDirectory: true)
+            try? fm.removeItem(at: tmp)
+            try? fm.moveItem(at: best, to: tmp)
+            try? fm.removeItem(at: zero)
+            try? fm.moveItem(at: tmp, to: zero)
+        }
+        return bestCount
+    }
+
+    private static func runColmapSparse(
+        workDir: URL,
+        cameraModel: String,
+        sharedIntrinsics: Bool,
+        matcher: String,
+        minRegFrac: Double,
+        sfmImagesDir: URL?,
+        cancelToken: NativePipelineCancelToken,
+        onStatus: @escaping (String) -> Void,
+        onLog: @escaping (String) -> Void
+    ) throws -> (reg: Int, tag: String) {
+        guard let sfmBin = findBundledBinary("instantgs-sfm-metal") else {
+            throw NativePipelineError.message("instantgs-sfm-metal not found")
+        }
+        guard colmapSparseModels.contains(cameraModel) else {
+            throw NativePipelineError.message("ColmapSparse does not support camera model '\(cameraModel)'")
+        }
+        let fm = FileManager.default
+        let imgDir = workDir.appendingPathComponent("images", isDirectory: true)
+        let csOut = workDir.appendingPathComponent("_cs_out", isDirectory: true)
+        let nameMap = workDir.appendingPathComponent("_cs_name_map.json")
+        try? fm.removeItem(at: csOut)
+        try? fm.removeItem(at: nameMap)
+
+        var args = [
+            "--images", (sfmImagesDir ?? imgDir).path,
+            "--out", csOut.path,
+            "--name-map", nameMap.path,
+            "--camera-model", cameraModel,
+            "--shared-intrinsics", sharedIntrinsics ? "1" : "0",
+            "--matcher", matcher,
+            "--min-reg-frac", String(format: "%.3f", minRegFrac),
+        ]
+        let meta = workDir.appendingPathComponent("plinth_meta.json")
+        if fm.fileExists(atPath: meta.path) { args += ["--plinth-meta", meta.path] }
+
+        let rc = try runSubprocess(executable: sfmBin, arguments: args, cancelToken: cancelToken) { line in
+            if line.hasPrefix("SFM_PROGRESS ") {
+                var stg = "", comp = "", tot = ""
+                for f in line.split(separator: " ") {
+                    if f.hasPrefix("stage=") { stg = String(f.dropFirst(6)) }
+                    else if f.hasPrefix("completed=") { comp = String(f.dropFirst(10)) }
+                    else if f.hasPrefix("total=") { tot = String(f.dropFirst(6)) }
+                }
+                if !stg.isEmpty && !tot.isEmpty { onStatus("Metal SfM \(stg) \(comp)/\(tot)…") }
+            }
+            onLog(line)
+        }
+        guard rc == 0 else {
+            try? fm.removeItem(at: csOut)
+            throw NativePipelineError.message("instantgs-sfm-metal exited with status \(rc)")
+        }
+
+        let sparseDir = workDir.appendingPathComponent("sparse", isDirectory: true)
+        try? fm.removeItem(at: sparseDir)
+        try fm.createDirectory(at: sparseDir, withIntermediateDirectories: true)
+        try fm.moveItem(at: csOut.appendingPathComponent("sparse/0"), to: sparseDir.appendingPathComponent("0"))
+        let oldImgs = workDir.appendingPathComponent("_images_pre_cs", isDirectory: true)
+        try? fm.removeItem(at: oldImgs)
+        try fm.moveItem(at: imgDir, to: oldImgs)
+        try fm.moveItem(at: csOut.appendingPathComponent("images"), to: imgDir)
+        if sfmImagesDir != nil {
+            restoreUnmaskedImages(workDir: workDir, origImgDir: oldImgs, nameMapURL: nameMap)
+        }
+        try? fm.removeItem(at: oldImgs)
+        try? fm.removeItem(at: csOut)
+        remapPlinthAfterColmapSparse(workDir: workDir, nameMapURL: nameMap)
+
+        let reg = countRegisteredImages(sparse0: sparseDir.appendingPathComponent("0"))
+        guard reg >= 2 else { throw NativePipelineError.message("ColmapSparse registered < 2 views (\(reg))") }
+        return (reg, "ColmapSparse-Metal")
+    }
+
+    private static func runDesktopColmap(
+        colmapBin: URL,
+        workDir: URL,
+        nFrames: Int,
+        backend: String,
+        cameraModel: String,
+        sharedIntrinsics: Bool,
+        matcher: String,
+        ordered: Bool,
+        maskPath: URL?,
+        cancelToken: NativePipelineCancelToken,
+        onStatus: @escaping (String) -> Void,
+        onLog: @escaping (String) -> Void
+    ) throws -> (reg: Int, tag: String) {
+        let fm = FileManager.default
+        let caps = probeColmapCapabilities(colmap: colmapBin)
+        let glomap = findGlomapBinary()
+        let imgDir = workDir.appendingPathComponent("images", isDirectory: true)
+        let dbURL = workDir.appendingPathComponent("database.db")
+        let sparseDir = workDir.appendingPathComponent("sparse", isDirectory: true)
+        try? fm.removeItem(at: dbURL)
+        try? fm.removeItem(at: sparseDir)
+        try fm.createDirectory(at: sparseDir, withIntermediateDirectories: true)
+
+        onStatus("Extracting SIFT features (\(caps.isMetal ? "Metal" : "CPU"))…")
+        var feArgs = [
+            "feature_extractor",
+            "--database_path", dbURL.path,
+            "--image_path", imgDir.path,
+            "--ImageReader.camera_model", cameraModel,
+            "--ImageReader.single_camera", sharedIntrinsics ? "1" : "0",
+        ]
+        if caps.isMetal { feArgs += ["--FeatureExtraction.use_gpu", "1"] }
+        if let mp = maskPath { feArgs += ["--ImageReader.mask_path", mp.path] }
+        let feRC = try runSubprocess(executable: colmapBin, arguments: feArgs, cancelToken: cancelToken, onLine: onLog)
+        guard feRC == 0 else { throw NativePipelineError.message("COLMAP feature_extractor failed (\(feRC))") }
+
+        let useSeq = (matcher == "sequential") || (matcher == "auto" && ordered && nFrames > 120)
+        let mCmd = useSeq ? "sequential_matcher" : "exhaustive_matcher"
+        onStatus("Matching features (\(caps.isMetal ? "Metal" : "CPU"))…")
+        var mArgs = [mCmd, "--database_path", dbURL.path]
+        if caps.isMetal { mArgs += ["--FeatureMatching.use_gpu", "1", "--FeatureMatching.guided_matching", "1"] }
+        let mRC = try runSubprocess(executable: colmapBin, arguments: mArgs, cancelToken: cancelToken, onLine: onLog)
+        guard mRC == 0 else { throw NativePipelineError.message("COLMAP \(mCmd) failed (\(mRC))") }
+
+        let useGlobal = (backend == "colmap-metal" && caps.hasGlobal) || (backend == "auto" && caps.hasGlobal && glomap == nil)
+        let useGlomap = !useGlobal && (backend == "glomap" || (backend == "auto" && glomap != nil))
+        let tag: String
+        let mapRC: Int32
+        if useGlobal {
+            tag = caps.isMetal ? "COLMAP-Metal-Global" : "COLMAP-Global"
+            onStatus("Mapping poses (\(tag))…")
+            mapRC = try runSubprocess(
+                executable: colmapBin,
+                arguments: ["global_mapper", "--database_path", dbURL.path, "--image_path", imgDir.path, "--output_path", sparseDir.path],
+                cancelToken: cancelToken, onLine: onLog
+            )
+        } else if useGlomap, let g = glomap {
+            tag = caps.isMetal ? "GLOMAP+MetalSIFT" : "GLOMAP"
+            onStatus("Mapping poses (\(tag))…")
+            mapRC = try runSubprocess(
+                executable: g,
+                arguments: ["mapper", "--database_path", dbURL.path, "--image_path", imgDir.path, "--output_path", sparseDir.path],
+                cancelToken: cancelToken, onLine: onLog
+            )
+        } else {
+            tag = caps.isMetal ? "COLMAP-Metal" : "COLMAP"
+            onStatus("Mapping poses (\(tag))…")
+            mapRC = try runSubprocess(
+                executable: colmapBin,
+                arguments: ["mapper", "--database_path", dbURL.path, "--image_path", imgDir.path, "--output_path", sparseDir.path],
+                cancelToken: cancelToken, onLine: onLog
+            )
+        }
+        guard mapRC == 0 else { throw NativePipelineError.message("\(tag) failed (\(mapRC))") }
+        let reg = selectLargestSparseComponent(sparseDir: sparseDir)
+        guard reg >= 2 else { throw NativePipelineError.message("\(tag) registered < 2 views (\(reg))") }
+        return (reg, tag)
+    }
+
+    static func runNativePreparation(
+        src: URL,
+        outDir: URL,
+        probeKind: String,
+        isVideo: Bool,
+        preprocess: PreprocessOptions,
+        explicitMasksDir: String,
+        invertMasks: Bool,
+        cancelToken: NativePipelineCancelToken,
+        onStatus: @escaping (String) -> Void,
+        onLog: @escaping (String) -> Void
+    ) throws -> NativePrepResult {
+        let fm = FileManager.default
+        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        // 1. ARQuickScan.json known-pose BA refinement
+        if probeKind == "PlinthQuickScan" && preprocess.refineQuickScanPoses {
+            let refined = outDir.appendingPathComponent("refined_quickscan", isDirectory: true)
+            if src.standardizedFileURL.resolvingSymlinksInPath() == refined.standardizedFileURL.resolvingSymlinksInPath() {
+                onLog("[native] Input is already refined at \(refined.path); reusing.")
+                return NativePrepResult(
+                    datasetDir: refined, depthsDir: nil, depthMode: "metric", masksDir: nil,
+                    captureKind: "PlinthQuickScan+Refined+Depth", imageCount: 0, registeredViews: 0,
+                    hasGravity: true, recommendOptPoses: false, needsPythonNeuralFallback: false, fallbackReason: nil
+                )
+            }
+            guard let sfmBin = findBundledBinary("instantgs-sfm-metal") else {
+                throw NativePipelineError.message("instantgs-sfm-metal not found for ARQuickScan refinement")
+            }
+            let staging = outDir.appendingPathComponent(".refined_quickscan_stage_\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+            try? fm.removeItem(at: staging)
+            let rc = try runSubprocess(
+                executable: sfmBin,
+                arguments: ["--refine-arquickscan", src.path, "--out", staging.path],
+                cancelToken: cancelToken,
+                onLine: { line in
+                    if line.hasPrefix("SFM_PROGRESS ") { onStatus(line) }
+                    onLog(line)
+                }
+            )
+            guard rc == 0 else {
+                try? fm.removeItem(at: staging)
+                throw NativePipelineError.message("ARQuickScan refinement failed (\(rc))")
+            }
+            try? fm.removeItem(at: refined)
+            try fm.moveItem(at: staging, to: refined)
+            let p = IGSStudioEngine.probeInput(atPath: refined.path)
+            return NativePrepResult(
+                datasetDir: refined, depthsDir: nil, depthMode: "metric", masksDir: nil,
+                captureKind: "PlinthQuickScan+Refined+Depth", imageCount: p.viewCount, registeredViews: p.viewCount,
+                hasGravity: true, recommendOptPoses: false, needsPythonNeuralFallback: false, fallbackReason: nil
+            )
+        }
+
+        // 2. Stage video frames or unposed photos (+ Plinth HEIC depth/gravity extraction)
+        let workDir: URL
+        let nImgs: Int
+        let ordered: Bool
+        if isVideo {
+            let res = try extractSharpVideoFrames(
+                videoURL: src, outDir: outDir, fps: preprocess.videoFPS,
+                maxFrames: preprocess.maxFrames, cancelToken: cancelToken,
+                onStatus: onStatus, onLog: onLog
+            )
+            workDir = res.workDir; nImgs = res.frameCount; ordered = true
+        } else {
+            let res = try prepareUnposedImages(
+                srcDir: src, outDir: outDir, maxFrames: preprocess.photoMaxFrames,
+                blurFilter: preprocess.sfmBlurFilter, cancelToken: cancelToken,
+                onStatus: onStatus, onLog: onLog
+            )
+            workDir = res.workDir; nImgs = res.imageCount; ordered = false
+        }
+
+        // 3. Turntable mode: mask BEFORE posing (CoreML BiRefNet or built-in Apple Vision)
+        var prePoseMasks: URL?
+        if preprocess.turntableMode {
+            let trimmed = explicitMasksDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed != "none" && fm.fileExists(atPath: trimmed) {
+                prePoseMasks = URL(fileURLWithPath: trimmed)
+                onLog("[native] Turntable mode: reusing explicit masks from \(trimmed)")
+            } else {
+                prePoseMasks = try NativeCoreMLRunner.generateMasks(
+                    datasetURL: workDir, outDir: outDir,
+                    coremlPath: preprocess.maskCoremlPath,
+                    resolution: preprocess.maskRes,
+                    threshold: preprocess.maskThreshold,
+                    dilatePx: preprocess.maskDilatePx,
+                    erodePx: preprocess.maskErodePx,
+                    soft: false,
+                    shouldCancel: { cancelToken.isCancelled },
+                    onProgress: { _, _, msg in onStatus(msg) }
+                )
+            }
+        }
+
+        // 4. Pose estimation (ColmapSparse-Metal / desktop colmap-metal / GLOMAP / COLMAP)
+        let sfmMetal = findBundledBinary("instantgs-sfm-metal")
+        let colmapBin = findColmapBinary()
+        let camModel = preprocess.sfmCameraModel.rawValue
+        let minRequired = max(2, Int(ceil(Double(nImgs) * preprocess.minRegFrac)))
+        var finalMasksDir: URL? = prePoseMasks
+        var regViews = 0
+        var usedTag = ""
+        let ttSuffix = preprocess.turntableMode ? "+Turntable" : ""
+
+        let maskedImgDir = workDir.appendingPathComponent("_images_masked_sfm", isDirectory: true)
+        let colmapMaskDir = workDir.appendingPathComponent("_colmap_masks", isDirectory: true)
+        defer {
+            try? fm.removeItem(at: maskedImgDir)
+            try? fm.removeItem(at: colmapMaskDir)
+        }
+
+        let candidates: [String]
+        switch preprocess.poseBackend {
+        case .colmapSparse:
+            candidates = ["colmap-sparse"]
+        case .colmapMetal, .glomap, .colmap:
+            candidates = ["desktop"]
+        case .auto:
+            let csOK = (sfmMetal != nil) && colmapSparseModels.contains(camModel) && (2...256).contains(nImgs)
+            let preferDesktop = (preprocess.turntableMode && colmapBin != nil) || (!ordered && nImgs > 128 && colmapBin != nil)
+            var c: [String] = []
+            if preferDesktop {
+                if colmapBin != nil { c.append("desktop") }
+                if csOK { c.append("colmap-sparse") }
+            } else {
+                if csOK { c.append("colmap-sparse") }
+                if colmapBin != nil { c.append("desktop") }
+            }
+            candidates = c
+        case .da3, .vggt:
+            candidates = []
+        }
+
+        var lastErr: Error?
+        var bestPartial = 0
+        var bestPartialTag = ""
+        var bestPartialMasks: URL?
+        let partialBak = workDir.appendingPathComponent("_sparse_partial_bak", isDirectory: true)
+        defer { try? fm.removeItem(at: partialBak) }
+
+        for cand in candidates {
+            if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
+            do {
+                if cand == "colmap-sparse" {
+                    let sfmDir: URL? = try prePoseMasks.map {
+                        try createMaskedSfmImages(imgDir: workDir.appendingPathComponent("images"), maskDir: $0, outDir: maskedImgDir, invert: invertMasks)
+                    }
+                    let res = try runColmapSparse(
+                        workDir: workDir, cameraModel: camModel,
+                        sharedIntrinsics: preprocess.sfmSharedIntrinsics,
+                        matcher: preprocess.sfmMatcher.rawValue,
+                        minRegFrac: preprocess.minRegFrac,
+                        sfmImagesDir: sfmDir,
+                        cancelToken: cancelToken, onStatus: onStatus, onLog: onLog
+                    )
+                    let remapped = prePoseMasks.map { remapMasksAfterColmapSparse(workDir: workDir, srcMaskDir: $0) }
+                    if res.reg >= minRequired || preprocess.poseBackend == .colmapSparse {
+                        regViews = res.reg; usedTag = res.tag; finalMasksDir = remapped; break
+                    }
+                    if res.reg > bestPartial {
+                        bestPartial = res.reg; bestPartialTag = res.tag; bestPartialMasks = remapped
+                    }
+                    lastErr = NativePipelineError.message("\(res.tag) registered \(res.reg)/\(nImgs) views (< \(minRequired))")
+                } else {
+                    guard let cm = colmapBin else {
+                        throw NativePipelineError.message("COLMAP / colmap-metal binary not found")
+                    }
+                    let mPath: URL? = try prePoseMasks.map {
+                        try stageColmapMasks(imgDir: workDir.appendingPathComponent("images"), maskDir: $0, outDir: colmapMaskDir, invert: invertMasks)
+                    }
+                    let res = try runDesktopColmap(
+                        colmapBin: cm, workDir: workDir, nFrames: nImgs,
+                        backend: preprocess.poseBackend.rawValue,
+                        cameraModel: camModel,
+                        sharedIntrinsics: preprocess.sfmSharedIntrinsics,
+                        matcher: preprocess.sfmMatcher.rawValue,
+                        ordered: ordered, maskPath: mPath,
+                        cancelToken: cancelToken, onStatus: onStatus, onLog: onLog
+                    )
+                    if res.reg >= minRequired || preprocess.poseBackend != .auto {
+                        regViews = res.reg; usedTag = res.tag; finalMasksDir = prePoseMasks; break
+                    }
+                    if res.reg > bestPartial {
+                        bestPartial = res.reg; bestPartialTag = res.tag; bestPartialMasks = prePoseMasks
+                    }
+                    lastErr = NativePipelineError.message("\(res.tag) registered \(res.reg)/\(nImgs) views (< \(minRequired))")
+                }
+            } catch {
+                if cancelToken.isCancelled { throw error }
+                lastErr = error
+                onLog("[native] SfM candidate '\(cand)' failed: \(error.localizedDescription)")
+            }
+        }
+
+        if regViews == 0 {
+            if preprocess.poseBackend == .auto && nImgs <= 64 {
+                onLog("[native] SfM did not reach \(minRequired)/\(nImgs) views; requesting neural pose fallback if Python is installed.")
+                return NativePrepResult(
+                    datasetDir: workDir, depthsDir: nil, depthMode: nil, masksDir: prePoseMasks,
+                    captureKind: "", imageCount: nImgs, registeredViews: bestPartial,
+                    hasGravity: false, recommendOptPoses: true,
+                    needsPythonNeuralFallback: true, fallbackReason: lastErr?.localizedDescription
+                )
+            }
+            if bestPartial >= 2 {
+                regViews = bestPartial; usedTag = bestPartialTag; finalMasksDir = bestPartialMasks
+                onLog("[native] WARNING: Keeping partial SfM \(usedTag) (\(regViews)/\(nImgs) views)")
+            } else {
+                throw lastErr ?? NativePipelineError.message("No pose backend succeeded for \(nImgs) images.")
+            }
+        }
+
+        // 5. Native C++ Plinth gravity leveling & metric LiDAR scale alignment
+        var kind = (isVideo ? "Video+" : "UnposedImages+") + usedTag + ttSuffix
+        var depthsDir: URL?
+        var depthMode: String?
+        var hasGravity = false
+        let plinthMeta = workDir.appendingPathComponent("plinth_meta.json")
+        if fm.fileExists(atPath: plinthMeta.path) {
+            onStatus("Aligning Plinth gravity & LiDAR scale…")
+            if let aligned = try? IGSStudioEngine.alignColmap(atPath: workDir.path, plinthMetaPath: plinthMeta.path) {
+                let hasDep = (aligned["has_depths"] as? Bool) ?? false
+                let dm = (aligned["depth_mode"] as? String) ?? ""
+                hasGravity = (aligned["has_gravity"] as? Bool) ?? false
+                if hasDep {
+                    depthsDir = workDir.appendingPathComponent("depths", isDirectory: true)
+                    depthMode = dm.isEmpty ? "pearson" : dm
+                    kind += (dm == "metric") ? "+Depth" : ((dm == "pearson_disp") ? "+RelDisparity" : "+UnalignedDepth")
+                }
+                if hasGravity { kind += "+Gravity" }
+                if let sc = aligned["scale"] as? Double, (aligned["metric_aligned"] as? Bool) == true {
+                    onLog(String(format: "[native] Plinth metric scale aligned (scale=%.4f)", sc))
+                }
+            }
+        }
+
+        // 6. Optional CoreML DA3 monocular depth when no sensor depth is present
+        if depthsDir == nil && preprocess.monoDepthMode != .off {
+            if let da3Dir = try NativeCoreMLRunner.generateDA3Depths(
+                datasetURL: workDir, outDir: outDir, coremlPath: preprocess.coremlPath,
+                shouldCancel: { cancelToken.isCancelled },
+                onProgress: { _, _, msg in onStatus(msg) }
+            ) {
+                depthsDir = da3Dir
+                depthMode = "pearson_disp"
+                kind += "+DA3Depth"
+            }
+        }
+
+        // 7. Post-pose masking (if autoMask != .off and not already masked by turntable)
+        if finalMasksDir == nil && preprocess.autoMaskMode != .off {
+            let trimmed = explicitMasksDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed != "none" {
+                finalMasksDir = URL(fileURLWithPath: trimmed)
+            } else {
+                do {
+                    finalMasksDir = try NativeCoreMLRunner.generateMasks(
+                        datasetURL: workDir, outDir: outDir,
+                        coremlPath: preprocess.maskCoremlPath,
+                        resolution: preprocess.maskRes,
+                        threshold: preprocess.maskThreshold,
+                        dilatePx: preprocess.maskDilatePx,
+                        erodePx: preprocess.maskErodePx,
+                        soft: false,
+                        shouldCancel: { cancelToken.isCancelled },
+                        onProgress: { _, _, msg in onStatus(msg) }
+                    )
+                } catch {
+                    if preprocess.autoMaskMode == .on { throw error }
+                    onLog("[native] Auto-mask skipped: \(error.localizedDescription)")
+                }
+            }
+        }
+
+        // Persist _prepared_dataset.json for consistency with CLI runs
+        let prepObj: [String: Any] = [
+            "dataset_dir": workDir.path,
+            "depths_dir": depthsDir?.path as Any,
+            "depth_mode": depthMode as Any,
+            "masks_dir": finalMasksDir?.path as Any,
+            "capture_kind": kind,
+            "image_count": nImgs,
+            "registered_views": regViews,
+            "recommend_opt_poses": false,
+            "has_gravity": hasGravity,
+        ]
+        if let pd = try? JSONSerialization.data(withJSONObject: prepObj, options: [.sortedKeys]) {
+            try? pd.write(to: outDir.appendingPathComponent("_prepared_dataset.json"), options: .atomic)
+        }
+
+        return NativePrepResult(
+            datasetDir: workDir, depthsDir: depthsDir, depthMode: depthMode, masksDir: finalMasksDir,
+            captureKind: kind, imageCount: nImgs, registeredViews: regViews,
+            hasGravity: hasGravity, recommendOptPoses: false,
+            needsPythonNeuralFallback: false, fallbackReason: nil
+        )
+    }
+}

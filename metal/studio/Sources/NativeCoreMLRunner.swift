@@ -1,0 +1,717 @@
+import Accelerate
+import CoreGraphics
+import CoreML
+import CoreVideo
+import CryptoKit
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+import Vision
+
+enum NativeCoreMLError: LocalizedError {
+    case message(String)
+    var errorDescription: String? {
+        switch self { case .message(let m): return m }
+    }
+}
+
+enum NativeCoreMLRunner {
+    static let imageExts: Set<String> = ["jpg", "jpeg", "png", "tif", "tiff", "webp", "heic", "heif"]
+    private static let imagenetMean: [Float] = [0.485, 0.456, 0.406]
+    private static let imagenetStd: [Float] = [0.229, 0.224, 0.225]
+
+    static func findCoreMLModel(explicit: String, envKey: String, defaultNames: [String]) -> URL? {
+        let fm = FileManager.default
+        let trimmed = explicit.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, fm.fileExists(atPath: trimmed) {
+            return URL(fileURLWithPath: trimmed)
+        }
+        if let env = ProcessInfo.processInfo.environment[envKey], !env.isEmpty, fm.fileExists(atPath: env) {
+            return URL(fileURLWithPath: env)
+        }
+        var roots: [URL] = []
+        if let res = Bundle.main.resourceURL {
+            roots.append(res.appendingPathComponent("Models", isDirectory: true))
+        }
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            roots.append(appSupport.appendingPathComponent("PlinthSplat/Models", isDirectory: true))
+        }
+        for root in roots {
+            for name in defaultNames {
+                let cand = root.appendingPathComponent(name)
+                if fm.fileExists(atPath: cand.path) { return cand }
+            }
+        }
+        return nil
+    }
+
+    static func loadCompiledModel(at url: URL) throws -> MLModel {
+        let config = MLModelConfiguration()
+        config.computeUnits = .all
+        if url.pathExtension.lowercased() == "mlmodelc" {
+            return try MLModel(contentsOf: url, configuration: config)
+        }
+        let fm = FileManager.default
+        let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory
+        let cacheRoot = caches.appendingPathComponent("PlinthSplat/CoreML", isDirectory: true)
+        try fm.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
+
+        let attrs = (try? fm.attributesOfItem(atPath: url.path)) ?? [:]
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let digest = SHA256.hash(data: Data("\(url.standardizedFileURL.path)|\(mtime)".utf8))
+            .prefix(12).map { String(format: "%02x", $0) }.joined()
+        let cachedCompiled = cacheRoot.appendingPathComponent("\(url.deletingPathExtension().lastPathComponent)_\(digest).mlmodelc", isDirectory: true)
+        if fm.fileExists(atPath: cachedCompiled.path) {
+            return try MLModel(contentsOf: cachedCompiled, configuration: config)
+        }
+        let tempCompiled = try MLModel.compileModel(at: url)
+        if fm.fileExists(atPath: cachedCompiled.path) {
+            try? fm.removeItem(at: cachedCompiled)
+        }
+        try? fm.moveItem(at: tempCompiled, to: cachedCompiled)
+        let loadURL = fm.fileExists(atPath: cachedCompiled.path) ? cachedCompiled : tempCompiled
+        return try MLModel(contentsOf: loadURL, configuration: config)
+    }
+
+    static func fileSignature(for url: URL) -> [String: Any] {
+        let attrs = (try? FileManager.default.attributesOfItem(atPath: url.path)) ?? [:]
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        var hasher = SHA256()
+        if let fh = try? FileHandle(forReadingFrom: url) {
+            defer { try? fh.close() }
+            while let chunk = try? fh.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+                hasher.update(data: chunk)
+            }
+        }
+        let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return ["size": size, "sha256": hex]
+    }
+
+    private static func hasSparseColmap(at root: URL) -> Bool {
+        let fm = FileManager.default
+        for d in [root.appendingPathComponent("sparse/0"), root.appendingPathComponent("sparse")] {
+            if fm.fileExists(atPath: d.appendingPathComponent("images.bin").path) &&
+                fm.fileExists(atPath: d.appendingPathComponent("cameras.bin").path) { return true }
+            if fm.fileExists(atPath: d.appendingPathComponent("images.txt").path) &&
+                fm.fileExists(atPath: d.appendingPathComponent("cameras.txt").path) { return true }
+        }
+        return false
+    }
+
+    static func isPlinthSidecar(_ name: String) -> Bool {
+        let lo = name.lowercased()
+        return lo.hasSuffix("_depth.tif") || lo.hasSuffix("_depth.tiff") || lo.hasSuffix("_gravity.txt")
+    }
+
+    static func discoverImages(in dir: URL) -> [(relStem: String, url: URL)] {
+        let fm = FileManager.default
+        guard let en = fm.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
+            return []
+        }
+        var found: [URL] = []
+        for case let u as URL in en {
+            let ext = u.pathExtension.lowercased()
+            if imageExts.contains(ext) && !isPlinthSidecar(u.lastPathComponent) {
+                found.append(u)
+            }
+        }
+        found.sort { $0.path < $1.path }
+        var seen: Set<String> = []
+        var out: [(String, URL)] = []
+        for u in found {
+            let rel = u.path.replacingOccurrences(of: dir.path + "/", with: "")
+            var stem = URL(fileURLWithPath: rel).deletingPathExtension().path
+            if stem.isEmpty { stem = u.deletingPathExtension().lastPathComponent }
+            if seen.contains(stem) {
+                let d = SHA256.hash(data: Data(u.standardizedFileURL.path.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
+                stem = "\(stem)_\(d)"
+            }
+            seen.insert(stem)
+            out.append((stem, u))
+        }
+        return out
+    }
+
+    static func discoverDatasetImages(at datasetURL: URL) -> [(relStem: String, url: URL)] {
+        let fm = FileManager.default
+        let isJSON = datasetURL.pathExtension.lowercased() == "json"
+        let baseDir = isJSON ? datasetURL.deletingLastPathComponent() : datasetURL
+
+        if !isJSON && hasSparseColmap(at: baseDir) {
+            for sub in ["images", "images_2", "images_4", "images_8"] {
+                let d = baseDir.appendingPathComponent(sub, isDirectory: true)
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: d.path, isDirectory: &isDir), isDir.boolValue {
+                    let imgs = discoverImages(in: d)
+                    if !imgs.isEmpty { return imgs }
+                }
+            }
+        }
+
+        let tfCandidates: [URL]
+        if isJSON {
+            tfCandidates = [datasetURL]
+        } else if fm.fileExists(atPath: baseDir.appendingPathComponent("transforms_train.json").path) {
+            var arr = [baseDir.appendingPathComponent("transforms_train.json")]
+            let test = baseDir.appendingPathComponent("transforms_test.json")
+            if fm.fileExists(atPath: test.path) { arr.append(test) }
+            tfCandidates = arr
+        } else if fm.fileExists(atPath: baseDir.appendingPathComponent("transforms.json").path) {
+            tfCandidates = [baseDir.appendingPathComponent("transforms.json")]
+        } else {
+            tfCandidates = []
+        }
+
+        if !tfCandidates.isEmpty {
+            var out: [(String, URL)] = []
+            var seenURLs: Set<String> = []
+            var seenStems: Set<String> = []
+            for tfURL in tfCandidates {
+                guard let data = try? Data(contentsOf: tfURL),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let frames = obj["frames"] as? [[String: Any]] else { continue }
+                for f in frames {
+                    guard let fp = f["file_path"] as? String, !fp.isEmpty else { continue }
+                    var cand = fp.hasPrefix("/") ? URL(fileURLWithPath: fp) : baseDir.appendingPathComponent(fp)
+                    if !fm.fileExists(atPath: cand.path) {
+                        for ext in ["png", "jpg", "jpeg", "heic"] {
+                            let alt = cand.appendingPathExtension(ext)
+                            if fm.fileExists(atPath: alt.path) { cand = alt; break }
+                        }
+                    }
+                    guard fm.fileExists(atPath: cand.path) else { continue }
+                    let canon = cand.standardizedFileURL.resolvingSymlinksInPath().path
+                    if seenURLs.contains(canon) { continue }
+                    seenURLs.insert(canon)
+                    var stem = cand.deletingPathExtension().lastPathComponent
+                    if fp.contains("/") && !fp.hasPrefix("/") {
+                        stem = URL(fileURLWithPath: fp).deletingPathExtension().path
+                    }
+                    if seenStems.contains(stem) {
+                        let d = SHA256.hash(data: Data(canon.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
+                        stem = "\(stem)_\(d)"
+                    }
+                    seenStems.insert(stem)
+                    out.append((stem, cand))
+                }
+            }
+            if !out.isEmpty { return out }
+        }
+
+        for sub in ["images", "keyframes/corrected_images", "keyframes/images", "rgbd"] {
+            let d = baseDir.appendingPathComponent(sub, isDirectory: true)
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: d.path, isDirectory: &isDir), isDir.boolValue {
+                let imgs = discoverImages(in: d)
+                if !imgs.isEmpty { return imgs }
+            }
+        }
+        return discoverImages(in: baseDir)
+    }
+
+    static func loadOrientedCGImage(from url: URL) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 8192,
+        ]
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+            return cg
+        }
+        return CGImageSourceCreateImageAtIndex(src, 0, nil)
+    }
+
+    private static func makePixelBuffer(from cg: CGImage, width: Int, height: Int) -> CVPixelBuffer? {
+        var pb: CVPixelBuffer?
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+        ]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess,
+              let out = pb else { return nil }
+        CVPixelBufferLockBaseAddress(out, [])
+        defer { CVPixelBufferUnlockBaseAddress(out, []) }
+        guard let ctx = CGContext(
+            data: CVPixelBufferGetBaseAddress(out),
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(out),
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return out
+    }
+
+    private static func makeImageNetMultiArray(from cg: CGImage, width: Int, height: Int) throws -> MLMultiArray {
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        guard let ctx = CGContext(
+            data: &rgba,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            throw NativeCoreMLError.message("Failed creating bitmap context for CoreML input")
+        }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let arr = try MLMultiArray(shape: [1, 3, NSNumber(value: height), NSNumber(value: width)], dataType: .float32)
+        let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: 3 * height * width)
+        let plane = height * width
+        let inv255: Float = 1.0 / 255.0
+        for i in 0..<plane {
+            let r = Float(rgba[i * 4 + 0]) * inv255
+            let g = Float(rgba[i * 4 + 1]) * inv255
+            let b = Float(rgba[i * 4 + 2]) * inv255
+            ptr[i] = (r - imagenetMean[0]) / imagenetStd[0]
+            ptr[plane + i] = (g - imagenetMean[1]) / imagenetStd[1]
+            ptr[2 * plane + i] = (b - imagenetMean[2]) / imagenetStd[2]
+        }
+        return arr
+    }
+
+    private static func extract2DFloatPlane(from value: MLFeatureValue) throws -> (data: [Float], width: Int, height: Int) {
+        if let pb = value.imageBufferValue {
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            let w = CVPixelBufferGetWidth(pb)
+            let h = CVPixelBufferGetHeight(pb)
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let base = CVPixelBufferGetBaseAddress(pb)!
+            let fmt = CVPixelBufferGetPixelFormatType(pb)
+            var out = [Float](repeating: 0, count: w * h)
+            if fmt == kCVPixelFormatType_OneComponent32Float {
+                for y in 0..<h {
+                    let row = (base + y * bpr).bindMemory(to: Float.self, capacity: w)
+                    for x in 0..<w { out[y * w + x] = row[x] }
+                }
+            } else {
+                for y in 0..<h {
+                    let row = (base + y * bpr).bindMemory(to: UInt8.self, capacity: w)
+                    for x in 0..<w { out[y * w + x] = Float(row[x]) / 255.0 }
+                }
+            }
+            return (out, w, h)
+        }
+        guard let ma = value.multiArrayValue else {
+            throw NativeCoreMLError.message("CoreML output is neither an image buffer nor an MLMultiArray")
+        }
+        let shape = ma.shape.map { $0.intValue }
+        let nonOne = shape.filter { $0 > 1 }
+        guard nonOne.count >= 2 else {
+            throw NativeCoreMLError.message("Unexpected CoreML output shape: \(shape)")
+        }
+        let h = nonOne[nonOne.count - 2]
+        let w = nonOne[nonOne.count - 1]
+        let total = h * w
+        let strides = ma.strides.map { $0.intValue }
+        let sH = strides[strides.count - 2]
+        let sW = strides[strides.count - 1]
+        var out = [Float](repeating: 0, count: total)
+        switch ma.dataType {
+        case .float32:
+            let p = ma.dataPointer.bindMemory(to: Float.self, capacity: ma.count)
+            for y in 0..<h {
+                for x in 0..<w { out[y * w + x] = p[y * sH + x * sW] }
+            }
+        case .double:
+            let p = ma.dataPointer.bindMemory(to: Double.self, capacity: ma.count)
+            for y in 0..<h {
+                for x in 0..<w { out[y * w + x] = Float(p[y * sH + x * sW]) }
+            }
+        case .float16:
+            let p = ma.dataPointer.bindMemory(to: Float16.self, capacity: ma.count)
+            for y in 0..<h {
+                for x in 0..<w { out[y * w + x] = Float(p[y * sH + x * sW]) }
+            }
+        default:
+            for i in 0..<total {
+                out[i] = ma[i].floatValue
+            }
+        }
+        return (out, w, h)
+    }
+
+    static func resizeBilinear(_ src: [Float], srcW: Int, srcH: Int, dstW: Int, dstH: Int) -> [Float] {
+        if srcW == dstW && srcH == dstH { return src }
+        var dst = [Float](repeating: 0, count: dstW * dstH)
+        let sx = Float(srcW) / Float(max(1, dstW))
+        let sy = Float(srcH) / Float(max(1, dstH))
+        for y in 0..<dstH {
+            let fy = max(0, min(Float(srcH - 1), (Float(y) + 0.5) * sy - 0.5))
+            let y0 = Int(fy)
+            let y1 = min(srcH - 1, y0 + 1)
+            let wy = fy - Float(y0)
+            for x in 0..<dstW {
+                let fx = max(0, min(Float(srcW - 1), (Float(x) + 0.5) * sx - 0.5))
+                let x0 = Int(fx)
+                let x1 = min(srcW - 1, x0 + 1)
+                let wx = fx - Float(x0)
+                let v00 = src[y0 * srcW + x0]
+                let v01 = src[y0 * srcW + x1]
+                let v10 = src[y1 * srcW + x0]
+                let v11 = src[y1 * srcW + x1]
+                let top = v00 + (v01 - v00) * wx
+                let bot = v10 + (v11 - v10) * wx
+                dst[y * dstW + x] = top + (bot - top) * wy
+            }
+        }
+        return dst
+    }
+
+    private static func morphBox(_ mask: [UInt8], w: Int, h: Int, radius: Int, dilate: Bool) -> [UInt8] {
+        if radius <= 0 { return mask }
+        var tmp = [UInt8](repeating: 0, count: w * h)
+        var out = [UInt8](repeating: 0, count: w * h)
+        for y in 0..<h {
+            let row = y * w
+            for x in 0..<w {
+                var acc: UInt8 = dilate ? 0 : 255
+                let x0 = max(0, x - radius)
+                let x1 = min(w - 1, x + radius)
+                for xx in x0...x1 {
+                    let v = mask[row + xx]
+                    acc = dilate ? max(acc, v) : min(acc, v)
+                }
+                tmp[row + x] = acc
+            }
+        }
+        for y in 0..<h {
+            let y0 = max(0, y - radius)
+            let y1 = min(h - 1, y + radius)
+            for x in 0..<w {
+                var acc: UInt8 = dilate ? 0 : 255
+                for yy in y0...y1 {
+                    let v = tmp[yy * w + x]
+                    acc = dilate ? max(acc, v) : min(acc, v)
+                }
+                out[y * w + x] = acc
+            }
+        }
+        return out
+    }
+
+    static func saveGrayscalePNG(_ pixels: [UInt8], width: Int, height: Int, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var buf = pixels
+        guard let provider = CGDataProvider(data: Data(bytes: &buf, count: buf.count) as CFData),
+              let cg = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 8,
+                bytesPerRow: width,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ),
+              let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            throw NativeCoreMLError.message("Failed encoding grayscale PNG to \(url.path)")
+        }
+        CGImageDestinationAddImage(dest, cg, nil)
+        if !CGImageDestinationFinalize(dest) {
+            throw NativeCoreMLError.message("Failed finalizing PNG to \(url.path)")
+        }
+    }
+
+    private static func runVisionForegroundMask(url: URL) throws -> (data: [Float], width: Int, height: Int) {
+        let req = VNGenerateForegroundInstanceMaskRequest()
+        let handler = VNImageRequestHandler(url: url, options: [:])
+        try handler.perform([req])
+        guard let obs = req.results?.first, !obs.allInstances.isEmpty else {
+            return ([], 0, 0)
+        }
+        let pb = try obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler)
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let w = CVPixelBufferGetWidth(pb)
+        let h = CVPixelBufferGetHeight(pb)
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        let base = CVPixelBufferGetBaseAddress(pb)!
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        var out = [Float](repeating: 0, count: w * h)
+        if fmt == kCVPixelFormatType_OneComponent32Float {
+            for y in 0..<h {
+                let row = (base + y * bpr).bindMemory(to: Float.self, capacity: w)
+                for x in 0..<w { out[y * w + x] = max(0, min(1, row[x])) }
+            }
+        } else {
+            for y in 0..<h {
+                let row = (base + y * bpr).bindMemory(to: UInt8.self, capacity: w)
+                for x in 0..<w { out[y * w + x] = Float(row[x]) / 255.0 }
+            }
+        }
+        return (out, w, h)
+    }
+
+    private static func runCoreMLSingleImage(
+        model: MLModel,
+        cgImage: CGImage,
+        fallbackSize: Int
+    ) throws -> (data: [Float], width: Int, height: Int) {
+        let desc = model.modelDescription
+        guard let (inName, inDesc) = desc.inputDescriptionsByName.first,
+              let outName = desc.outputDescriptionsByName.keys.first else {
+            throw NativeCoreMLError.message("CoreML model missing input/output description")
+        }
+        var inW = max(64, fallbackSize)
+        var inH = inW
+        let feed: MLFeatureValue
+        if let imgConstraint = inDesc.imageConstraint {
+            inW = imgConstraint.pixelsWide
+            inH = imgConstraint.pixelsHigh
+            guard let pb = makePixelBuffer(from: cgImage, width: inW, height: inH) else {
+                throw NativeCoreMLError.message("Failed creating CVPixelBuffer input")
+            }
+            feed = MLFeatureValue(pixelBuffer: pb)
+        } else if let maConstraint = inDesc.multiArrayConstraint {
+            let sh = maConstraint.shape.map { $0.intValue }
+            if sh.count == 4 && sh[2] > 0 && sh[3] > 0 {
+                inH = sh[2]; inW = sh[3]
+            }
+            let ma = try makeImageNetMultiArray(from: cgImage, width: inW, height: inH)
+            feed = MLFeatureValue(multiArray: ma)
+        } else {
+            throw NativeCoreMLError.message("Unsupported CoreML input type for '\(inName)'")
+        }
+        let provider = try MLDictionaryFeatureProvider(dictionary: [inName: feed])
+        let pred = try model.prediction(from: provider)
+        guard let outVal = pred.featureValue(for: outName) else {
+            throw NativeCoreMLError.message("CoreML prediction missing output '\(outName)'")
+        }
+        return try extract2DFloatPlane(from: outVal)
+    }
+
+    static func generateMasks(
+        datasetURL: URL,
+        outDir: URL,
+        coremlPath: String,
+        coremlOutput: String = "logits",
+        resolution: Int = 1024,
+        threshold: Double = 0.5,
+        dilatePx: Int = 0,
+        erodePx: Int = 0,
+        soft: Bool = false,
+        shouldCancel: () -> Bool,
+        onProgress: (Int, Int, String) -> Void
+    ) throws -> URL {
+        let fm = FileManager.default
+        let images = discoverDatasetImages(at: datasetURL)
+        if images.isEmpty {
+            throw NativeCoreMLError.message("No images found in \(datasetURL.path) for foreground masking")
+        }
+        let maskDir = outDir.appendingPathComponent("_birefnet_masks", isDirectory: true)
+        try fm.createDirectory(at: maskDir, withIntermediateDirectories: true)
+        let manifestURL = maskDir.appendingPathComponent(".birefnet_cache_manifest.json")
+
+        let modelURL = findCoreMLModel(
+            explicit: coremlPath,
+            envKey: "PLINTH_BIREFNET_COREML",
+            defaultNames: ["BiRefNet.mlpackage", "BiRefNet.mlmodelc", "birefnet.mlpackage", "birefnet.mlmodelc"]
+        )
+        let backendTag = (modelURL != nil) ? "coreml:\(modelURL!.lastPathComponent)" : "apple_vision"
+        let cfgDict: [String: Any] = [
+            "backend": backendTag,
+            "coreml_output": coremlOutput,
+            "res": resolution,
+            "threshold": threshold,
+            "dilate": dilatePx,
+            "erode": erodePx,
+            "soft": soft,
+        ]
+
+        var prevFrames: [String: [String: Any]] = [:]
+        var configMatches = false
+        if let data = try? Data(contentsOf: manifestURL),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let prevCfg = obj["config"] as? [String: Any],
+           NSDictionary(dictionary: prevCfg).isEqual(to: cfgDict) {
+            configMatches = true
+            prevFrames = (obj["frames"] as? [String: [String: Any]]) ?? [:]
+        }
+        if !configMatches {
+            try? fm.removeItem(at: manifestURL)
+        }
+
+        var loadedModel: MLModel?
+        if let murl = modelURL {
+            onProgress(0, images.count, "Loading CoreML BiRefNet (\(murl.lastPathComponent))…")
+            loadedModel = try loadCompiledModel(at: murl)
+        } else {
+            onProgress(0, images.count, "Using built-in Apple Vision foreground masking…")
+        }
+
+        var recordedFrames: [String: [String: Any]] = [:]
+        var maskMap: [String: String] = [:]
+        let total = images.count
+        var reused = 0
+        for (idx, item) in images.enumerated() {
+            if shouldCancel() {
+                throw NativeCoreMLError.message("Mask generation cancelled")
+            }
+            let sig = fileSignature(for: item.url)
+            let dst = maskDir.appendingPathComponent("\(item.relStem).png")
+            if configMatches,
+               let prevSig = prevFrames[item.relStem],
+               NSDictionary(dictionary: prevSig).isEqual(to: sig),
+               fm.fileExists(atPath: dst.path) {
+                recordedFrames[item.relStem] = sig
+                maskMap[item.url.standardizedFileURL.resolvingSymlinksInPath().path] = "\(item.relStem).png"
+                reused += 1
+                onProgress(idx + 1, total, "Masks \(idx + 1)/\(total) (cached)…")
+                continue
+            }
+
+            guard let cg = loadOrientedCGImage(from: item.url) else {
+                throw NativeCoreMLError.message("Failed decoding image \(item.url.lastPathComponent)")
+            }
+            let origW = cg.width
+            let origH = cg.height
+            let rawPlane: [Float]
+            let pw: Int
+            let ph: Int
+            if let ml = loadedModel {
+                let res = try runCoreMLSingleImage(model: ml, cgImage: cg, fallbackSize: resolution)
+                pw = res.width; ph = res.height
+                if coremlOutput == "logits" {
+                    rawPlane = res.data.map { v in
+                        let c = max(-60.0 as Float, min(60.0 as Float, v))
+                        return 1.0 / (1.0 + exp(-c))
+                    }
+                } else {
+                    rawPlane = res.data.map { max(0, min(1, $0.isFinite ? $0 : 0)) }
+                }
+            } else {
+                let vres = try runVisionForegroundMask(url: item.url)
+                if vres.data.isEmpty {
+                    rawPlane = [Float](repeating: 1.0, count: origW * origH)
+                    pw = origW; ph = origH
+                } else {
+                    rawPlane = vres.data; pw = vres.width; ph = vres.height
+                }
+            }
+            let resized = resizeBilinear(rawPlane, srcW: pw, srcH: ph, dstW: origW, dstH: origH)
+            var maskU8 = [UInt8](repeating: 0, count: origW * origH)
+            let thr = Float(threshold)
+            if soft {
+                for i in 0..<(origW * origH) {
+                    maskU8[i] = UInt8(max(0, min(255, Int(round(resized[i] * 255.0)))))
+                }
+            } else {
+                for i in 0..<(origW * origH) {
+                    maskU8[i] = (resized[i] >= thr) ? 255 : 0
+                }
+            }
+            if dilatePx > 0 { maskU8 = morphBox(maskU8, w: origW, h: origH, radius: dilatePx, dilate: true) }
+            if erodePx > 0 { maskU8 = morphBox(maskU8, w: origW, h: origH, radius: erodePx, dilate: false) }
+            try saveGrayscalePNG(maskU8, width: origW, height: origH, to: dst)
+            recordedFrames[item.relStem] = sig
+            maskMap[item.url.standardizedFileURL.resolvingSymlinksInPath().path] = "\(item.relStem).png"
+            let label = (loadedModel != nil) ? "BiRefNet CoreML" : "Vision mask"
+            onProgress(idx + 1, total, "\(label) \(idx + 1)/\(total)…")
+        }
+
+        let manifest: [String: Any] = [
+            "version": 1,
+            "config": cfgDict,
+            "frames": recordedFrames,
+            "mask_map": maskMap,
+        ]
+        let mData = try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
+        try mData.write(to: manifestURL, options: .atomic)
+        onProgress(total, total, reused == total ? "Reused \(total) cached masks" : "Generated \(total) masks (\(backendTag))")
+        return maskDir
+    }
+
+    static func generateDA3Depths(
+        datasetURL: URL,
+        outDir: URL,
+        coremlPath: String,
+        shouldCancel: () -> Bool,
+        onProgress: (Int, Int, String) -> Void
+    ) throws -> URL? {
+        guard let modelURL = findCoreMLModel(
+            explicit: coremlPath,
+            envKey: "PLINTH_DA3_COREML",
+            defaultNames: ["DA3MONO.mlpackage", "DA3MONO.mlmodelc", "DA3.mlpackage", "DA3.mlmodelc", "da3.mlpackage", "da3.mlmodelc"]
+        ) else {
+            return nil
+        }
+        let fm = FileManager.default
+        let images = discoverDatasetImages(at: datasetURL)
+        if images.isEmpty { return nil }
+        let depDir = outDir.appendingPathComponent("_da3_depths", isDirectory: true)
+        try fm.createDirectory(at: depDir, withIntermediateDirectories: true)
+        let manifestURL = depDir.appendingPathComponent(".da3_cache_manifest.json")
+        let cfgDict: [String: Any] = ["backend": "coreml:\(modelURL.lastPathComponent)"]
+
+        var prevFrames: [String: [String: Any]] = [:]
+        var configMatches = false
+        if let data = try? Data(contentsOf: manifestURL),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let prevCfg = obj["config"] as? [String: Any],
+           NSDictionary(dictionary: prevCfg).isEqual(to: cfgDict) {
+            configMatches = true
+            prevFrames = (obj["frames"] as? [String: [String: Any]]) ?? [:]
+        }
+
+        onProgress(0, images.count, "Loading CoreML DA3 (\(modelURL.lastPathComponent))…")
+        let model = try loadCompiledModel(at: modelURL)
+        var recorded: [String: [String: Any]] = [:]
+        var depthMap: [String: String] = [:]
+        let total = images.count
+        for (idx, item) in images.enumerated() {
+            if shouldCancel() {
+                throw NativeCoreMLError.message("DA3 depth generation cancelled")
+            }
+            let sig = fileSignature(for: item.url)
+            let dst = depDir.appendingPathComponent("\(item.relStem).npy")
+            if configMatches,
+               let prevSig = prevFrames[item.relStem],
+               NSDictionary(dictionary: prevSig).isEqual(to: sig),
+               fm.fileExists(atPath: dst.path) {
+                recorded[item.relStem] = sig
+                depthMap[item.url.standardizedFileURL.resolvingSymlinksInPath().path] = "\(item.relStem).npy"
+                onProgress(idx + 1, total, "DA3 depth \(idx + 1)/\(total) (cached)…")
+                continue
+            }
+            guard let cg = loadOrientedCGImage(from: item.url) else {
+                throw NativeCoreMLError.message("Failed decoding image \(item.url.lastPathComponent)")
+            }
+            let res = try runCoreMLSingleImage(model: model, cgImage: cg, fallbackSize: 518)
+            let full = resizeBilinear(res.data, srcW: res.width, srcH: res.height, dstW: cg.width, dstH: cg.height)
+            let positives = full.filter { $0.isFinite && $0 > 0 }.sorted()
+            let p1 = positives.isEmpty ? Float(1.0) : positives[max(0, positives.count / 100)]
+            let floor = max(Float(1e-4), p1 * 0.1)
+            let disp: [Float] = full.map { v in
+                (v.isFinite && v > 0) ? (1.0 / max(v, floor)) : 0.0
+            }
+            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = disp.withUnsafeBytes { Data($0) }
+            try IGSStudioEngine.writeNpyFloat32(data, width: UInt32(cg.width), height: UInt32(cg.height), toPath: dst.path)
+            recorded[item.relStem] = sig
+            depthMap[item.url.standardizedFileURL.resolvingSymlinksInPath().path] = "\(item.relStem).npy"
+            onProgress(idx + 1, total, "DA3 CoreML depth \(idx + 1)/\(total)…")
+        }
+        let manifest: [String: Any] = [
+            "version": 1,
+            "config": cfgDict,
+            "frames": recorded,
+            "depth_map": depthMap,
+        ]
+        let mData = try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
+        try mData.write(to: manifestURL, options: .atomic)
+        return depDir
+    }
+}

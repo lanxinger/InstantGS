@@ -47,6 +47,8 @@ LINK_ARGS=(
     -framework CoreVideo
     -framework IOKit
     -framework QuickLookUI
+    -framework CoreML
+    -framework Vision
 )
 
 if [[ -n "${WEBP_LIB}" && -f "${WEBP_LIB}" ]]; then
@@ -59,6 +61,8 @@ fi
 SWIFT_FILES=(
     "${STUDIO_DIR}/Sources/StudioModels.swift"
     "${STUDIO_DIR}/Sources/QuickLookHelper.swift"
+    "${STUDIO_DIR}/Sources/NativeCoreMLRunner.swift"
+    "${STUDIO_DIR}/Sources/NativeCapturePipeline.swift"
     "${STUDIO_DIR}/Sources/StudioViewModel.swift"
     "${STUDIO_DIR}/Sources/MetalViewportView.swift"
     "${STUDIO_DIR}/Sources/IngestView.swift"

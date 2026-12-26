@@ -276,9 +276,10 @@ struct ConfigureInspectorView: View {
             }
 
             HStack(spacing: 8) {
+                toolLabel("Native", available: vm.localTools["native_pipeline"] ?? true)
                 toolLabel("Metal SfM", available: vm.localTools["colmap_sparse"] == true)
                 toolLabel("colmap-metal", available: vm.localTools["colmap_metal"] == true)
-                toolLabel("FFmpeg", available: vm.localTools["ffmpeg"] == true)
+                toolLabel("Vision", available: vm.localTools["vision_mask"] ?? true)
             }
         }
     }
@@ -298,6 +299,13 @@ struct ConfigureInspectorView: View {
             TextField("Model ID", text: $vm.preprocess.depthModel)
                 .textFieldStyle(.roundedBorder)
                 .font(.caption.monospaced())
+            HStack(spacing: 6) {
+                TextField("CoreML .mlpackage (optional)", text: $vm.preprocess.coremlPath)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption.monospaced())
+                Button("Choose…") { vm.pickCoreMLModel(forMask: false) }
+                    .controlSize(.small)
+            }
             if !vm.preprocessedDepthsDir.isEmpty {
                 Label("Depth maps ready", systemImage: "checkmark.circle.fill")
                     .font(.caption)
@@ -315,9 +323,17 @@ struct ConfigureInspectorView: View {
 
             Divider()
 
-            Text("Auto-Masking (BiRefNet)")
+            Text("Auto-Masking (CoreML BiRefNet / Apple Vision)")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
+            gossamerNote("Uses CoreML BiRefNet when a .mlpackage is set, otherwise built-in macOS Vision foreground masking (zero Python or downloads).")
+            HStack(spacing: 6) {
+                TextField("BiRefNet CoreML .mlpackage (optional)", text: $vm.preprocess.maskCoremlPath)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption.monospaced())
+                Button("Choose…") { vm.pickCoreMLModel(forMask: true) }
+                    .controlSize(.small)
+            }
             if vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true {
                 Picker("Auto-Mask", selection: $vm.preprocess.autoMaskMode) {
                     ForEach(AutoMaskMode.allCases) { m in

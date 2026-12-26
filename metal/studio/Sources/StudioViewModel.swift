@@ -61,6 +61,7 @@ final class StudioViewModel: ObservableObject {
     @Published var preprocessedMasksDir: String = ""
     @Published var localTools: [String: Bool] = [:]
     private var preprocessTask: Process?
+    private var nativeCancelToken: NativePipelineCancelToken?
     private var inputEpoch: UInt64 = 0
 
     // Training config & telemetry
@@ -595,16 +596,85 @@ final class StudioViewModel: ObservableObject {
         return proc
     }
 
+    func pickCoreMLModel(forMask: Bool) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = forMask
+            ? "Select a BiRefNet CoreML .mlpackage or .mlmodelc bundle"
+            : "Select a Depth Anything V3 CoreML .mlpackage or .mlmodelc bundle"
+        if panel.runModal() == .OK, let url = panel.url {
+            if forMask {
+                preprocess.maskCoremlPath = url.path
+            } else {
+                preprocess.coremlPath = url.path
+            }
+        }
+    }
+
     func runDA3MonoDepthOnly() {
         guard let src = selectedURL else { return }
-        guard let py = findPythonBinary(), let script = findCaptureScript() else {
-            lastError = "Could not locate Python or capture_to_splat.py."
-            log(.error, lastError!)
-            return
-        }
         let outDir = params.outputDir.isEmpty ? (probe?.recommendedOutputDir ?? src.path + "_instantgs") : params.outputDir
         // capture_to_splat.generate_monocular_depths expects the dataset directory when a direct transforms JSON is opened.
         let datasetURL = (src.pathExtension.lowercased() == "json") ? src.deletingLastPathComponent() : src
+        let hasCoreML = NativeCoreMLRunner.findCoreMLModel(
+            explicit: preprocess.coremlPath,
+            envKey: "PLINTH_DA3_COREML",
+            defaultNames: ["DA3MONO.mlpackage", "DA3MONO.mlmodelc", "DA3.mlpackage", "DA3.mlmodelc", "da3.mlpackage", "da3.mlmodelc"]
+        ) != nil
+        if hasCoreML {
+            let token = NativePipelineCancelToken()
+            nativeCancelToken = token
+            lastError = nil
+            isPreprocessing = true
+            showLogDrawer = true
+            statusMessage = "Running CoreML DA3 depth estimation…"
+            log(.info, "Starting native CoreML DA3 depth on \(src.lastPathComponent)…")
+            let opts = preprocess
+            workerQueue.async { [weak self] in
+                do {
+                    let depURL = try NativeCoreMLRunner.generateDA3Depths(
+                        datasetURL: datasetURL,
+                        outDir: URL(fileURLWithPath: outDir),
+                        coremlPath: opts.coremlPath,
+                        shouldCancel: { token.isCancelled },
+                        onProgress: { _, _, msg in
+                            Task { @MainActor [weak self] in self?.statusMessage = msg }
+                        }
+                    )
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.isPreprocessing = false
+                        self.nativeCancelToken = nil
+                        if let u = depURL {
+                            self.preprocessedDepthsDir = u.path
+                            self.params.depthsDir = u.path
+                            self.params.useDepthSupervision = true
+                            self.params.depthMode = 3
+                            self.statusMessage = "CoreML DA3 disparity ready"
+                            self.log(.success, "CoreML DA3 disparity maps saved to \(u.path)")
+                        }
+                    }
+                } catch {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.isPreprocessing = false
+                        self.nativeCancelToken = nil
+                        self.lastError = error.localizedDescription
+                        self.statusMessage = "CoreML DA3 failed"
+                        self.log(.error, error.localizedDescription)
+                    }
+                }
+            }
+            return
+        }
+
+        guard let py = findPythonBinary(), let script = findCaptureScript() else {
+            lastError = "No DA3 CoreML .mlpackage configured (and Python fallback not found). Choose a CoreML model in DA3 Depth & Masks."
+            log(.warning, lastError!)
+            return
+        }
         isPreprocessing = true
         showLogDrawer = true
         statusMessage = "Generating Depth Anything V3 disparity maps..."
@@ -686,97 +756,60 @@ final class StudioViewModel: ObservableObject {
             log(.warning, lastError!)
             return
         }
-        guard let py = findPythonBinary(), let script = findAutoMaskScript() else {
-            lastError = "Could not locate Python or auto_mask.py."
-            log(.error, lastError!)
-            return
-        }
         let outDir = params.outputDir.isEmpty ? (probe?.recommendedOutputDir ?? src.path + "_instantgs") : params.outputDir
         let jobEpoch = inputEpoch
+        let token = NativePipelineCancelToken()
+        nativeCancelToken = token
         lastError = nil
         isPreprocessing = true
         showLogDrawer = true
-        statusMessage = "Generating BiRefNet foreground masks..."
-        log(.info, "Starting BiRefNet auto-masking (\(preprocess.maskModel), \(preprocess.maskRes)px) on \(src.lastPathComponent)...")
-
-        var args = [
-            script, src.path, "-o", outDir,
-            "--mode", "on",
-            "--model", preprocess.maskModel,
-            "--res", "\(preprocess.maskRes)",
-            "--threshold", String(format: "%.3f", preprocess.maskThreshold),
-            "--dilate", "\(preprocess.maskDilatePx)",
-            "--erode", "\(preprocess.maskErodePx)",
-        ]
-        if !preprocess.maskCoremlPath.isEmpty {
-            args += ["--coreml", preprocess.maskCoremlPath]
-        }
+        let opts = preprocess
+        let usingCoreML = NativeCoreMLRunner.findCoreMLModel(
+            explicit: opts.maskCoremlPath,
+            envKey: "PLINTH_BIREFNET_COREML",
+            defaultNames: ["BiRefNet.mlpackage", "BiRefNet.mlmodelc", "birefnet.mlpackage", "birefnet.mlmodelc"]
+        ) != nil
+        statusMessage = usingCoreML ? "Generating CoreML BiRefNet masks…" : "Generating Apple Vision foreground masks…"
+        log(.info, "Starting native \(usingCoreML ? "CoreML BiRefNet" : "Apple Vision") masking on \(src.lastPathComponent)…")
 
         workerQueue.async { [weak self] in
-            guard let proc = self?.launchInProcessGroup(executable: py, arguments: args) else { return }
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = pipe
-            Task { @MainActor [weak self] in self?.preprocessTask = proc }
-
-            var discoveredDir = ""
-            pipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
-                let data = fh.availableData
-                guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-                for line in text.split(separator: "\n") {
-                    let s = String(line)
-                    if s.hasPrefix("BIREFNET_OUT_DIR=") {
-                        discoveredDir = String(s.dropFirst("BIREFNET_OUT_DIR=".count))
-                    }
-                    Task { @MainActor [weak self] in self?.log(.info, s) }
-                }
-            }
             do {
-                try proc.run()
-                proc.waitUntilExit()
-                pipe.fileHandleForReading.readabilityHandler = nil
-                let rc = proc.terminationStatus
+                let maskURL = try NativeCoreMLRunner.generateMasks(
+                    datasetURL: src,
+                    outDir: URL(fileURLWithPath: outDir),
+                    coremlPath: opts.maskCoremlPath,
+                    resolution: opts.maskRes,
+                    threshold: opts.maskThreshold,
+                    dilatePx: opts.maskDilatePx,
+                    erodePx: opts.maskErodePx,
+                    soft: false,
+                    shouldCancel: { token.isCancelled },
+                    onProgress: { _, _, msg in
+                        Task { @MainActor [weak self] in self?.statusMessage = msg }
+                    }
+                )
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.isPreprocessing = false
-                    self.preprocessTask = nil
+                    self.nativeCancelToken = nil
                     guard jobEpoch == self.inputEpoch else {
-                        self.log(.warning, "Discarded stale BiRefNet result for previous input")
+                        self.log(.warning, "Discarded stale mask result for previous input")
                         return
                     }
-                    if rc == 0 && !discoveredDir.isEmpty {
-                        self.preprocessedMasksDir = discoveredDir
-                        self.params.masksDir = discoveredDir
-                        self.statusMessage = "BiRefNet masks ready"
-                        self.log(.success, "BiRefNet masks saved to \(discoveredDir)")
-                    } else {
-                        let expectedMaskDir = URL(fileURLWithPath: outDir).appendingPathComponent("_birefnet_masks").path
-                        if self.params.masksDir == self.preprocessedMasksDir || self.params.masksDir == expectedMaskDir {
-                            self.params.masksDir = ""
-                        }
-                        self.preprocessedMasksDir = ""
-                        self.lastError = "BiRefNet exited with status \(rc). See Log Drawer for install hints."
-                        self.statusMessage = "BiRefNet failed"
-                        self.log(.warning, self.lastError!)
-                    }
+                    self.preprocessedMasksDir = maskURL.path
+                    self.params.masksDir = maskURL.path
+                    self.statusMessage = usingCoreML ? "BiRefNet CoreML masks ready" : "Vision foreground masks ready"
+                    self.log(.success, "Foreground masks saved to \(maskURL.path)")
                 }
             } catch {
-                pipe.fileHandleForReading.readabilityHandler = nil
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.isPreprocessing = false
-                    self.preprocessTask = nil
-                    guard jobEpoch == self.inputEpoch else {
-                        self.log(.warning, "Discarded stale BiRefNet error for previous input")
-                        return
-                    }
-                    let expectedMaskDir = URL(fileURLWithPath: outDir).appendingPathComponent("_birefnet_masks").path
-                    if self.params.masksDir == self.preprocessedMasksDir || self.params.masksDir == expectedMaskDir {
-                        self.params.masksDir = ""
-                    }
-                    self.preprocessedMasksDir = ""
+                    self.nativeCancelToken = nil
+                    guard jobEpoch == self.inputEpoch else { return }
                     self.lastError = error.localizedDescription
-                    self.log(.error, error.localizedDescription)
+                    self.statusMessage = "Mask generation failed"
+                    self.log(.warning, error.localizedDescription)
                 }
             }
         }
@@ -784,13 +817,110 @@ final class StudioViewModel: ObservableObject {
 
     func runPosePreparationAndTrain() {
         guard let src = selectedURL else { return }
-        guard let py = findPythonBinary(), let script = findCaptureScript() else {
-            lastError = "Could not locate Python or capture_to_splat.py."
-            log(.error, lastError!)
-            return
-        }
         let outDir = params.outputDir.isEmpty ? (probe?.recommendedOutputDir ?? src.path + "_instantgs") : params.outputDir
         let isVideo = probe?.isVideo == true
+        let probeKind = probe?.kind ?? ""
+        let opts = preprocess
+        let explicitMasks = params.masksDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let invMasks = params.invertMasks
+
+        // Native Zero-Python path for auto, ColmapSparse, colmap-metal, GLOMAP, COLMAP, video, HEIC, & QuickScan
+        if opts.poseBackend != .da3 && opts.poseBackend != .vggt {
+            let token = NativePipelineCancelToken()
+            nativeCancelToken = token
+            lastError = nil
+            isPreprocessing = true
+            showLogDrawer = true
+            stage = .train
+            statusMessage = opts.turntableMode
+                ? "Turntable mode: masking background & estimating poses…"
+                : (isVideo
+                    ? "Extracting frames & estimating camera poses…"
+                    : "Estimating camera poses natively…")
+            log(.info, "Starting native zero-Python pipeline (\(opts.poseBackend.rawValue))…")
+
+            workerQueue.async { [weak self] in
+                do {
+                    let prep = try NativeCapturePipeline.runNativePreparation(
+                        src: src,
+                        outDir: URL(fileURLWithPath: outDir),
+                        probeKind: probeKind,
+                        isVideo: isVideo,
+                        preprocess: opts,
+                        explicitMasksDir: explicitMasks,
+                        invertMasks: invMasks,
+                        cancelToken: token,
+                        onStatus: { msg in
+                            Task { @MainActor [weak self] in self?.statusMessage = msg }
+                        },
+                        onLog: { line in
+                            Task { @MainActor [weak self] in self?.log(.info, line) }
+                        }
+                    )
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.isPreprocessing = false
+                        self.nativeCancelToken = nil
+                        if prep.needsPythonNeuralFallback {
+                            if self.findPythonBinary() != nil && self.findCaptureScript() != nil {
+                                self.log(.warning, "Native SfM under-registered (\(prep.fallbackReason ?? "few views")); trying Python neural pose fallback…")
+                                self.runPythonPosePreparationFallback(src: src, outDir: outDir, isVideo: isVideo)
+                            } else {
+                                self.lastError = "Metal SfM failed to register enough views (\(prep.fallbackReason ?? "no matches")). Try Turntable Mode or install DA3/VGGT."
+                                self.stage = .configure
+                                self.statusMessage = "Pose estimation failed"
+                                self.log(.error, self.lastError!)
+                            }
+                            return
+                        }
+                        self.selectedURL = prep.datasetDir
+                        self.probe = IGSStudioEngine.probeInput(atPath: prep.datasetDir.path)
+                        if let depURL = prep.depthsDir {
+                            self.preprocessedDepthsDir = depURL.path
+                            self.params.depthsDir = depURL.path
+                            self.params.useDepthSupervision = true
+                            switch prep.depthMode ?? "pearson_disp" {
+                            case "inv": self.params.depthMode = 0
+                            case "metric": self.params.depthMode = 1
+                            case "pearson": self.params.depthMode = 2
+                            default: self.params.depthMode = 3
+                            }
+                        }
+                        if let mURL = prep.masksDir {
+                            self.preprocessedMasksDir = mURL.path
+                            self.params.masksDir = mURL.path
+                        }
+                        if prep.recommendOptPoses { self.params.optPoses = true }
+                        if prep.hasGravity { self.params.gravityReg = max(self.params.gravityReg, 0.02) }
+                        if prep.captureKind.contains("Refined") { self.preprocess.refineQuickScanPoses = false }
+                        self.log(.success, "Native prep complete (\(prep.captureKind), \(prep.registeredViews) views) -> Live Metal 4.1 training")
+                        self.startLiveTraining(at: prep.datasetDir)
+                    }
+                } catch {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.isPreprocessing = false
+                        self.nativeCancelToken = nil
+                        self.lastError = error.localizedDescription
+                        self.stage = .configure
+                        self.statusMessage = "Pose estimation failed"
+                        self.log(.error, error.localizedDescription)
+                    }
+                }
+            }
+            return
+        }
+
+        runPythonPosePreparationFallback(src: src, outDir: outDir, isVideo: isVideo)
+    }
+
+    private func runPythonPosePreparationFallback(src: URL, outDir: String, isVideo: Bool) {
+        guard let py = findPythonBinary(), let script = findCaptureScript() else {
+            lastError = "Could not locate Python or capture_to_splat.py for neural pose backend."
+            log(.error, lastError!)
+            stage = .configure
+            return
+        }
         lastError = nil
         isPreprocessing = true
         showLogDrawer = true
@@ -949,6 +1079,12 @@ final class StudioViewModel: ObservableObject {
     }
 
     func cancelPreprocess() {
+        if let token = nativeCancelToken {
+            statusMessage = "Stopping native pipeline…"
+            log(.warning, "Cancelling native preprocessing pipeline…")
+            token.cancel()
+            return
+        }
         guard let proc = preprocessTask else { return }
         statusMessage = "Stopping pipeline subprocesses..."
         log(.warning, "Cancelling pipeline process group (PID \(proc.processIdentifier))...")

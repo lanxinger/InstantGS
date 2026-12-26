@@ -154,6 +154,14 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (IGSProbeResult *)probeInputAtPath:(NSString *)path;
 + (NSDictionary<NSString *, NSNumber *> *)detectLocalTools;
++ (nullable NSDictionary<NSString *, id> *)alignColmapAtPath:(NSString *)workDir
+                                             plinthMetaPath:(NSString *)metaPath
+                                                      error:(NSError * _Nullable * _Nullable)error;
++ (BOOL)writeNpyFloat32:(NSData *)floatData
+                  width:(uint32_t)width
+                 height:(uint32_t)height
+                 toPath:(NSString *)path
+                  error:(NSError * _Nullable * _Nullable)error;
 
 // Scene & Training lifecycle
 - (BOOL)loadTrainedSceneAtPath:(NSString *)path error:(NSError * _Nullable * _Nullable)error;

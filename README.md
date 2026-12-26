@@ -47,7 +47,8 @@ For the full CLI flag reference, architecture internals, and wave-by-wave benchm
 
 A native macOS 27+ SwiftUI + Metal 4.1 2-pane studio app built directly over `libinstantgs_metal.a`:
 
-- **Empty & Photo Browser**: Drop any supported capture, video, photo folder, or splat scene. Browse up to `512` thumbnails with optional BiRefNet mask overlays and jump the Metal viewport directly to any camera (`⌘←` / `⌘→`, `⌘0` overview).
+- **Empty & Photo Browser**: Drop any supported capture, video, photo folder, or splat scene. Browse up to `512` thumbnails with optional foreground mask overlays and jump the Metal viewport directly to any camera (`⌘←` / `⌘→`, `⌘0` overview).
+- **Zero-Python Native Pipeline**: Runs video frame extraction (`AVFoundation`), Plinth HEIC depth/gravity extraction (`instantgs-heic-extract`), foreground masking (**CoreML BiRefNet** or built-in **Apple Vision** — zero downloads or Python), monocular depth (**CoreML DA3**), Metal SfM (`instantgs-sfm-metal` / desktop `colmap-metal`), and C++ gravity/LiDAR scale alignment (`plinth_align.mm`) natively inside the app bundle. Python is only invoked for optional PyTorch MPS neural pose (`DA3-Pose` / `VGGT-1B`) fallback.
 - **Configure**: Presets (*Fast Preview*, *Balanced 3DGS*, *High Quality*, *Surface & Mesh*, *Compact MCMC*), Image Size, `Match Color`, `Refine Principal Point`, and collapsible sections exposing SfM backend, ARKit pose refinement, DA3 mono-depth, BiRefNet auto-masking, 2DGS/MCMC, BilaGrid, gravity prior, resume, and low-VRAM controls.
 - **Working (Live Train)**: Zero-copy Metal 4.1 `MTKView` viewport (`RGB` / `Depth`, `Split GT` `⌘G`, `FP16`, `Turntable`, `Snapshot` `⇧⌘S`) with live step checklist, ETA, metrics, SwiftUI `Charts` strip, Pause/Resume (`Space`), and on-demand Train/Test evaluation.
 - **Ready (`Summary | Edit | Export`)**: Review test PSNR/SSIM and memory; switch seamlessly from live training into `Edit` (FP16 compact, Auto-Level, Recenter, AABB/Sphere crop, GPU Morton decimation, 10-level Undo/Redo); export **SOG v3**, **SPZ v2**, `.splat`, `.ply`, and photo-projected textured `.usdz` / `.glb` / `.obj` meshes with Quick Look preview.
@@ -208,6 +209,7 @@ Run key verification suites with Metal GPU Shader Validation enabled:
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-test
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave19-test
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave20-test
+MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave22-test
 MTL_SHADER_VALIDATION=1 ./build/instantgs-studio-test
 ```
 
