@@ -241,3 +241,54 @@ kernel void prepare_indirect_dispatch(
     out->args_adam_app  = { (overflow == 0u) ? 1u : 0u, 1u, 1u, 0u };
     out->args_bilagrid  = { (overflow == 0u) ? ((IGS_BILAGRID_ELEMS + 255u) / 256u) : 0u, 1u, 1u, 0u };
 }
+
+// Wave 16: Builds parallel slices for straggler tiles with length > u.slice_len (no prefix scan needed).
+kernel void build_tile_slices(
+    device const TileRange* ranges         [[buffer(0)]],
+    device TileRange* tile_slice_ranges    [[buffer(1)]],
+    device TileSlice* slices               [[buffer(2)]],
+    device uint32_t* slice_active          [[buffer(3)]],
+    device atomic_uint* slice_counter      [[buffer(4)]],
+    device atomic_uint* slice_overflow     [[buffer(5)]],
+    constant SliceBuildUniforms& u         [[buffer(6)]],
+    uint tile_id                           [[thread_position_in_grid]])
+{
+    if (tile_id >= u.num_tiles) return;
+    const TileRange r = ranges[tile_id];
+    const uint32_t len = (r.end > r.start) ? (r.end - r.start) : 0u;
+    if (len <= u.slice_len) {
+        tile_slice_ranges[tile_id] = {0u, 0u};
+        return;
+    }
+    const uint32_t count = (len + u.slice_len - 1u) / u.slice_len;
+    const uint32_t base = atomic_fetch_add_explicit(slice_counter, count, memory_order_relaxed);
+    if (base + count > u.slice_cap) {
+        atomic_store_explicit(slice_overflow, 1u, memory_order_relaxed);
+        tile_slice_ranges[tile_id] = {0u, 0u};
+        // Explicitly invalidate any in-bounds slots reserved by this rejected allocation
+        // so indirect dispatch never executes stale descriptors or active flags.
+        const uint32_t cap_end = min(base + count, u.slice_cap);
+        for (uint32_t s = base; s < cap_end; ++s) {
+            slices[s] = {0u, 0u, 0u, 0u};
+            slice_active[s] = 0u;
+        }
+        return;
+    }
+    tile_slice_ranges[tile_id] = {base, base + count};
+    for (uint32_t k = 0u; k < count; ++k) {
+        const uint32_t beg = r.start + k * u.slice_len;
+        slices[base + k] = {tile_id, beg, min(beg + u.slice_len, r.end), 0u};
+    }
+}
+
+// Single-thread indirect dispatch arg prep for render_forward_slices & backward_render_slices.
+kernel void prepare_slice_dispatch(
+    device SliceMeta* meta         [[buffer(0)]],
+    constant SliceBuildUniforms& u [[buffer(1)]],
+    uint gid                       [[thread_position_in_grid]])
+{
+    if (gid != 0u) return;
+    const uint32_t used = min(meta->counter, u.slice_cap);
+    meta->total_slices = used;
+    meta->args_slices = {used, 1u, 1u, 0u};
+}

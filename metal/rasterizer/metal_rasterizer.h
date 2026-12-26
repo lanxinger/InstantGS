@@ -294,6 +294,14 @@ public:
     // Wave 8: 2DGS planar disk mode.
     void set_2dgs(bool enabled) { is_2dgs_ = enabled; }
     bool is_2dgs() const { return is_2dgs_; }
+
+    // Wave 16: Gossamer-inspired parallel tile-list slicing for straggler tiles (> 512 splats).
+    void set_tile_slicing(bool enabled) { tile_slicing_ = enabled; }
+    bool tile_slicing() const { return tile_slicing_; }
+    void set_slice_cap_for_test(uint32_t cap) {
+        slice_cap_ = 0u;
+        slice_cap_override_ = cap;
+    }
     const MetalBuffer& projected_normals_buf() const { return projected_normals_; }
     const MetalBuffer& normal_meta_buf() const { return normal_meta_; }
     const MetalBuffer& dist_meta_buf() const { return dist_meta_; }
@@ -366,6 +374,8 @@ public:
     MetalBuffer& visible_mask_buf() { return visible_mask_; }
     const MetalBuffer& compact_geom_buf() const { return compact_geom_; }
     const MetalBuffer& final_T_buf() const { return final_T_; }
+    const MetalBuffer& tile_ranges_buf() const { return tile_ranges_; }
+    const MetalBuffer& tile_max_contrib_buf() const { return tile_max_contrib_; }
 
     // Low-level GPU primitives exposed for unit testing.
     uint32_t exclusive_scan(MetalBuffer& input, MetalBuffer& output, uint32_t count, void* cmd_buf = nullptr);
@@ -513,6 +523,26 @@ private:
     uint32_t last_indirect_total_ = 0;
     bool indirect_cap_forced_ = false;
     mutable void* pending_tex_cb_ = nullptr;
+
+    // Wave 16: Parallel tile-list slicing buffers.
+    bool tile_slicing_ = true;
+    bool last_fwd_used_slices_ = false;
+    const MetalBuffer* last_fwd_out_chw_ = nullptr;
+    uint32_t slice_cap_ = 0;
+    uint32_t slice_cap_override_ = 0;
+    MetalBuffer tile_slice_ranges_;
+    MetalBuffer tile_slices_;
+    MetalBuffer slice_states_;
+    MetalBuffer slice_active_;
+    MetalBuffer slice_meta_;
+
+    void ensure_slice_buffers(uint32_t num_tiles);
+    void encode_forward_training_sliced(
+        void* encoder,
+        uint32_t width, uint32_t height,
+        const std::array<float, 3>& bg,
+        const MetalBuffer& sorted_vals,
+        MetalBuffer& out_chw_buf);
 };
 
 }  // namespace igs_metal

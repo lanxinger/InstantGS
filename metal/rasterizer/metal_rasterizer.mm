@@ -920,6 +920,96 @@ void MetalRasterizer::encode_compute_projected_normals(
                         count_, 1, 1, 128, 1, 1, true);
 }
 
+void MetalRasterizer::ensure_slice_buffers(uint32_t num_tiles) {
+    void* dev = ctx_.mtl_device();
+    tile_slice_ranges_.resize(dev, static_cast<size_t>(std::max(1u, num_tiles)) * sizeof(TileRange));
+    if (slice_cap_ == 0u) {
+        slice_cap_ = (slice_cap_override_ > 0u) ? slice_cap_override_ : IGS_SLICE_CAP_DEFAULT;
+        tile_slices_.resize(dev, static_cast<size_t>(slice_cap_) * sizeof(TileSlice));
+        slice_states_.resize(dev, static_cast<size_t>(slice_cap_) * IGS_BLOCK_SIZE * sizeof(float) * 4u);
+        slice_active_.resize(dev, static_cast<size_t>(slice_cap_) * sizeof(uint32_t));
+        slice_meta_.resize(dev, sizeof(SliceMeta));
+    }
+}
+
+void MetalRasterizer::encode_forward_training_sliced(
+    void* encoder,
+    uint32_t width, uint32_t height,
+    const std::array<float, 3>& bg,
+    const MetalBuffer& sorted_vals,
+    MetalBuffer& out_chw_buf) {
+    const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
+    const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
+    const uint32_t num_tiles = grid_x * grid_y;
+    ensure_slice_buffers(num_tiles);
+
+    RenderUniforms ru{};
+    ru.width = width;
+    ru.height = height;
+    ru.grid_x = grid_x;
+    ru.grid_y = grid_y;
+    ru.bg_r = bg[0];
+    ru.bg_g = bg[1];
+    ru.bg_b = bg[2];
+
+    SliceBuildUniforms sbu{};
+    sbu.num_tiles = num_tiles;
+    sbu.slice_cap = slice_cap_;
+    sbu.slice_len = IGS_SLICE_LEN;
+
+    // Reset counter + overflow (first 8 bytes of SliceMeta).
+    ctx_.encode_fill_buffer(encoder, slice_meta_.binding(), 8u, 0u, true);
+    ctx_.encode_compute(encoder, "build_tile_slices",
+                        {tile_ranges_.binding(),
+                         tile_slice_ranges_.binding(),
+                         tile_slices_.binding(),
+                         slice_active_.binding(),
+                         slice_meta_.binding(offsetof(SliceMeta, counter)),
+                         slice_meta_.binding(offsetof(SliceMeta, overflow))},
+                        {{&sbu, sizeof(sbu)}},
+                        num_tiles, 1, 1, 128, 1, 1, true);
+    ctx_.encode_compute(encoder, "prepare_slice_dispatch",
+                        {slice_meta_.binding()},
+                        {{&sbu, sizeof(sbu)}},
+                        1, 1, 1, 1, 1, 1, true);
+    ctx_.encode_compute(encoder, "render_forward_training_short",
+                        {tile_ranges_.binding(),
+                         sorted_vals.binding(),
+                         projected_.binding(),
+                         rgb_opacity_.binding(),
+                         out_chw_buf.binding(),
+                         n_contrib_.binding(),
+                         final_T_.binding(),
+                         tile_max_contrib_.binding(),
+                         tile_slice_ranges_.binding()},
+                        {{&ru, sizeof(ru)}},
+                        grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
+                        IGS_BLOCK_X, IGS_BLOCK_Y, 1, true);
+    // Short tiles and sliced straggler tiles write disjoint buffers (out_chw/n_contrib/T vs slice_states).
+    ctx_.encode_compute_indirect(encoder, "render_forward_slices",
+                                 {tile_slices_.binding(),
+                                  sorted_vals.binding(),
+                                  projected_.binding(),
+                                  rgb_opacity_.binding(),
+                                  slice_states_.binding()},
+                                 {{&ru, sizeof(ru)}},
+                                 slice_meta_.binding(offsetof(SliceMeta, args_slices)),
+                                 IGS_BLOCK_X, IGS_BLOCK_Y, 1, false);
+    ctx_.encode_compute(encoder, "join_slices_forward",
+                        {tile_slice_ranges_.binding(),
+                         slice_states_.binding(),
+                         slice_active_.binding(),
+                         out_chw_buf.binding(),
+                         n_contrib_.binding(),
+                         final_T_.binding(),
+                         tile_max_contrib_.binding()},
+                        {{&ru, sizeof(ru)}},
+                        grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
+                        IGS_BLOCK_X, IGS_BLOCK_Y, 1, true);
+    last_fwd_used_slices_ = true;
+    last_fwd_out_chw_ = &out_chw_buf;
+}
+
 void MetalRasterizer::encode_forward_training_render_indirect(
     void* encoder,
     uint32_t width, uint32_t height,
@@ -927,6 +1017,7 @@ void MetalRasterizer::encode_forward_training_render_indirect(
     MetalBuffer& out_chw_buf,
     MetalBuffer* out_depth_buf,
     MetalBuffer* out_normal_buf) {
+    last_fwd_used_slices_ = false;
     const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
     const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
     RenderUniforms ru{};
@@ -961,6 +1052,8 @@ void MetalRasterizer::encode_forward_training_render_indirect(
                             {{&ru, sizeof(ru)}},
                             grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
                             IGS_BLOCK_X, IGS_BLOCK_Y, 1, true);
+    } else if (tile_slicing_) {
+        encode_forward_training_sliced(encoder, width, height, bg, vals_a_, out_chw_buf);
     } else {
         ctx_.encode_compute(encoder, "render_forward_training",
                             {tile_ranges_.binding(), vals_a_.binding(), projected_.binding(),
@@ -1843,18 +1936,23 @@ void MetalRasterizer::encode_forward_training_render(
     uint32_t passes = 0u;
     encode_binning_and_sort_on_encoder(encoder, bu, sorted_keys, sorted_vals, passes);
     if (timings) timings->sort_passes = passes;
-    ctx_.encode_compute(encoder, "render_forward_training",
-                        {tile_ranges_.binding(),
-                         sorted_vals->binding(),
-                         projected_.binding(),
-                         rgb_opacity_.binding(),
-                         out_chw_buf.binding(),
-                         n_contrib_.binding(),
-                         final_T_.binding(),
-                         tile_max_contrib_.binding()},
-                        {{&ru, sizeof(ru)}},
-                        grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
-                        IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+    last_fwd_used_slices_ = false;
+    if (tile_slicing_) {
+        encode_forward_training_sliced(encoder, width, height, bg, *sorted_vals, out_chw_buf);
+    } else {
+        ctx_.encode_compute(encoder, "render_forward_training",
+                            {tile_ranges_.binding(),
+                             sorted_vals->binding(),
+                             projected_.binding(),
+                             rgb_opacity_.binding(),
+                             out_chw_buf.binding(),
+                             n_contrib_.binding(),
+                             final_T_.binding(),
+                             tile_max_contrib_.binding()},
+                            {{&ru, sizeof(ru)}},
+                            grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
+                            IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+    }
     last_sorted_vals_ = sorted_vals;
 }
 
@@ -2313,6 +2411,21 @@ void MetalRasterizer::encode_backward_render(
                             {{&bru, sizeof(bru)}},
                             grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
                             IGS_BLOCK_X, IGS_BLOCK_Y, 1);
+        if (last_fwd_used_slices_ && last_fwd_out_chw_ != nullptr) {
+            ctx_.encode_compute_indirect(encoder, "backward_render_slices",
+                                         {tile_slices_.binding(),
+                                          slice_active_.binding(),
+                                          slice_states_.binding(),
+                                          last_sorted_vals_->binding(),
+                                          projected_.binding(),
+                                          rgb_opacity_.binding(),
+                                          last_fwd_out_chw_->binding(),
+                                          dL_dpixels_buf.binding(),
+                                          projected_grads_buf.binding()},
+                                         {{&bru, sizeof(bru)}},
+                                         slice_meta_.binding(offsetof(SliceMeta, args_slices)),
+                                         IGS_BLOCK_X, IGS_BLOCK_Y, 1, false);
+        }
     }
 }
 
