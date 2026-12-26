@@ -113,9 +113,9 @@ struct ConfigureInspectorView: View {
                         .font(.subheadline.weight(.medium))
                     }
 
-                    // Preprocessing (DA3 Depth & BiRefNet Auto-Mask)
+                    // Preprocessing (DA3 Depth & Auto-Masking)
                     if vm.probe != nil && vm.probe?.isTrainedScene == false {
-                        DisclosureGroup("DA3 Depth & BiRefNet Masks", isExpanded: $showPreprocessSection) {
+                        DisclosureGroup("DA3 Depth & Auto-Masking", isExpanded: $showPreprocessSection) {
                             preprocessControls
                                 .padding(.top, 6)
                         }
@@ -250,7 +250,7 @@ struct ConfigureInspectorView: View {
             Toggle("Turntable Capture (Mask Before Posing)", isOn: $vm.preprocess.turntableMode)
                 .font(.caption.weight(.medium))
             if vm.preprocess.turntableMode {
-                gossamerNote("Runs BiRefNet (or explicit masks) before posing to exclude static background features, then reuses those masks for training.")
+                gossamerNote("Runs \(vm.preprocess.maskBackend.title) (or explicit masks) before posing to exclude static background features, then reuses those masks for training.")
             }
 
             if vm.preprocess.poseBackend == .auto || vm.preprocess.poseBackend == .colmapSparse ||
@@ -347,15 +347,27 @@ struct ConfigureInspectorView: View {
 
             Divider()
 
-            Text("Auto-Masking (CoreML BiRefNet / Apple Vision)")
+            Text("Auto-Masking")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-            gossamerNote("Uses CoreML BiRefNet when a .mlpackage is set, otherwise built-in macOS Vision foreground masking (zero Python or downloads).")
-            HStack(spacing: 6) {
-                TextField("BiRefNet CoreML .mlpackage (optional)", text: $vm.preprocess.maskCoremlPath)
-                    .plinthTextFieldStyle(compact: true)
-                Button("Choose…") { vm.pickCoreMLModel(forMask: true) }
-                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
+            PlinthSegmentedPicker(
+                selection: $vm.preprocess.maskBackend,
+                items: Array(MaskBackend.allCases),
+                label: { $0.title },
+                compact: true
+            )
+            gossamerNote(
+                vm.preprocess.maskBackend == .birefnet
+                    ? "High-precision BiRefNet matting (CoreML .mlpackage when set, else PyTorch MPS, or Apple Vision fallback)."
+                    : "Built-in macOS Vision foreground masking on Apple Neural Engine — fast, zero downloads, zero Python."
+            )
+            if vm.preprocess.maskBackend == .birefnet {
+                HStack(spacing: 6) {
+                    TextField("BiRefNet CoreML .mlpackage (optional)", text: $vm.preprocess.maskCoremlPath)
+                        .plinthTextFieldStyle(compact: true)
+                    Button("Choose…") { vm.pickCoreMLModel(forMask: true) }
+                        .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
+                }
             }
             if vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true {
                 Picker("Auto-Mask", selection: $vm.preprocess.autoMaskMode) {
@@ -365,24 +377,26 @@ struct ConfigureInspectorView: View {
                 }
                 .font(.caption)
             }
-            Picker("Preset", selection: $vm.preprocess.maskPreset) {
-                ForEach(BiRefNetPreset.allCases) { p in
-                    Text(p.title).tag(p)
+            if vm.preprocess.maskBackend == .birefnet {
+                Picker("Preset", selection: $vm.preprocess.maskPreset) {
+                    ForEach(BiRefNetPreset.allCases) { p in
+                        Text(p.title).tag(p)
+                    }
                 }
+                .font(.caption)
+                .onChange(of: vm.preprocess.maskPreset) { _, newPreset in
+                    vm.preprocess.maskModel = newPreset.rawValue
+                    vm.preprocess.maskRes = newPreset.recommendedRes
+                }
+                TextField("Model ID", text: $vm.preprocess.maskModel)
+                    .plinthTextFieldStyle(compact: true)
+                PlinthSegmentedPicker(
+                    selection: $vm.preprocess.maskRes,
+                    items: [512, 1024, 2048],
+                    label: { "\($0)" },
+                    compact: true
+                )
             }
-            .font(.caption)
-            .onChange(of: vm.preprocess.maskPreset) { _, newPreset in
-                vm.preprocess.maskModel = newPreset.rawValue
-                vm.preprocess.maskRes = newPreset.recommendedRes
-            }
-            TextField("Model ID", text: $vm.preprocess.maskModel)
-                .plinthTextFieldStyle(compact: true)
-            PlinthSegmentedPicker(
-                selection: $vm.preprocess.maskRes,
-                items: [512, 1024, 2048],
-                label: { "\($0)" },
-                compact: true
-            )
             HStack {
                 Text("Threshold")
                     .font(.caption)
@@ -396,7 +410,8 @@ struct ConfigureInspectorView: View {
             Stepper("Erode: \(vm.preprocess.maskErodePx) px", value: $vm.preprocess.maskErodePx, in: 0...16)
                 .font(.caption)
             if !vm.preprocessedMasksDir.isEmpty {
-                Label("BiRefNet masks ready", systemImage: "checkmark.circle.fill")
+                let readyName = vm.lastMaskBackendLabel.isEmpty ? "Foreground" : vm.lastMaskBackendLabel
+                Label("\(readyName) masks ready", systemImage: "checkmark.circle.fill")
                     .font(PlinthDesign.bodyFont(11))
                     .foregroundStyle(PlinthDesign.success)
             }
@@ -404,9 +419,10 @@ struct ConfigureInspectorView: View {
                 Button {
                     vm.runBiRefNetAutoMaskOnly()
                 } label: {
+                    let backendName = vm.preprocess.maskBackend.title
                     let label = vm.isPreprocessing
-                        ? "Running BiRefNet…"
-                        : (vm.preprocessedMasksDir.isEmpty ? "Generate BiRefNet Masks" : "Regenerate BiRefNet Masks")
+                        ? "Running \(backendName)…"
+                        : (vm.preprocessedMasksDir.isEmpty ? "Generate \(backendName) Masks" : "Regenerate \(backendName) Masks")
                     Label(label, systemImage: "sparkles")
                         .frame(maxWidth: .infinity)
                 }

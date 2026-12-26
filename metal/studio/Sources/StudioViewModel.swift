@@ -59,6 +59,7 @@ final class StudioViewModel: ObservableObject {
     @Published var isPreprocessing: Bool = false
     @Published var preprocessedDepthsDir: String = ""
     @Published var preprocessedMasksDir: String = ""
+    @Published var lastMaskBackendLabel: String = ""
     @Published var localTools: [String: Bool] = [:]
     private var preprocessTask: Process?
     private var nativeCancelToken: NativePipelineCancelToken?
@@ -331,6 +332,7 @@ final class StudioViewModel: ObservableObject {
         probe = nil
         preprocessedDepthsDir = ""
         preprocessedMasksDir = ""
+        lastMaskBackendLabel = ""
         evalResult = nil
         metricsHistory = []
         evalCurveHistory = []
@@ -537,6 +539,7 @@ final class StudioViewModel: ObservableObject {
         exportSelection.baseName = url.deletingPathExtension().lastPathComponent
         preprocessedDepthsDir = ""
         preprocessedMasksDir = ""
+        lastMaskBackendLabel = ""
         trainPhotoPaths = []
         photoDiagnostics = []
         showNeedsAttentionOnly = false
@@ -635,6 +638,29 @@ final class StudioViewModel: ObservableObject {
     }
 
     // MARK: - Preprocessing (Video / Depth Anything V3 via capture_to_splat.py)
+
+    nonisolated private static func pythonHasBiRefNet(pythonPath: String, requiredExts: Set<String>) -> Bool {
+        let heifExts = requiredExts.intersection(["heic", "heif"]).sorted()
+        let script: String
+        if heifExts.isEmpty {
+            script = "import torch, transformers"
+        } else {
+            let extList = heifExts.map { "'.\($0)'" }.joined(separator: ", ")
+            script = "import torch, transformers; from PIL import Image; exts = {k.lower() for k in Image.registered_extensions()}; assert all(e in exts for e in [\(extList)])"
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pythonPath)
+        proc.arguments = ["-c", script]
+        proc.standardOutput = Pipe()
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
 
     private func findPythonBinary() -> String? {
         let fm = FileManager.default
@@ -891,30 +917,127 @@ final class StudioViewModel: ObservableObject {
         isPreprocessing = true
         showLogDrawer = true
         let opts = preprocess
-        let usingCoreML = NativeCoreMLRunner.findCoreMLModel(
-            explicit: opts.maskCoremlPath,
-            envKey: "PLINTH_BIREFNET_COREML",
-            defaultNames: ["BiRefNet.mlpackage", "BiRefNet.mlmodelc", "birefnet.mlpackage", "birefnet.mlmodelc"]
-        ) != nil
-        statusMessage = usingCoreML ? "Generating CoreML BiRefNet masks…" : "Generating Apple Vision foreground masks…"
-        log(.info, "Starting native \(usingCoreML ? "CoreML BiRefNet" : "Apple Vision") masking on \(src.lastPathComponent)…")
+        let coremlURL: URL? = (opts.maskBackend == .birefnet)
+            ? NativeCoreMLRunner.findCoreMLModel(
+                explicit: opts.maskCoremlPath,
+                envKey: "PLINTH_BIREFNET_COREML",
+                defaultNames: ["BiRefNet.mlpackage", "BiRefNet.mlmodelc", "birefnet.mlpackage", "birefnet.mlmodelc"]
+            )
+            : nil
+        let pyBin = findPythonBinary()
+        let maskScript = findAutoMaskScript()
+
+        if opts.maskBackend == .appleVision {
+            statusMessage = "Generating Apple Vision foreground masks…"
+            log(.info, "Starting native Apple Vision masking on \(src.lastPathComponent)…")
+        } else if coremlURL != nil {
+            statusMessage = "Generating CoreML BiRefNet masks…"
+            log(.info, "Starting native CoreML BiRefNet masking on \(src.lastPathComponent)…")
+        } else {
+            statusMessage = "Checking BiRefNet environment…"
+            log(.info, "Starting BiRefNet masking on \(src.lastPathComponent)…")
+        }
 
         workerQueue.async { [weak self] in
             do {
-                let maskURL = try NativeCoreMLRunner.generateMasks(
-                    datasetURL: src,
-                    outDir: URL(fileURLWithPath: outDir),
-                    coremlPath: opts.maskCoremlPath,
-                    resolution: opts.maskRes,
-                    threshold: opts.maskThreshold,
-                    dilatePx: opts.maskDilatePx,
-                    erodePx: opts.maskErodePx,
-                    soft: false,
-                    shouldCancel: { token.isCancelled },
-                    onProgress: { _, _, msg in
-                        Task { @MainActor [weak self] in self?.statusMessage = msg }
+                let maskURL: URL
+                let backendLabel: String
+                if opts.maskBackend == .appleVision {
+                    maskURL = try NativeCoreMLRunner.generateMasks(
+                        datasetURL: src,
+                        outDir: URL(fileURLWithPath: outDir),
+                        backend: .appleVision,
+                        coremlPath: "",
+                        resolution: opts.maskRes,
+                        threshold: opts.maskThreshold,
+                        dilatePx: opts.maskDilatePx,
+                        erodePx: opts.maskErodePx,
+                        soft: false,
+                        shouldCancel: { token.isCancelled },
+                        onProgress: { _, _, msg in
+                            Task { @MainActor [weak self] in self?.statusMessage = msg }
+                        }
+                    )
+                    backendLabel = "Apple Vision"
+                } else if coremlURL != nil {
+                    maskURL = try NativeCoreMLRunner.generateMasks(
+                        datasetURL: src,
+                        outDir: URL(fileURLWithPath: outDir),
+                        backend: .birefnet,
+                        coremlPath: opts.maskCoremlPath,
+                        resolution: opts.maskRes,
+                        threshold: opts.maskThreshold,
+                        dilatePx: opts.maskDilatePx,
+                        erodePx: opts.maskErodePx,
+                        soft: false,
+                        shouldCancel: { token.isCancelled },
+                        onProgress: { _, _, msg in
+                            Task { @MainActor [weak self] in self?.statusMessage = msg }
+                        }
+                    )
+                    backendLabel = "BiRefNet CoreML"
+                } else if let py = pyBin, let script = maskScript,
+                          Self.pythonHasBiRefNet(
+                              pythonPath: py,
+                              requiredExts: Set(NativeCoreMLRunner.discoverDatasetImages(at: src).map { $0.url.pathExtension.lowercased() })
+                          ) {
+                    Task { @MainActor [weak self] in
+                        self?.statusMessage = "Generating BiRefNet masks (PyTorch MPS)…"
                     }
-                )
+                    let args = [
+                        script, src.path, "-o", outDir,
+                        "--backend", "birefnet",
+                        "--model", opts.maskModel,
+                        "--res", "\(opts.maskRes)",
+                        "--threshold", String(format: "%.3f", opts.maskThreshold),
+                        "--dilate", "\(opts.maskDilatePx)",
+                        "--erode", "\(opts.maskErodePx)",
+                        "--mode", "on",
+                    ]
+                    var outMaskPath = ""
+                    let rc = try NativeCapturePipeline.runSubprocess(
+                        executable: URL(fileURLWithPath: py),
+                        arguments: args,
+                        cancelToken: token,
+                        onLine: { [weak self] line in
+                            if line.hasPrefix("BIREFNET_OUT_DIR=") {
+                                outMaskPath = String(line.dropFirst("BIREFNET_OUT_DIR=".count))
+                            }
+                            Task { @MainActor [weak self] in
+                                self?.log(.info, line)
+                            }
+                        }
+                    )
+                    if token.isCancelled {
+                        throw NativeCoreMLError.message("Mask generation cancelled")
+                    }
+                    guard rc == 0, !outMaskPath.isEmpty else {
+                        throw NativeCoreMLError.message("BiRefNet masking failed (exit code \(rc))")
+                    }
+                    maskURL = URL(fileURLWithPath: outMaskPath)
+                    backendLabel = "BiRefNet"
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.log(.warning, "No CoreML BiRefNet .mlpackage or compatible Python BiRefNet decoder found; falling back to native Apple Vision foreground masking.")
+                        self?.statusMessage = "Falling back to Apple Vision foreground masks…"
+                    }
+                    maskURL = try NativeCoreMLRunner.generateMasks(
+                        datasetURL: src,
+                        outDir: URL(fileURLWithPath: outDir),
+                        backend: .appleVision,
+                        coremlPath: "",
+                        resolution: opts.maskRes,
+                        threshold: opts.maskThreshold,
+                        dilatePx: opts.maskDilatePx,
+                        erodePx: opts.maskErodePx,
+                        soft: false,
+                        shouldCancel: { token.isCancelled },
+                        onProgress: { _, _, msg in
+                            Task { @MainActor [weak self] in self?.statusMessage = msg }
+                        }
+                    )
+                    backendLabel = "Apple Vision (fallback)"
+                }
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.isPreprocessing = false
@@ -925,8 +1048,9 @@ final class StudioViewModel: ObservableObject {
                     }
                     self.preprocessedMasksDir = maskURL.path
                     self.params.masksDir = maskURL.path
-                    self.statusMessage = usingCoreML ? "BiRefNet CoreML masks ready" : "Vision foreground masks ready"
-                    self.log(.success, "Foreground masks saved to \(maskURL.path)")
+                    self.lastMaskBackendLabel = backendLabel
+                    self.statusMessage = "\(backendLabel) masks ready"
+                    self.log(.success, "\(backendLabel) masks saved to \(maskURL.path)")
                 }
             } catch {
                 Task { @MainActor [weak self] in
@@ -1129,6 +1253,7 @@ final class StudioViewModel: ObservableObject {
         if !preprocess.coremlPath.isEmpty { args += ["--depth-coreml", preprocess.coremlPath] }
         args += [
             "--auto-mask", preprocess.autoMaskMode.rawValue,
+            "--mask-backend", preprocess.maskBackend.rawValue,
             "--mask-model", preprocess.maskModel,
             "--mask-res", "\(preprocess.maskRes)",
             "--mask-threshold", String(format: "%.3f", preprocess.maskThreshold),

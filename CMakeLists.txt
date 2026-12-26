@@ -308,6 +308,19 @@ if(INSTANTGS_BUILD_CLI)
         "-framework UniformTypeIdentifiers"
     )
 
+    # Native macOS Apple Vision foreground masking CLI helper.
+    add_executable(instantgs-vision-mask
+        metal/cli/vision_mask_main.mm
+    )
+    target_compile_options(instantgs-vision-mask PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(instantgs-vision-mask PRIVATE
+        "-framework Vision"
+        "-framework CoreVideo"
+        "-framework ImageIO"
+        "-framework CoreGraphics"
+        "-framework Foundation"
+    )
+
     # Optional built-in Metal SfM CLI (ColmapSparse from lanxinger/colmap-metal).
     set(COLMAP_SPARSE_FOUND OFF)
     if(INSTANTGS_USE_COLMAP_SPARSE)
@@ -486,6 +499,7 @@ if(INSTANTGS_BUILD_STUDIO)
             "${STUDIO_SHARPYUV_LIB}"
         DEPENDS instantgs_studio_bridge instantgs_metallib
             $<$<TARGET_EXISTS:instantgs-heic-extract>:instantgs-heic-extract>
+            $<$<TARGET_EXISTS:instantgs-vision-mask>:instantgs-vision-mask>
             $<$<TARGET_EXISTS:instantgs-sfm-metal>:instantgs-sfm-metal>
             ${STUDIO_SWIFT_SOURCES}
             "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/Bridge/IGSStudioEngine.h"

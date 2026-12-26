@@ -847,6 +847,7 @@ def _prepare_pre_pose_masks(
     work_dir: Path,
     out_dir: Path,
     masks_dir: Optional[str],
+    mask_backend: str,
     mask_model: str,
     mask_coreml: Optional[Path],
     mask_coreml_output: str,
@@ -857,7 +858,7 @@ def _prepare_pre_pose_masks(
     mask_erode: int,
     mask_soft: bool,
 ) -> Path:
-    """Returns explicit masks directory or runs BiRefNet on unposed work_dir/images before posing."""
+    """Returns explicit masks directory or runs foreground masking on unposed work_dir/images before posing."""
     if masks_dir is not None and masks_dir != "none":
         cand = Path(masks_dir)
         if cand.is_dir():
@@ -869,11 +870,13 @@ def _prepare_pre_pose_masks(
         sys.path.insert(0, scripts_dir)
     from auto_mask import generate_birefnet_masks
 
-    print("[capture_to_splat] Turntable mode: running BiRefNet foreground masking BEFORE posing...")
+    label = "Apple Vision" if mask_backend == "vision" else "BiRefNet"
+    print(f"[capture_to_splat] Turntable mode: running {label} foreground masking BEFORE posing...")
     gen = generate_birefnet_masks(
         dataset_dir=work_dir,
         out_dir=out_dir,
         mode="on",
+        backend=mask_backend,
         model_id=mask_model,
         coreml_path=mask_coreml,
         coreml_output=mask_coreml_output,
@@ -886,7 +889,7 @@ def _prepare_pre_pose_masks(
         soft=mask_soft,
     )
     if gen is None:
-        raise RuntimeError("Turntable mode requires BiRefNet masks (or explicit --masks DIR).")
+        raise RuntimeError(f"Turntable mode requires {label} masks (or explicit --masks DIR).")
     return gen
 
 
@@ -1702,6 +1705,7 @@ def detect_capture(
     neural_fallback_max_views: int = 64,
     masks_dir: Optional[str] = None,
     invert_masks: bool = False,
+    mask_backend: str = "birefnet",
     mask_model: str = "ZhengPeng7/BiRefNet",
     mask_coreml: Optional[Path] = None,
     mask_coreml_output: str = "logits",
@@ -1720,6 +1724,7 @@ def detect_capture(
         return _prepare_pre_pose_masks(
             work_dir, out_dir,
             masks_dir=masks_dir,
+            mask_backend=mask_backend,
             mask_model=mask_model,
             mask_coreml=mask_coreml,
             mask_coreml_output=mask_coreml_output,
@@ -2639,7 +2644,9 @@ def main() -> int:
     ap.add_argument("--alpha-masks", action="store_true", help="Use image alpha channel as training mask")
     ap.add_argument("--invert-masks", action="store_true", help="Invert training masks")
     ap.add_argument("--auto-mask", choices=("off", "on", "auto"), default="off",
-                    help="Run BiRefNet foreground auto-masking (off|on|auto)")
+                    help="Run foreground auto-masking (off|on|auto)")
+    ap.add_argument("--mask-backend", choices=("birefnet", "vision"), default="birefnet",
+                    help="Foreground auto-masking backend: 'birefnet' (default) or 'vision' (fast Apple Vision)")
     ap.add_argument("--mask-model", default="ZhengPeng7/BiRefNet",
                     help="Hugging Face model ID for BiRefNet MPS backend")
     ap.add_argument("--mask-coreml", type=Path, default=None,
@@ -2736,6 +2743,7 @@ def main() -> int:
         neural_fallback_max_views=args.neural_fallback_max_views,
         masks_dir=args.masks,
         invert_masks=args.invert_masks,
+        mask_backend=args.mask_backend,
         mask_model=args.mask_model,
         mask_coreml=args.mask_coreml,
         mask_coreml_output=args.mask_coreml_output,
@@ -2820,6 +2828,7 @@ def main() -> int:
                     dataset_dir=dataset_dir,
                     out_dir=out_dir,
                     mode=args.auto_mask,
+                    backend=args.mask_backend,
                     model_id=args.mask_model,
                     coreml_path=args.mask_coreml,
                     coreml_output=args.mask_coreml_output,

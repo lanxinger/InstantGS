@@ -12,7 +12,11 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
+import struct
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Optional
 
@@ -22,6 +26,7 @@ from PIL import Image
 
 
 DEFAULT_BIREFNET_MODEL = "ZhengPeng7/BiRefNet"
+VALID_MASK_BACKENDS = ("birefnet", "vision")
 BIREFNET_PRESETS: dict[str, str] = {
     "general": "ZhengPeng7/BiRefNet",
     "lite": "ZhengPeng7/BiRefNet_lite",
@@ -94,7 +99,9 @@ def postprocess_matte(
     soft: bool = False,
 ) -> np.ndarray:
     """Resizes a [0, 1] probability matte to (orig_w, orig_h) and produces a uint8 mask."""
-    arr = np.asarray(matte, dtype=np.float32).squeeze()
+    arr = np.asarray(matte, dtype=np.float32)
+    if arr.ndim != 2:
+        arr = arr.squeeze()
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D probability matte, got shape {arr.shape}")
     arr = np.where(np.isfinite(arr), arr, 0.0)
@@ -404,13 +411,85 @@ def _discover_mask_dataset_images(dataset_path: Path, fallback_discover) -> list
     return fallback_discover(base_dir)
 
 
+def _find_vision_mask_binary(explicit: Optional[Path] = None) -> Optional[Path]:
+    """Locates the native macOS `instantgs-vision-mask` CLI helper."""
+    candidates: list[Path] = []
+    if explicit is not None:
+        candidates.append(Path(explicit))
+    env_bin = os.environ.get("PLINTH_VISION_MASK_BIN", "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin))
+    script_dir = Path(__file__).resolve().parent
+    candidates.extend([
+        script_dir.parent.parent / "build" / "instantgs-vision-mask",
+        script_dir.parent / "MacOS" / "instantgs-vision-mask",
+    ])
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    which_bin = shutil.which("instantgs-vision-mask")
+    return Path(which_bin) if which_bin else None
+
+
+def iter_apple_vision(
+    image_paths: list[Path],
+    vision_bin: Optional[Path] = None,
+) -> Iterator[np.ndarray]:
+    """Runs Apple Vision foreground masking via `instantgs-vision-mask` in one batch."""
+    if not image_paths:
+        return
+    exe = _find_vision_mask_binary(vision_bin)
+    if exe is None:
+        raise RuntimeError(
+            "Apple Vision masking requires macOS with built `instantgs-vision-mask` "
+            "(set PLINTH_VISION_MASK_BIN or build target `instantgs-vision-mask`)."
+        )
+    with tempfile.TemporaryDirectory(prefix="plinth_vision_mask_") as td:
+        td_p = Path(td)
+        list_path = td_p / "inputs.txt"
+        out_dir = td_p / "mattes"
+        list_path.write_text("\n".join(str(p.resolve()) for p in image_paths) + "\n", encoding="utf-8")
+        print(f"[auto_mask] Running Apple Vision foreground masking on {len(image_paths)} image(s)...")
+        proc = subprocess.run(
+            [str(exe), "--input-list", str(list_path), "--out-dir", str(out_dir)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.stderr:
+            for line in proc.stderr.splitlines():
+                if line.strip():
+                    print(line, file=sys.stderr)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"instantgs-vision-mask failed with exit code {proc.returncode}"
+                + (f": {proc.stderr.strip()}" if proc.stderr.strip() else "")
+            )
+        for idx in range(len(image_paths)):
+            f32_path = out_dir / f"{idx:06d}.f32"
+            if not f32_path.is_file():
+                raise RuntimeError(f"instantgs-vision-mask did not produce output matte {f32_path.name}")
+            raw = f32_path.read_bytes()
+            if len(raw) < 8:
+                raise RuntimeError(f"Corrupt Apple Vision matte file: {f32_path.name}")
+            w, h = struct.unpack_from("<II", raw, 0)
+            expected = 8 + int(w) * int(h) * 4
+            if w == 0 or h == 0 or len(raw) != expected:
+                raise RuntimeError(
+                    f"Corrupt Apple Vision matte dimensions ({w}x{h}, {len(raw)} bytes) in {f32_path.name}"
+                )
+            arr = np.frombuffer(raw, dtype=np.float32, offset=8).reshape((int(h), int(w))).copy()
+            yield arr
+
+
 def generate_birefnet_masks(
     dataset_dir: Path,
     out_dir: Path,
     mode: str = "on",
+    backend: str = "birefnet",
     model_id: str = DEFAULT_BIREFNET_MODEL,
     coreml_path: Optional[Path] = None,
     coreml_output: str = "logits",
+    vision_bin: Optional[Path] = None,
     resolution: int = 1024,
     batch_size: int = 2,
     threshold: float = 0.5,
@@ -420,17 +499,20 @@ def generate_birefnet_masks(
     soft: bool = False,
     predict_fn: Optional[Callable[[list[Path]], Iterable[np.ndarray]]] = None,
 ) -> Optional[Path]:
-    """Generates BiRefNet foreground PNG masks with content-hashed caching.
+    """Generates foreground PNG masks (BiRefNet default or Apple Vision) with content-hashed caching.
 
     Returns the `_birefnet_masks` directory path on success, or None when skipped/auto-unavailable.
     """
     if mode == "off":
         return None
+    if backend not in VALID_MASK_BACKENDS:
+        raise ValueError(f"Unsupported mask backend {backend!r}; expected one of {VALID_MASK_BACKENDS}")
 
+    backend_label = "Apple Vision" if backend == "vision" else "BiRefNet"
     discover_images, file_sig, coreml_sig, write_manifest = _import_c2s_helpers()
     image_paths: list[tuple[str, Path]] = _discover_mask_dataset_images(dataset_dir, discover_images)
     if not image_paths:
-        msg = f"No images discovered for BiRefNet masking in {dataset_dir}"
+        msg = f"No images discovered for {backend_label} masking in {dataset_dir}"
         if mode == "on":
             raise RuntimeError(msg)
         print(f"[auto_mask] {msg}; continuing without auto-masks.")
@@ -441,13 +523,20 @@ def generate_birefnet_masks(
     manifest_path = mask_dir / ".birefnet_cache_manifest.json"
 
     res_snapped = snap_resolution(resolution)
-    backend_kind = "custom" if predict_fn is not None else ("coreml" if coreml_path is not None else "mps")
+    if predict_fn is not None:
+        backend_kind = "custom"
+    elif backend == "vision":
+        backend_kind = "vision"
+    elif coreml_path is not None:
+        backend_kind = "coreml"
+    else:
+        backend_kind = "mps"
     cfg_key: dict[str, object] = {
         "backend": backend_kind,
-        "model_id": model_id if backend_kind != "coreml" else "",
-        "coreml": coreml_sig(coreml_path) if (coreml_path is not None and coreml_path.exists()) else None,
+        "model_id": model_id if backend_kind not in ("coreml", "vision") else "",
+        "coreml": coreml_sig(coreml_path) if (backend_kind == "coreml" and coreml_path is not None and coreml_path.exists()) else None,
         "coreml_output": coreml_output if backend_kind == "coreml" else "",
-        "resolution": res_snapped,
+        "resolution": 0 if backend_kind == "vision" else res_snapped,
         "threshold": round(float(threshold), 6),
         "dilate_px": int(dilate_px),
         "erode_px": int(erode_px),
@@ -521,7 +610,7 @@ def generate_birefnet_masks(
     if not missing:
         if removed_orphan or prev_mask_map != _build_mask_map():
             _commit_manifest()
-        print(f"[auto_mask] Reusing {len(image_paths)} cached BiRefNet masks in {mask_dir}")
+        print(f"[auto_mask] Reusing {len(image_paths)} cached {backend_label} masks in {mask_dir}")
         return mask_dir
 
     # Invalidate any existing manifest prior to writing replacement masks so partial/cancelled
@@ -534,6 +623,8 @@ def generate_birefnet_masks(
     try:
         if predict_fn is not None:
             matte_iter: Iterable[np.ndarray] = predict_fn(missing_paths)
+        elif backend == "vision":
+            matte_iter = iter_apple_vision(missing_paths, vision_bin=vision_bin)
         elif coreml_path is not None:
             if not coreml_path.exists():
                 raise FileNotFoundError(f"BiRefNet CoreML package not found: {coreml_path}")
@@ -558,7 +649,7 @@ def generate_birefnet_masks(
                 raw_matte = next(it)
             except StopIteration:
                 raise RuntimeError(
-                    f"BiRefNet backend returned {written_count} mattes for {len(missing)} images"
+                    f"{backend_label} backend returned {written_count} mattes for {len(missing)} images"
                 )
             with Image.open(img_p) as im:
                 orig_w, orig_h = im.size
@@ -585,17 +676,17 @@ def generate_birefnet_masks(
         # Detect excess mattes from custom backends
         try:
             next(it)
-            raise RuntimeError(f"BiRefNet backend returned more than {len(missing)} mattes for {len(missing)} images")
+            raise RuntimeError(f"{backend_label} backend returned more than {len(missing)} mattes for {len(missing)} images")
         except StopIteration:
             pass
     except Exception as exc:
         if mode == "auto":
-            print(f"[auto_mask] BiRefNet unavailable ({exc}); continuing without auto-masks.")
+            print(f"[auto_mask] {backend_label} unavailable ({exc}); continuing without auto-masks.")
             return None
         raise
 
     _commit_manifest()
-    msg = f"[auto_mask] Generated {written_count} BiRefNet masks -> {mask_dir}"
+    msg = f"[auto_mask] Generated {written_count} {backend_label} masks -> {mask_dir}"
     if zero_count > 0:
         msg += f" ({zero_count} empty warning{'s' if zero_count != 1 else ''})"
     print(msg)
@@ -606,10 +697,13 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("dataset_dir", type=Path, help="Dataset directory (or transforms.json file)")
     ap.add_argument("-o", "--out", type=Path, required=True, help="Output root directory for _birefnet_masks/")
+    ap.add_argument("--backend", choices=VALID_MASK_BACKENDS, default="birefnet",
+                    help="Foreground masking backend: 'birefnet' (default) or 'vision' (fast Apple Vision)")
     ap.add_argument("--model", default=DEFAULT_BIREFNET_MODEL, help="Hugging Face model ID for BiRefNet")
     ap.add_argument("--coreml", type=Path, default=None, help="Optional path to a BiRefNet CoreML .mlpackage")
     ap.add_argument("--coreml-output", choices=("logits", "probs"), default="logits",
                     help="CoreML model output semantics: 'logits' (apply sigmoid) or 'probs' (already in [0,1])")
+    ap.add_argument("--vision-bin", type=Path, default=None, help="Optional path to instantgs-vision-mask executable")
     ap.add_argument("--res", type=int, default=1024, help="Inference resolution (rounded to multiple of 32)")
     ap.add_argument("--batch-size", type=int, default=2, help="Batch size for MPS inference")
     ap.add_argument("--threshold", type=float, default=0.5, help="Binary foreground threshold in [0, 1]")
@@ -628,9 +722,11 @@ def main() -> int:
         dataset_dir=ds,
         out_dir=out,
         mode=args.mode,
+        backend=args.backend,
         model_id=args.model,
         coreml_path=args.coreml,
         coreml_output=args.coreml_output,
+        vision_bin=args.vision_bin,
         resolution=args.res,
         batch_size=args.batch_size,
         threshold=args.threshold,

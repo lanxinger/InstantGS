@@ -135,7 +135,7 @@ enum NativeCapturePipeline {
     }
 
     @discardableResult
-    private static func runSubprocess(
+    static func runSubprocess(
         executable: URL,
         arguments: [String],
         cancelToken: NativePipelineCancelToken,
@@ -1245,6 +1245,7 @@ enum NativeCapturePipeline {
             do {
                 return try NativeCoreMLRunner.generateMasks(
                     datasetURL: datasetURL, outDir: outDir,
+                    backend: preprocess.maskBackend,
                     coremlPath: preprocess.maskCoremlPath,
                     resolution: preprocess.maskRes,
                     threshold: preprocess.maskThreshold,
@@ -1336,6 +1337,7 @@ enum NativeCapturePipeline {
             } else {
                 prePoseMasks = try NativeCoreMLRunner.generateMasks(
                     datasetURL: workDir, outDir: outDir,
+                    backend: preprocess.maskBackend,
                     coremlPath: preprocess.maskCoremlPath,
                     resolution: preprocess.maskRes,
                     threshold: preprocess.maskThreshold,
