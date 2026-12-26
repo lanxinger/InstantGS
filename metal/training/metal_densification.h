@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
+#include "metal/cli/colmap_loader.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
 #include "metal/training/metal_trainer.h"
@@ -52,6 +54,14 @@ public:
     DensityEventStats run_prune(
         float min_opacity,
         float max_scale_world);
+
+    // Wave 23: Projects Gaussians into sampled masked views and prunes background floaters outside silhouette.
+    DensityEventStats run_visual_hull_prune(
+        const std::vector<ColmapView>& views,
+        ViewImageCache* cache = nullptr,
+        uint32_t max_views = 24,
+        float outside_ratio = 0.25f,
+        float margin_px = 4.0f);
 
     void apply_opacity_decay(float decay);
     void reorder_morton();

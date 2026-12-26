@@ -52,6 +52,11 @@ struct InstantGSStudioApp: App {
                 .keyboardShortcut("o", modifiers: .command)
                 .disabled(vm.isWorkingPhase)
 
+                Button("Batch Queue…") {
+                    vm.showBatchQueue = true
+                }
+                .keyboardShortcut("b", modifiers: [.command, .shift])
+
                 Button("Export…") {
                     if vm.isReadyPhase {
                         vm.readyTab = .export

@@ -64,6 +64,12 @@ final class StudioViewModel: ObservableObject {
     private var nativeCancelToken: NativePipelineCancelToken?
     private var inputEpoch: UInt64 = 0
 
+    // Batch queue (Wave 23)
+    @Published var showBatchQueue: Bool = false
+    @Published var batchItems: [BatchQueueItem] = []
+    @Published var isRunningBatch: Bool = false
+    private var batchCancelToken: NativePipelineCancelToken?
+
     // Training config & telemetry
     @Published var params = TrainingParams()
     @Published var snapshot = IGSTrainingSnapshot()
@@ -892,6 +898,7 @@ final class StudioViewModel: ObservableObject {
                         }
                         if prep.recommendOptPoses { self.params.optPoses = true }
                         if prep.hasGravity { self.params.gravityReg = max(self.params.gravityReg, 0.02) }
+                        if prep.captureKind.contains("Turntable") { self.params.visualHullCull = true }
                         if prep.captureKind.contains("Refined") { self.preprocess.refineQuickScanPoses = false }
                         self.log(.success, "Native prep complete (\(prep.captureKind), \(prep.registeredViews) views) -> Live Metal 4.1 training")
                         self.startLiveTraining(at: prep.datasetDir)
@@ -1184,6 +1191,8 @@ final class StudioViewModel: ObservableObject {
         cfg.optPP = params.optPP
         cfg.emaFinal = params.emaFinal
         cfg.colorMatch = params.colorMatch
+        cfg.exifExposure = params.exifExposure
+        cfg.visualHullCull = params.visualHullCull
         cfg.poseLR = Float(params.poseLR)
         cfg.poseFromIter = UInt32(max(0, params.poseFromIter))
         cfg.poseReg = Float(max(0.0, params.poseReg))
@@ -1620,6 +1629,17 @@ final class StudioViewModel: ObservableObject {
                 }))
             }
 
+            if sel.exportMP4 {
+                let p = baseDir.appendingPathComponent("\(base)_turntable.mp4").path
+                let h: UInt32 = sel.mp4Resolution >= 1080 ? 1080 : 720
+                let w: UInt32 = sel.mp4Resolution >= 1080 ? 1920 : 1280
+                let fps: UInt32 = 30
+                let frames: UInt32 = UInt32(max(2, sel.mp4Seconds)) * fps
+                jobs.append(("Turntable MP4", {
+                    try eng.exportTurntableMP4(toPath: p, width: w, height: h, frames: frames, fps: fps)
+                }))
+            }
+
             var completed = 0
             for (label, work) in jobs {
                 let jobNum = completed + 1
@@ -1672,5 +1692,224 @@ final class StudioViewModel: ObservableObject {
 
     func previewArtifact(_ url: URL) {
         quickLook.preview(url: url)
+    }
+
+    // MARK: - Batch Queue (Wave 23)
+
+    func pickBatchCaptures() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.message = "Select multiple Plinth capture folders, videos, or datasets"
+        if panel.runModal() == .OK {
+            addBatchItems(urls: panel.urls)
+        }
+    }
+
+    func addBatchItems(urls: [URL]) {
+        var used = Set(batchItems.map { $0.outputDir.lowercased() })
+        for u in urls {
+            let base = u.deletingPathExtension().path + "_plinth_splat"
+            var candidate = base
+            if used.contains(candidate.lowercased()) {
+                let withExt = u.path + "_plinth_splat"
+                candidate = withExt
+            }
+            var suffix = 2
+            let stem = candidate
+            while used.contains(candidate.lowercased()) {
+                candidate = "\(stem)_\(suffix)"
+                suffix += 1
+            }
+            used.insert(candidate.lowercased())
+            batchItems.append(BatchQueueItem(url: u, name: u.lastPathComponent, outputDir: candidate))
+        }
+    }
+
+    func removeBatchItem(id: UUID) {
+        batchItems.removeAll { $0.id == id }
+    }
+
+    func cancelBatchQueue() {
+        batchCancelToken?.cancel()
+    }
+
+    func runBatchQueue(
+        preset: TrainingPreset,
+        turntable: Bool,
+        exportSOG: Bool,
+        exportUSDZ: Bool,
+        exportMP4: Bool
+    ) {
+        guard !isRunningBatch, !batchItems.isEmpty else { return }
+        let token = NativePipelineCancelToken()
+        batchCancelToken = token
+        isRunningBatch = true
+        let itemsSnapshot = batchItems
+        let basePreprocess = preprocess
+
+        workerQueue.async { [weak self] in
+            for idx in itemsSnapshot.indices {
+                if token.isCancelled {
+                    Task { @MainActor [weak self] in
+                        guard let self, idx < self.batchItems.count else { return }
+                        self.batchItems[idx].status = .cancelled
+                        self.batchItems[idx].detail = "Cancelled"
+                    }
+                    continue
+                }
+                let item = itemsSnapshot[idx]
+                let t0 = Date()
+                Task { @MainActor [weak self] in
+                    guard let self, idx < self.batchItems.count else { return }
+                    self.batchItems[idx].status = .running
+                    self.batchItems[idx].detail = "Preparing capture…"
+                }
+                do {
+                    let outURL = URL(fileURLWithPath: item.outputDir, isDirectory: true)
+                    try FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
+                    let probe = IGSStudioEngine.probeInput(atPath: item.url.path)
+                    var datasetURL = item.url
+                    var depthsDir = ""
+                    var masksDir = ""
+                    var depthMode: UInt32 = 3
+                    var hasGravity = probe.hasGravity
+                    if probe.isVideo || probe.isUnposedImages {
+                        var pp = basePreprocess
+                        pp.turntableMode = turntable
+                        let prep = try NativeCapturePipeline.runNativePreparation(
+                            src: item.url,
+                            outDir: outURL,
+                            probeKind: probe.kind,
+                            isVideo: probe.isVideo,
+                            preprocess: pp,
+                            explicitMasksDir: "",
+                            invertMasks: false,
+                            cancelToken: token,
+                            onStatus: { msg in
+                                Task { @MainActor [weak self] in
+                                    guard let self, idx < self.batchItems.count else { return }
+                                    self.batchItems[idx].detail = msg
+                                }
+                            },
+                            onLog: { _ in }
+                        )
+                        if prep.needsPythonNeuralFallback {
+                            throw NativePipelineError.message("SfM under-registered (\(prep.fallbackReason ?? "few views"))")
+                        }
+                        datasetURL = prep.datasetDir
+                        depthsDir = prep.depthsDir?.path ?? ""
+                        masksDir = prep.masksDir?.path ?? ""
+                        hasGravity = prep.hasGravity
+                        switch prep.depthMode ?? "pearson_disp" {
+                        case "inv": depthMode = 0
+                        case "metric": depthMode = 1
+                        case "pearson": depthMode = 2
+                        default: depthMode = 3
+                        }
+                    }
+
+                    if token.isCancelled { throw NativePipelineError.message("Cancelled") }
+                    var tp = TrainingParams()
+                    tp.apply(preset)
+                    tp.exifExposure = true
+                    tp.visualHullCull = turntable || !masksDir.isEmpty
+                    if hasGravity { tp.gravityReg = 0.02 }
+
+                    let metallibURL = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("instantgs_metal.metallib")
+                    let batchEngine = try IGSStudioEngine(metallibPath: metallibURL?.path)
+                    let cfg = IGSTrainConfig()
+                    cfg.sourcePath = datasetURL.path
+                    cfg.outputDir = outURL.appendingPathComponent("model").path
+                    cfg.iterations = UInt32(tp.iterations)
+                    cfg.resolution = Int32(tp.resolution)
+                    cfg.evalSplit = tp.evalSplit
+                    cfg.progressive = tp.progressive
+                    cfg.useMipSplatting = tp.useMipSplatting
+                    cfg.useBilaGrid = tp.useBilaGrid
+                    cfg.use2DGS = tp.use2DGS
+                    cfg.lambdaOpacityReg = Float(tp.lambdaOpacityReg)
+                    cfg.lambdaNormal = Float(tp.lambdaNormal)
+                    cfg.lambdaDistort = Float(tp.lambdaDistort)
+                    cfg.useMCMC = tp.useMCMC
+                    cfg.mcmcCap = UInt32(tp.mcmcCap)
+                    cfg.mcmcGradWeight = Float(tp.mcmcGradWeight)
+                    cfg.depthsDir = depthsDir
+                    cfg.depthMode = depthMode
+                    cfg.lambdaDepth = Float(depthsDir.isEmpty ? 0.0 : tp.lambdaDepth)
+                    cfg.masksDir = masksDir
+                    cfg.useSSIM11x11 = tp.useSSIM11x11
+                    cfg.annealCompactBox = tp.annealCompactBox
+                    cfg.qualityPreset = UInt32(tp.qualityPreset)
+                    cfg.exifExposure = tp.exifExposure
+                    cfg.visualHullCull = tp.visualHullCull
+                    cfg.gravityReg = Float(tp.gravityReg)
+
+                    try batchEngine.startTraining(with: cfg)
+                    let total = UInt32(tp.iterations)
+                    var cur: UInt32 = 0
+                    while cur < total && !token.isCancelled {
+                        let snap = try batchEngine.stepTrainingChecked(25)
+                        let stepIter = snap.iteration
+                        let stepPSNR = snap.psnr
+                        cur = stepIter
+                        Task { @MainActor [weak self] in
+                            guard let self, idx < self.batchItems.count else { return }
+                            self.batchItems[idx].detail = "Training \(stepIter)/\(total) (\(String(format: "%.1f", stepPSNR)) dB)…"
+                        }
+                    }
+                    if token.isCancelled { throw NativePipelineError.message("Cancelled") }
+
+                    let base = item.url.deletingPathExtension().lastPathComponent
+                    if exportSOG {
+                        Task { @MainActor [weak self] in
+                            guard let self, idx < self.batchItems.count else { return }
+                            self.batchItems[idx].detail = "Exporting SOG v3…"
+                        }
+                        _ = try batchEngine.exportSOG(toPath: outURL.appendingPathComponent("\(base).sog").path, paletteSize: 0, decimateCount: 0)
+                    }
+                    if exportUSDZ {
+                        Task { @MainActor [weak self] in
+                            guard let self, idx < self.batchItems.count else { return }
+                            self.batchItems[idx].detail = "Exporting USDZ mesh…"
+                        }
+                        let mcfg = IGSMeshExportConfig()
+                        mcfg.resolution = 192; mcfg.maxViews = 48; mcfg.targetFaces = 40_000
+                        mcfg.bakeTexture = true; mcfg.photoProject = true; mcfg.photoViews = 32; mcfg.atlasRes = 2048
+                        _ = try batchEngine.exportMesh(toPath: outURL.appendingPathComponent("\(base).usdz").path, config: mcfg)
+                    }
+                    if exportMP4 {
+                        Task { @MainActor [weak self] in
+                            guard let self, idx < self.batchItems.count else { return }
+                            self.batchItems[idx].detail = "Rendering 360° turntable MP4…"
+                        }
+                        _ = try batchEngine.exportTurntableMP4(toPath: outURL.appendingPathComponent("\(base)_turntable.mp4").path, width: 1280, height: 720, frames: 120, fps: 30)
+                    }
+                    batchEngine.closeScene()
+                    let dt = Date().timeIntervalSince(t0)
+                    Task { @MainActor [weak self] in
+                        guard let self, idx < self.batchItems.count else { return }
+                        self.batchItems[idx].status = .done
+                        self.batchItems[idx].elapsedSec = dt
+                        self.batchItems[idx].detail = "Saved to \(outURL.lastPathComponent)"
+                    }
+                } catch {
+                    let dt = Date().timeIntervalSince(t0)
+                    let cancelled = token.isCancelled
+                    Task { @MainActor [weak self] in
+                        guard let self, idx < self.batchItems.count else { return }
+                        self.batchItems[idx].status = cancelled ? .cancelled : .failed
+                        self.batchItems[idx].elapsedSec = dt
+                        self.batchItems[idx].detail = cancelled ? "Cancelled" : error.localizedDescription
+                    }
+                }
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isRunningBatch = false
+                self.batchCancelToken = nil
+            }
+        }
     }
 }

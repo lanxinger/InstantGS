@@ -268,6 +268,8 @@ struct TrainingParams {
     var optPP: Bool = false
     var emaFinal: Bool = false
     var colorMatch: Bool = false
+    var exifExposure: Bool = false
+    var visualHullCull: Bool = false
     var poseLR: Double = 1.0e-4
     var poseFromIter: Int = 100
     var poseReg: Double = 1.0e-4
@@ -395,6 +397,23 @@ struct ExportJobSelection {
     var meshPhotoProject: Bool = true
     var meshPhotoViews: Int = 32
     var meshAtlasRes: Int = 2048
+
+    var exportMP4: Bool = false
+    var mp4Resolution: Int = 720
+    var mp4Seconds: Int = 4
+}
+
+struct BatchQueueItem: Identifiable {
+    enum Status: String {
+        case pending, running, done, failed, cancelled
+    }
+    let id = UUID()
+    let url: URL
+    let name: String
+    var outputDir: String
+    var status: Status = .pending
+    var detail: String = "Queued"
+    var elapsedSec: Double = 0
 }
 
 struct ExportArtifact: Identifiable {

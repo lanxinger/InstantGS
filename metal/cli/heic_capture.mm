@@ -230,6 +230,36 @@ double read_focal_px_from_calibration(AVDepthData* dd, uint32_t raw_w, uint32_t 
     return (std::isfinite(fy_ref) && fy_ref > 1.0) ? fy_ref : fx_ref;
 }
 
+void read_exposure_from_exif(NSDictionary* props, HeicCaptureMeta& meta) {
+    if (!props) return;
+    NSDictionary* exif = props[(__bridge NSString*)kCGImagePropertyExifDictionary];
+    if (![exif isKindOfClass:[NSDictionary class]]) return;
+    NSNumber* tNum = exif[(__bridge NSString*)kCGImagePropertyExifExposureTime];
+    NSNumber* fNum = exif[(__bridge NSString*)kCGImagePropertyExifFNumber];
+    id isoObj = exif[(__bridge NSString*)kCGImagePropertyExifISOSpeedRatings];
+    if (!isoObj) {
+        isoObj = exif[(__bridge NSString*)kCGImagePropertyExifISOSpeed];
+    }
+    double iso = 0.0;
+    if ([isoObj isKindOfClass:[NSNumber class]]) {
+        iso = [isoObj doubleValue];
+    } else if ([isoObj isKindOfClass:[NSArray class]] && [(NSArray*)isoObj count] > 0) {
+        id first = [(NSArray*)isoObj firstObject];
+        if ([first isKindOfClass:[NSNumber class]]) iso = [first doubleValue];
+    }
+    if ([tNum isKindOfClass:[NSNumber class]] && [fNum isKindOfClass:[NSNumber class]] && iso > 0.0) {
+        const double t = [tNum doubleValue];
+        const double n = [fNum doubleValue];
+        if (std::isfinite(t) && t > 1e-7 && std::isfinite(n) && n > 0.1 && std::isfinite(iso)) {
+            meta.has_exposure = true;
+            meta.exposure_time = t;
+            meta.f_number = n;
+            meta.iso = iso;
+            meta.ev100 = std::log2((n * n) / t) - std::log2(iso / 100.0);
+        }
+    }
+}
+
 double read_focal_px_from_exif(NSDictionary* props, uint32_t raw_w, uint32_t raw_h) {
     if (!props || raw_w == 0u || raw_h == 0u) return 0.0;
     NSDictionary* exif = props[(__bridge NSString*)kCGImagePropertyExifDictionary];
@@ -525,6 +555,7 @@ HeicCaptureMeta probe_heic_capture(const std::string& image_path) {
                 meta.gravity_cam = device_gravity_to_opencv_camera(g_dev, meta.exif_orientation);
             }
             meta.focal_px = read_focal_px_from_exif(props, meta.raw_width, meta.raw_height);
+            read_exposure_from_exif(props, meta);
         }
 
         // Fallback sidecar gravity: <stem>_gravity.TXT / .txt

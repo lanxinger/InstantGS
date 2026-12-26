@@ -46,7 +46,8 @@ constexpr const char* kUsage =
     "[--2dgs] [--lambda_normal F] [--normal_from_iter N] [--lambda_distort F] [--distort_from_iter N] "
     "[--mcmc] [--mcmc_cap N] [--mcmc_noise_lr F] [--mcmc_grad_weight F] "
     "[--opt_poses] [--pose_lr F] [--pose_lr_final F] [--pose_from_iter N] [--pose_reg F] [--gravity_reg F] "
-    "[--opt_pp] [--pp_lr F] [--ema_final] [--color_match] "
+    "[--opt_pp] [--pp_lr F] [--ema_final] [--color_match] [--exif_exposure] "
+    "[--visual_hull_cull] [--visual_hull_every N] "
     "[--low_vram] [--image_cache_mb N] "
     "[--export_splat PATH] [--export_spz PATH] [--export_sog PATH] [--sog_palette N] [--decimate N] "
     "[--export_mesh PATH] [--export_usdz PATH] [--mesh_res N] [--mesh_views N] "
@@ -308,6 +309,12 @@ int main(int argc, char** argv) {
                 cfg.ema_final = true;
             } else if (a == "--color_match") {
                 cfg.color_match = true;
+            } else if (a == "--exif_exposure") {
+                cfg.exif_exposure = true;
+            } else if (a == "--visual_hull_cull") {
+                cfg.visual_hull_cull = true;
+            } else if (a == "--visual_hull_every") {
+                cfg.visual_hull_every = std::max(50u, static_cast<uint32_t>(std::stoul(next())));
             } else if (a == "--export_mesh") {
                 export_mesh_path = next();
             } else if (a == "--export_usdz") {
@@ -368,6 +375,15 @@ int main(int argc, char** argv) {
         auto scene = igs_metal::load_scene(ctx, source_path, load_opts);
         if (cfg.opt_poses && scene.gravity_view_count > 0 && !gravity_reg_explicit) {
             cfg.gravity_reg = 0.02f;
+        }
+        if (cfg.exif_exposure) {
+            const auto ex = igs_metal::apply_exif_exposure_normalization(scene);
+            if (ex.applied) {
+                std::printf("  EXIF Exposure: normalized %zu views (ref EV100=%.2f, gain range %.3fx..%.3fx)\n",
+                            ex.views_with_ev, ex.ref_ev100, ex.min_gain, ex.max_gain);
+            } else {
+                std::printf("  EXIF Exposure: skipped (views_with_ev=%zu)\n", ex.views_with_ev);
+            }
         }
         if (cfg.color_match) {
             if (load_opts.image_cache_mb > 0u) {
@@ -805,6 +821,20 @@ int main(int argc, char** argv) {
                                       cfg.prune_max_scale > 0.0f ? cfg.prune_max_scale * float(scene.cameras_extent) : 0.0f);
                     density.reorder_morton();
                     topology_changed = true;
+                }
+            }
+            if (cfg.visual_hull_cull && cfg.visual_hull_every > 0u &&
+                scene.masked_view_count >= 2u &&
+                ((iter >= 300u && iter <= cfg.densify_until_iter && iter % cfg.visual_hull_every == 0u) ||
+                 (iter == static_cast<uint32_t>(float(cfg.iterations) * 0.90f)))) {
+                trainer.flush_async();
+                const auto vh = density.run_visual_hull_prune(
+                    scene.train_views, &img_cache, 24u, cfg.visual_hull_ratio, cfg.visual_hull_margin_px);
+                if (vh.pruned > 0u) {
+                    density.reorder_morton();
+                    topology_changed = true;
+                    std::printf("  [VisualHull iter=%u] pruned %u background floaters -> %u\n",
+                                iter, vh.pruned, vh.count_after);
                 }
             }
             if (cfg.use_mip_splatting &&

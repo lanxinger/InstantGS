@@ -102,6 +102,31 @@ struct ExportStudioInspectorView: View {
                     }
                     .font(.subheadline.weight(.medium))
 
+                    Divider()
+
+                    // Turntable Video
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Turntable Preview Video")
+                            .font(.headline)
+                        Toggle("360° Turntable Video (.mp4)", isOn: $vm.exportSelection.exportMP4)
+                            .font(.callout)
+                        if vm.exportSelection.exportMP4 {
+                            Picker("Video Res", selection: $vm.exportSelection.mp4Resolution) {
+                                Text("720p").tag(720)
+                                Text("1080p").tag(1080)
+                            }
+                            .pickerStyle(.segmented)
+                            .font(.caption)
+                            Picker("Duration", selection: $vm.exportSelection.mp4Seconds) {
+                                Text("4s").tag(4)
+                                Text("6s").tag(6)
+                                Text("8s").tag(8)
+                            }
+                            .pickerStyle(.segmented)
+                            .font(.caption)
+                        }
+                    }
+
                     // Recent outputs
                     if !vm.artifacts.isEmpty {
                         Divider()

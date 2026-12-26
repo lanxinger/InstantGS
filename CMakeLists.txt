@@ -459,6 +459,9 @@ if(INSTANTGS_BUILD_STUDIO)
         "-framework ImageIO"
         "-framework CoreGraphics"
         "-framework UniformTypeIdentifiers"
+        "-framework AVFoundation"
+        "-framework CoreMedia"
+        "-framework CoreVideo"
     )
 
     set(STUDIO_WEBP_LIB "")
@@ -511,6 +514,17 @@ if(INSTANTGS_BUILD_STUDIO)
             "-framework CoreMedia"
             "-framework CoreVideo"
             "-framework Vision"
+        )
+
+        add_executable(instantgs-metal-wave23-test
+            metal/tests/test_wave23.mm
+        )
+        target_compile_options(instantgs-metal-wave23-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+        target_link_libraries(instantgs-metal-wave23-test PRIVATE
+            instantgs_studio_bridge
+            "-framework AVFoundation"
+            "-framework CoreMedia"
+            "-framework CoreVideo"
         )
     endif()
 endif()

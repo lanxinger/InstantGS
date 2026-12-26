@@ -1,6 +1,9 @@
 #import "IGSStudioEngine.h"
 
+#import <AVFoundation/AVFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <mach/mach.h>
@@ -1561,6 +1564,8 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         tc.opt_pp = config.optPP;
         tc.ema_final = config.emaFinal;
         tc.color_match = config.colorMatch;
+        tc.exif_exposure = config.exifExposure;
+        tc.visual_hull_cull = config.visualHullCull;
         tc.pose_lr_init = config.poseLR > 0.0f ? config.poseLR : 1.0e-4f;
         tc.pose_lr_final = tc.pose_lr_init * 0.01f;
         tc.pose_from_iter = config.poseFromIter;
@@ -2553,6 +2558,158 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         set_error(error, 18, e.what());
         return nil;
     }
+}
+
+- (nullable IGSExportResult *)exportTurntableMP4ToPath:(NSString *)path
+                                                 width:(uint32_t)width
+                                                height:(uint32_t)height
+                                                frames:(uint32_t)numFrames
+                                                   fps:(uint32_t)fps
+                                                 error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (![self hasScene] || !_rast) {
+        set_error(error, 40, "No scene loaded to export turntable MP4.");
+        return nil;
+    }
+    const uint32_t W = std::max(64u, (width + 1u) & ~1u);
+    const uint32_t H = std::max(64u, (height + 1u) & ~1u);
+    const uint32_t N = std::max(2u, numFrames);
+    const uint32_t FPS = std::max(1u, fps);
+    const auto t0 = std::chrono::steady_clock::now();
+
+    const std::string outP([path UTF8String]);
+    const fs::path dst(outP);
+    if (!dst.parent_path().empty()) {
+        std::error_code ec;
+        fs::create_directories(dst.parent_path(), ec);
+    }
+    std::error_code rm_ec;
+    fs::remove(dst, rm_ec);
+
+    if (_live) {
+        _live->trainer().flush_async();
+    }
+
+    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:outP.c_str()]];
+    NSError* wErr = nil;
+    AVAssetWriter* writer = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:&wErr];
+    if (!writer || wErr) {
+        set_error(error, 41, wErr ? [wErr.localizedDescription UTF8String] : "Failed creating AVAssetWriter.");
+        return nil;
+    }
+    NSDictionary* settings = @{
+        AVVideoCodecKey: AVVideoCodecTypeH264,
+        AVVideoWidthKey: @(W),
+        AVVideoHeightKey: @(H),
+    };
+    AVAssetWriterInput* input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:settings];
+    input.expectsMediaDataInRealTime = NO;
+    NSDictionary* pbAttrs = @{
+        (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (__bridge NSString*)kCVPixelBufferWidthKey: @(W),
+        (__bridge NSString*)kCVPixelBufferHeightKey: @(H),
+    };
+    AVAssetWriterInputPixelBufferAdaptor* adaptor =
+        [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:input
+                                                                        sourcePixelBufferAttributes:pbAttrs];
+    if (![writer canAddInput:input]) {
+        set_error(error, 42, "AVAssetWriter cannot add H.264 video input.");
+        return nil;
+    }
+    [writer addInput:input];
+    if (![writer startWriting]) {
+        set_error(error, 43, writer.error ? [writer.error.localizedDescription UTF8String] : "AVAssetWriter startWriting failed.");
+        return nil;
+    }
+    [writer startSessionAtSourceTime:kCMTimeZero];
+
+    const auto origPose = _cam.pose;
+    const BOOL origUsePP = _useActiveTrainPP;
+    _useActiveTrainPP = NO;
+    const double rel0[3] = {
+        origPose.position[0] - _orbitTarget[0],
+        origPose.position[1] - _orbitTarget[1],
+        origPose.position[2] - _orbitTarget[2],
+    };
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)_ctx->mtl_device();
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:W
+                                                                                 height:H
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    try {
+        for (uint32_t i = 0; i < N; ++i) {
+            @autoreleasepool {
+                const double angle = (2.0 * M_PI * double(i)) / double(N);
+                const auto yawR = mat3_from_axis_angle(1, angle);
+                const double r_new[3] = {
+                    yawR[0]*rel0[0] + yawR[1]*rel0[1] + yawR[2]*rel0[2],
+                    yawR[3]*rel0[0] + yawR[4]*rel0[1] + yawR[5]*rel0[2],
+                    yawR[6]*rel0[0] + yawR[7]*rel0[1] + yawR[8]*rel0[2],
+                };
+                _cam.pose.position = {
+                    _orbitTarget[0] + r_new[0],
+                    _orbitTarget[1] + r_new[1],
+                    _orbitTarget[2] + r_new[2],
+                };
+                _cam.pose.rotation = mat3_mul(yawR, origPose.rotation);
+                NSError* rErr = nil;
+                if (![self renderToTexture:tex width:W height:H renderMode:0 splatScale:1.0f frameMs:nullptr error:&rErr]) {
+                    throw std::runtime_error(rErr ? [rErr.localizedDescription UTF8String] : "renderToTexture failed");
+                }
+
+                while (!input.readyForMoreMediaData && writer.status == AVAssetWriterStatusWriting) {
+                    usleep(1000);
+                }
+                if (writer.status != AVAssetWriterStatusWriting) {
+                    throw std::runtime_error(writer.error ? [writer.error.localizedDescription UTF8String] : "AVAssetWriter aborted");
+                }
+                CVPixelBufferRef pb = nullptr;
+                CVReturn cvr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &pb);
+                if (cvr != kCVReturnSuccess || !pb) {
+                    cvr = CVPixelBufferCreate(kCFAllocatorDefault, W, H, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)pbAttrs, &pb);
+                }
+                if (cvr != kCVReturnSuccess || !pb) {
+                    throw std::runtime_error("Failed allocating CVPixelBuffer for MP4 frame");
+                }
+                CVPixelBufferLockBaseAddress(pb, 0);
+                [tex getBytes:CVPixelBufferGetBaseAddress(pb)
+                  bytesPerRow:CVPixelBufferGetBytesPerRow(pb)
+                   fromRegion:MTLRegionMake2D(0, 0, W, H)
+                  mipmapLevel:0];
+                CVPixelBufferUnlockBaseAddress(pb, 0);
+                const CMTime pts = CMTimeMake(i, FPS);
+                const BOOL appended = [adaptor appendPixelBuffer:pb withPresentationTime:pts];
+                CVPixelBufferRelease(pb);
+                if (!appended) {
+                    throw std::runtime_error(writer.error ? [writer.error.localizedDescription UTF8String] : "appendPixelBuffer failed");
+                }
+            }
+        }
+        _cam.pose = origPose;
+        _useActiveTrainPP = origUsePP;
+    } catch (const std::exception& e) {
+        _cam.pose = origPose;
+        _useActiveTrainPP = origUsePP;
+        [writer cancelWriting];
+        set_error(error, 44, e.what());
+        return nil;
+    }
+
+    [input markAsFinished];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(sem); }];
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    if (writer.status != AVAssetWriterStatusCompleted) {
+        set_error(error, 45, writer.error ? [writer.error.localizedDescription UTF8String] : "AVAssetWriter finishWriting failed.");
+        return nil;
+    }
+    std::ostringstream oss;
+    oss << W << "x" << H << " · " << N << "f @ " << FPS << "fps";
+    return [self _makeExportResultPath:outP startT:t0
+                                 count:static_cast<NSInteger>(_rast->gaussian_count())
+                               summary:oss.str()];
 }
 
 @end

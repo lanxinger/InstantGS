@@ -42,6 +42,9 @@ LiveTrainSession::LiveTrainSession(
     if (scene_.train_views.empty()) {
         throw std::runtime_error("Scene must have at least 1 training view");
     }
+    if (cfg_.exif_exposure) {
+        apply_exif_exposure_normalization(scene_);
+    }
     if (cfg_.color_match) {
         apply_linear_color_match(scene_);
     }
@@ -439,6 +442,18 @@ bool LiveTrainSession::step(uint32_t num_steps) {
                 trainer_->flush_async();
                 density_->run_prune(cfg_.prune_min_opacity,
                                     cfg_.prune_max_scale > 0.0f ? cfg_.prune_max_scale * float(scene_.cameras_extent) : 0.0f);
+                density_->reorder_morton();
+                topology_changed = true;
+            }
+        }
+        if (cfg_.visual_hull_cull && cfg_.visual_hull_every > 0u &&
+            scene_.masked_view_count >= 2u &&
+            ((iter >= 300u && iter <= cfg_.densify_until_iter && iter % cfg_.visual_hull_every == 0u) ||
+             (iter == static_cast<uint32_t>(float(cfg_.iterations) * 0.90f)))) {
+            trainer_->flush_async();
+            const auto vh = density_->run_visual_hull_prune(
+                scene_.train_views, &img_cache_, 24u, cfg_.visual_hull_ratio, cfg_.visual_hull_margin_px);
+            if (vh.pruned > 0u) {
                 density_->reorder_morton();
                 topology_changed = true;
             }

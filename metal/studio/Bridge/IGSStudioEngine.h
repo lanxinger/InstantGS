@@ -62,6 +62,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL optPP;
 @property (nonatomic, assign) BOOL emaFinal;
 @property (nonatomic, assign) BOOL colorMatch;
+@property (nonatomic, assign) BOOL exifExposure;
+@property (nonatomic, assign) BOOL visualHullCull;
 @property (nonatomic, copy) NSString *resumePath;
 @property (nonatomic, assign) BOOL saveResume;
 @property (nonatomic, assign) uint32_t evalEvery;
@@ -235,6 +237,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable IGSExportResult *)exportMeshToPath:(NSString *)path
                                         config:(IGSMeshExportConfig *)config
                                          error:(NSError * _Nullable * _Nullable)error;
+- (nullable IGSExportResult *)exportTurntableMP4ToPath:(NSString *)path
+                                                 width:(uint32_t)width
+                                                height:(uint32_t)height
+                                                frames:(uint32_t)numFrames
+                                                   fps:(uint32_t)fps
+                                                 error:(NSError * _Nullable * _Nullable)error;
 
 @end
 

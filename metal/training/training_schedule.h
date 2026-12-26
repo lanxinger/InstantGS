@@ -109,6 +109,12 @@ struct TrainConfig {
     float ema_decay = 0.98f;
     float ema_start_fraction = 0.75f;
     bool color_match = false;        // Linear-light IRLS exposure & WB pre-pass
+    // Wave 23: Visual-hull floater culling & iOS EXIF exposure compensation.
+    bool visual_hull_cull = false;
+    uint32_t visual_hull_every = 500;
+    float visual_hull_ratio = 0.25f;
+    float visual_hull_margin_px = 4.0f;
+    bool exif_exposure = false;
 
     // Densification & pruning.
     uint32_t densify_from_iter = 60;
