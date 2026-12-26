@@ -1509,42 +1509,115 @@ enum NativeCapturePipeline {
                     let imgURLs = NativeCoreMLRunner.discoverImages(in: srcImgDir).map { $0.url }
                     let roughJSON = workDir.appendingPathComponent("_vggtmu_rough_poses.json")
                     let pairsFile = workDir.appendingPathComponent("_vggtmu_pairs.txt")
+                    let kfStageDir = workDir.appendingPathComponent("_vggtmu_kf_stage", isDirectory: true)
+                    let kfPairsFile = workDir.appendingPathComponent("_vggtmu_kf_pairs.txt")
                     defer {
                         try? fm.removeItem(at: roughJSON)
                         try? fm.removeItem(at: pairsFile)
+                        try? fm.removeItem(at: kfStageDir)
+                        try? fm.removeItem(at: kfPairsFile)
                     }
-                    guard imgURLs.count <= VGGTMuRunner.maxViews else {
-                        throw NativePipelineError.message("VGGT-μ rough cameras supports up to \(VGGTMuRunner.maxViews) photos (got \(imgURLs.count)). Use Built-in Metal SfM with Vision Pairs instead.")
+                    guard imgURLs.count <= 256 else {
+                        throw NativePipelineError.message("VGGT-μ Hybrid supports up to 256 photos (got \(imgURLs.count)).")
                     }
+                    let isPartial = imgURLs.count > VGGTMuRunner.maxViews
+                    var targetURLs = imgURLs
+                    var visionPairs: [(String, String)] = []
+                    if isPartial {
+                        let topK = visionPairTopK(forImageCount: imgURLs.count)
+                        onStatus("Selecting \(VGGTMuRunner.maxViews) keyframes & Vision top-\(topK) pairs…")
+                        let vis = try NativeCoreMLRunner.computeVisionTopKPairs(
+                            imageURLs: imgURLs, topK: topK,
+                            maxKeyframes: VGGTMuRunner.maxViews,
+                            shouldCancel: { cancelToken.isCancelled },
+                            onProgress: { _, _, msg in onStatus(msg) }
+                        )
+                        if !vis.minDistByName.isEmpty { minFeatureDistByName = vis.minDistByName }
+                        visionPairs = vis.pairs
+                        targetURLs = vis.keyframeIndices.map { imgURLs[$0] }
+                        onLog("[native] VGGT-μ partial mode: \(targetURLs.count) FPS keyframes out of \(imgURLs.count) photos (\(visionPairs.count) Vision pairs)")
+                    }
+
+                    var rawPairs: [(String, String)] = []
                     if VGGTMuRunner.isCoreMLAvailable {
-                        onLog("[native] Running zero-Python VGGT-μ CoreML rough cameras (\(imgURLs.count) photos)…")
+                        onLog("[native] Running zero-Python VGGT-μ CoreML rough cameras (\(targetURLs.count) \(isPartial ? "keyframes" : "photos"))…")
                         let rough = try VGGTMuRunner.predictRoughCameras(
-                            imageURLs: imgURLs,
-                            topK: min(20, max(2, imgURLs.count - 1)),
+                            imageURLs: targetURLs,
+                            topK: min(20, max(2, targetURLs.count - 1)),
                             shouldCancel: { cancelToken.isCancelled },
                             onStatus: onStatus
                         )
                         try VGGTMuRunner.writeRoughPosesJSON(rough, to: roughJSON)
-                        try VGGTMuRunner.writePairsFile(rough, to: pairsFile)
-                        onLog("[native] VGGT-μ CoreML finished in \(String(format: "%.2f", rough.elapsedSeconds))s (\(rough.pairs.count) proximity pairs)")
+                        rawPairs = rough.pairs.map { (rough.cameras[$0.0].name, rough.cameras[$0.1].name) }
+                        onLog("[native] VGGT-μ CoreML finished in \(String(format: "%.2f", rough.elapsedSeconds))s (\(rawPairs.count) proximity pairs)")
                     } else if let py = findNeuralPosePython(), let script = findScript("neural_pose.py") {
+                        let pyImgDir: URL
+                        if isPartial {
+                            try? fm.removeItem(at: kfStageDir)
+                            try fm.createDirectory(at: kfStageDir, withIntermediateDirectories: true)
+                            for kf in targetURLs {
+                                let dst = kfStageDir.appendingPathComponent(kf.lastPathComponent)
+                                try? fm.createSymbolicLink(at: dst, withDestinationURL: kf)
+                                if !fm.fileExists(atPath: dst.path) { try fm.copyItem(at: kf, to: dst) }
+                            }
+                            pyImgDir = kfStageDir
+                        } else {
+                            pyImgDir = srcImgDir
+                        }
                         onStatus("Running VGGT-μ rough cameras (Python MPS)…")
-                        onLog("[native] VGGT-μ CoreML bundle not found; using Python MPS fallback")
+                        onLog("[native] VGGT-μ CoreML bundle not found; using Python MPS fallback (\(targetURLs.count) images)")
                         let pyRC = try runSubprocess(
                             executable: URL(fileURLWithPath: py),
                             arguments: [script.path, workDir.path, "-o", roughJSON.path, "--backend", "vggtmu",
-                                        "--images-dir", srcImgDir.path,
-                                        "--top-k", String(min(20, max(2, imgURLs.count - 1))),
-                                        "--pairs-out", pairsFile.path],
+                                        "--images-dir", pyImgDir.path,
+                                        "--top-k", String(min(20, max(2, targetURLs.count - 1))),
+                                        "--pairs-out", kfPairsFile.path],
                             cancelToken: cancelToken,
                             onLine: onLog
                         )
                         guard pyRC == 0, fm.fileExists(atPath: roughJSON.path) else {
                             throw NativePipelineError.message("VGGT-μ Python MPS exited with status \(pyRC)")
                         }
+                        if let pfText = try? String(contentsOf: kfPairsFile, encoding: .utf8) {
+                            for line in pfText.split(separator: "\n") {
+                                let cols = line.split(whereSeparator: { $0.isWhitespace })
+                                if cols.count >= 2 && !cols[0].hasPrefix("#") {
+                                    rawPairs.append((String(cols[0]), String(cols[1])))
+                                }
+                            }
+                        }
                     } else {
                         throw NativePipelineError.message("VGGT-μ requires the CoreML bundle in Models/VGGTMu (see Models & Add-ons) or the optional Python vggtmu environment.")
                     }
+
+                    // Merge keyframe proximity pairs with Vision retrieval pairs (deduped, capped at 8192).
+                    var indexByName: [String: Int] = [:]
+                    for (idx, u) in imgURLs.enumerated() {
+                        indexByName[u.lastPathComponent] = idx
+                    }
+                    var seenPairs = Set<Int64>()
+                    var combinedPairs: [String] = []
+                    combinedPairs.reserveCapacity(min(8192, rawPairs.count + visionPairs.count))
+                    func appendPair(_ a: String, _ b: String) {
+                        guard combinedPairs.count < 8192,
+                              let ia = indexByName[a], let ib = indexByName[b], ia != ib else { return }
+                        let lo = min(ia, ib), hi = max(ia, ib)
+                        let key = (Int64(lo) << 32) | Int64(hi)
+                        if seenPairs.insert(key).inserted {
+                            combinedPairs.append("\(imgURLs[lo].lastPathComponent) \(imgURLs[hi].lastPathComponent)")
+                        }
+                    }
+                    for p in rawPairs { appendPair(p.0, p.1) }
+                    for p in visionPairs { appendPair(p.0, p.1) }
+                    let effectivePairsFile: URL?
+                    if !combinedPairs.isEmpty {
+                        try (combinedPairs.joined(separator: "\n") + "\n").write(to: pairsFile, atomically: true, encoding: .utf8)
+                        effectivePairsFile = pairsFile
+                    } else {
+                        effectivePairsFile = nil
+                    }
+                    onLog("[native] VGGT-μ combined pairs: \(combinedPairs.count) (proximity=\(rawPairs.count), vision=\(visionPairs.count))")
+
                     let res = try runColmapSparse(
                         workDir: workDir, cameraModel: camModel,
                         sharedIntrinsics: preprocess.sfmSharedIntrinsics,
@@ -1554,13 +1627,16 @@ enum NativeCapturePipeline {
                         matcher: preprocess.sfmMatcher.rawValue,
                         minRegFrac: preprocess.minRegFrac,
                         sfmImagesDir: sfmDir,
-                        pairsFile: pairsFile,
+                        pairsFile: effectivePairsFile,
                         roughPosesJSON: roughJSON,
                         cancelToken: cancelToken, onStatus: onStatus, onLog: onLog,
                         onProgress: onProgress, onSparseSnapshot: onSparseSnapshot
                     )
                     let remapped = prePoseMasks.map { remapMasksAfterColmapSparse(workDir: workDir, srcMaskDir: $0) }
-                    regViews = res.reg; usedTag = "VGGTmu+ColmapSparse"; finalMasksDir = remapped; break
+                    regViews = res.reg
+                    usedTag = isPartial ? "VGGTmu(\(targetURLs.count))+ColmapSparse" : "VGGTmu+ColmapSparse"
+                    finalMasksDir = remapped
+                    break
                 } else if cand == "colmap-sparse" {
                     let sfmDir: URL? = try prePoseMasks.map {
                         try createMaskedSfmImages(imgDir: workDir.appendingPathComponent("images"), maskDir: $0, outDir: maskedImgDir, invert: invertMasks)

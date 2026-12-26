@@ -78,7 +78,7 @@ struct ModelsManagerView: View {
 
                         extraToolCard(
                             title: "VGGT-μ Rough Cameras (CoreML)",
-                            subtitle: "Hybrid rough → exact cameras for up to 100 photos (MIT + Meta DINOv3 License — export locally, not bundled).",
+                            subtitle: "Hybrid rough → exact cameras for up to 256 photos (100 keyframes + Vision/SfM; MIT + Meta DINOv3 License — export locally).",
                             statusText: VGGTMuRunner.isCoreMLAvailable ? "Installed" : "Local export",
                             isInstalled: VGGTMuRunner.isCoreMLAvailable,
                             command: VGGTMuRunner.localExportCommand,

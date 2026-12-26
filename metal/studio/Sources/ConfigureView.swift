@@ -342,7 +342,7 @@ struct ConfigureInspectorView: View {
             if vm.preprocess.poseBackend == .vggtmuHybrid {
                 gossamerNote(
                     VGGTMuRunner.isCoreMLAvailable
-                        ? "VGGT-μ CoreML ready (zero-Python): rough cameras on ≤ 100 photos → proximity SIFT matching → joint BA."
+                        ? "VGGT-μ CoreML ready (zero-Python): rough cameras on up to 100 keyframes (up to 256 photos via Vision + incremental SfM) → joint BA."
                         : "Export VGGT-μ CoreML bundle (Models & Add-ons) or install Python vggtmu to enable rough → exact cameras."
                 )
             }
