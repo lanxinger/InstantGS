@@ -57,8 +57,11 @@ final class StudioViewModel: ObservableObject {
     @Published var localSamples: [LocalDatasetItem] = []
     @Published var preprocess = PreprocessOptions()
     @Published var isPreprocessing: Bool = false
+    @Published var preprocessingProgress: Double? = nil
+    @Published var isMaskingPreview: Bool = false
     @Published var preprocessedDepthsDir: String = ""
     @Published var preprocessedMasksDir: String = ""
+    @Published var masksRevision: UInt64 = 0
     @Published var lastMaskBackendLabel: String = ""
     @Published var installedModels: [CoreMLModelKind: URL] = [:]
     @Published var installedModelSizes: [CoreMLModelKind: UInt64] = [:]
@@ -67,7 +70,7 @@ final class StudioViewModel: ObservableObject {
     @Published var modelsSheetHighlight: CoreMLModelKind? = nil
     @Published var modelsSheetBanner: String? = nil
     @Published var localTools: [String: Bool] = [:]
-    private var modelDownloadTasks: [CoreMLModelKind: URLSessionDownloadTask] = [:]
+    private var modelDownloadTasks: [CoreMLModelKind: NativeCoreMLRunner.ModelDownloadHandle] = [:]
     private var modelDownloadEpochs: [CoreMLModelKind: UInt64] = [:]
     private var modelRefreshEpoch: UInt64 = 0
 
@@ -1139,6 +1142,8 @@ final class StudioViewModel: ObservableObject {
         nativeCancelToken = token
         lastError = nil
         isPreprocessing = true
+        isMaskingPreview = !thenStartTraining
+        preprocessingProgress = 0.0
         if thenStartTraining {
             stage = .train
         }
@@ -1180,8 +1185,12 @@ final class StudioViewModel: ObservableObject {
                         erodePx: opts.maskErodePx,
                         soft: false,
                         shouldCancel: { token.isCancelled },
-                        onProgress: { _, _, msg in
-                            Task { @MainActor [weak self] in self?.statusMessage = msg }
+                        onProgress: { done, total, msg in
+                            let frac = total > 0 ? min(1.0, max(0.0, Double(done) / Double(total))) : nil
+                            Task { @MainActor [weak self] in
+                                self?.preprocessingProgress = frac
+                                self?.statusMessage = msg
+                            }
                         }
                     )
                     backendLabel = "Apple Vision"
@@ -1197,8 +1206,12 @@ final class StudioViewModel: ObservableObject {
                         erodePx: opts.maskErodePx,
                         soft: false,
                         shouldCancel: { token.isCancelled },
-                        onProgress: { _, _, msg in
-                            Task { @MainActor [weak self] in self?.statusMessage = msg }
+                        onProgress: { done, total, msg in
+                            let frac = total > 0 ? min(1.0, max(0.0, Double(done) / Double(total))) : nil
+                            Task { @MainActor [weak self] in
+                                self?.preprocessingProgress = frac
+                                self?.statusMessage = msg
+                            }
                         }
                     )
                     backendLabel = "BiRefNet CoreML"
@@ -1258,8 +1271,12 @@ final class StudioViewModel: ObservableObject {
                         erodePx: opts.maskErodePx,
                         soft: false,
                         shouldCancel: { token.isCancelled },
-                        onProgress: { _, _, msg in
-                            Task { @MainActor [weak self] in self?.statusMessage = msg }
+                        onProgress: { done, total, msg in
+                            let frac = total > 0 ? min(1.0, max(0.0, Double(done) / Double(total))) : nil
+                            Task { @MainActor [weak self] in
+                                self?.preprocessingProgress = frac
+                                self?.statusMessage = msg
+                            }
                         }
                     )
                     backendLabel = "Apple Vision"
@@ -1267,12 +1284,15 @@ final class StudioViewModel: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.isPreprocessing = false
+                    self.isMaskingPreview = false
+                    self.preprocessingProgress = nil
                     self.nativeCancelToken = nil
                     guard jobEpoch == self.inputEpoch else {
                         self.log(.warning, "Discarded stale mask result for previous input")
                         return
                     }
                     self.preprocessedMasksDir = maskURL.path
+                    self.masksRevision &+= 1
                     self.lastMaskBackendLabel = backendLabel
                     if self.captureMode == .object {
                         self.params.masksDir = maskURL.path
@@ -1297,6 +1317,8 @@ final class StudioViewModel: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.isPreprocessing = false
+                    self.isMaskingPreview = false
+                    self.preprocessingProgress = nil
                     self.nativeCancelToken = nil
                     guard jobEpoch == self.inputEpoch else { return }
                     if thenStartTraining {
@@ -1452,6 +1474,7 @@ final class StudioViewModel: ObservableObject {
                         }
                         if let mURL = prep.masksDir {
                             self.preprocessedMasksDir = mURL.path
+                            self.masksRevision &+= 1
                             self.params.masksDir = mURL.path
                         }
                         if prep.recommendOptPoses { self.params.optPoses = true }
@@ -1619,6 +1642,7 @@ final class StudioViewModel: ObservableObject {
                             if maskPath.hasSuffix("_birefnet_masks") || maskPath.hasSuffix("/masks") {
                                 self.preprocessedMasksDir = maskPath
                             }
+                            self.masksRevision &+= 1
                             self.params.masksDir = maskPath
                         }
                         if let recOpt = obj["recommend_opt_poses"] as? Bool, recOpt {
@@ -2316,18 +2340,18 @@ final class StudioViewModel: ObservableObject {
 
     // MARK: - Batch Queue (Wave 23)
 
-    func pickBatchCaptures() {
+    func pickBatchCaptures(captureMode: CaptureMode = .object, turntable: Bool = false) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         panel.message = "Select multiple Plinth capture folders, videos, or datasets"
         if panel.runModal() == .OK {
-            addBatchItems(urls: panel.urls)
+            addBatchItems(urls: panel.urls, captureMode: captureMode, turntable: turntable)
         }
     }
 
-    func addBatchItems(urls: [URL]) {
+    func addBatchItems(urls: [URL], captureMode: CaptureMode = .object, turntable: Bool = false) {
         var used = Set(batchItems.map { $0.outputDir.lowercased() })
         for u in urls {
             let base = u.deletingPathExtension().path + "_plinth_splat"
@@ -2343,7 +2367,13 @@ final class StudioViewModel: ObservableObject {
                 suffix += 1
             }
             used.insert(candidate.lowercased())
-            batchItems.append(BatchQueueItem(url: u, name: u.lastPathComponent, outputDir: candidate))
+            batchItems.append(BatchQueueItem(
+                url: u,
+                name: u.lastPathComponent,
+                outputDir: candidate,
+                captureMode: captureMode,
+                turntable: (captureMode == .object) && turntable
+            ))
         }
     }
 
@@ -2356,9 +2386,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     func runBatchQueue(
-        captureMode: CaptureMode,
         preset: TrainingPreset,
-        turntable: Bool,
         exportSOG: Bool,
         exportUSDZ: Bool,
         exportMP4: Bool
@@ -2398,15 +2426,15 @@ final class StudioViewModel: ObservableObject {
                     var hasGravity = probe.hasGravity
                     if probe.isVideo || probe.isUnposedImages {
                         var pp = basePreprocess
-                        pp.autoMaskMode = (captureMode == .object) ? .on : .off
-                        pp.turntableMode = (captureMode == .object) && turntable
+                        pp.autoMaskMode = (item.captureMode == .object) ? .on : .off
+                        pp.turntableMode = (item.captureMode == .object) && item.turntable
                         let prep = try NativeCapturePipeline.runNativePreparation(
                             src: item.url,
                             outDir: outURL,
                             probeKind: probe.kind,
                             isVideo: probe.isVideo,
                             preprocess: pp,
-                            explicitMasksDir: (captureMode == .environment) ? "none" : "",
+                            explicitMasksDir: (item.captureMode == .environment) ? "none" : "",
                             invertMasks: false,
                             cancelToken: token,
                             onStatus: { msg in
@@ -2422,7 +2450,7 @@ final class StudioViewModel: ObservableObject {
                         }
                         datasetURL = prep.datasetDir
                         depthsDir = prep.depthsDir?.path ?? ""
-                        masksDir = (captureMode == .object) ? (prep.masksDir?.path ?? "") : "none"
+                        masksDir = (item.captureMode == .object) ? (prep.masksDir?.path ?? "") : "none"
                         hasGravity = prep.hasGravity
                         switch prep.depthMode ?? "pearson_disp" {
                         case "inv": depthMode = 0
@@ -2430,7 +2458,7 @@ final class StudioViewModel: ObservableObject {
                         case "pearson": depthMode = 2
                         default: depthMode = 3
                         }
-                    } else if captureMode == .object && !probe.hasMasks {
+                    } else if item.captureMode == .object && !probe.hasMasks {
                         let backend: MaskBackend
                         if basePreprocess.maskBackend == .birefnet,
                            NativeCoreMLRunner.findCoreMLModel(
@@ -2461,7 +2489,7 @@ final class StudioViewModel: ObservableObject {
                             }
                         )
                         masksDir = mURL.path
-                    } else if captureMode == .environment {
+                    } else if item.captureMode == .environment {
                         masksDir = "none"
                     }
 
@@ -2469,7 +2497,7 @@ final class StudioViewModel: ObservableObject {
                     var tp = TrainingParams()
                     tp.apply(preset)
                     tp.exifExposure = true
-                    tp.visualHullCull = (captureMode == .object)
+                    tp.visualHullCull = (item.captureMode == .object)
                     if hasGravity { tp.gravityReg = 0.02 }
 
                     let metallibURL = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("instantgs_metal.metallib")

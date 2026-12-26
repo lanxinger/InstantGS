@@ -223,7 +223,8 @@ struct PhotoArea: View {
                                     isSelected: vm.selectedPhotoIndex == idx,
                                     longestSide: 320,
                                     diagStatus: diag?.status,
-                                    maskPreviewMode: vm.maskPreviewMode
+                                    maskPreviewMode: vm.maskPreviewMode,
+                                    masksRevision: vm.masksRevision
                                 )
                             }
                             .buttonStyle(.plain)
@@ -300,9 +301,10 @@ struct PhotoCard: View {
                 isSelected: false,
                 longestSide: 640,
                 diagStatus: diag?.status,
-                maskPreviewMode: vm.maskPreviewMode
+                maskPreviewMode: vm.maskPreviewMode,
+                masksRevision: vm.masksRevision
             )
-            .id("\(path)|\(vm.maskPreviewMode.rawValue)")
+            .id("\(path)|\(vm.maskPreviewMode.rawValue)|\(vm.masksRevision)")
 
             if !masksDir.isEmpty {
                 PlinthSegmentedPicker(
@@ -425,6 +427,33 @@ struct PreTrainingPhotoPreview: View {
             .padding(.vertical, 8)
             .background(Color.black.opacity(0.32))
 
+            if vm.isPreprocessing && vm.isMaskingPreview {
+                HStack(spacing: 10) {
+                    if let frac = vm.preprocessingProgress {
+                        ProgressView(value: min(max(frac, 0), 1))
+                            .tint(PlinthDesign.purple)
+                            .frame(width: 140)
+                    } else {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(PlinthDesign.purple)
+                    }
+                    Text(vm.statusMessage)
+                        .font(PlinthDesign.bodyFont(11))
+                        .foregroundStyle(.white.opacity(0.88))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer()
+                    Button("Stop") {
+                        vm.cancelPreprocess()
+                    }
+                    .buttonStyle(PlinthDestructiveButtonStyle(compact: true))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.45))
+            }
+
             GeometryReader { _ in
                 FastThumbnailTile(
                     path: path,
@@ -433,6 +462,7 @@ struct PreTrainingPhotoPreview: View {
                     longestSide: 1400,
                     diagStatus: diag?.status,
                     maskPreviewMode: vm.maskPreviewMode,
+                    masksRevision: vm.masksRevision,
                     contentMode: .fit,
                     aspectRatio: nil
                 )
@@ -451,6 +481,7 @@ struct FastThumbnailTile: View {
     var longestSide: Int = 320
     var diagStatus: PhotoDiagnosticStatus? = nil
     var maskPreviewMode: MaskPreviewMode = .photo
+    var masksRevision: UInt64 = 0
     var contentMode: ContentMode = .fill
     var aspectRatio: CGFloat? = 4 / 3
 
@@ -483,12 +514,13 @@ struct FastThumbnailTile: View {
             }
         }
         .contentShape(Rectangle())
-        .task(id: "\(path)|\(masksDir)|\(longestSide)|\(maskPreviewMode.rawValue)") {
+        .task(id: "\(path)|\(masksDir)|\(longestSide)|\(maskPreviewMode.rawValue)|\(masksRevision)") {
             let p = path
             let md = masksDir
             let maxPx = longestSide
             let mode = maskPreviewMode
-            let key = "\(p)|\(md)|\(maxPx)|\(mode.rawValue)"
+            let rev = masksRevision
+            let key = "\(p)|\(md)|\(maxPx)|\(mode.rawValue)|\(rev)"
             if loadedKey != key {
                 image = nil
             }

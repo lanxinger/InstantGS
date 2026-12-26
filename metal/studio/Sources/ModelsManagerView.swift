@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ModelsManagerView: View {
     @ObservedObject var vm: StudioViewModel
+    @Environment(\.dismiss) private var dismiss
 
     private let brewCommand = "brew install colmap glomap"
     private let pythonCommand = NativeCoreMLRunner.neuralPoseSetupCommand
@@ -27,6 +28,7 @@ struct ModelsManagerView: View {
                     vm.showModelsSheet = false
                     vm.modelsSheetHighlight = nil
                     vm.modelsSheetBanner = nil
+                    dismiss()
                 }
                 .buttonStyle(PlinthPrimaryButtonStyle(compact: true))
                 .keyboardShortcut(.cancelAction)

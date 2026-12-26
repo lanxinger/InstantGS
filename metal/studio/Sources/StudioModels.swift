@@ -443,6 +443,8 @@ struct BatchQueueItem: Identifiable {
     let url: URL
     let name: String
     var outputDir: String
+    var captureMode: CaptureMode = .object
+    var turntable: Bool = false
     var status: Status = .pending
     var detail: String = "Queued"
     var elapsedSec: Double = 0

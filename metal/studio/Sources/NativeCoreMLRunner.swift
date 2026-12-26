@@ -38,11 +38,21 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
     }
 
     var downloadURL: URL {
+        downloadURLs[0]
+    }
+
+    var downloadURLs: [URL] {
         switch self {
         case .biRefNet:
-            return URL(string: "https://huggingface.co/metaclass/birefnet-lite-coreml/resolve/519543b900332b0fd834ab7a40a17099b2d2e7cb/fp16compute-fp32io/r1/BiRefNetLite-1024-FP16Compute-FP32IO-iOS17-r1.mlpackage.zip")!
+            return [
+                URL(string: "https://huggingface.co/metaclass/birefnet-lite-coreml/resolve/519543b900332b0fd834ab7a40a17099b2d2e7cb/fp16compute-fp32io/r1/BiRefNetLite-1024-FP16Compute-FP32IO-iOS17-r1.mlpackage.zip")!,
+                URL(string: "https://github.com/lanxinger/plinth-splat/releases/download/models-v1/BiRefNetLite-1024-FP16Compute-FP32IO-iOS17-r1.mlpackage.zip")!,
+            ]
         case .da3Depth:
-            return URL(string: "https://huggingface.co/mlboydaisuke/coreml-zoo/resolve/c01cbd3a49a6b4a33605572fbfc0c31501de41b7/depth_anything_v3/DepthAnythingV3_small_504.mlpackage.zip")!
+            return [
+                URL(string: "https://huggingface.co/mlboydaisuke/coreml-zoo/resolve/c01cbd3a49a6b4a33605572fbfc0c31501de41b7/depth_anything_v3/DepthAnythingV3_small_504.mlpackage.zip")!,
+                URL(string: "https://github.com/lanxinger/plinth-splat/releases/download/models-v1/DepthAnythingV3_small_504.mlpackage.zip")!,
+            ]
         }
     }
 
@@ -266,22 +276,96 @@ enum NativeCoreMLRunner {
         installedModelURL(for: .biRefNet, explicit: explicit) != nil
     }
 
+    final class ModelDownloadHandle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var task: URLSessionDownloadTask?
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func setTask(_ t: URLSessionDownloadTask?) {
+            lock.lock()
+            let shouldCancel = cancelled
+            task = t
+            lock.unlock()
+            if shouldCancel { t?.cancel() }
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let t = task
+            lock.unlock()
+            t?.cancel()
+        }
+    }
+
     private final class ModelDownloadDelegate: NSObject, URLSessionDownloadDelegate {
         let kind: CoreMLModelKind
+        let urls: [URL]
+        let handle: ModelDownloadHandle
         let onProgress: (Double, String) -> Void
         let completion: (Result<URL, Error>) -> Void
+        private var currentIndex: Int = 0
         private var finished = false
 
-        init(kind: CoreMLModelKind, onProgress: @escaping (Double, String) -> Void, completion: @escaping (Result<URL, Error>) -> Void) {
+        init(
+            kind: CoreMLModelKind,
+            handle: ModelDownloadHandle,
+            onProgress: @escaping (Double, String) -> Void,
+            completion: @escaping (Result<URL, Error>) -> Void
+        ) {
             self.kind = kind
+            self.urls = kind.downloadURLs
+            self.handle = handle
             self.onProgress = onProgress
             self.completion = completion
         }
 
-        private func finish(_ result: Result<URL, Error>) {
+        private func sourceLabel(for index: Int) -> String {
+            index == 0 ? "Hugging Face" : "GitHub mirror"
+        }
+
+        private func finish(_ result: Result<URL, Error>, session: URLSession?) {
             guard !finished else { return }
             finished = true
+            handle.setTask(nil)
+            session?.finishTasksAndInvalidate()
             completion(result)
+        }
+
+        private func retryOrFail(error: Error, session: URLSession) {
+            let nsErr = error as NSError
+            let cancelled = handle.isCancelled || (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled)
+            if cancelled {
+                finish(.failure(URLError(.cancelled)), session: session)
+                return
+            }
+            if currentIndex + 1 < urls.count {
+                currentIndex += 1
+                let nextURL = urls[currentIndex]
+                onProgress(0.0, "Retrying from \(sourceLabel(for: currentIndex))…")
+                let nextTask = session.downloadTask(with: nextURL)
+                handle.setTask(nextTask)
+                nextTask.resume()
+                return
+            }
+            finish(.failure(error), session: session)
+        }
+
+        func start(session: URLSession) {
+            guard let first = urls.first else {
+                finish(.failure(NativeCoreMLError.message("No download URL configured for \(kind.displayName).")), session: session)
+                return
+            }
+            onProgress(0.0, "Connecting to \(sourceLabel(for: 0))…")
+            let task = session.downloadTask(with: first)
+            handle.setTask(task)
+            task.resume()
         }
 
         func urlSession(
@@ -301,7 +385,10 @@ enum NativeCoreMLRunner {
         func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
             let fm = FileManager.default
             if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                finish(.failure(NativeCoreMLError.message("\(kind.displayName) download failed (HTTP \(http.statusCode)).")))
+                retryOrFail(
+                    error: NativeCoreMLError.message("\(kind.displayName) download failed (HTTP \(http.statusCode))."),
+                    session: session
+                )
                 return
             }
             let tmpZip = fm.temporaryDirectory.appendingPathComponent("PlinthModel_\(kind.rawValue)_\(UUID().uuidString).zip")
@@ -396,17 +483,16 @@ enum NativeCoreMLRunner {
                     throw lastCompileErr ?? NativeCoreMLError.message("Failed compiling \(kind.displayName).")
                 }
                 onProgress(1.0, "\(kind.displayName) ready")
-                finish(.success(installURL))
+                finish(.success(installURL), session: session)
             } catch {
-                finish(.failure(error))
+                finish(.failure(error), session: session)
             }
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             if let error {
-                finish(.failure(error))
+                retryOrFail(error: error, session: session)
             }
-            session.finishTasksAndInvalidate()
         }
     }
 
@@ -415,22 +501,21 @@ enum NativeCoreMLRunner {
         _ kind: CoreMLModelKind,
         onProgress: @escaping (Double, String) -> Void,
         completion: @escaping (Result<URL, Error>) -> Void
-    ) -> URLSessionDownloadTask {
-        let delegate = ModelDownloadDelegate(kind: kind, onProgress: onProgress, completion: completion)
+    ) -> ModelDownloadHandle {
+        let handle = ModelDownloadHandle()
+        let delegate = ModelDownloadDelegate(kind: kind, handle: handle, onProgress: onProgress, completion: completion)
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForResource = 600
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        let task = session.downloadTask(with: kind.downloadURL)
-        onProgress(0.0, "Connecting to Hugging Face…")
-        task.resume()
-        return task
+        delegate.start(session: session)
+        return handle
     }
 
     @discardableResult
     static func downloadBiRefNetCoreML(
         onProgress: @escaping (Double, String) -> Void,
         completion: @escaping (Result<URL, Error>) -> Void
-    ) -> URLSessionDownloadTask {
+    ) -> ModelDownloadHandle {
         downloadModel(.biRefNet, onProgress: onProgress, completion: completion)
     }
 
