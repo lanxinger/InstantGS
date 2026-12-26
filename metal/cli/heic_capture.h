@@ -22,6 +22,11 @@ struct HeicCaptureMeta {
     std::array<double, 3> gravity_dev{0.0, 0.0, 0.0};  // iOS CMDeviceMotion.gravity (normalized)
     std::array<double, 3> gravity_cam{0.0, 1.0, 0.0};  // EXIF-oriented OpenCV camera frame (normalized)
     double focal_px = 0.0;          // optional from AVCameraCalibrationData or EXIF FocalLengthIn35mmFilm
+    bool has_exposure = false;      // Wave 23: EXIF exposure normalization metadata
+    double exposure_time = 0.0;     // seconds
+    double f_number = 0.0;          // aperture N
+    double iso = 0.0;               // ISO speed rating
+    double ev100 = 0.0;             // log2(N^2 / t) - log2(ISO / 100)
 };
 
 // Returns true if filename (case-insensitive) ends with "_depth.tif" or "_depth.tiff".

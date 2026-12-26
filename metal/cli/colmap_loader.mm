@@ -3268,6 +3268,39 @@ void ViewImageCache::evict_if_needed() {
     }
 }
 
+namespace {
+
+static void build_exposure_lut(float gain, uint8_t lut[256]) {
+    if (std::abs(gain - 1.0f) < 1e-4f) {
+        for (int i = 0; i < 256; ++i) lut[i] = static_cast<uint8_t>(i);
+        return;
+    }
+    for (int i = 0; i < 256; ++i) {
+        const float s = float(i) / 255.0f;
+        const float lin = (s <= 0.04045f) ? (s / 12.92f) : std::pow((s + 0.055f) / 1.055f, 2.4f);
+        float out_lin = lin * gain;
+        // Highlight-preserving soft shoulder above 0.8 linear (matches ColorMatch philosophy).
+        if (out_lin > 0.8f) {
+            const float x = out_lin - 0.8f;
+            out_lin = 0.8f + 0.2f * (x / (x + 0.2f));
+        }
+        out_lin = std::clamp(out_lin, 0.0f, 1.0f);
+        const float out_s = (out_lin <= 0.0031308f)
+            ? (12.92f * out_lin)
+            : (1.055f * std::pow(out_lin, 1.0f / 2.4f) - 0.055f);
+        lut[i] = static_cast<uint8_t>(std::clamp(std::lround(out_s * 255.0f), 0l, 255l));
+    }
+}
+
+static void apply_lut_to_buffer(MetalBuffer& buf, const uint8_t lut[256]) {
+    if (!buf.valid()) return;
+    uint8_t* p = buf.data_as<uint8_t>();
+    const size_t n = buf.size_bytes();
+    for (size_t i = 0; i < n; ++i) p[i] = lut[p[i]];
+}
+
+}  // namespace
+
 ViewImageCache::Handle ViewImageCache::acquire_full_res(MetalContext& ctx, const ColmapView& v) {
     Handle h{};
     if (v.image_chw.valid()) {
@@ -3292,6 +3325,11 @@ ViewImageCache::Handle ViewImageCache::acquire_full_res(MetalContext& ctx, const
 
     auto e = std::make_shared<Entry>();
     decode_view_full_res(ctx, v, e->img, e->mask, e->valid_pixels, &e->has_mask, &e->depth, &e->has_depth);
+    if (std::abs(v.exif_exposure_gain - 1.0f) >= 1e-4f) {
+        uint8_t lut[256];
+        build_exposure_lut(v.exif_exposure_gain, lut);
+        apply_lut_to_buffer(e->img, lut);
+    }
     e->bytes = e->img.size_bytes() + (e->has_mask ? e->mask.size_bytes() : 0u)
              + (e->has_depth ? e->depth.size_bytes() : 0u);
     used_bytes_ += e->bytes;
@@ -3364,6 +3402,104 @@ ColmapScene load_colmap_scene(
     opts.resolution = resolution_arg;
     opts.eval_split = eval_split;
     return load_scene(ctx, source_path, opts);
+}
+
+ExifExposureResult apply_exif_exposure_normalization(ColmapScene& scene) {
+    ExifExposureResult res{};
+    if (scene.train_views.size() < 2) return res;
+
+    // Load optional plinth_meta.json from parent of first view's image directory for re-encoded JPEGs.
+    std::unordered_map<std::string, double> meta_ev_by_name;
+    std::unordered_map<std::string, double> meta_ev_by_stem;
+    @autoreleasepool {
+        if (!scene.train_views.empty() && !scene.train_views[0].image_path.empty()) {
+            const fs::path img_p(scene.train_views[0].image_path);
+            for (const fs::path& cand : {img_p.parent_path().parent_path() / "plinth_meta.json",
+                                         img_p.parent_path() / "plinth_meta.json"}) {
+                if (!fs::is_regular_file(cand)) continue;
+                NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:cand.c_str()]];
+                if (!data) continue;
+                NSDictionary* pm = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if (![pm isKindOfClass:[NSDictionary class]]) continue;
+                NSDictionary* bn = [pm[@"by_name"] isKindOfClass:[NSDictionary class]] ? pm[@"by_name"] : nil;
+                for (NSString* k in bn) {
+                    NSDictionary* e = bn[k];
+                    if ([e isKindOfClass:[NSDictionary class]] && [e[@"has_exposure"] boolValue]) {
+                        meta_ev_by_name[[k UTF8String]] = [e[@"ev100"] doubleValue];
+                    }
+                }
+                NSDictionary* bs = [pm[@"by_stem"] isKindOfClass:[NSDictionary class]] ? pm[@"by_stem"] : nil;
+                for (NSString* k in bs) {
+                    NSDictionary* e = bs[k];
+                    if ([e isKindOfClass:[NSDictionary class]] && [e[@"has_exposure"] boolValue]) {
+                        meta_ev_by_stem[[k UTF8String]] = [e[@"ev100"] doubleValue];
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    auto read_ev = [&](const ColmapView& v, double& out_ev) -> bool {
+        if (v.image_path.empty()) return false;
+        const auto m = probe_heic_capture(v.image_path);
+        if (m.has_exposure && std::isfinite(m.ev100)) {
+            out_ev = m.ev100;
+            return true;
+        }
+        const fs::path p(v.image_path);
+        auto itn = meta_ev_by_name.find(p.filename().string());
+        if (itn != meta_ev_by_name.end() && std::isfinite(itn->second)) {
+            out_ev = itn->second;
+            return true;
+        }
+        auto its = meta_ev_by_stem.find(p.stem().string());
+        if (its != meta_ev_by_stem.end() && std::isfinite(its->second)) {
+            out_ev = its->second;
+            return true;
+        }
+        return false;
+    };
+
+    std::vector<double> evs(scene.train_views.size(), 0.0);
+    std::vector<uint8_t> has_ev(scene.train_views.size(), 0u);
+    std::vector<double> valid_evs;
+    for (size_t i = 0; i < scene.train_views.size(); ++i) {
+        double ev = 0.0;
+        if (read_ev(scene.train_views[i], ev)) {
+            evs[i] = ev;
+            has_ev[i] = 1u;
+            valid_evs.push_back(ev);
+        }
+    }
+    res.views_with_ev = valid_evs.size();
+    if (valid_evs.size() < 2) return res;
+
+    std::sort(valid_evs.begin(), valid_evs.end());
+    const double spread = valid_evs.back() - valid_evs.front();
+    const double ev_ref = valid_evs[valid_evs.size() / 2u];
+    res.ref_ev100 = ev_ref;
+    if (spread < 0.05) return res;
+
+    float min_g = 1e9f, max_g = 0.0f;
+    for (size_t i = 0; i < scene.train_views.size(); ++i) {
+        if (!has_ev[i]) continue;
+        // Higher EV100 means darker capture (shorter exposure / smaller aperture / lower ISO) -> boost by 2^(EV - EV_ref).
+        const float g = std::clamp(static_cast<float>(std::exp2(evs[i] - ev_ref)), 0.35f, 2.85f);
+        auto& v = scene.train_views[i];
+        v.exif_exposure_gain = g;
+        min_g = std::min(min_g, g);
+        max_g = std::max(max_g, g);
+        uint8_t lut[256];
+        build_exposure_lut(g, lut);
+        apply_lut_to_buffer(v.image_chw, lut);
+        apply_lut_to_buffer(v.image_chw_half, lut);
+        apply_lut_to_buffer(v.image_chw_quarter, lut);
+    }
+    res.applied = true;
+    res.min_gain = min_g;
+    res.max_gain = max_g;
+    return res;
 }
 
 void save_instantgs_metadata(

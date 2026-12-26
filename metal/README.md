@@ -167,6 +167,9 @@ Example:
 | `--pp_lr F` | `0.25` | Initial principal-point learning rate in px/step (decays exponentially to `0.01`) |
 | `--ema_final` | off | Average log-scales & opacity logits via EMA (`decay=0.98`) over the final 25% of iterations (after densification) |
 | `--color_match` | off | Linear-light Cauchy-IRLS exposure & white-balance pre-pass across training views (requires resident full-res images; warn w/ `--low_vram`) |
+| `--exif_exposure` | off | Normalize handheld/turntable exposure drift using iOS EXIF EV100 (`ExposureTime`, `FNumber`, `ISOSpeedRatings`) with shoulder-preserving sRGB↔linear LUT |
+| `--visual_hull_cull` | off | Periodically project Gaussians against foreground masks (`±4 px` 5-point conservative check) to prune background floaters outside the object silhouette |
+| `--visual_hull_every N` | `500` | Visual-hull pruning interval in iterations (min `50`) |
 | `--low_vram` / `--image_cache_mb N` | off (`0`) | Stream full-res images via bounded LRU cache (`--low_vram` = `384 MB`) |
 | `--densify_until_iter` | auto | Stop densification after iteration `N` (Quality mode scales to `min(iters*0.6, 15000)`) |
 | `--quality` / `--fast_preset` | auto (`>= 2500`) | Force Quality (Brush-inspired calmer Adam, `11×11` D-SSIM, scaled schedule, `cbm→1.0`) or Fast (legacy 1k) profile |
@@ -536,6 +539,13 @@ Turns **Plinth Splat** (`InstantGSStudio.app`) into a self-contained native macO
 - **Native Capture Pipeline (`NativeCapturePipeline.swift`)**: Replaces `capture_to_splat.py` for Studio workflows with `AVFoundation` sharp-frame video extraction (Laplacian variance temporal binning), `instantgs-heic-extract` staging, `ARQuickScan.json` Metal SIFT BA refinement, turntable pre-pose masking, `instantgs-sfm-metal` / desktop `colmap-metal` orchestration, collision-free `000001.jpg` remapping, and C++ Plinth alignment. Falls back to Python only if explicitly running PyTorch MPS `DA3-Pose`/`VGGT-1B` or if native SfM under-registers and Python is present.
 - **Verification (`instantgs-metal-wave22-test`, `MTL_SHADER_VALIDATION=1`)**: All 4 tests pass — C++ Plinth alignment (`scale=2.5000`, `gravity.json` + `.bin` + `.ply`), `writeNpyFloat32` v1.0 `<f4` round-trip, `detectLocalTools` (`native_pipeline=1 vision_mask=1 colmap_sparse=1 heic_extract=1 colmap_metal=1`), and zero-`ffmpeg` `AVAssetWriter`→`AVAssetImageGenerator` frame extraction.
 
+### Wave 23: Visual-Hull Floater Culling, iOS EXIF Exposure Compensation, Native Turntable MP4 & Batch Queue
+- **Visual-hull floater culling (`--visual_hull_cull`, `--visual_hull_every N`)**: `DensityManager::run_visual_hull_prune` projects live Gaussians against foreground masks via parallel `dispatch_apply` with a conservative 5-point `±4 px` margin check and compacts survivors while preserving Adam moments (`alive >= min(P, 100u)` safety guard). Auto-enabled when `Turntable` mode is active in Studio.
+- **iOS EXIF EV100 exposure compensation (`--exif_exposure`)**: `heic_capture.mm` reads `ExposureTime`, `FNumber`, and `ISOSpeedRatings` (falling back to `ISOSpeed`) into `plinth_meta.json`, computes `EV100 = log2(N²/t) - log2(ISO/100)`, and `colmap_loader.mm` applies shoulder-preserving (>0.8 linear) sRGB→linear→gain→sRGB LUTs across full/half/quarter mips and `ViewImageCache::acquire_full_res`.
+- **Native 360° turntable MP4 export (`IGSStudioEngine.exportTurntableMP4ToPath:...`)**: Reuses Metal 4.1 `renderToTexture:` → `CVPixelBuffer` → `AVAssetWriter` (H.264 `.mp4`, zero `ffmpeg`) with `720p`/`1080p` and `4s`/`6s`/`8s` presets in `ExportStudioView`, restoring camera pose and principal-point state afterward.
+- **Studio Batch Queue (`BatchQueueView.swift`, `⇧⌘B`)**: Drop multiple Plinth capture folders into a sequential headless queue exporting `.sog`, `.usdz`, and 360° turntable `.mp4` preview videos.
+- **Verification (`instantgs-metal-wave23-test`, `MTL_SHADER_VALIDATION=1`)**: All 3 tests pass — visual-hull culling (`100/200` floaters pruned, `100` interior retained), EXIF EV100 normalization (`gains=(1.00, 2.00, 0.50) -> matched u8=(137, 137, 137)`), and native H.264 MP4 export (`13836 B`, `0.40s`, `320×180 · 12f @ 30fps`).
+
 ### Releases & Continuous Integration
 - Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.9.0-metal Release](https://github.com/lanxinger/plinth-splat/releases/tag/v0.9.0-metal) (`instantgs-metal-v0.9.0-macos-arm64.tar.gz`, `InstantGSStudio-v0.9.0-macos-arm64.app.zip`, `InstantGS-v0.9.0-macos-arm64.app.zip`, `instantgs_metal-0.9.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/plinth-splat/releases/tag/v0.4.0-metal).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
@@ -562,6 +572,7 @@ Turns **Plinth Splat** (`InstantGSStudio.app`) into a self-contained native macO
 ./build/instantgs-metal-wave20-test
 ./build/venv/bin/python metal/tests/test_wave21.py
 ./build/instantgs-metal-wave22-test
+./build/instantgs-metal-wave23-test
 ./build/instantgs-studio-test
 ```
 

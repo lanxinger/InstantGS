@@ -73,6 +73,18 @@ struct ConfigureInspectorView: View {
                         gossamerNote("Refines per-camera optical center (cx, cy) within ±1%.")
                     }
 
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("EXIF Exposure Compensation", isOn: $vm.params.exifExposure)
+                            .font(.headline)
+                        gossamerNote("Normalizes exposure drift across iOS photos using EV100 EXIF tags.")
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Visual-Hull Floater Culling", isOn: $vm.params.visualHullCull)
+                            .font(.headline)
+                        gossamerNote("Prunes background floaters outside masked silhouettes during training.")
+                    }
+
                     if vm.probe != nil && vm.probe!.viewCount > 0 && vm.probe!.viewCount < 50 {
                         gossamerNote("With fewer than 50 photos, parts of the scene may be missing or blurry.")
                     }

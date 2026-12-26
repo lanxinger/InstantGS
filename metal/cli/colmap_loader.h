@@ -53,6 +53,7 @@ struct ColmapView {
     float json_depth_scale = 0.0f;      // divisor convention (e.g. 1000.0)
     bool has_gravity = false;
     std::array<double, 3> gravity_cam{0.0, 1.0, 0.0};  // unit gravity vector in OpenCV camera frame
+    float exif_exposure_gain = 1.0f;    // Wave 23: linear exposure multiplier normalized to dataset median EV100
 
     // Decode & undistortion metadata (allows on-demand re-decoding in low-VRAM mode).
     int dist_model_id = 1;              // 0=SIMPLE_PINHOLE, 1=PINHOLE, 2=SIMPLE_RADIAL, 3=RADIAL, 4=OPENCV, 5=OPENCV_FISHEYE, 6=FULL_OPENCV, 8=SIMPLE_RADIAL_FISHEYE, 9=RADIAL_FISHEYE
@@ -82,6 +83,7 @@ struct SceneLoadOptions {
     bool native_principal_point = false;  // Keep off-center (cx, cy) natively in projection instead of remapping pinhole images
     bool alpha_masks = false;
     bool invert_masks = false;
+    bool exif_exposure = false;         // Wave 23: normalize exposure drift using EXIF EV100 tags
     size_t image_cache_mb = 0;          // 0 = keep full-res in RAM; >0 = release full-res after mips and stream via ViewImageCache
 };
 
@@ -184,6 +186,16 @@ ColmapScene load_colmap_scene(
     const std::string& images_dir,
     int resolution_arg,
     bool eval_split);
+
+// Wave 23: EXIF EV100 exposure normalization across training views (and optional plinth_meta.json fallback).
+struct ExifExposureResult {
+    bool applied = false;
+    size_t views_with_ev = 0;
+    double ref_ev100 = 0.0;
+    float min_gain = 1.0f;
+    float max_gain = 1.0f;
+};
+ExifExposureResult apply_exif_exposure_normalization(ColmapScene& scene);
 
 // Writes InstantGS-compatible config.json, cameras.json, and optional input.ply.
 void save_instantgs_metadata(

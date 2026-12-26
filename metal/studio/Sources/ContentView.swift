@@ -72,6 +72,9 @@ struct ContentView: View {
             .padding(18)
             .frame(width: 340, height: 560)
         }
+        .sheet(isPresented: $vm.showBatchQueue) {
+            BatchQueueView(vm: vm)
+        }
     }
 }
 

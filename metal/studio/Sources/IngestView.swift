@@ -28,13 +28,21 @@ struct EmptyScreen: View {
                 }
                 .padding(.top, 4)
             } else {
-                Button("Choose Photos, Video, or Scene…") {
-                    vm.openPanelForInput()
+                HStack(spacing: 10) {
+                    Button("Choose Photos, Video, or Scene…") {
+                        vm.openPanelForInput()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                    .controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
+
+                    Button("Batch Queue…") {
+                        vm.showBatchQueue = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.blue)
-                .controlSize(.large)
-                .keyboardShortcut(.defaultAction)
                 .padding(.top, 4)
             }
 

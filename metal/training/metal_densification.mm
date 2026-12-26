@@ -1,5 +1,6 @@
 #include "metal/training/metal_densification.h"
 
+#include <dispatch/dispatch.h>
 #include <random>
 #include "metal/shaders/shader_types.h"
 
@@ -698,6 +699,116 @@ DensityEventStats DensityManager::run_prune(float min_opacity, float max_scale_w
                            {&prune_flags, sizeof(prune_flags)}},
                           P, 1, 1, 256, 1, 1);
     MetalContext::commit_and_wait(cb);
+    const uint32_t after = compact_all(P, keep_tmp, dummy_reset, false);
+    stats.pruned = P - after;
+    stats.count_after = after;
+    return stats;
+}
+
+DensityEventStats DensityManager::run_visual_hull_prune(
+    const std::vector<ColmapView>& views,
+    ViewImageCache* cache,
+    uint32_t max_views,
+    float outside_ratio,
+    float margin_px) {
+    DensityEventStats stats{};
+    const uint32_t P = rast_.gaussian_count();
+    stats.count_before = P;
+    stats.count_after = P;
+    if (P <= 100u || views.empty()) return stats;
+
+    // Gather indices of masked views, evenly sampled up to max_views.
+    std::vector<size_t> masked_idx;
+    for (size_t i = 0; i < views.size(); ++i) {
+        if (views[i].has_mask) masked_idx.push_back(i);
+    }
+    if (masked_idx.size() < 2u) return stats;
+
+    const size_t step = std::max<size_t>(1u, masked_idx.size() / std::max<uint32_t>(1u, max_views));
+    struct MaskViewRef {
+        CameraParams cam;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        const uint8_t* mask = nullptr;
+        ViewImageCache::Handle handle;
+    };
+    std::vector<MaskViewRef> sampled;
+    sampled.reserve(std::min<size_t>(masked_idx.size(), std::max<uint32_t>(1u, max_views)));
+    for (size_t k = 0; k < masked_idx.size() && sampled.size() < max_views; k += step) {
+        const auto& v = views[masked_idx[k]];
+        MaskViewRef r{};
+        r.cam = v.camera;
+        if (v.mask_chw.valid()) {
+            r.w = v.width; r.h = v.height; r.mask = v.mask_chw.data_as<uint8_t>();
+        } else if (v.mask_chw_half.valid()) {
+            r.w = std::max(1u, v.width / 2u); r.h = std::max(1u, v.height / 2u); r.mask = v.mask_chw_half.data_as<uint8_t>();
+        } else if (v.mask_chw_quarter.valid()) {
+            r.w = std::max(1u, v.width / 4u); r.h = std::max(1u, v.height / 4u); r.mask = v.mask_chw_quarter.data_as<uint8_t>();
+        } else if (cache != nullptr) {
+            r.handle = cache->acquire_full_res(ctx_, v);
+            if (r.handle.mask && r.handle.mask->valid()) {
+                r.w = v.width; r.h = v.height; r.mask = r.handle.mask->data_as<uint8_t>();
+            }
+        }
+        if (r.mask && r.w > 8u && r.h > 8u && r.cam.tan_fovx > 1e-6f && r.cam.tan_fovy > 1e-6f) {
+            sampled.push_back(std::move(r));
+        }
+    }
+    if (sampled.size() < 2u) return stats;
+
+    // Caller ensures any async GPU work touching means3D has completed before pruning on unified memory.
+    ensure_capacity(P);
+    const float* means = rast_.means3D_buf().data_as<float>();
+    MetalBuffer keep_tmp = ctx_.make_buffer(size_t(P) * sizeof(uint32_t));
+    uint32_t* keep = keep_tmp.data_as<uint32_t>();
+    const float ratio_thr = std::clamp(outside_ratio, 0.05f, 1.0f);
+    const int margin = std::max(0, static_cast<int>(std::lround(margin_px)));
+    const MaskViewRef* sptr = sampled.data();
+    const size_t n_views = sampled.size();
+
+    dispatch_apply(P, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        const float x = means[3u * i + 0u];
+        const float y = means[3u * i + 1u];
+        const float z = means[3u * i + 2u];
+        uint32_t visible = 0u;
+        uint32_t outside = 0u;
+        for (size_t vi = 0; vi < n_views; ++vi) {
+            const auto& r = sptr[vi];
+            const float* vm = r.cam.viewmatrix;
+            const float pz = vm[2] * x + vm[6] * y + vm[10] * z + vm[14];
+            if (pz <= 0.05f) continue;
+            const float px = vm[0] * x + vm[4] * y + vm[8] * z + vm[12];
+            const float py = vm[1] * x + vm[5] * y + vm[9] * z + vm[13];
+            const float fx = 0.5f * float(r.w) / r.cam.tan_fovx;
+            const float fy = 0.5f * float(r.h) / r.cam.tan_fovy;
+            const int u = static_cast<int>(std::lround((px / pz) * fx + camera_cx_px(r.cam, r.w)));
+            const int v = static_cast<int>(std::lround((py / pz) * fy + camera_cy_px(r.cam, r.h)));
+            if (u < margin || v < margin || u >= static_cast<int>(r.w) - margin || v >= static_cast<int>(r.h) - margin) {
+                continue;
+            }
+            ++visible;
+            // Conservative 5-point silhouette check: only count outside when center AND ±margin offsets are background.
+            const uint8_t* m = r.mask;
+            const size_t W = r.w;
+            const bool any_fg =
+                (m[size_t(v) * W + size_t(u)] >= 128u) ||
+                (m[size_t(v) * W + size_t(u - margin)] >= 128u) ||
+                (m[size_t(v) * W + size_t(u + margin)] >= 128u) ||
+                (m[size_t(v - margin) * W + size_t(u)] >= 128u) ||
+                (m[size_t(v + margin) * W + size_t(u)] >= 128u);
+            if (!any_fg) ++outside;
+        }
+        keep[i] = (visible >= 2u && (float(outside) / float(visible)) >= ratio_thr) ? 0u : 1u;
+    });
+
+    uint32_t alive = 0u;
+    for (uint32_t i = 0; i < P; ++i) alive += keep[i];
+    if (alive == P || alive < std::min<uint32_t>(P, 100u)) {
+        return stats;
+    }
+
+    MetalBuffer dummy_reset = ctx_.make_buffer(size_t(P) * sizeof(uint8_t));
+    std::memset(dummy_reset.data(), 0, size_t(P) * sizeof(uint8_t));
     const uint32_t after = compact_all(P, keep_tmp, dummy_reset, false);
     stats.pruned = P - after;
     stats.count_after = after;
