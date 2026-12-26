@@ -1086,12 +1086,20 @@ final class StudioViewModel: ObservableObject {
                         return
                     }
                     self.preprocessedMasksDir = maskURL.path
-                    self.params.masksDir = maskURL.path
                     self.lastMaskBackendLabel = backendLabel
-                    self.statusMessage = "\(backendLabel) masks ready"
-                    self.log(.success, "\(backendLabel) masks saved to \(maskURL.path)")
-                    if thenStartTraining && !token.isCancelled {
-                        self.startLiveTraining(at: src)
+                    if self.captureMode == .object {
+                        self.params.masksDir = maskURL.path
+                        self.statusMessage = "\(backendLabel) masks ready"
+                        self.log(.success, "\(backendLabel) masks saved to \(maskURL.path)")
+                        if thenStartTraining && !token.isCancelled {
+                            self.startLiveTraining(at: src)
+                        }
+                    } else {
+                        self.statusMessage = "\(backendLabel) masks generated (inactive in Environment mode)"
+                        self.log(.info, "Kept Environment mode unmasked after \(backendLabel) mask generation finished")
+                        if thenStartTraining {
+                            self.stage = .configure
+                        }
                     }
                 }
             } catch {
@@ -1508,6 +1516,7 @@ final class StudioViewModel: ObservableObject {
         }
         if captureMode == .object,
            let pr = probe,
+           !pr.hasMasks,
            effectiveMasksDirForPreview(probe: pr).isEmpty,
            params.masksDir.trimmingCharacters(in: .whitespacesAndNewlines) != "none" {
             runMaskGeneration(thenStartTraining: true)

@@ -12,7 +12,11 @@ struct ConfigureInspectorView: View {
         let pr = vm.probe
         let isUnposedOrVideo = (pr?.isVideo == true || pr?.isUnposedImages == true)
         let supportsTurntable = isUnposedOrVideo || pr?.kind == "PlinthQuickScan"
-        let hasMasks = pr.map { !vm.effectiveMasksDirForPreview(probe: $0).isEmpty } ?? !vm.preprocessedMasksDir.isEmpty
+        let hasMasks = pr.map {
+            let explicit = vm.params.masksDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            if explicit == "none" { return false }
+            return $0.hasMasks || !vm.effectiveMasksDirForPreview(probe: $0).isEmpty
+        } ?? !vm.preprocessedMasksDir.isEmpty
 
         VStack(alignment: .leading, spacing: 14) {
             // Header
@@ -49,13 +53,14 @@ struct ConfigureInspectorView: View {
                             items: Array(CaptureMode.allCases),
                             label: { $0.title }
                         )
+                        .disabled(vm.isPreprocessing)
                         gossamerNote(vm.captureMode.description)
 
                         if vm.captureMode == .object {
                             VStack(alignment: .leading, spacing: 6) {
                                 Toggle("Turntable capture", isOn: $vm.preprocess.turntableMode)
                                     .font(PlinthDesign.bodyMediumFont(12))
-                                    .disabled(!supportsTurntable)
+                                    .disabled(!supportsTurntable || vm.isPreprocessing)
                                 gossamerNote(
                                     !supportsTurntable
                                         ? "Already posed — foreground masks applied during training."
