@@ -998,10 +998,10 @@ final class StudioViewModel: ObservableObject {
                                 self.sfmProgress = frac
                             }
                         },
-                        onSparseSnapshot: { [weak self] snapURL, imgURL in
+                        onSparseSnapshot: { [weak self] snapURL, imgURL, forceReset in
                             guard let self else { return }
                             guard prepEpoch == self.currentLatestSessionEpoch() else { return }
-                            let shouldReset = !eng.isSparsePreviewOnly
+                            let shouldReset = forceReset || !eng.isSparsePreviewOnly
                             var ok = false
                             do {
                                 try eng.updateSparsePreview(

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -15,6 +16,7 @@ struct SfmRefineOptions {
     double inlier_thresh_px = 4.0;
     double huber_delta_px = 2.0;
     double max_pp_shift_frac = 0.12;
+    const std::atomic<bool>* cancel_flag = nullptr;
 };
 
 struct SfmRefineResult {

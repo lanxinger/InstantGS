@@ -440,7 +440,62 @@ bool test_sfm_refine_pp_and_pose_retry() {
     }
     fs::remove_all(dir, ec);
     fs::remove_all(dir_pi, ec);
-    std::printf("  PASS: shared & per-image (cx, cy) BA + P3P retry OK (per-img cams=%zu, reproj=%.4fpx)\n",
+
+    // Regression check (PR #33 P1): clean 2-view model with 0 dropped points must preserve all tracks,
+    // and cancel_flag=true must abort without setting modified=true.
+    const fs::path dir_clean = fs::temp_directory_path() / "plinth_wave25_clean_2v";
+    fs::remove_all(dir_clean, ec);
+    fs::create_directories(dir_clean);
+    {
+        std::ofstream f(dir_clean / "cameras.txt");
+        f << "1 PINHOLE 640 480 500 500 320 240\n";
+    }
+    {
+        std::ofstream f(dir_clean / "images.txt");
+        f << "1 1 0 0 0 0 0 3 1 a.jpg\n320 240 1\n";
+        f << "2 1 0 0 0 0.5 0 3 1 b.jpg\n403.333333 240 1\n";
+    }
+    {
+        std::ofstream f(dir_clean / "points3D.txt");
+        f << "1 0 0 0 200 200 200 0.0 1 0 2 0\n";
+    }
+    igs_metal::SfmRefineOptions c_opts;
+    c_opts.pose_retry = true;
+    c_opts.refine_principal_point = false;
+    c_opts.max_ba_iters = 0;
+    const auto r_clean = igs_metal::refine_colmap_sparse_model(dir_clean.string(), c_opts);
+    if (!r_clean.ok || !r_clean.modified || r_clean.num_points != 1) {
+        std::cerr << "  FAIL: clean 2-view refine failed\n";
+        return false;
+    }
+    {
+        std::ifstream f(dir_clean / "points3D.txt");
+        std::string line;
+        bool has_track = false;
+        while (std::getline(f, line)) {
+            if (!line.empty() && line[0] != '#') {
+                std::istringstream iss(line);
+                uint64_t pid = 0; double x, y, z, err; int r, g, b; uint32_t i1, p1, i2, p2;
+                if ((iss >> pid >> x >> y >> z >> r >> g >> b >> err >> i1 >> p1 >> i2 >> p2) && i1 == 1 && i2 == 2) {
+                    has_track = true;
+                }
+            }
+        }
+        if (!has_track) {
+            std::cerr << "  FAIL: clean 2-view point track was wiped!\n";
+            return false;
+        }
+    }
+    std::atomic<bool> cancel_now{true};
+    c_opts.cancel_flag = &cancel_now;
+    const auto r_cancel = igs_metal::refine_colmap_sparse_model(dir_clean.string(), c_opts);
+    if (r_cancel.ok || r_cancel.modified) {
+        std::cerr << "  FAIL: cancel_flag did not abort refinement\n";
+        return false;
+    }
+    fs::remove_all(dir_clean, ec);
+
+    std::printf("  PASS: shared & per-image (cx, cy) BA + P3P retry + track-preservation + cancel OK (per-img cams=%zu, reproj=%.4fpx)\n",
                 rr_pi.num_cameras, rr_pi.mean_reproj_after);
     return true;
 }

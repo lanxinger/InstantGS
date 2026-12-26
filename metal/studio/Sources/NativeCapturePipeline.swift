@@ -924,7 +924,7 @@ enum NativeCapturePipeline {
         onStatus: @escaping (String) -> Void,
         onLog: @escaping (String) -> Void,
         onProgress: ((String, Int, Int) -> Void)? = nil,
-        onSparseSnapshot: ((URL, URL?) -> Void)? = nil
+        onSparseSnapshot: ((URL, URL?, Bool) -> Void)? = nil
     ) throws -> (reg: Int, tag: String) {
         guard let sfmBin = findBundledBinary("instantgs-sfm-metal") else {
             throw NativePipelineError.message("instantgs-sfm-metal not found")
@@ -967,13 +967,12 @@ enum NativeCapturePipeline {
                     onProgress?(stg, Int(comp) ?? 0, Int(tot) ?? 0)
                 }
             } else if line.hasPrefix("SFM_SNAPSHOT ") {
-                var dirStr = "", imgsStr = ""
-                for f in line.split(separator: " ") {
-                    if f.hasPrefix("dir=") { dirStr = String(f.dropFirst(4)) }
-                    else if f.hasPrefix("images=") { imgsStr = String(f.dropFirst(7)) }
-                }
-                if !dirStr.isEmpty {
-                    onSparseSnapshot?(URL(fileURLWithPath: dirStr), imgsStr.isEmpty ? nil : URL(fileURLWithPath: imgsStr))
+                let jsonStr = String(line.dropFirst("SFM_SNAPSHOT ".count))
+                if let data = jsonStr.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+                   let dirStr = obj["dir"], !dirStr.isEmpty {
+                    let imgsStr = obj["images"] ?? ""
+                    onSparseSnapshot?(URL(fileURLWithPath: dirStr), imgsStr.isEmpty ? nil : URL(fileURLWithPath: imgsStr), false)
                 }
             }
             onLog(line)
@@ -1000,7 +999,7 @@ enum NativeCapturePipeline {
 
         let reg = countRegisteredImages(sparse0: sparseDir.appendingPathComponent("0"))
         guard reg >= 2 else { throw NativePipelineError.message("ColmapSparse registered < 2 views (\(reg))") }
-        onSparseSnapshot?(sparseDir.appendingPathComponent("0"), imgDir)
+        onSparseSnapshot?(sparseDir.appendingPathComponent("0"), imgDir, false)
         return (reg, "ColmapSparse-Metal")
     }
 
@@ -1037,7 +1036,7 @@ enum NativeCapturePipeline {
         onStatus: @escaping (String) -> Void,
         onLog: @escaping (String) -> Void,
         onProgress: ((String, Int, Int) -> Void)? = nil,
-        onSparseSnapshot: ((URL, URL?) -> Void)? = nil
+        onSparseSnapshot: ((URL, URL?, Bool) -> Void)? = nil
     ) throws -> (reg: Int, tag: String, minDistByName: [String: Double]) {
         let fm = FileManager.default
         let caps = probeColmapCapabilities(colmap: colmapBin)
@@ -1166,7 +1165,7 @@ enum NativeCapturePipeline {
                     lastSeenSnap = newest.lastPathComponent
                     let c = countRegisteredImages(sparse0: newest)
                     if c > 0 { onProgress?("mapping", c, nFrames) }
-                    onSparseSnapshot?(newest, imgDir)
+                    onSparseSnapshot?(newest, imgDir, false)
                 }
             }
             timer.resume()
@@ -1192,7 +1191,7 @@ enum NativeCapturePipeline {
         guard reg >= 2 else { throw NativePipelineError.message("\(tag) registered < 2 views (\(reg))") }
         onProgress?("mapping", reg, nFrames)
         let sparse0 = sparseDir.appendingPathComponent("0")
-        onSparseSnapshot?(sparse0, imgDir)
+        onSparseSnapshot?(sparse0, imgDir, false)
 
         if refinePP || poseRetry {
             onStatus("Refining (cx, cy) & outlier poses…")
@@ -1205,7 +1204,7 @@ enum NativeCapturePipeline {
                              (rr["mean_reproj_after"] as? Double) ?? 0.0,
                              (rr["max_pp_shift_px"] as? Double) ?? 0.0))
                 if (rr["modified"] as? Bool) == true {
-                    onSparseSnapshot?(sparse0, imgDir)
+                    onSparseSnapshot?(sparse0, imgDir, false)
                 }
             }
             onProgress?("refining", 1, 1)
@@ -1225,7 +1224,7 @@ enum NativeCapturePipeline {
         onStatus: @escaping (String) -> Void,
         onLog: @escaping (String) -> Void,
         onProgress: ((String, Int, Int) -> Void)? = nil,
-        onSparseSnapshot: ((URL, URL?) -> Void)? = nil
+        onSparseSnapshot: ((URL, URL?, Bool) -> Void)? = nil
     ) throws -> NativePrepResult {
         let fm = FileManager.default
         try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
@@ -1490,7 +1489,7 @@ enum NativeCapturePipeline {
                 if let sc = aligned["scale"] as? Double, (aligned["metric_aligned"] as? Bool) == true {
                     onLog(String(format: "[native] Plinth metric scale aligned (scale=%.4f)", sc))
                 }
-                onSparseSnapshot?(workDir.appendingPathComponent("sparse/0"), workDir.appendingPathComponent("images"))
+                onSparseSnapshot?(workDir.appendingPathComponent("sparse/0"), workDir.appendingPathComponent("images"), true)
             }
         }
 

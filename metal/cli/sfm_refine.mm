@@ -1356,6 +1356,7 @@ void run_schur_ba(
     std::vector<PtCache> pt_cache(P);
 
     for (uint32_t it = 0; it < max_iters; ++it) {
+        if (opts.cancel_flag && opts.cancel_flag->load(std::memory_order_relaxed)) return;
         std::fill(S.begin(), S.end(), 0.0);
         std::fill(b.begin(), b.end(), 0.0);
 
@@ -1685,6 +1686,10 @@ SfmRefineResult refine_colmap_sparse_model(
         }
 
         for (size_t m = 0; m < imgs.size(); ++m) {
+            if (opts.cancel_flag && opts.cancel_flag->load(std::memory_order_relaxed)) {
+                res.message = "Cancelled";
+                return res;
+            }
             if (!flagged[m]) continue;
             auto cit = cam_map.find(imgs[m].camera_id);
             if (cit == cam_map.end()) continue;
@@ -1883,8 +1888,8 @@ SfmRefineResult refine_colmap_sparse_model(
                     }
                 }
             }
-            pts = std::move(kept_pts);
         }
+        pts = std::move(kept_pts);
         rebuild_maps(img_map, cam_map, pt_map);
     }
 
@@ -1965,6 +1970,11 @@ SfmRefineResult refine_colmap_sparse_model(
         }
         const double shift = std::hypot(c.params[icx] - refx, c.params[icy] - refy);
         res.max_pp_shift_px = std::max(res.max_pp_shift_px, shift);
+    }
+
+    if (opts.cancel_flag && opts.cancel_flag->load(std::memory_order_relaxed)) {
+        res.message = "Cancelled";
+        return res;
     }
 
     res.ok = true;

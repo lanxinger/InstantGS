@@ -48,6 +48,21 @@ const char* stage_name(cm_sparse_stage s) {
     return "working";
 }
 
+void emit_sfm_snapshot(const fs::path& sparse_dir, const fs::path& images_dir) {
+    @autoreleasepool {
+        NSDictionary* payload = @{
+            @"dir": [NSString stringWithUTF8String:sparse_dir.c_str()],
+            @"images": [NSString stringWithUTF8String:images_dir.c_str()],
+        };
+        NSData* data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        if (data) {
+            std::string json(reinterpret_cast<const char*>(data.bytes), data.length);
+            std::printf("SFM_SNAPSHOT %s\n", json.c_str());
+            std::fflush(stdout);
+        }
+    }
+}
+
 void on_progress(void*, cm_sparse_stage stage, uint32_t completed, uint32_t total) {
     if (g_cancel_requested.load(std::memory_order_relaxed)) {
         if (cm_sparse_job* j = g_active_job.load(std::memory_order_relaxed)) {
@@ -602,8 +617,11 @@ int run_sparse_reconstruct(
     // Emit initial sparse snapshot before refinement.
     const fs::path sparse0 = out_p / "sparse" / "0";
     const fs::path out_imgs = out_p / "images";
-    std::printf("SFM_SNAPSHOT dir=%s images=%s\n", sparse0.c_str(), out_imgs.c_str());
-    std::fflush(stdout);
+    if (g_cancel_requested.load(std::memory_order_relaxed)) {
+        std::cerr << "instantgs-sfm-metal: reconstruction cancelled\n";
+        return 130;
+    }
+    emit_sfm_snapshot(sparse0, out_imgs);
 
     // Optional in-SfM (cx, cy) optimization + outlier pose retry loop.
     if (refine_pp || pose_retry) {
@@ -613,7 +631,12 @@ int run_sparse_reconstruct(
         ropts.refine_principal_point = refine_pp;
         ropts.per_image_principal_point = refine_pp_per_image;
         ropts.pose_retry = pose_retry;
+        ropts.cancel_flag = &g_cancel_requested;
         const auto rr = igs_metal::refine_colmap_sparse_model(sparse0.string(), ropts);
+        if (g_cancel_requested.load(std::memory_order_relaxed)) {
+            std::cerr << "instantgs-sfm-metal: reconstruction cancelled\n";
+            return 130;
+        }
         std::printf("SFM_REFINE retried=%zu recovered=%zu pruned_obs=%zu retriangulated=%zu reproj_before=%.4f reproj_after=%.4f max_pp_shift=%.3f\n",
                     rr.retried_cameras, rr.recovered_cameras, rr.pruned_observations,
                     rr.retriangulated_points, rr.mean_reproj_before, rr.mean_reproj_after,
@@ -623,9 +646,13 @@ int run_sparse_reconstruct(
         if (rr.ok && rr.modified) {
             res.mean_reprojection_error = rr.mean_reproj_after;
             res.points = rr.num_points;
-            std::printf("SFM_SNAPSHOT dir=%s images=%s\n", sparse0.c_str(), out_imgs.c_str());
-            std::fflush(stdout);
+            emit_sfm_snapshot(sparse0, out_imgs);
         }
+    }
+
+    if (g_cancel_requested.load(std::memory_order_relaxed)) {
+        std::cerr << "instantgs-sfm-metal: reconstruction cancelled\n";
+        return 130;
     }
 
     if (!name_map_path.empty()) {
