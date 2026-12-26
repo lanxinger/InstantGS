@@ -56,6 +56,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL annealCompactBox;
 @property (nonatomic, assign) float bgNoise;             // < 0 = auto (preset default)
 @property (nonatomic, assign) BOOL nativePrincipalPoint;
+@property (nonatomic, assign) BOOL optPP;
+@property (nonatomic, assign) BOOL emaFinal;
+@property (nonatomic, assign) BOOL colorMatch;
 @property (nonatomic, copy) NSString *resumePath;
 @property (nonatomic, assign) BOOL saveResume;
 @property (nonatomic, assign) uint32_t evalEvery;

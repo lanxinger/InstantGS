@@ -868,6 +868,9 @@ final class StudioViewModel: ObservableObject {
         cfg.alphaMasks = params.alphaMasks
         cfg.invertMasks = params.invertMasks
         cfg.optPoses = params.optPoses
+        cfg.optPP = params.optPP
+        cfg.emaFinal = params.emaFinal
+        cfg.colorMatch = params.colorMatch
         cfg.poseLR = Float(params.poseLR)
         cfg.poseFromIter = UInt32(max(0, params.poseFromIter))
         cfg.poseReg = Float(max(0.0, params.poseReg))

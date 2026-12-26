@@ -100,6 +100,15 @@ struct TrainConfig {
     uint32_t pose_from_iter = 100;
     float pose_reg = 1.0e-4f;
 
+    // Wave 17: Gossamer-inspired quality & calibration upgrades.
+    bool opt_pp = false;             // Per-camera principal point (cx, cy) refinement
+    float pp_lr_init = 0.25f;        // px/step at start
+    float pp_lr_final = 0.01f;       // px/step at end
+    bool ema_final = false;          // Final-quarter EMA averaging of log-scales & opacity logits
+    float ema_decay = 0.98f;
+    float ema_start_fraction = 0.75f;
+    bool color_match = false;        // Linear-light IRLS exposure & WB pre-pass
+
     // Densification & pruning.
     uint32_t densify_from_iter = 60;
     uint32_t densify_until_iter = 700;

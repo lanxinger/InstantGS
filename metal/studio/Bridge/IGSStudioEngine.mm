@@ -82,6 +82,9 @@ namespace fs = std::filesystem;
         _invertMasks = NO;
         _maxSHDegree = 3;
         _optPoses = NO;
+        _optPP = NO;
+        _emaFinal = NO;
+        _colorMatch = NO;
         _poseLR = 1.0e-4f;
         _poseFromIter = 100;
         _poseReg = 1.0e-4f;
@@ -925,6 +928,8 @@ void populate_transforms_probe(
     igs::FreeCamera _cam;
     std::array<double, 3> _orbitTarget;
     NSInteger _camIndex;
+    std::vector<std::array<float, 2>> _trainPPs;
+    bool _useActiveTrainPP;
     bool _hasScene;
     bool _preferFP16;
     std::string _sceneName;
@@ -1279,6 +1284,8 @@ void populate_transforms_probe(
         const double diag = std::max(0.5, double(std::sqrt(dx*dx + dy*dy + dz*dz)));
         if (mf.cameras_extent <= 0.0) mf.cameras_extent = diag * 0.6;
         _model = std::move(mf);
+        _trainPPs.clear();
+        _useActiveTrainPP = !_model.train_cameras.empty();
         _sceneName = p.filename().string();
         _outputDir = p.parent_path().string();
         _hasScene = true;
@@ -1355,6 +1362,9 @@ void populate_transforms_probe(
         tc.depth_mode = std::min(3u, config.depthMode);
         tc.lambda_depth = config.lambdaDepth;
         tc.opt_poses = config.optPoses;
+        tc.opt_pp = config.optPP;
+        tc.ema_final = config.emaFinal;
+        tc.color_match = config.colorMatch;
         tc.pose_lr_init = config.poseLR > 0.0f ? config.poseLR : 1.0e-4f;
         tc.pose_lr_final = tc.pose_lr_init * 0.01f;
         tc.pose_from_iter = config.poseFromIter;
@@ -1412,6 +1422,12 @@ void populate_transforms_probe(
             mf.test_cameras.push_back(std::move(e));
         }
         _model = std::move(mf);
+        _trainPPs.clear();
+        _trainPPs.reserve(_live->scene().train_views.size());
+        for (const auto& v : _live->scene().train_views) {
+            _trainPPs.push_back({v.camera.cx_offset_frac, v.camera.cy_offset_frac});
+        }
+        _useActiveTrainPP = !_model.train_cameras.empty();
         _outputDir = _model.model_path;
         _sceneName = fs::path(srcPath).filename().string();
         _hasScene = true;
@@ -1554,12 +1570,14 @@ void populate_transforms_probe(
         const bool is_2d = _rast->is_2dgs();
         const float cbm = _rast->compact_box_mult();
         _model.compact_box_mult = cbm;
-        // Propagate any refined camera poses from --opt-poses into _model.train_cameras.
+        // Propagate any refined camera poses & principal points from --opt_poses / --opt_pp.
         const auto& tv = _live->scene().train_views;
         if (tv.size() == _model.train_cameras.size()) {
+            _trainPPs.resize(tv.size());
             for (size_t i = 0; i < tv.size(); ++i) {
                 _model.train_cameras[i].position = tv[i].position;
                 _model.train_cameras[i].rotation = tv[i].rotation;
+                _trainPPs[i] = {tv[i].camera.cx_offset_frac, tv[i].camera.cy_offset_frac};
             }
         }
         igs_metal::OwnedGaussianData owned = read_rasterizer_owned(*_rast, is_2d);
@@ -1624,7 +1642,17 @@ void populate_transforms_probe(
     try {
         if (_live) _live->trainer().flush_async();
         const IgsCamera ic = igs::camera_of(_cam.pose, static_cast<int>(width), static_cast<int>(height));
-        const igs_metal::CameraParams mcam = to_metal_camera(ic);
+        igs_metal::CameraParams mcam = to_metal_camera(ic);
+        if (_useActiveTrainPP && _camIndex >= 0) {
+            const size_t ci = static_cast<size_t>(_camIndex);
+            if (_live && ci < _live->scene().train_views.size()) {
+                mcam.cx_offset_frac = _live->scene().train_views[ci].camera.cx_offset_frac;
+                mcam.cy_offset_frac = _live->scene().train_views[ci].camera.cy_offset_frac;
+            } else if (ci < _trainPPs.size()) {
+                mcam.cx_offset_frac = _trainPPs[ci][0];
+                mcam.cy_offset_frac = _trainPPs[ci][1];
+            }
+        }
         igs_metal::RenderTimings t{};
         if (renderMode == 1 && _rast->gaussian_count() > 0) {
             const float d_near = std::max(0.2f, float(0.25 * _model.cameras_extent));
@@ -1719,6 +1747,7 @@ void populate_transforms_probe(
 
 - (void)orbitDeltaX:(float)dx dy:(float)dy {
     std::lock_guard<std::recursive_mutex> lk(_mu);
+    _useActiveTrainPP = false;
     const double sens = 0.0055;
     // Rotate camera position & orientation around _orbitTarget
     const auto& R = _cam.pose.rotation;
@@ -1760,6 +1789,7 @@ void populate_transforms_probe(
 
 - (void)panDeltaX:(float)dx dy:(float)dy {
     std::lock_guard<std::recursive_mutex> lk(_mu);
+    _useActiveTrainPP = false;
     const auto& R = _cam.pose.rotation;
     const double scale = std::max(0.001, _model.cameras_extent * 0.0018);
     // Columns 0 (right) and 1 (down) of c2w
@@ -1772,6 +1802,7 @@ void populate_transforms_probe(
 
 - (void)zoomDelta:(float)delta {
     std::lock_guard<std::recursive_mutex> lk(_mu);
+    _useActiveTrainPP = false;
     const double rel[3] = {
         _cam.pose.position[0] - _orbitTarget[0],
         _cam.pose.position[1] - _orbitTarget[1],
@@ -1821,6 +1852,7 @@ void populate_transforms_probe(
     _camIndex = ((index % n) + n) % n;
     const igs::CameraEntry e = [self _activeCameraEntryAtIndex:static_cast<size_t>(_camIndex)];
     _cam.set_pose(igs::pose_of_entry(e));
+    _useActiveTrainPP = true;
     [self _resetOrbitTargetFromExtent];
     _cachedGTTex = nil;
     _cachedGTCamIndex = -1;
@@ -1841,6 +1873,7 @@ void populate_transforms_probe(
             ? (_model.cameras_extent * double(_edit.cur.scale))
             : _model.cameras_extent;
         _cam.reset(e, scaledExtent);
+        _useActiveTrainPP = true;
         [self _resetOrbitTargetFromExtent];
         _cachedGTTex = nil;
         _cachedGTCamIndex = -1;
@@ -2214,7 +2247,8 @@ void populate_transforms_probe(
         mw.reserve(_model.train_cameras.size());
         mh.reserve(_model.train_cameras.size());
 
-        for (const auto& e : _model.train_cameras) {
+        for (size_t i = 0; i < _model.train_cameras.size(); ++i) {
+            const auto& e = _model.train_cameras[i];
             igs::CameraEntry etx = (!_live && _edit.has_base)
                 ? transform_camera_entry(e, _edit.cur.rot, _edit.cur.trans, double(_edit.cur.scale))
                 : e;
@@ -2225,7 +2259,15 @@ void populate_transforms_probe(
             const uint32_t rhm = std::max(16u, static_cast<uint32_t>(std::lround(float(eh) * sc)));
             int iwm = static_cast<int>(rwm), ihm = static_cast<int>(rhm);
             const IgsCamera ic = igs::camera_from_entry(etx, iwm, ihm);
-            mcams.push_back(to_metal_camera(ic));
+            igs_metal::CameraParams mcam = to_metal_camera(ic);
+            if (_live && i < _live->scene().train_views.size()) {
+                mcam.cx_offset_frac = _live->scene().train_views[i].camera.cx_offset_frac;
+                mcam.cy_offset_frac = _live->scene().train_views[i].camera.cy_offset_frac;
+            } else if (i < _trainPPs.size()) {
+                mcam.cx_offset_frac = _trainPPs[i][0];
+                mcam.cy_offset_frac = _trainPPs[i][1];
+            }
+            mcams.push_back(mcam);
             mw.push_back(rwm);
             mh.push_back(rhm);
         }

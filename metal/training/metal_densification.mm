@@ -219,6 +219,7 @@ uint32_t DensityManager::compact_all(
     const MetalBuffer& keep_flags,
     const MetalBuffer& reset_moment_mask,
     bool apply_zero_mask) {
+    trainer_.reset_ema();
     if (total_count == 0u) {
         rast_.set_gaussian_count(0u);
         return 0u;
@@ -706,6 +707,7 @@ DensityEventStats DensityManager::run_prune(float min_opacity, float max_scale_w
 void DensityManager::reorder_morton() {
     const uint32_t P = rast_.gaussian_count();
     if (P <= 1u) return;
+    trainer_.reset_ema();
     ensure_capacity(P);
 
     const float* xyz = rast_.means3D_buf().data_as<float>();

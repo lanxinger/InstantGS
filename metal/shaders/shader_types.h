@@ -726,3 +726,13 @@ struct SliceMeta {
     DispatchArgs16 args_slices;
 };
 IGS_STATIC_ASSERT(sizeof(SliceMeta) == 32, "SliceMeta size");
+
+// --- Wave 17: Final-quarter EMA scale/opacity averaging (Gossamer-inspired) ---
+
+struct EmaUniforms {
+    uint32_t count;
+    uint32_t init_mode;
+    float decay;
+    float pad;
+};
+IGS_STATIC_ASSERT(sizeof(EmaUniforms) == 16, "EmaUniforms size");

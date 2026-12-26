@@ -1,3 +1,4 @@
+#include "metal/cli/color_match.h"
 #include "metal/common/exporters.h"
 #include "metal/training/live_train_session.h"
 #include "metal/training/metal_knn.h"
@@ -40,6 +41,9 @@ LiveTrainSession::LiveTrainSession(
       view_dist_(0, scene_.train_views.empty() ? 0 : scene_.train_views.size() - 1) {
     if (scene_.train_views.empty()) {
         throw std::runtime_error("Scene must have at least 1 training view");
+    }
+    if (cfg_.color_match) {
+        apply_linear_color_match(scene_);
     }
 
     rast_.set_filter_2d_var(cfg_.filter_2d_var);
@@ -164,7 +168,7 @@ LiveTrainSession::LiveTrainSession(
     recompute_3d_filter();
 
     density_ = std::make_unique<DensityManager>(ctx_, rast_, *trainer_);
-    if (cfg_.opt_poses) {
+    if (cfg_.opt_poses || cfg_.opt_pp) {
         pose_opt_.init(scene_.train_views);
     }
 
@@ -335,10 +339,15 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         opts.view_ids = (cfg_.use_bilagrid || cfg_.use_appearance) ? &view_ids_u32 : nullptr;
         opts.lambda_normal = (cfg_.lambda_normal > 0.0f && iter >= cfg_.normal_from_iter) ? cfg_.lambda_normal : 0.0f;
         opts.lambda_distort = (cfg_.lambda_distort > 0.0f && iter >= cfg_.distort_from_iter) ? cfg_.lambda_distort : 0.0f;
-        const bool use_pose_iter = cfg_.opt_poses && pose_opt_.initialized() && iter >= cfg_.pose_from_iter;
+        const bool use_pose_iter = (cfg_.opt_poses || cfg_.opt_pp) && pose_opt_.initialized() && iter >= cfg_.pose_from_iter;
         std::vector<std::array<float, 6>> pose_grads;
+        std::vector<std::array<float, 2>> pp_grads;
         opts.compute_pose_grads = use_pose_iter;
-        opts.out_pose_grads = use_pose_iter ? &pose_grads : nullptr;
+        opts.out_pose_grads = (use_pose_iter && cfg_.opt_poses) ? &pose_grads : nullptr;
+        opts.out_pp_grads = (use_pose_iter && cfg_.opt_pp) ? &pp_grads : nullptr;
+        const uint32_t ema_start_iter = static_cast<uint32_t>(std::ceil(double(cfg_.iterations) * double(cfg_.ema_start_fraction)));
+        opts.update_ema = cfg_.ema_final && iter > cfg_.densify_until_iter && iter >= ema_start_iter;
+        opts.ema_decay = cfg_.ema_decay;
         opts.fuse_single_view = !record_freq;
         opts.async_pipeline = cfg_.async_pipeline && !record_freq && !use_pose_iter;
         if (opts.async_pipeline) opts.pinned_handles = std::move(batch_handles);
@@ -366,16 +375,31 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         last_loss_ = res.loss;
         last_psnr_ = res.psnr;
 
-        if (use_pose_iter && pose_grads.size() == batch_ids.size()) {
-            const float pose_lr = exp_lr_decay(
+        if (use_pose_iter && ((cfg_.opt_poses && pose_grads.size() == batch_ids.size()) ||
+                              (cfg_.opt_pp && pp_grads.size() == batch_ids.size()))) {
+            const float pose_lr = cfg_.opt_poses ? exp_lr_decay(
                 iter - cfg_.pose_from_iter + 1u,
                 std::max(1u, cfg_.iterations - cfg_.pose_from_iter + 1u),
-                cfg_.pose_lr_init, cfg_.pose_lr_final);
+                cfg_.pose_lr_init, cfg_.pose_lr_final) : 0.0f;
             const float lr_trans = pose_lr * static_cast<float>(scene_.cameras_extent);
+            const float pp_lr = cfg_.opt_pp ? exp_lr_decay(
+                iter - cfg_.pose_from_iter + 1u,
+                std::max(1u, cfg_.iterations - cfg_.pose_from_iter + 1u),
+                cfg_.pp_lr_init, cfg_.pp_lr_final) : 0.0f;
+            const std::array<float, 6> zero_pg{};
             for (size_t b = 0; b < batch_ids.size(); ++b) {
                 const uint32_t vi = static_cast<uint32_t>(batch_ids[b]);
-                pose_opt_.step_view(vi, pose_grads[b], pose_lr, lr_trans, cfg_.pose_reg,
-                                    scene_.train_views[vi], all_train_cams_[vi]);
+                auto& tv = scene_.train_views[vi];
+                std::array<float, 2> scaled_pp{};
+                const std::array<float, 2>* pp_ptr = nullptr;
+                if (cfg_.opt_pp && b < pp_grads.size() && tv.width > 0u && tv.height > 0u) {
+                    scaled_pp[0] = pp_grads[b][0] * (float(batch_w[b]) / float(tv.width));
+                    scaled_pp[1] = pp_grads[b][1] * (float(batch_h[b]) / float(tv.height));
+                    pp_ptr = &scaled_pp;
+                }
+                pose_opt_.step_view(vi, cfg_.opt_poses ? pose_grads[b] : zero_pg,
+                                    pose_lr, lr_trans, cfg_.pose_reg,
+                                    tv, all_train_cams_[vi], pp_ptr, pp_lr);
             }
         }
 
@@ -422,6 +446,9 @@ bool LiveTrainSession::step(uint32_t num_steps) {
             (topology_changed || (iter <= mip_freeze_iter && iter <= cfg_.densify_until_iter && iter % 100 == 0))) {
             trainer_->flush_async();
             recompute_3d_filter();
+        }
+        if (cfg_.ema_final && iter == cfg_.iterations && trainer_->ema_initialized()) {
+            trainer_->apply_ema_scales_opacity();
         }
         if (eval_every_ > 0u && !scene_.test_views.empty() &&
             (iter % eval_every_ == 0u || iter == cfg_.iterations)) {
@@ -471,7 +498,7 @@ void LiveTrainSession::save_checkpoint(const std::string& model_dir) const {
     const std::string ply_out = iter_dir + "/point_cloud.ply";
     trainer_->export_ply(ply_out);
     if (save_resume_) {
-        trainer_->save_optimizer_state(iter_dir + "/optimizer.bin", cfg_.opt_poses ? &scene_.train_views : nullptr);
+        trainer_->save_optimizer_state(iter_dir + "/optimizer.bin", (cfg_.opt_poses || cfg_.opt_pp) ? &scene_.train_views : nullptr);
     }
 }
 

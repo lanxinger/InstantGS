@@ -157,8 +157,12 @@ public:
     struct ViewState {
         std::array<double, 6> m{};
         std::array<double, 6> v{};
+        std::array<double, 2> m_pp{};
+        std::array<double, 2> v_pp{};
         std::array<double, 9> init_R_w2c{1, 0, 0, 0, 1, 0, 0, 0, 1};
         std::array<double, 3> init_t_w2c{};
+        double init_cx_frac = 0.0;
+        double init_cy_frac = 0.0;
         uint32_t step = 0;
     };
 
@@ -173,6 +177,8 @@ public:
                 double(V[2]), double(V[6]), double(V[10]),
             };
             states_[i].init_t_w2c = {double(V[12]), double(V[13]), double(V[14])};
+            states_[i].init_cx_frac = static_cast<double>(views[i].camera.cx_offset_frac);
+            states_[i].init_cy_frac = static_cast<double>(views[i].camera.cy_offset_frac);
         }
     }
 
@@ -185,46 +191,22 @@ public:
         float lr_trans,
         float reg,
         ColmapView& view,
-        CameraParams& cam_copy) {
+        CameraParams& cam_copy,
+        const std::array<float, 2>* pp_grad_in = nullptr,
+        float lr_pp_px = 0.0f) {
         if (view_idx >= states_.size()) return;
-        for (int k = 0; k < 6; ++k) {
-            if (!std::isfinite(grad_in[k])) return;
+        const bool do_pose = (lr_rot > 0.0f || lr_trans > 0.0f);
+        const bool do_pp = (pp_grad_in != nullptr && lr_pp_px > 0.0f && view.width > 0u && view.height > 0u);
+        if (!do_pose && !do_pp) return;
+        if (do_pose) {
+            for (int k = 0; k < 6; ++k) {
+                if (!std::isfinite(grad_in[k])) return;
+            }
         }
+        const bool pp_finite = do_pp && std::isfinite((*pp_grad_in)[0]) && std::isfinite((*pp_grad_in)[1]);
+        if (!do_pose && !pp_finite) return;
         ViewState& st = states_[view_idx];
         ++st.step;
-
-        std::array<double, 6> g{};
-        for (int k = 0; k < 6; ++k) g[k] = static_cast<double>(grad_in[k]);
-
-        // Optional mild L2 prior toward initial pose to prevent unbounded gauge drift.
-        if (reg > 0.0f) {
-            const auto& V = view.camera.viewmatrix;
-            const std::array<double, 9> R = {
-                double(V[0]), double(V[4]), double(V[8]),
-                double(V[1]), double(V[5]), double(V[9]),
-                double(V[2]), double(V[6]), double(V[10]),
-            };
-            // R_rel = R * init_R^T
-            std::array<double, 9> R_rel{};
-            for (int r = 0; r < 3; ++r) {
-                for (int c = 0; c < 3; ++c) {
-                    R_rel[r * 3 + c] = R[r * 3 + 0] * st.init_R_w2c[c * 3 + 0]
-                                     + R[r * 3 + 1] * st.init_R_w2c[c * 3 + 1]
-                                     + R[r * 3 + 2] * st.init_R_w2c[c * 3 + 2];
-                }
-            }
-            const auto w_err = so3_log(R_rel);
-            const double dt0 = double(V[12]) - st.init_t_w2c[0];
-            const double dt1 = double(V[13]) - st.init_t_w2c[1];
-            const double dt2 = double(V[14]) - st.init_t_w2c[2];
-            const double r_d = static_cast<double>(reg);
-            g[0] += r_d * w_err[0];
-            g[1] += r_d * w_err[1];
-            g[2] += r_d * w_err[2];
-            g[3] += r_d * dt0;
-            g[4] += r_d * dt1;
-            g[5] += r_d * dt2;
-        }
 
         constexpr double beta1 = 0.9;
         constexpr double beta2 = 0.999;
@@ -232,27 +214,85 @@ public:
         const double bc1 = 1.0 - std::pow(beta1, static_cast<double>(st.step));
         const double bc2 = 1.0 - std::pow(beta2, static_cast<double>(st.step));
 
-        std::array<double, 6> delta{};
-        for (int k = 0; k < 6; ++k) {
-            st.m[k] = beta1 * st.m[k] + (1.0 - beta1) * g[k];
-            st.v[k] = beta2 * st.v[k] + (1.0 - beta2) * (g[k] * g[k]);
-            const double m_hat = st.m[k] / bc1;
-            const double v_hat = st.v[k] / bc2;
-            const double lr = (k < 3) ? static_cast<double>(lr_rot) : static_cast<double>(lr_trans);
-            const double step_val = -lr * m_hat / (std::sqrt(v_hat) + eps);
-            // Clamp single-step tangent magnitude for stability on noisy outliers.
-            const double max_step = (k < 3) ? 0.02 : 0.05;
-            delta[k] = std::clamp(step_val, -max_step, max_step);
+        if (do_pose) {
+            std::array<double, 6> g{};
+            for (int k = 0; k < 6; ++k) g[k] = static_cast<double>(grad_in[k]);
+
+            // Optional mild L2 prior toward initial pose to prevent unbounded gauge drift.
+            if (reg > 0.0f) {
+                const auto& V = view.camera.viewmatrix;
+                const std::array<double, 9> R = {
+                    double(V[0]), double(V[4]), double(V[8]),
+                    double(V[1]), double(V[5]), double(V[9]),
+                    double(V[2]), double(V[6]), double(V[10]),
+                };
+                // R_rel = R * init_R^T
+                std::array<double, 9> R_rel{};
+                for (int r = 0; r < 3; ++r) {
+                    for (int c = 0; c < 3; ++c) {
+                        R_rel[r * 3 + c] = R[r * 3 + 0] * st.init_R_w2c[c * 3 + 0]
+                                         + R[r * 3 + 1] * st.init_R_w2c[c * 3 + 1]
+                                         + R[r * 3 + 2] * st.init_R_w2c[c * 3 + 2];
+                    }
+                }
+                const auto w_err = so3_log(R_rel);
+                const double dt0 = double(V[12]) - st.init_t_w2c[0];
+                const double dt1 = double(V[13]) - st.init_t_w2c[1];
+                const double dt2 = double(V[14]) - st.init_t_w2c[2];
+                const double r_d = static_cast<double>(reg);
+                g[0] += r_d * w_err[0];
+                g[1] += r_d * w_err[1];
+                g[2] += r_d * w_err[2];
+                g[3] += r_d * dt0;
+                g[4] += r_d * dt1;
+                g[5] += r_d * dt2;
+            }
+
+            std::array<double, 6> delta{};
+            for (int k = 0; k < 6; ++k) {
+                st.m[k] = beta1 * st.m[k] + (1.0 - beta1) * g[k];
+                st.v[k] = beta2 * st.v[k] + (1.0 - beta2) * (g[k] * g[k]);
+                const double m_hat = st.m[k] / bc1;
+                const double v_hat = st.v[k] / bc2;
+                const double lr = (k < 3) ? static_cast<double>(lr_rot) : static_cast<double>(lr_trans);
+                const double step_val = -lr * m_hat / (std::sqrt(v_hat) + eps);
+                // Clamp single-step tangent magnitude for stability on noisy outliers.
+                const double max_step = (k < 3) ? 0.02 : 0.05;
+                delta[k] = std::clamp(step_val, -max_step, max_step);
+            }
+
+            CameraParams updated{};
+            std::array<double, 3> new_pos{};
+            std::array<double, 9> new_rot{};
+            apply_se3_tangent_to_camera(view.camera, delta, updated, &new_pos, &new_rot);
+            view.camera = updated;
+            view.position = new_pos;
+            view.rotation = new_rot;
         }
 
-        CameraParams updated{};
-        std::array<double, 3> new_pos{};
-        std::array<double, 9> new_rot{};
-        apply_se3_tangent_to_camera(view.camera, delta, updated, &new_pos, &new_rot);
-        view.camera = updated;
-        view.position = new_pos;
-        view.rotation = new_rot;
-        cam_copy = updated;
+        // Optional per-camera principal point (cx, cy) refinement (clamped to +/-1% of max(W,H)
+        // matching Gossamer's empirical optimum).
+        if (pp_finite) {
+            const double dims[2] = {double(view.width), double(view.height)};
+            const double max_dim = std::max(dims[0], dims[1]);
+            const double max_shift_px = 0.01 * max_dim;
+            const double cur_f[2] = {double(view.camera.cx_offset_frac), double(view.camera.cy_offset_frac)};
+            const double init_f[2] = {st.init_cx_frac, st.init_cy_frac};
+            double next_f[2] = {cur_f[0], cur_f[1]};
+            for (int k = 0; k < 2; ++k) {
+                const double g_pp = double((*pp_grad_in)[k]) + double(reg) * ((cur_f[k] - init_f[k]) * dims[k]);
+                st.m_pp[k] = beta1 * st.m_pp[k] + (1.0 - beta1) * g_pp;
+                st.v_pp[k] = beta2 * st.v_pp[k] + (1.0 - beta2) * (g_pp * g_pp);
+                const double m_hat = st.m_pp[k] / bc1;
+                const double v_hat = st.v_pp[k] / bc2;
+                const double step_px = std::clamp(-double(lr_pp_px) * m_hat / (std::sqrt(v_hat) + eps), -0.5, 0.5);
+                const double delta_px = std::clamp((cur_f[k] - init_f[k]) * dims[k] + step_px, -max_shift_px, max_shift_px);
+                next_f[k] = init_f[k] + delta_px / dims[k];
+            }
+            view.camera.cx_offset_frac = static_cast<float>(next_f[0]);
+            view.camera.cy_offset_frac = static_cast<float>(next_f[1]);
+        }
+        cam_copy = view.camera;
     }
 
 private:

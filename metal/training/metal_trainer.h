@@ -68,6 +68,9 @@ struct BatchOptions {
     bool async_pipeline = false;
     bool compute_pose_grads = false;
     std::vector<std::array<float, 6>>* out_pose_grads = nullptr;
+    std::vector<std::array<float, 2>>* out_pp_grads = nullptr;
+    bool update_ema = false;
+    float ema_decay = 0.98f;
     std::vector<ViewImageCache::Handle> pinned_handles;
 };
 
@@ -104,6 +107,12 @@ public:
     // Phase 4: FP16 scaled sh_rest Adam moments (halves sh_rest optimizer state memory).
     void set_fp16_sh_moments(bool enabled);
     bool fp16_sh_moments() const { return fp16_sh_moments_; }
+
+    // Wave 17: Final-quarter EMA averaging of log-scales & opacity logits.
+    void reset_ema();
+    void update_ema_scales_opacity(float decay);
+    void apply_ema_scales_opacity();
+    bool ema_initialized() const { return ema_initialized_; }
 
     // Wave 14: Optimizer state checkpointing for seamless --resume continuity.
     // Persists Adam moments, step, raw unbaked scales/opacities (avoids 3D Mip double-bake),
@@ -357,6 +366,8 @@ private:
         bool use_depth = false;
         bool use_normal = false;
         bool use_distort = false;
+        bool update_ema = false;
+        float ema_decay = 0.98f;
         float lambda_normal = 0.0f;
         float lambda_distort = 0.0f;
         uint32_t view_id = 0;
@@ -383,6 +394,9 @@ private:
                                 const MetalBuffer* indirect_state = nullptr, bool barrier_before = true);
     void apply_adam_on_encoder(void* encoder, const AdamConfig& cfg,
                                const MetalBuffer* indirect_state = nullptr, bool barrier_before = true);
+    void encode_ema_update(void* encoder, float decay,
+                           const MetalBuffer* indirect_state = nullptr,
+                           bool barrier_before = false);
     double apply_adam_all(const AdamConfig& cfg, void* external_cmd_buf = nullptr);
 
     MetalContext& ctx_;
@@ -440,6 +454,9 @@ private:
     MetalBuffer grad_normal_proj_;
     MetalBuffer normal_valid_count_;
     MetalBuffer grad_cam_pose_;
+    MetalBuffer ema_scales_opacity_;
+    bool ema_initialized_ = false;
+    uint32_t ema_count_ = 0;
 
     // Wave 6/7: async B=1 in-flight command buffer state.
     mutable void* pending_cb2_ = nullptr;

@@ -238,6 +238,13 @@ if(INSTANTGS_BUILD_TESTS)
     )
     target_compile_options(instantgs-metal-wave16-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(instantgs-metal-wave16-test PRIVATE instantgs_metal)
+
+    # Wave 17 verification executable (Gossamer-inspired PP optimization, final-quarter EMA, linear ColorMatch, IGSQ).
+    add_executable(instantgs-metal-wave17-test
+        metal/tests/test_wave17.mm
+    )
+    target_compile_options(instantgs-metal-wave17-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(instantgs-metal-wave17-test PRIVATE instantgs_metal)
 endif()
 
 if(INSTANTGS_BUILD_CLI)
