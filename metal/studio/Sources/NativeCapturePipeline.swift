@@ -242,7 +242,14 @@ enum NativeCapturePipeline {
         try fm.createDirectory(at: imgDir, withIntermediateDirectories: true)
 
         let asset = AVURLAsset(url: videoURL)
-        let durSec = CMTimeGetSeconds(asset.duration)
+        let durSem = DispatchSemaphore(value: 0)
+        var durCM = CMTime.zero
+        Task {
+            durCM = (try? await asset.load(.duration)) ?? .zero
+            durSem.signal()
+        }
+        durSem.wait()
+        let durSec = CMTimeGetSeconds(durCM)
         guard durSec.isFinite && durSec > 0.05 else {
             throw NativePipelineError.message("Video duration could not be read from \(videoURL.lastPathComponent)")
         }
@@ -350,27 +357,28 @@ enum NativeCapturePipeline {
         if let heicTool = findBundledBinary("instantgs-heic-extract") {
             onStatus("Staging \(discovered.count) photos & extracting HEIC depth/gravity…")
             try fm.createDirectory(at: depDir, withIntermediateDirectories: true)
-            var items: [[String: String]] = []
+            var entries: [[String: Any]] = []
             for (idx, u) in discovered.enumerated() {
                 let stem = String(format: "img_%05d", idx + 1)
-                let isHEIC = ["heic", "heif"].contains(u.pathExtension.lowercased())
-                let dstName = isHEIC ? "\(stem).jpg" : u.lastPathComponent
-                let dstJPEG = imgDir.appendingPathComponent(dstName)
-                let dstNpy = depDir.appendingPathComponent("\(URL(fileURLWithPath: dstName).deletingPathExtension().lastPathComponent).npy")
-                items.append([
+                let origExt = u.pathExtension.lowercased()
+                let isHEIC = ["heic", "heif"].contains(origExt)
+                let dstExt = isHEIC ? "jpg" : (origExt.isEmpty ? "jpg" : origExt)
+                let dstName = "\(stem).\(dstExt)"
+                let dstImg = imgDir.appendingPathComponent(dstName)
+                let dstDep = depDir.appendingPathComponent("\(stem).npy")
+                entries.append([
                     "src": u.path,
-                    "dst_jpeg": dstJPEG.path,
-                    "dst_depth_npy": dstNpy.path,
-                    "stem": URL(fileURLWithPath: dstName).deletingPathExtension().lastPathComponent,
-                    "image_name": dstName,
+                    "dst_image": dstImg.path,
+                    "dst_depth": dstDep.path,
+                    "stem": stem,
                 ])
             }
             let manifestURL = workDir.appendingPathComponent("_heic_manifest.json")
-            let mData = try JSONSerialization.data(withJSONObject: ["items": items], options: [])
+            let mData = try JSONSerialization.data(withJSONObject: entries, options: [])
             try mData.write(to: manifestURL)
             let rc = try runSubprocess(
                 executable: heicTool,
-                arguments: ["--batch", manifestURL.path, "--out-meta", metaURL.path, "--quality", "95"],
+                arguments: ["--batch-manifest", manifestURL.path, "--out-meta", metaURL.path, "--quality", "95"],
                 cancelToken: cancelToken,
                 onLine: onLog
             )
@@ -385,15 +393,17 @@ enum NativeCapturePipeline {
             return (workDir, discovered.count)
         }
 
-        // Fallback if instantgs-heic-extract is not bundled: copy/transcode via ImageIO
+        // Fallback if instantgs-heic-extract is not bundled: copy/transcode via ImageIO with unique names
         onStatus("Staging \(discovered.count) photos…")
         for (idx, u) in discovered.enumerated() {
             if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
+            let stem = String(format: "img_%05d", idx + 1)
             let ext = u.pathExtension.lowercased()
             if ["heic", "heif"].contains(ext), let cg = NativeCoreMLRunner.loadOrientedCGImage(from: u) {
-                try saveJPEG(cg, to: imgDir.appendingPathComponent(String(format: "img_%05d.jpg", idx + 1)))
+                try saveJPEG(cg, to: imgDir.appendingPathComponent("\(stem).jpg"))
             } else {
-                try fm.copyItem(at: u, to: imgDir.appendingPathComponent(u.lastPathComponent))
+                let dstExt = ext.isEmpty ? "jpg" : ext
+                try fm.copyItem(at: u, to: imgDir.appendingPathComponent("\(stem).\(dstExt)"))
             }
         }
         return (workDir, discovered.count)
@@ -832,14 +842,41 @@ enum NativeCapturePipeline {
         let fm = FileManager.default
         try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
 
+        func runPostPoseMasksIfNeeded(for datasetURL: URL) throws -> URL? {
+            guard preprocess.autoMaskMode != .off else { return nil }
+            let trimmed = explicitMasksDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed != "none" {
+                return URL(fileURLWithPath: trimmed)
+            }
+            do {
+                return try NativeCoreMLRunner.generateMasks(
+                    datasetURL: datasetURL, outDir: outDir,
+                    coremlPath: preprocess.maskCoremlPath,
+                    resolution: preprocess.maskRes,
+                    threshold: preprocess.maskThreshold,
+                    dilatePx: preprocess.maskDilatePx,
+                    erodePx: preprocess.maskErodePx,
+                    soft: false,
+                    shouldCancel: { cancelToken.isCancelled },
+                    onProgress: { _, _, msg in onStatus(msg) }
+                )
+            } catch {
+                if cancelToken.isCancelled || preprocess.autoMaskMode == .on { throw error }
+                onLog("[native] Auto-mask skipped: \(error.localizedDescription)")
+                return nil
+            }
+        }
+
         // 1. ARQuickScan.json known-pose BA refinement
         if probeKind == "PlinthQuickScan" && preprocess.refineQuickScanPoses {
             let refined = outDir.appendingPathComponent("refined_quickscan", isDirectory: true)
             if src.standardizedFileURL.resolvingSymlinksInPath() == refined.standardizedFileURL.resolvingSymlinksInPath() {
                 onLog("[native] Input is already refined at \(refined.path); reusing.")
+                let mDir = try runPostPoseMasksIfNeeded(for: refined)
+                let p = IGSStudioEngine.probeInput(atPath: refined.path)
                 return NativePrepResult(
-                    datasetDir: refined, depthsDir: nil, depthMode: "metric", masksDir: nil,
-                    captureKind: "PlinthQuickScan+Refined+Depth", imageCount: 0, registeredViews: 0,
+                    datasetDir: refined, depthsDir: nil, depthMode: "metric", masksDir: mDir,
+                    captureKind: "PlinthQuickScan+Refined+Depth", imageCount: p.viewCount, registeredViews: p.viewCount,
                     hasGravity: true, recommendOptPoses: false, needsPythonNeuralFallback: false, fallbackReason: nil
                 )
             }
@@ -863,9 +900,10 @@ enum NativeCapturePipeline {
             }
             try? fm.removeItem(at: refined)
             try fm.moveItem(at: staging, to: refined)
+            let mDir = try runPostPoseMasksIfNeeded(for: refined)
             let p = IGSStudioEngine.probeInput(atPath: refined.path)
             return NativePrepResult(
-                datasetDir: refined, depthsDir: nil, depthMode: "metric", masksDir: nil,
+                datasetDir: refined, depthsDir: nil, depthMode: "metric", masksDir: mDir,
                 captureKind: "PlinthQuickScan+Refined+Depth", imageCount: p.viewCount, registeredViews: p.viewCount,
                 hasGravity: true, recommendOptPoses: false, needsPythonNeuralFallback: false, fallbackReason: nil
             )
@@ -1069,28 +1107,8 @@ enum NativeCapturePipeline {
         }
 
         // 7. Post-pose masking (if autoMask != .off and not already masked by turntable)
-        if finalMasksDir == nil && preprocess.autoMaskMode != .off {
-            let trimmed = explicitMasksDir.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && trimmed != "none" {
-                finalMasksDir = URL(fileURLWithPath: trimmed)
-            } else {
-                do {
-                    finalMasksDir = try NativeCoreMLRunner.generateMasks(
-                        datasetURL: workDir, outDir: outDir,
-                        coremlPath: preprocess.maskCoremlPath,
-                        resolution: preprocess.maskRes,
-                        threshold: preprocess.maskThreshold,
-                        dilatePx: preprocess.maskDilatePx,
-                        erodePx: preprocess.maskErodePx,
-                        soft: false,
-                        shouldCancel: { cancelToken.isCancelled },
-                        onProgress: { _, _, msg in onStatus(msg) }
-                    )
-                } catch {
-                    if preprocess.autoMaskMode == .on { throw error }
-                    onLog("[native] Auto-mask skipped: \(error.localizedDescription)")
-                }
-            }
+        if finalMasksDir == nil {
+            finalMasksDir = try runPostPoseMasksIfNeeded(for: workDir)
         }
 
         // Persist _prepared_dataset.json for consistency with CLI runs

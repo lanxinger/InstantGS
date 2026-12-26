@@ -104,8 +104,53 @@ enum NativeCoreMLRunner {
         return lo.hasSuffix("_depth.tif") || lo.hasSuffix("_depth.tiff") || lo.hasSuffix("_gravity.txt")
     }
 
+    private static func stripRelativeExtension(_ relPath: String) -> String {
+        var clean = relPath
+        while clean.hasPrefix("./") { clean.removeFirst(2) }
+        while clean.hasPrefix("/") { clean.removeFirst() }
+        return (clean as NSString).deletingPathExtension
+    }
+
+    static func modelSignature(at url: URL) -> String {
+        let fm = FileManager.default
+        let canon = url.standardizedFileURL.resolvingSymlinksInPath()
+        var hasher = SHA256()
+        hasher.update(data: Data(canon.path.utf8))
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: canon.path, isDirectory: &isDir) else {
+            return hasher.finalize().prefix(12).map { String(format: "%02x", $0) }.joined()
+        }
+        if !isDir.boolValue {
+            let sig = fileSignature(for: canon)
+            let s = "|file|\(sig["size"] ?? 0)|\(sig["sha256"] ?? "")"
+            hasher.update(data: Data(s.utf8))
+        } else if let en = fm.enumerator(at: canon, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey], options: [.skipsHiddenFiles]) {
+            var rels: [URL] = []
+            for case let u as URL in en {
+                if ((try? u.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false) {
+                    rels.append(u)
+                }
+            }
+            rels.sort { $0.path < $1.path }
+            let prefix = canon.path.hasSuffix("/") ? canon.path : (canon.path + "/")
+            for u in rels {
+                let rel = u.path.hasPrefix(prefix) ? String(u.path.dropFirst(prefix.count)) : u.lastPathComponent
+                let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let sz = vals?.fileSize ?? 0
+                let mt = vals?.contentModificationDate?.timeIntervalSince1970 ?? 0
+                hasher.update(data: Data("|\(rel)|\(sz)|\(mt)".utf8))
+                if sz <= 262_144, let raw = try? Data(contentsOf: u) {
+                    hasher.update(data: raw)
+                }
+            }
+        }
+        return hasher.finalize().prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
     static func discoverImages(in dir: URL) -> [(relStem: String, url: URL)] {
         let fm = FileManager.default
+        let dirPath = dir.standardizedFileURL.resolvingSymlinksInPath().path
+        let prefix = dirPath.hasSuffix("/") ? dirPath : (dirPath + "/")
         guard let en = fm.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
             return []
         }
@@ -120,11 +165,12 @@ enum NativeCoreMLRunner {
         var seen: Set<String> = []
         var out: [(String, URL)] = []
         for u in found {
-            let rel = u.path.replacingOccurrences(of: dir.path + "/", with: "")
-            var stem = URL(fileURLWithPath: rel).deletingPathExtension().path
+            let uPath = u.standardizedFileURL.resolvingSymlinksInPath().path
+            let rel = uPath.hasPrefix(prefix) ? String(uPath.dropFirst(prefix.count)) : u.lastPathComponent
+            var stem = stripRelativeExtension(rel)
             if stem.isEmpty { stem = u.deletingPathExtension().lastPathComponent }
             if seen.contains(stem) {
-                let d = SHA256.hash(data: Data(u.standardizedFileURL.path.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
+                let d = SHA256.hash(data: Data(uPath.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
                 stem = "\(stem)_\(d)"
             }
             seen.insert(stem)
@@ -186,7 +232,10 @@ enum NativeCoreMLRunner {
                     seenURLs.insert(canon)
                     var stem = cand.deletingPathExtension().lastPathComponent
                     if fp.contains("/") && !fp.hasPrefix("/") {
-                        stem = URL(fileURLWithPath: fp).deletingPathExtension().path
+                        let relStem = stripRelativeExtension(fp)
+                        if !relStem.isEmpty && !relStem.hasPrefix("..") {
+                            stem = relStem
+                        }
                     }
                     if seenStems.contains(stem) {
                         let d = SHA256.hash(data: Data(canon.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
@@ -520,7 +569,13 @@ enum NativeCoreMLRunner {
             envKey: "PLINTH_BIREFNET_COREML",
             defaultNames: ["BiRefNet.mlpackage", "BiRefNet.mlmodelc", "birefnet.mlpackage", "birefnet.mlmodelc"]
         )
-        let backendTag = (modelURL != nil) ? "coreml:\(modelURL!.lastPathComponent)" : "apple_vision"
+        let backendTag: String
+        if let murl = modelURL {
+            let canonPath = murl.standardizedFileURL.resolvingSymlinksInPath().path
+            backendTag = "coreml:\(canonPath)#\(modelSignature(at: murl))"
+        } else {
+            backendTag = "apple_vision"
+        }
         let cfgDict: [String: Any] = [
             "backend": backendTag,
             "coreml_output": coremlOutput,
@@ -654,7 +709,8 @@ enum NativeCoreMLRunner {
         let depDir = outDir.appendingPathComponent("_da3_depths", isDirectory: true)
         try fm.createDirectory(at: depDir, withIntermediateDirectories: true)
         let manifestURL = depDir.appendingPathComponent(".da3_cache_manifest.json")
-        let cfgDict: [String: Any] = ["backend": "coreml:\(modelURL.lastPathComponent)"]
+        let canonModelPath = modelURL.standardizedFileURL.resolvingSymlinksInPath().path
+        let cfgDict: [String: Any] = ["backend": "coreml:\(canonModelPath)#\(modelSignature(at: modelURL))"]
 
         var prevFrames: [String: [String: Any]] = [:]
         var configMatches = false
