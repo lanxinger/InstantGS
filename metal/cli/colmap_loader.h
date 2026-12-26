@@ -54,6 +54,8 @@ struct ColmapView {
     bool has_gravity = false;
     std::array<double, 3> gravity_cam{0.0, 1.0, 0.0};  // unit gravity vector in OpenCV camera frame
     float exif_exposure_gain = 1.0f;    // Wave 23: linear exposure multiplier normalized to dataset median EV100
+    bool has_color_match_lut = false;
+    std::array<std::array<uint8_t, 256>, 3> color_match_lut{};
 
     // Decode & undistortion metadata (allows on-demand re-decoding in low-VRAM mode).
     int dist_model_id = 1;              // 0=SIMPLE_PINHOLE, 1=PINHOLE, 2=SIMPLE_RADIAL, 3=RADIAL, 4=OPENCV, 5=OPENCV_FISHEYE, 6=FULL_OPENCV, 8=SIMPLE_RADIAL_FISHEYE, 9=RADIAL_FISHEYE
@@ -173,6 +175,9 @@ private:
     std::list<std::pair<const ColmapView*, std::shared_ptr<Entry>>> lru_;
     std::unordered_map<const ColmapView*, std::list<std::pair<const ColmapView*, std::shared_ptr<Entry>>>::iterator> map_;
 };
+
+// Shared COLMAP sparse layout resolver (prefers sparse/0, falls back to sparse/).
+bool resolve_colmap_sparse_dir(const std::string& root_dir, std::string& out_sparse_dir, bool& out_is_binary);
 
 // Unified loader: auto-detects COLMAP (binary/text) or Nerfstudio/Instant-NGP transforms.json,
 // with optional lens undistortion, binary/alpha mask loading, progressive mips, and low-VRAM mode.

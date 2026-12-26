@@ -21,7 +21,6 @@ def render_set(views, render_state, set_dir, quiet, metrics=None):
 
 
 def render_batch(views, render_state, offset, render_times, writer, metrics):
-    from time import perf_counter
     import torch
     from utils.image_writer import frame_filename
 
@@ -31,6 +30,24 @@ def render_batch(views, render_state, offset, render_times, writer, metrics):
         filenames.append(frame_filename(index))
         renderings.append(torch.empty_like(view.original_image, dtype=dtype, device=view.world_view_transform.device,
                                            memory_format=torch.contiguous_format))
+    if metrics is None:
+        # Throughput path: time each frame with CUDA events instead of per-frame device syncs,
+        # and overlap PNG encoding across chunks without draining the writer per batch.
+        events = []
+        for camera, rendering in zip(views, renderings):
+            start_ev = torch.cuda.Event(enable_timing=True)
+            end_ev = torch.cuda.Event(enable_timing=True)
+            start_ev.record()
+            render_state.render(camera, out=rendering)
+            end_ev.record()
+            events.append((start_ev, end_ev))
+        torch.cuda.synchronize()
+        for start_ev, end_ev in events:
+            render_times.append(start_ev.elapsed_time(end_ev) / 1000.0)
+        writer.save_frames(filenames, renderings, views)
+        return filenames
+
+    from time import perf_counter
     torch.cuda.synchronize()
     for camera, rendering in zip(views, renderings):
         start_time = perf_counter()
@@ -38,8 +55,7 @@ def render_batch(views, render_state, offset, render_times, writer, metrics):
         torch.cuda.synchronize()
         render_times.append(perf_counter() - start_time)
     writer.save_frames(filenames, renderings, views)
-    if metrics is not None:
-        metrics.add((rendering, view.original_image) for rendering, view in zip(renderings, views))
+    metrics.add((rendering, view.original_image) for rendering, view in zip(renderings, views))
     writer.wait()
     return filenames
 

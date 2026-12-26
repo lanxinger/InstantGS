@@ -512,12 +512,19 @@ int main(int argc, char** argv) {
             // Restore moments, raw unbaked scales/opacities (IGSR), and refined camera poses (IGSP)
             // BEFORE building all_train_cams, calling recompute_3d_filter(), or initializing pose_opt.
             if (!res_opt.empty()) {
-                loaded_opt = trainer.load_optimizer_state(res_opt, &res_cbm, &res_sh, &scene.train_views);
-                if (loaded_opt) {
-                    rast.set_compact_box_mult(res_cbm);
-                    rast.set_sh_degree(std::min(res_sh, cfg.max_sh_degree));
-                    if (res_iter == 0u) res_iter = trainer.step();
+                loaded_opt = trainer.load_optimizer_state(res_opt, &res_cbm, &res_sh, &scene.train_views, &scene.train_views);
+                if (!loaded_opt) {
+                    throw std::runtime_error("Corrupt, truncated, or mismatched optimizer checkpoint: " + res_opt);
                 }
+                rast.set_compact_box_mult(res_cbm);
+                rast.set_sh_degree(std::min(res_sh, cfg.max_sh_degree));
+                if (res_iter == 0u) res_iter = trainer.step();
+            }
+            if (cfg.iterations <= res_iter) {
+                throw std::runtime_error(
+                    "Resume checkpoint is already at iteration " + std::to_string(res_iter) +
+                    ", which is >= target --iterations " + std::to_string(cfg.iterations) +
+                    ". Pass a larger --iterations value to continue training.");
             }
             std::printf("Resumed from %s at iter %u (gaussians=%u, sh=%u, opt=%s)\n",
                         res_ply.c_str(), res_iter, rast.gaussian_count(), rast.sh_degree(),
@@ -907,7 +914,7 @@ int main(int argc, char** argv) {
         std::printf("Saved checkpoint to %s (%.2f MB)\n", ply_out.c_str(), ply_mb);
         if (save_resume) {
             const std::string opt_out = iter_dir + "/optimizer.bin";
-            trainer.save_optimizer_state(opt_out, (cfg.opt_poses || cfg.opt_pp) ? &scene.train_views : nullptr);
+            trainer.save_optimizer_state(opt_out, (cfg.opt_poses || cfg.opt_pp) ? &scene.train_views : nullptr, &scene.train_views);
             const double opt_mb = double(std::filesystem::file_size(opt_out)) / (1024.0 * 1024.0);
             std::printf("Saved optimizer state to %s (%.2f MB)\n", opt_out.c_str(), opt_mb);
         }

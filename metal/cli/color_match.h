@@ -220,6 +220,8 @@ inline ColorMatchStats apply_linear_color_match(ColmapScene& scene, size_t max_p
             }
         }
         auto& tv = scene.train_views[i];
+        tv.color_match_lut = lut;
+        tv.has_color_match_lut = true;
         color_match_detail::apply_gain_to_u8_chw(tv.image_chw, tv.width, tv.height, lut.data());
         color_match_detail::apply_gain_to_u8_chw(tv.image_chw_half, tv.width_half, tv.height_half, lut.data());
         color_match_detail::apply_gain_to_u8_chw(tv.image_chw_quarter, tv.width_quarter, tv.height_quarter, lut.data());

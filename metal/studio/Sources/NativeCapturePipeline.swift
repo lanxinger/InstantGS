@@ -365,6 +365,29 @@ enum NativeCapturePipeline {
         return Float(hypot(Double(bestDx), Double(bestDy)) / Double(gw))
     }
 
+    private static let sfmWorkMarker = ".instantgs_sfm_work"
+
+    private static func pathsOverlap(_ a: URL, _ b: URL) -> Bool {
+        let ca = a.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let cb = b.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let n = min(ca.count, cb.count)
+        return n > 0 && Array(ca.prefix(n)) == Array(cb.prefix(n))
+    }
+
+    private static func validateOwnedOrEmptyDir(_ workDir: URL) throws {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: workDir.path, isDirectory: &isDir) else { return }
+        if !isDir.boolValue {
+            throw NativePipelineError.message("Refusing to overwrite unowned existing path \(workDir.path). Choose a fresh output directory.")
+        }
+        let marker = workDir.appendingPathComponent(sfmWorkMarker)
+        if fm.fileExists(atPath: marker.path) { return }
+        if let items = try? fm.contentsOfDirectory(atPath: workDir.path), !items.isEmpty {
+            throw NativePipelineError.message("Refusing to overwrite unowned existing directory \(workDir.path). Choose a fresh output directory.")
+        }
+    }
+
     static func extractSharpVideoFrames(
         videoURL: URL,
         outDir: URL,
@@ -377,6 +400,9 @@ enum NativeCapturePipeline {
         let fm = FileManager.default
         let workDir = outDir.appendingPathComponent("video_work", isDirectory: true)
         let imgDir = workDir.appendingPathComponent("images", isDirectory: true)
+        if pathsOverlap(workDir, videoURL) {
+            throw NativePipelineError.message("Output staging directory \(workDir.path) overlaps input video \(videoURL.path). Choose an output directory outside the input.")
+        }
         if fm.fileExists(atPath: imgDir.path) { try? fm.removeItem(at: imgDir) }
         try fm.createDirectory(at: imgDir, withIntermediateDirectories: true)
 
@@ -562,11 +588,6 @@ enum NativeCapturePipeline {
     ) throws -> (workDir: URL, imageCount: Int, sharpnessByName: [String: Double]) {
         let fm = FileManager.default
         let workDir = outDir.appendingPathComponent("sfm_work", isDirectory: true)
-        let imgDir = workDir.appendingPathComponent("images", isDirectory: true)
-        let depDir = workDir.appendingPathComponent("depths", isDirectory: true)
-        let metaURL = workDir.appendingPathComponent("plinth_meta.json")
-        if fm.fileExists(atPath: workDir.path) { try? fm.removeItem(at: workDir) }
-        try fm.createDirectory(at: imgDir, withIntermediateDirectories: true)
 
         let searchDir: URL = {
             let sub = srcDir.appendingPathComponent("images", isDirectory: true)
@@ -578,89 +599,117 @@ enum NativeCapturePipeline {
             throw NativePipelineError.message("Need at least 2 images in \(srcDir.path)")
         }
 
+        if pathsOverlap(workDir, srcDir) || pathsOverlap(workDir, searchDir) {
+            throw NativePipelineError.message("Output staging directory \(workDir.path) overlaps input photos in \(srcDir.path). Choose an output directory outside the source photos.")
+        }
+        for u in discovered {
+            if pathsOverlap(workDir, u) || pathsOverlap(workDir, u.deletingLastPathComponent()) {
+                throw NativePipelineError.message("Output staging directory \(workDir.path) overlaps input photo \(u.path). Choose an output directory outside the source photos.")
+            }
+        }
+        try validateOwnedOrEmptyDir(workDir)
+
+        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let stageDir = outDir.appendingPathComponent(".sfm_work_stage_\(UUID().uuidString)", isDirectory: true)
+        let imgDir = stageDir.appendingPathComponent("images", isDirectory: true)
+        let depDir = stageDir.appendingPathComponent("depths", isDirectory: true)
+        let metaURL = stageDir.appendingPathComponent("plinth_meta.json")
         var sharpnessByName: [String: Double] = [:]
-        if blurFilter && discovered.count >= 8 {
-            onStatus("Filtering blurry photos…")
-            let scored: [(URL, Double)] = discovered.map { u in
-                let score = NativeCoreMLRunner.loadOrientedCGImage(from: u).map(laplacianVariance) ?? 0
-                sharpnessByName[u.lastPathComponent] = score
-                return (u, score)
-            }
-            let sortedScores = scored.map { $0.1 }.sorted()
-            let thr = sortedScores[max(0, Int(Double(sortedScores.count) * 0.15))]
-            let kept = scored.filter { $0.1 >= thr }.map { $0.0 }
-            if kept.count >= 2 {
-                onLog("[native] Blur filter dropped \(discovered.count - kept.count) outlier images")
-                discovered = kept
-            }
-        }
-        if maxFrames > 0 && discovered.count > maxFrames {
-            var sampled: [URL] = []
-            for i in 0..<maxFrames {
-                let idx = Int(Double(i) * Double(discovered.count - 1) / Double(max(1, maxFrames - 1)))
-                sampled.append(discovered[idx])
-            }
-            discovered = sampled
-        }
+        do {
+            try fm.createDirectory(at: imgDir, withIntermediateDirectories: true)
+            try Data("instantgs\n".utf8).write(to: stageDir.appendingPathComponent(sfmWorkMarker))
 
-        if let heicTool = findBundledBinary("instantgs-heic-extract") {
-            onStatus("Staging \(discovered.count) photos & extracting HEIC depth/gravity…")
-            try fm.createDirectory(at: depDir, withIntermediateDirectories: true)
-            var entries: [[String: Any]] = []
-            for (idx, u) in discovered.enumerated() {
-                let stem = String(format: "img_%05d", idx + 1)
-                let origExt = u.pathExtension.lowercased()
-                let isHEIC = ["heic", "heif"].contains(origExt)
-                let dstExt = isHEIC ? "jpg" : (origExt.isEmpty ? "jpg" : origExt)
-                let dstName = "\(stem).\(dstExt)"
-                let dstImg = imgDir.appendingPathComponent(dstName)
-                let dstDep = depDir.appendingPathComponent("\(stem).npy")
-                if let sc = sharpnessByName[u.lastPathComponent] { sharpnessByName[dstName] = sc }
-                entries.append([
-                    "src": u.path,
-                    "dst_image": dstImg.path,
-                    "dst_depth": dstDep.path,
-                    "stem": stem,
-                ])
+            if blurFilter && discovered.count >= 8 {
+                onStatus("Filtering blurry photos…")
+                let scored: [(URL, Double)] = discovered.map { u in
+                    let score = NativeCoreMLRunner.loadOrientedCGImage(from: u).map(laplacianVariance) ?? 0
+                    sharpnessByName[u.lastPathComponent] = score
+                    return (u, score)
+                }
+                let sortedScores = scored.map { $0.1 }.sorted()
+                let thr = sortedScores[max(0, Int(Double(sortedScores.count) * 0.15))]
+                let kept = scored.filter { $0.1 >= thr }.map { $0.0 }
+                if kept.count >= 2 {
+                    onLog("[native] Blur filter dropped \(discovered.count - kept.count) outlier images")
+                    discovered = kept
+                }
             }
-            let manifestURL = workDir.appendingPathComponent("_heic_manifest.json")
-            let mData = try JSONSerialization.data(withJSONObject: entries, options: [])
-            try mData.write(to: manifestURL)
-            let rc = try runSubprocess(
-                executable: heicTool,
-                arguments: ["--batch-manifest", manifestURL.path, "--out-meta", metaURL.path, "--quality", "95"],
-                cancelToken: cancelToken,
-                onLine: onLog
-            )
-            try? fm.removeItem(at: manifestURL)
-            if rc != 0 {
-                throw NativePipelineError.message("instantgs-heic-extract failed with status \(rc)")
+            if maxFrames > 0 && discovered.count > maxFrames {
+                var sampled: [URL] = []
+                for i in 0..<maxFrames {
+                    let idx = Int(Double(i) * Double(discovered.count - 1) / Double(max(1, maxFrames - 1)))
+                    sampled.append(discovered[idx])
+                }
+                discovered = sampled
             }
-            if let deps = try? fm.contentsOfDirectory(at: depDir, includingPropertiesForKeys: nil),
-               deps.filter({ $0.pathExtension == "npy" }).isEmpty {
-                try? fm.removeItem(at: depDir)
-            }
-            return (workDir, discovered.count, sharpnessByName)
-        }
 
-        // Fallback if instantgs-heic-extract is not bundled: copy/transcode via ImageIO with unique names
-        onStatus("Staging \(discovered.count) photos…")
-        for (idx, u) in discovered.enumerated() {
-            if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
-            let stem = String(format: "img_%05d", idx + 1)
-            let ext = u.pathExtension.lowercased()
-            let dstName: String
-            if ["heic", "heif"].contains(ext), let cg = NativeCoreMLRunner.loadOrientedCGImage(from: u) {
-                dstName = "\(stem).jpg"
-                try saveJPEG(cg, to: imgDir.appendingPathComponent(dstName))
+            if let heicTool = findBundledBinary("instantgs-heic-extract") {
+                onStatus("Staging \(discovered.count) photos & extracting HEIC depth/gravity…")
+                try fm.createDirectory(at: depDir, withIntermediateDirectories: true)
+                var entries: [[String: Any]] = []
+                for (idx, u) in discovered.enumerated() {
+                    let stem = String(format: "img_%05d", idx + 1)
+                    let origExt = u.pathExtension.lowercased()
+                    let isHEIC = ["heic", "heif"].contains(origExt)
+                    let dstExt = isHEIC ? "jpg" : (origExt.isEmpty ? "jpg" : origExt)
+                    let dstName = "\(stem).\(dstExt)"
+                    let dstImg = imgDir.appendingPathComponent(dstName)
+                    let dstDep = depDir.appendingPathComponent("\(stem).npy")
+                    if let sc = sharpnessByName[u.lastPathComponent] { sharpnessByName[dstName] = sc }
+                    entries.append([
+                        "src": u.path,
+                        "dst_image": dstImg.path,
+                        "dst_depth": dstDep.path,
+                        "stem": stem,
+                    ])
+                }
+                let manifestURL = stageDir.appendingPathComponent("_heic_manifest.json")
+                let mData = try JSONSerialization.data(withJSONObject: entries, options: [])
+                try mData.write(to: manifestURL)
+                let rc = try runSubprocess(
+                    executable: heicTool,
+                    arguments: ["--batch-manifest", manifestURL.path, "--out-meta", metaURL.path, "--quality", "95"],
+                    cancelToken: cancelToken,
+                    onLine: onLog
+                )
+                try? fm.removeItem(at: manifestURL)
+                if rc != 0 {
+                    throw NativePipelineError.message("instantgs-heic-extract failed with status \(rc)")
+                }
+                if let deps = try? fm.contentsOfDirectory(at: depDir, includingPropertiesForKeys: nil),
+                   deps.filter({ $0.pathExtension == "npy" }).isEmpty {
+                    try? fm.removeItem(at: depDir)
+                }
             } else {
-                let dstExt = ext.isEmpty ? "jpg" : ext
-                dstName = "\(stem).\(dstExt)"
-                try fm.copyItem(at: u, to: imgDir.appendingPathComponent(dstName))
+                // Fallback if instantgs-heic-extract is not bundled: copy/transcode via ImageIO with unique names
+                onStatus("Staging \(discovered.count) photos…")
+                for (idx, u) in discovered.enumerated() {
+                    if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
+                    let stem = String(format: "img_%05d", idx + 1)
+                    let ext = u.pathExtension.lowercased()
+                    let dstName: String
+                    if ["heic", "heif"].contains(ext), let cg = NativeCoreMLRunner.loadOrientedCGImage(from: u) {
+                        dstName = "\(stem).jpg"
+                        try saveJPEG(cg, to: imgDir.appendingPathComponent(dstName))
+                    } else {
+                        let dstExt = ext.isEmpty ? "jpg" : ext
+                        dstName = "\(stem).\(dstExt)"
+                        try fm.copyItem(at: u, to: imgDir.appendingPathComponent(dstName))
+                    }
+                    if let sc = sharpnessByName[u.lastPathComponent] { sharpnessByName[dstName] = sc }
+                }
             }
-            if let sc = sharpnessByName[u.lastPathComponent] { sharpnessByName[dstName] = sc }
+
+            try validateOwnedOrEmptyDir(workDir)
+            if fm.fileExists(atPath: workDir.path) {
+                try fm.removeItem(at: workDir)
+            }
+            try fm.moveItem(at: stageDir, to: workDir)
+            return (workDir, discovered.count, sharpnessByName)
+        } catch {
+            try? fm.removeItem(at: stageDir)
+            throw error
         }
-        return (workDir, discovered.count, sharpnessByName)
     }
 
     private static func remapPlinthAfterColmapSparse(workDir: URL, nameMapURL: URL) {

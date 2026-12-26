@@ -95,6 +95,28 @@ std::vector<CameraEntry> read_cameras_json(const std::string& path) {
             fail_value(path, "camera " + e.name + " width, height, fx and fy", "greater than 0",
                        std::to_string(e.width) + ", " + std::to_string(e.height) + ", " + std::to_string(e.fx) + ", "
                        + std::to_string(e.fy));
+        auto cx_it = c.obj.find("cx");
+        auto cy_it = c.obj.find("cy");
+        if (cx_it != c.obj.end() && cy_it != c.obj.end()) {
+            const double cxv = cx_it->second.number();
+            const double cyv = cy_it->second.number();
+            if (std::isfinite(cxv) && std::isfinite(cyv)) {
+                e.has_pp = true;
+                e.cx = cxv;
+                e.cy = cyv;
+            }
+        }
+        auto sp_it = c.obj.find("split");
+        if (sp_it != c.obj.end() && sp_it->second.kind == json::Value::String) {
+            const std::string& sv = sp_it->second.str;
+            if (sv == "test") {
+                e.has_split = true;
+                e.is_test = true;
+            } else if (sv == "train") {
+                e.has_split = true;
+                e.is_test = false;
+            }
+        }
         out.push_back(e);
     }
     if (out.empty()) fail_value(path, "camera count", "at least 1", "0");
@@ -380,6 +402,13 @@ ModelFolder load_model_folder(const std::string& model_dir, int iteration) {
         if (white->second.b) m.background.fill(1.f);
     }
 
+    double config_extent = 0.0;
+    auto ext_it = cfg.find("cameras_extent");
+    if (ext_it != cfg.end() && ext_it->second.kind == json::Value::Number) {
+        const double v = ext_it->second.number();
+        if (std::isfinite(v) && v > 0.0) config_extent = v;
+    }
+
     const int saved = iteration == -1 ? max_iteration(m.model_path + "/point_cloud") : iteration;
     m.ply_path = m.model_path + "/point_cloud/iteration_" + std::to_string(saved) + "/point_cloud.ply";
 
@@ -389,22 +418,59 @@ ModelFolder load_model_folder(const std::string& model_dir, int iteration) {
         if (cams[i].id != (int)i)
             fail_value(cams_path, "camera ids", "0..N-1 in order",
                        std::to_string(cams[i].id) + " at " + std::to_string(i));
-    // Scene: camlist = test + train; with eval every kLlffHold-th camera in name order is a test camera.
-    const size_t n = cams.size();
-    const size_t n_test = m.eval ? (n + kLlffHold - 1) / kLlffHold : 0;
-    m.test_cameras.assign(cams.begin(), cams.begin() + (long)n_test);
-    m.train_cameras.assign(cams.begin() + (long)n_test, cams.end());
-    std::vector<std::string> merged(n);
-    size_t ti = 0, ri = 0;
-    for (size_t idx = 0; idx < n; ++idx)
-        merged[idx] = (m.eval && idx % kLlffHold == 0) ? m.test_cameras.at(ti++).name : m.train_cameras.at(ri++).name;
-    if (ti != m.test_cameras.size() || ri != m.train_cameras.size() || !std::is_sorted(merged.begin(), merged.end()))
-        fail_value(cams_path, "camera order", "Scene's test, then train split",
-                   std::string("another with eval=") + (m.eval ? "True" : "False"));
-    if (m.train_cameras.size() < 2)
-        fail_value(cams_path, "training camera count", "at least 2", std::to_string(m.train_cameras.size()));
-    m.cameras_extent = cameras_extent_of(m.train_cameras);
-    if (!(m.cameras_extent > 0)) fail_value(cams_path, "training camera positions", "different", "one shared position");
+
+    const bool all_have_split = std::all_of(cams.begin(), cams.end(), [](const CameraEntry& e) { return e.has_split; });
+    if (all_have_split) {
+        for (const auto& e : cams) {
+            if (e.is_test) m.test_cameras.push_back(e);
+            else m.train_cameras.push_back(e);
+        }
+        if (m.train_cameras.empty())
+            fail_value(cams_path, "training camera count", "at least 1", "0");
+    } else {
+        // Legacy compatibility: Scene writes test + train; with eval every kLlffHold-th camera in name order is held out.
+        const size_t n = cams.size();
+        const size_t n_test = m.eval ? (n + kLlffHold - 1) / kLlffHold : 0;
+        m.test_cameras.assign(cams.begin(), cams.begin() + (long)n_test);
+        m.train_cameras.assign(cams.begin() + (long)n_test, cams.end());
+        std::vector<std::string> merged(n);
+        size_t ti = 0, ri = 0;
+        for (size_t idx = 0; idx < n; ++idx)
+            merged[idx] = (m.eval && idx % kLlffHold == 0) ? m.test_cameras.at(ti++).name : m.train_cameras.at(ri++).name;
+        if (ti != m.test_cameras.size() || ri != m.train_cameras.size() || !std::is_sorted(merged.begin(), merged.end()))
+            fail_value(cams_path, "camera order", "Scene's test, then train split",
+                       std::string("another with eval=") + (m.eval ? "True" : "False"));
+        if (m.train_cameras.empty())
+            fail_value(cams_path, "training camera count", "at least 1", "0");
+    }
+
+    m.cameras_extent = (m.train_cameras.size() >= 2) ? cameras_extent_of(m.train_cameras) : 0.0;
+    if (!(m.cameras_extent > 0.0)) {
+        if (config_extent > 0.0) {
+            m.cameras_extent = config_extent;
+        } else {
+            // Point-cloud fallback for single-view or stationary-camera scenes.
+            const std::string input_ply = m.model_path + "/input.ply";
+            if (fs::is_regular_file(input_ply)) {
+                try {
+                    const auto pts = load_points(input_ply);
+                    if (!pts.empty()) {
+                        double cx = 0.0, cy = 0.0, cz = 0.0;
+                        for (const auto& pt : pts) { cx += pt.xyz[0]; cy += pt.xyz[1]; cz += pt.xyz[2]; }
+                        const double inv = 1.0 / double(pts.size());
+                        cx *= inv; cy *= inv; cz *= inv;
+                        double best = 0.0;
+                        for (const auto& pt : pts) {
+                            const double dx = pt.xyz[0] - cx, dy = pt.xyz[1] - cy, dz = pt.xyz[2] - cz;
+                            best = std::max(best, std::sqrt(dx * dx + dy * dy + dz * dz));
+                        }
+                        if (best > 0.0) m.cameras_extent = best * 1.1;
+                    }
+                } catch (...) {}
+            }
+        }
+    }
+    if (!(m.cameras_extent > 0.0)) m.cameras_extent = 1.0;
     return m;
 }
 

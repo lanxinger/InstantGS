@@ -133,6 +133,7 @@ struct MetalViewportView: View {
                     }
                     .buttonStyle(PlinthToolbarButtonStyle())
                     .labelStyle(.iconOnly)
+                    .disabled(vm.isSparsePreviewOnly)
                     .help("Save 1080p PNG snapshot (⇧⌘S)")
                 }
                 .padding(6)

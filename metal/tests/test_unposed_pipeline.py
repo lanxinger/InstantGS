@@ -95,7 +95,9 @@ class TestUnposedPipeline(unittest.TestCase):
                     (s0 / "images.txt").write_text(lines)
                 return 0
 
-            with mock.patch.object(c2s, "_find_tool", side_effect=lambda n: f"/mock/{n}" if n in ("colmap", "glomap") else None), \
+            with mock.patch.object(c2s, "find_colmap_binary", return_value="/mock/colmap"), \
+                 mock.patch.object(c2s, "probe_colmap_capabilities", return_value={"is_metal": False, "has_global_mapper": False}), \
+                 mock.patch.object(c2s, "_find_tool", side_effect=lambda n: f"/mock/{n}" if n in ("colmap", "glomap") else None), \
                  mock.patch.object(c2s.subprocess, "check_call", side_effect=fake_call):
                 _, reg, used = c2s.run_sfm(
                     work, 4, sfm_backend="auto", camera_model="OPENCV_FISHEYE",
@@ -406,6 +408,51 @@ class TestUnposedPipeline(unittest.TestCase):
             self.assertIn("--sh_degree", captured_cmd)
             self.assertIn("--lambda_opacity_reg", captured_cmd)
             self.assertEqual(captured_cmd[captured_cmd.index("--lambda_opacity_reg") + 1], "0.0")
+
+    def test_prepare_unposed_images_rejects_overlap_and_unowned_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out = root / "out"
+            photos = out / "sfm_work" / "images"
+            photos.mkdir(parents=True)
+            for i in range(2):
+                _make_textured_image(photos / f"orig_{i}.png", 32, 32, seed=100 + i)
+
+            # Direct overlap must raise and leave regular files intact.
+            with self.assertRaises(ValueError):
+                c2s.prepare_unposed_images(photos, out)
+            for i in range(2):
+                p = photos / f"orig_{i}.png"
+                self.assertTrue(p.is_file() and not p.is_symlink())
+
+            # Symlinked path aliasing the same directory must also raise.
+            link_src = root / "link_to_photos"
+            link_src.symlink_to(photos)
+            with self.assertRaises(ValueError):
+                c2s.prepare_unposed_images(link_src, out)
+            for i in range(2):
+                p = photos / f"orig_{i}.png"
+                self.assertTrue(p.is_file() and not p.is_symlink())
+
+            # Separate source photos with a pre-existing unowned non-empty sfm_work must also raise.
+            sep_src = root / "separate_photos"
+            sep_src.mkdir()
+            for i in range(2):
+                _make_textured_image(sep_src / f"sep_{i}.png", 32, 32, seed=200 + i)
+            with self.assertRaises(ValueError):
+                c2s.prepare_unposed_images(sep_src, out)
+            for i in range(2):
+                p = photos / f"orig_{i}.png"
+                self.assertTrue(p.is_file() and not p.is_symlink())
+
+            # Once marked as owned (by a prior run to a fresh out dir), re-staging succeeds.
+            fresh_out = root / "fresh_out"
+            work1, count1 = c2s.prepare_unposed_images(sep_src, fresh_out)
+            self.assertEqual(count1, 2)
+            self.assertTrue((work1 / c2s._SFM_WORK_MARKER).is_file())
+            work2, count2 = c2s.prepare_unposed_images(sep_src, fresh_out)
+            self.assertEqual(work1, work2)
+            self.assertEqual(count2, 2)
 
 
 if __name__ == "__main__":

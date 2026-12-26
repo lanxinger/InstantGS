@@ -17,6 +17,9 @@ class LPIPS(nn.Module):
         self.requires_grad_(False)
 
     def forward(self, x, y):
+        # Reference LPIPS expects inputs in [-1, 1]; callers pass unit RGB in [0, 1].
+        x = x * 2.0 - 1.0
+        y = y * 2.0 - 1.0
         per_tap = [lin((fx - fy) ** 2).mean((2, 3), True) for lin, fx, fy in zip(self.lin, self.net(x), self.net(y))]
         return torch.cat(per_tap, 0).sum(0, True)
 

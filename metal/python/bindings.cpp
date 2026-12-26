@@ -94,12 +94,13 @@ struct PyRasterizer {
             throw std::invalid_argument("sh_dc must have P*3 elements");
 
         std::vector<float> zero_rest;
+        std::optional<FArray> sr_holder;
         const float* rest_ptr = nullptr;
         if (!sh_rest_obj.is_none()) {
-            FArray sr = sh_rest_obj.cast<FArray>();
-            if (sr.size() != ssize_t(P) * IGS_SH_REST_VALUES)
+            sr_holder.emplace(sh_rest_obj.cast<FArray>());
+            if (sr_holder->size() != ssize_t(P) * IGS_SH_REST_VALUES)
                 throw std::invalid_argument("sh_rest must have P*45 elements ([P, 3, 15] or [P, 45])");
-            rest_ptr = sr.data();
+            rest_ptr = sr_holder->data();
         } else {
             zero_rest.assign(static_cast<size_t>(P) * IGS_SH_REST_VALUES, 0.0f);
             rest_ptr = zero_rest.data();
@@ -498,6 +499,7 @@ PYBIND11_MODULE(_instantgs_metal, m) {
         .def("switch_to_float_sh_rest", [](PyRasterizer& r) { r.rast.switch_to_float_sh_rest(); })
         .def("sh_rest_is_float", [](const PyRasterizer& r) { return r.rast.sh_rest_is_float(); })
         .def("gaussian_count", [](const PyRasterizer& r) { return r.rast.gaussian_count(); })
+        .def("forward_generation", [](const PyRasterizer& r) { return r.rast.forward_generation(); })
         .def("sh_degree", [](const PyRasterizer& r) { return r.rast.sh_degree(); })
         .def("set_sh_degree", [](PyRasterizer& r, uint32_t d) { r.rast.set_sh_degree(d); })
         .def("set_compact_box_mult", [](PyRasterizer& r, float c) { r.rast.set_compact_box_mult(c); })

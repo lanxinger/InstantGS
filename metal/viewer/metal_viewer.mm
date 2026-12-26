@@ -3919,6 +3919,11 @@ int main(int argc, char** argv) {
                     if (present_done_val[slot] > 0) {
                         [queue4 waitForEvent:present_done_ev value:present_done_val[slot]];
                     }
+                    rasterizer.flush_pending_texture();
+                    if (rasterizer.consume_texture_overflow()) {
+                        // Previous async frame overflowed pair capacity; force sync retry so we never display blank.
+                        fx_temp_reset = true;
+                    }
                 }
                 float jx = 0.0f, jy = 0.0f;
                 BOOL temp_did_reset = NO;
@@ -3935,13 +3940,25 @@ int main(int argc, char** argv) {
                     const float d_near = std::max(0.2f, float(0.25 * model.cameras_extent));
                     const float d_far = std::max(d_near + 1.0f, float(8.0 * model.cameras_extent));
                     halton_jitter_8(frame_idx, jx, jy);
-                    const auto t = rasterizer.render_temporal_to_textures(
+                    auto t = rasterizer.render_temporal_to_textures(
                         mrcam, cur_c2w, prev_w2c, prev_rcam, rw, rh, d_near, d_far,
                         jx, jy, model.background, panel.scale,
                         (__bridge void*)splat_low_tex[slot],
                         (__bridge void*)depth_low_tex[slot],
                         (__bridge void*)motion_low_tex[slot],
                         &ev_val);
+                    // Wait & retry synchronously only on indirect pair overflow so a sudden tile spike never blanks the screen.
+                    rasterizer.flush_pending_texture();
+                    if (rasterizer.consume_texture_overflow()) {
+                        ev_val = 0;
+                        t = rasterizer.render_temporal_to_textures(
+                            mrcam, cur_c2w, prev_w2c, prev_rcam, rw, rh, d_near, d_far,
+                            jx, jy, model.background, panel.scale,
+                            (__bridge void*)splat_low_tex[slot],
+                            (__bridge void*)depth_low_tex[slot],
+                            (__bridge void*)motion_low_tex[slot],
+                            nullptr);
+                    }
                     std::memcpy(prev_w2c, cur_w2c, sizeof(prev_w2c));
                     prev_rcam = mrcam;
                     panel.pairs = t.total_pairs;
@@ -3949,9 +3966,17 @@ int main(int argc, char** argv) {
                     smooth_fps = smooth_fps == 0.0 ? inst_fps : (0.9 * smooth_fps + 0.1 * inst_fps);
                     panel.fps = smooth_fps;
                 } else if (has_splats && panel.mode == ViewMode::Splats) {
-                    const auto t = rasterizer.render_to_texture(
-                        to_metal_camera(rcam), rw, rh, model.background, panel.scale,
+                    const auto mrcam = to_metal_camera(rcam);
+                    auto t = rasterizer.render_to_texture(
+                        mrcam, rw, rh, model.background, panel.scale,
                         (__bridge void*)rtex, &ev_val);
+                    rasterizer.flush_pending_texture();
+                    if (rasterizer.consume_texture_overflow()) {
+                        ev_val = 0;
+                        t = rasterizer.render_to_texture(
+                            mrcam, rw, rh, model.background, panel.scale,
+                            (__bridge void*)rtex, nullptr);
+                    }
                     panel.pairs = t.total_pairs;
                     const double inst_fps = 1.0 / dt;
                     smooth_fps = smooth_fps == 0.0 ? inst_fps : (0.9 * smooth_fps + 0.1 * inst_fps);
@@ -3959,9 +3984,17 @@ int main(int argc, char** argv) {
                 } else if (has_splats && panel.mode == ViewMode::Depth) {
                     const float d_near = std::max(0.2f, float(0.25 * model.cameras_extent));
                     const float d_far = std::max(d_near + 1.0f, float(2.0 * model.cameras_extent));
-                    const auto t = rasterizer.render_depth_to_texture(
-                        to_metal_camera(rcam), rw, rh, d_near, d_far, panel.scale,
+                    const auto mrcam = to_metal_camera(rcam);
+                    auto t = rasterizer.render_depth_to_texture(
+                        mrcam, rw, rh, d_near, d_far, panel.scale,
                         (__bridge void*)rtex, &ev_val);
+                    rasterizer.flush_pending_texture();
+                    if (rasterizer.consume_texture_overflow()) {
+                        ev_val = 0;
+                        t = rasterizer.render_depth_to_texture(
+                            mrcam, rw, rh, d_near, d_far, panel.scale,
+                            (__bridge void*)rtex, nullptr);
+                    }
                     panel.pairs = t.total_pairs;
                     const double inst_fps = 1.0 / dt;
                     smooth_fps = smooth_fps == 0.0 ? inst_fps : (0.9 * smooth_fps + 0.1 * inst_fps);

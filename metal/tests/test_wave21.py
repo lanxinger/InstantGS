@@ -283,15 +283,24 @@ def test_turntable_neural_pose_foreground_only_points() -> None:
     print("PASS test_turntable_neural_pose_foreground_only_points")
 
 
+def _skip_test(msg: str) -> None:
+    try:
+        import pytest
+        pytest.skip(msg)
+    except ImportError:
+        pass
+    print(f"SKIP {msg}")
+
+
 def test_real_colmap_metal_mask_path_smoke() -> None:
     colmap = cts.find_colmap_binary()
     truck_imgs = REPO_ROOT / "build" / "datasets" / "truck" / "images"
     if not colmap or not truck_imgs.is_dir():
-        print("SKIP test_real_colmap_metal_mask_path_smoke (colmap-metal or truck dataset missing)")
+        _skip_test("test_real_colmap_metal_mask_path_smoke (colmap-metal or truck dataset missing)")
         return
     src_list = sorted(truck_imgs.glob("*.jpg"))[:6]
     if len(src_list) < 6:
-        print("SKIP test_real_colmap_metal_mask_path_smoke (<6 truck images)")
+        _skip_test("test_real_colmap_metal_mask_path_smoke (<6 truck images)")
         return
 
     with tempfile.TemporaryDirectory() as td:

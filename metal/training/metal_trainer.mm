@@ -6,7 +6,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
+#include <unistd.h>
 #include <vector>
 
 namespace igs_metal {
@@ -15,17 +17,6 @@ namespace {
 void zero_buffer(void* dev, MetalBuffer& buf, size_t bytes) {
     buf.resize(dev, bytes);
     if (bytes > 0) std::memset(buf.data(), 0, bytes);
-}
-
-float compute_psnr(const float* pred, const float* target, size_t n) {
-    if (n == 0) return 0.0f;
-    double mse = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-        const double d = static_cast<double>(pred[i]) - static_cast<double>(target[i]);
-        mse += d * d;
-    }
-    mse /= static_cast<double>(n);
-    return mse > 0.0 ? static_cast<float>(-10.0 * std::log10(mse)) : 99.0f;
 }
 
 }  // namespace
@@ -221,6 +212,10 @@ void MetalTrainer::set_fp16_sh_moments(bool enabled) {
 }
 
 void MetalTrainer::release_batch_accumulators() {
+    if (!acc_xyz_.valid() && !acc_sc_.valid() && !acc_rot_.valid() &&
+        !acc_op_.valid() && !acc_dc_.valid() && !acc_rest_.valid()) {
+        return;
+    }
     flush_async();
     acc_xyz_ = MetalBuffer{};
     acc_sc_ = MetalBuffer{};
@@ -916,9 +911,9 @@ TrainStepResult MetalTrainer::train_step(
         res.forward_ms = fwd_t.total_ms;
         res.pairs = fwd_t.total_pairs;
 
-        const size_t n_elems = static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
         res.loss = compute_loss(pred_chw_, target_chw, width, height, loss_cfg, dL_dpixels_, &res.loss_ms, mask_u8, valid_pixels);
-        res.psnr = compute_psnr(pred_chw_.data_as<float>(), target_chw.data_as<float>(), n_elems);
+        const float mse = loss_accum_.data_as<float>()[1];
+        res.psnr = mse > 0.0f ? static_cast<float>(-10.0 * std::log10(static_cast<double>(mse))) : 99.0f;
 
         res.backward_render_ms = rast_.backward_render(width, height, bg, dL_dpixels_, projected_grads_, nullptr);
         res.backward_preprocess_ms = rast_.backward_preprocess(
@@ -1058,10 +1053,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
     }
 
     if (B == 1u) {
-        if (acc_rest_.valid()) {
-            flush_async();
-            release_batch_accumulators();
-        }
+        release_batch_accumulators();
         const uint32_t vw = widths[0], vh = heights[0];
         const MetalBuffer* mask_ptr = (opts.masks && opts.masks->size() == 1u) ? (*opts.masks)[0] : nullptr;
         const MetalBuffer* depth_ptr = (opts.depths && opts.depths->size() == 1u) ? (*opts.depths)[0] : nullptr;
@@ -1700,259 +1692,411 @@ struct SavedPoseRecordV2 {
 };
 static_assert(sizeof(SavedPoseRecordV2) == 192, "SavedPoseRecordV2 size");
 
+struct SavedSceneSig {
+    uint32_t num_views;
+    uint32_t pad;
+    uint64_t hash;
+};
+static_assert(sizeof(SavedSceneSig) == 16, "SavedSceneSig size");
+
 constexpr uint32_t kTagBilaGrid = 0x42534749u;  // "IGSB"
 constexpr uint32_t kTagAppear   = 0x41534749u;  // "IGSA"
 constexpr uint32_t kTagRawGeom  = 0x52534749u;  // "IGSR"
 constexpr uint32_t kTagPoses    = 0x50534749u;  // "IGSP"
 constexpr uint32_t kTagPosesV2  = 0x51534749u;  // "IGSQ"
+constexpr uint32_t kTagSceneSig = 0x53534749u;  // "IGSS"
+
+uint64_t compute_scene_signature(const std::vector<ColmapView>& views) {
+    uint64_t h = 14695981039346656037ull;  // FNV-1a 64-bit offset basis
+    auto mix_bytes = [&](const void* data, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ull;
+        }
+    };
+    const uint64_t count = static_cast<uint64_t>(views.size());
+    mix_bytes(&count, sizeof(count));
+    for (const auto& v : views) {
+        const int32_t id = v.id;
+        const uint32_t w = v.width;
+        const uint32_t ht = v.height;
+        const uint32_t nlen = static_cast<uint32_t>(v.name.size());
+        mix_bytes(&id, sizeof(id));
+        mix_bytes(&w, sizeof(w));
+        mix_bytes(&ht, sizeof(ht));
+        mix_bytes(&nlen, sizeof(nlen));
+        if (!v.name.empty()) mix_bytes(v.name.data(), v.name.size());
+    }
+    return h;
+}
+
+bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) {
+    if (a != 0u && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
+
 }  // namespace
 
 void MetalTrainer::save_optimizer_state(
     const std::string& path,
-    const std::vector<ColmapView>* opt_poses_views) const {
+    const std::vector<ColmapView>* opt_poses_views,
+    const std::vector<ColmapView>* scene_views) const {
     flush_async();
     const uint32_t P = rast_.gaussian_count();
-    std::filesystem::create_directories(std::filesystem::path(path).parent_path());
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) throw std::runtime_error("Failed to open optimizer state for writing: " + path);
+    const std::filesystem::path target_path(path);
+    const std::filesystem::path parent = target_path.parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent);
+    const std::filesystem::path tmp_path(
+        path + ".tmp." + std::to_string(static_cast<long long>(::getpid())) + "." + std::to_string(step_));
 
-    OptimizerCheckpointHeader hdr{};
-    std::memcpy(hdr.magic, "IGSO", 4);
-    hdr.version = 1u;
-    hdr.step = step_;
-    hdr.count = P;
-    hdr.fp16_sh_moments = fp16_sh_moments_ ? 1u : 0u;
-    hdr.sh_degree = rast_.sh_degree();
-    hdr.compact_box_mult = rast_.compact_box_mult();
-    f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    try {
+        std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!f) throw std::runtime_error("Failed to open optimizer state for writing: " + tmp_path.string());
 
-    auto write_buf = [&](const MetalBuffer& buf, size_t bytes) {
-        if (bytes == 0u) return;
-        if (!buf.valid() || buf.size_bytes() < bytes) {
-            throw std::runtime_error("Optimizer buffer smaller than expected while saving: " + path);
+        OptimizerCheckpointHeader hdr{};
+        std::memcpy(hdr.magic, "IGSO", 4);
+        hdr.version = 1u;
+        hdr.step = step_;
+        hdr.count = P;
+        hdr.fp16_sh_moments = fp16_sh_moments_ ? 1u : 0u;
+        hdr.sh_degree = rast_.sh_degree();
+        hdr.compact_box_mult = rast_.compact_box_mult();
+        f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+
+        auto write_buf = [&](const MetalBuffer& buf, size_t bytes) {
+            if (bytes == 0u) return;
+            if (!buf.valid() || buf.size_bytes() < bytes) {
+                throw std::runtime_error("Optimizer buffer smaller than expected while saving: " + path);
+            }
+            f.write(static_cast<const char*>(buf.data()), static_cast<std::streamsize>(bytes));
+        };
+
+        const size_t p3 = static_cast<size_t>(P) * 3u * sizeof(float);
+        const size_t p4 = static_cast<size_t>(P) * 4u * sizeof(float);
+        const size_t p1 = static_cast<size_t>(P) * sizeof(float);
+        const size_t p45_m = static_cast<size_t>(P) * IGS_SH_REST_VALUES * (fp16_sh_moments_ ? sizeof(uint16_t) : sizeof(float));
+        write_buf(m_means3D_, p3);   write_buf(v_means3D_, p3);
+        write_buf(m_scales_, p3);    write_buf(v_scales_, p3);
+        write_buf(m_rotations_, p4); write_buf(v_rotations_, p4);
+        write_buf(m_opacities_, p1); write_buf(v_opacities_, p1);
+        write_buf(m_sh_dc_, p3);     write_buf(v_sh_dc_, p3);
+        write_buf(m_sh_rest_, p45_m); write_buf(v_sh_rest_, p45_m);
+
+        // Optional appearance or bilateral grid state tags for exact color-compensation resume.
+        if (bilagrid_views_ > 0u && bilagrid_grids_.valid()) {
+            const uint32_t tag_hdr[2] = {kTagBilaGrid, bilagrid_views_};
+            const size_t grid_bytes = static_cast<size_t>(bilagrid_views_) * 16u * 16u * 8u * 12u * sizeof(float);
+            f.write(reinterpret_cast<const char*>(tag_hdr), sizeof(tag_hdr));
+            f.write(reinterpret_cast<const char*>(bilagrid_steps_.data()),
+                    static_cast<std::streamsize>(bilagrid_views_ * sizeof(uint32_t)));
+            write_buf(bilagrid_grids_, grid_bytes);
+            write_buf(bilagrid_m_, grid_bytes);
+            write_buf(bilagrid_v_, grid_bytes);
+        } else if (appearance_views_ > 0u && app_params_.valid()) {
+            const uint32_t tag_hdr[2] = {kTagAppear, appearance_views_};
+            const size_t app_bytes = static_cast<size_t>(appearance_views_) * 12u * sizeof(float);
+            f.write(reinterpret_cast<const char*>(tag_hdr), sizeof(tag_hdr));
+            f.write(reinterpret_cast<const char*>(app_steps_.data()),
+                    static_cast<std::streamsize>(appearance_views_ * sizeof(uint32_t)));
+            write_buf(app_params_, app_bytes);
+            write_buf(app_m_, app_bytes);
+            write_buf(app_v_, app_bytes);
         }
-        f.write(static_cast<const char*>(buf.data()), static_cast<std::streamsize>(bytes));
-    };
 
-    const size_t p3 = static_cast<size_t>(P) * 3u * sizeof(float);
-    const size_t p4 = static_cast<size_t>(P) * 4u * sizeof(float);
-    const size_t p1 = static_cast<size_t>(P) * sizeof(float);
-    const size_t p45_m = static_cast<size_t>(P) * IGS_SH_REST_VALUES * (fp16_sh_moments_ ? sizeof(uint16_t) : sizeof(float));
-    write_buf(m_means3D_, p3);   write_buf(v_means3D_, p3);
-    write_buf(m_scales_, p3);    write_buf(v_scales_, p3);
-    write_buf(m_rotations_, p4); write_buf(v_rotations_, p4);
-    write_buf(m_opacities_, p1); write_buf(v_opacities_, p1);
-    write_buf(m_sh_dc_, p3);     write_buf(v_sh_dc_, p3);
-    write_buf(m_sh_rest_, p45_m); write_buf(v_sh_rest_, p45_m);
-
-    // Optional appearance or bilateral grid state tags for exact color-compensation resume.
-    if (bilagrid_views_ > 0u && bilagrid_grids_.valid()) {
-        const uint32_t tag_hdr[2] = {kTagBilaGrid, bilagrid_views_};
-        const size_t grid_bytes = static_cast<size_t>(bilagrid_views_) * 16u * 16u * 8u * 12u * sizeof(float);
-        f.write(reinterpret_cast<const char*>(tag_hdr), sizeof(tag_hdr));
-        f.write(reinterpret_cast<const char*>(bilagrid_steps_.data()),
-                static_cast<std::streamsize>(bilagrid_views_ * sizeof(uint32_t)));
-        write_buf(bilagrid_grids_, grid_bytes);
-        write_buf(bilagrid_m_, grid_bytes);
-        write_buf(bilagrid_v_, grid_bytes);
-    } else if (appearance_views_ > 0u && app_params_.valid()) {
-        const uint32_t tag_hdr[2] = {kTagAppear, appearance_views_};
-        const size_t app_bytes = static_cast<size_t>(appearance_views_) * 12u * sizeof(float);
-        f.write(reinterpret_cast<const char*>(tag_hdr), sizeof(tag_hdr));
-        f.write(reinterpret_cast<const char*>(app_steps_.data()),
-                static_cast<std::streamsize>(appearance_views_ * sizeof(uint32_t)));
-        write_buf(app_params_, app_bytes);
-        write_buf(app_m_, app_bytes);
-        write_buf(app_v_, app_bytes);
-    }
-
-    // Raw unbaked trainable scales & opacities (prevents 3D Mip-Splatting double-bake on resume).
-    if (P > 0u && rast_.scales_raw_buf().valid() && rast_.opacities_buf().valid()) {
-        const uint32_t tag_hdr[2] = {kTagRawGeom, P};
-        f.write(reinterpret_cast<const char*>(tag_hdr), sizeof(tag_hdr));
-        write_buf(rast_.scales_raw_buf(), p3);
-        write_buf(rast_.opacities_buf(), p1);
-    }
-
-    // Optional refined train-view poses & principal points (when trained with --opt_poses / --opt_pp).
-    if (opt_poses_views && !opt_poses_views->empty()) {
-        const uint32_t nv = static_cast<uint32_t>(opt_poses_views->size());
-        const uint32_t tag_hdr[2] = {kTagPosesV2, nv};
-        f.write(reinterpret_cast<const char*>(tag_hdr), sizeof(tag_hdr));
-        for (const auto& v : *opt_poses_views) {
-            SavedPoseRecordV2 rec{};
-            rec.id = static_cast<int32_t>(v.id);
-            for (int k = 0; k < 3; ++k) rec.position[k] = v.position[k];
-            for (int k = 0; k < 9; ++k) rec.rotation[k] = v.rotation[k];
-            for (int k = 0; k < 16; ++k) rec.viewmatrix[k] = v.camera.viewmatrix[k];
-            for (int k = 0; k < 3; ++k) rec.campos[k] = v.camera.campos[k];
-            rec.cx_offset_frac = v.camera.cx_offset_frac;
-            rec.cy_offset_frac = v.camera.cy_offset_frac;
-            f.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
+        // Raw unbaked trainable scales & opacities (prevents 3D Mip-Splatting double-bake on resume).
+        if (P > 0u && rast_.scales_raw_buf().valid() && rast_.opacities_buf().valid()) {
+            const uint32_t tag_hdr[2] = {kTagRawGeom, P};
+            f.write(reinterpret_cast<const char*>(tag_hdr), sizeof(tag_hdr));
+            write_buf(rast_.scales_raw_buf(), p3);
+            write_buf(rast_.opacities_buf(), p1);
         }
+
+        // Optional refined train-view poses & principal points (when trained with --opt_poses / --opt_pp).
+        if (opt_poses_views && !opt_poses_views->empty()) {
+            const uint32_t nv = static_cast<uint32_t>(opt_poses_views->size());
+            const uint32_t tag_hdr[2] = {kTagPosesV2, nv};
+            f.write(reinterpret_cast<const char*>(tag_hdr), sizeof(tag_hdr));
+            for (const auto& v : *opt_poses_views) {
+                SavedPoseRecordV2 rec{};
+                rec.id = static_cast<int32_t>(v.id);
+                for (int k = 0; k < 3; ++k) rec.position[k] = v.position[k];
+                for (int k = 0; k < 9; ++k) rec.rotation[k] = v.rotation[k];
+                for (int k = 0; k < 16; ++k) rec.viewmatrix[k] = v.camera.viewmatrix[k];
+                for (int k = 0; k < 3; ++k) rec.campos[k] = v.camera.campos[k];
+                rec.cx_offset_frac = v.camera.cx_offset_frac;
+                rec.cy_offset_frac = v.camera.cy_offset_frac;
+                f.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
+            }
+        }
+
+        // Optional scene identity signature to prevent resuming into a mismatched dataset.
+        if (scene_views && !scene_views->empty()) {
+            const uint32_t tag_hdr[2] = {kTagSceneSig, 1u};
+            SavedSceneSig sig{};
+            sig.num_views = static_cast<uint32_t>(scene_views->size());
+            sig.hash = compute_scene_signature(*scene_views);
+            f.write(reinterpret_cast<const char*>(tag_hdr), sizeof(tag_hdr));
+            f.write(reinterpret_cast<const char*>(&sig), sizeof(sig));
+        }
+
+        f.flush();
+        if (!f) throw std::runtime_error("Failed while writing optimizer state: " + path);
+        f.close();
+        if (!f) throw std::runtime_error("Failed while closing optimizer state: " + path);
+        std::filesystem::rename(tmp_path, target_path);
+    } catch (...) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        throw;
     }
-    if (!f) throw std::runtime_error("Failed while writing optimizer state: " + path);
 }
 
 bool MetalTrainer::load_optimizer_state(
     const std::string& path,
     float* out_compact_box_mult,
     uint32_t* out_sh_degree,
-    std::vector<ColmapView>* out_opt_poses_views) {
+    std::vector<ColmapView>* out_opt_poses_views,
+    const std::vector<ColmapView>* scene_views) {
     flush_async();
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) return false;
-    const std::streamoff total_size = f.tellg();
-    if (total_size < static_cast<std::streamoff>(sizeof(OptimizerCheckpointHeader))) return false;
+    const std::streamoff total_off = f.tellg();
+    if (total_off < static_cast<std::streamoff>(sizeof(OptimizerCheckpointHeader))) return false;
+    const uint64_t total_size = static_cast<uint64_t>(total_off);
     f.seekg(0, std::ios::beg);
 
     OptimizerCheckpointHeader hdr{};
     f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
     if (!f || std::memcmp(hdr.magic, "IGSO", 4) != 0 || hdr.version != 1u) return false;
     const uint32_t P = rast_.gaussian_count();
-    if (hdr.count != P) return false;
+    if (hdr.count != P || hdr.fp16_sh_moments > 1u || hdr.sh_degree > 3u) return false;
 
     const bool saved_fp16 = (hdr.fp16_sh_moments != 0u);
     const size_t p3 = static_cast<size_t>(P) * 3u * sizeof(float);
     const size_t p4 = static_cast<size_t>(P) * 4u * sizeof(float);
     const size_t p1 = static_cast<size_t>(P) * sizeof(float);
     const size_t p45_m = static_cast<size_t>(P) * IGS_SH_REST_VALUES * (saved_fp16 ? sizeof(uint16_t) : sizeof(float));
-    const size_t expected_base = sizeof(hdr) + 2u * (p3 + p3 + p4 + p1 + p3 + p45_m);
-    if (static_cast<uint64_t>(total_size) < expected_base) return false;
+    const uint64_t base_payload = 2ull * (uint64_t(p3) + uint64_t(p3) + uint64_t(p4) +
+                                          uint64_t(p1) + uint64_t(p3) + uint64_t(p45_m));
+    const uint64_t expected_base = sizeof(hdr) + base_payload;
+    if (total_size < expected_base) return false;
 
+    // Stage base optimizer moments without mutating any live state.
+    std::vector<uint8_t> staged_base(static_cast<size_t>(base_payload));
+    if (base_payload > 0u) {
+        f.read(reinterpret_cast<char*>(staged_base.data()), static_cast<std::streamsize>(base_payload));
+        if (!f) return false;
+    }
+
+    // Staged optional sections.
+    bool has_bg = false;
+    std::vector<uint32_t> bg_steps_tmp;
+    std::vector<uint8_t> bg_grids_tmp, bg_m_tmp, bg_v_tmp;
+
+    bool has_app = false;
+    std::vector<uint32_t> app_steps_tmp;
+    std::vector<uint8_t> app_p_tmp, app_m_tmp, app_v_tmp;
+
+    bool has_raw_geom = false;
+    std::vector<uint8_t> raw_scales_tmp, raw_ops_tmp;
+
+    bool has_poses_v1 = false;
+    std::vector<SavedPoseRecord> poses_v1_tmp;
+    bool has_poses_v2 = false;
+    std::vector<SavedPoseRecordV2> poses_v2_tmp;
+
+    auto find_view_in = [](std::vector<ColmapView>& views, size_t hint, int32_t id) -> ColmapView* {
+        if (hint < views.size() && views[hint].id == id) return &views[hint];
+        for (auto& v : views) {
+            if (v.id == id) return &v;
+        }
+        return nullptr;
+    };
+
+    // Validate and stage ALL tagged optional sections before committing anything.
+    uint64_t offset = expected_base;
+    while (offset < total_size) {
+        if (total_size - offset < 8u) return false;  // Truncated tag header.
+        uint32_t tag_hdr[2] = {0u, 0u};
+        f.read(reinterpret_cast<char*>(tag_hdr), sizeof(tag_hdr));
+        if (!f) return false;
+        offset += 8u;
+        const uint32_t tag = tag_hdr[0];
+        const uint32_t count = tag_hdr[1];
+        const uint64_t rem = total_size - offset;
+
+        if (tag == kTagBilaGrid) {
+            constexpr uint64_t per_view = sizeof(uint32_t) + 3ull * 16u * 16u * 8u * 12u * sizeof(float);
+            uint64_t payload = 0u;
+            if (!checked_mul_u64(count, per_view, payload) || rem < payload) return false;
+            if (bilagrid_views_ > 0u && count != bilagrid_views_) return false;
+            if (count == bilagrid_views_ && bilagrid_views_ > 0u) {
+                const size_t grid_bytes = static_cast<size_t>(bilagrid_views_) * 16u * 16u * 8u * 12u * sizeof(float);
+                bg_steps_tmp.resize(bilagrid_views_);
+                bg_grids_tmp.resize(grid_bytes);
+                bg_m_tmp.resize(grid_bytes);
+                bg_v_tmp.resize(grid_bytes);
+                f.read(reinterpret_cast<char*>(bg_steps_tmp.data()),
+                       static_cast<std::streamsize>(bilagrid_views_ * sizeof(uint32_t)));
+                f.read(reinterpret_cast<char*>(bg_grids_tmp.data()), static_cast<std::streamsize>(grid_bytes));
+                f.read(reinterpret_cast<char*>(bg_m_tmp.data()), static_cast<std::streamsize>(grid_bytes));
+                f.read(reinterpret_cast<char*>(bg_v_tmp.data()), static_cast<std::streamsize>(grid_bytes));
+                if (!f) return false;
+                has_bg = true;
+            } else {
+                f.seekg(static_cast<std::streamoff>(payload), std::ios::cur);
+                if (!f) return false;
+            }
+            offset += payload;
+        } else if (tag == kTagAppear) {
+            constexpr uint64_t per_view = sizeof(uint32_t) + 3ull * 12u * sizeof(float);
+            uint64_t payload = 0u;
+            if (!checked_mul_u64(count, per_view, payload) || rem < payload) return false;
+            if (appearance_views_ > 0u && count != appearance_views_) return false;
+            if (count == appearance_views_ && appearance_views_ > 0u) {
+                const size_t app_bytes = static_cast<size_t>(appearance_views_) * 12u * sizeof(float);
+                app_steps_tmp.resize(appearance_views_);
+                app_p_tmp.resize(app_bytes);
+                app_m_tmp.resize(app_bytes);
+                app_v_tmp.resize(app_bytes);
+                f.read(reinterpret_cast<char*>(app_steps_tmp.data()),
+                       static_cast<std::streamsize>(appearance_views_ * sizeof(uint32_t)));
+                f.read(reinterpret_cast<char*>(app_p_tmp.data()), static_cast<std::streamsize>(app_bytes));
+                f.read(reinterpret_cast<char*>(app_m_tmp.data()), static_cast<std::streamsize>(app_bytes));
+                f.read(reinterpret_cast<char*>(app_v_tmp.data()), static_cast<std::streamsize>(app_bytes));
+                if (!f) return false;
+                has_app = true;
+            } else {
+                f.seekg(static_cast<std::streamoff>(payload), std::ios::cur);
+                if (!f) return false;
+            }
+            offset += payload;
+        } else if (tag == kTagRawGeom) {
+            constexpr uint64_t per_splat = 4ull * sizeof(float);
+            uint64_t payload = 0u;
+            if (!checked_mul_u64(count, per_splat, payload) || rem < payload) return false;
+            if (count != P) return false;
+            if (P > 0u) {
+                if (!rast_.scales_raw_buf().valid() || rast_.scales_raw_buf().size_bytes() < p3 ||
+                    !rast_.opacities_buf().valid() || rast_.opacities_buf().size_bytes() < p1) {
+                    return false;
+                }
+                raw_scales_tmp.resize(p3);
+                raw_ops_tmp.resize(p1);
+                f.read(reinterpret_cast<char*>(raw_scales_tmp.data()), static_cast<std::streamsize>(p3));
+                f.read(reinterpret_cast<char*>(raw_ops_tmp.data()), static_cast<std::streamsize>(p1));
+                if (!f) return false;
+                has_raw_geom = true;
+            }
+            offset += payload;
+        } else if (tag == kTagPoses) {
+            uint64_t payload = 0u;
+            if (!checked_mul_u64(count, sizeof(SavedPoseRecord), payload) || rem < payload) return false;
+            if (out_opt_poses_views && !out_opt_poses_views->empty()) {
+                if (count != out_opt_poses_views->size()) return false;
+                poses_v1_tmp.resize(count);
+                f.read(reinterpret_cast<char*>(poses_v1_tmp.data()), static_cast<std::streamsize>(payload));
+                if (!f) return false;
+                for (size_t i = 0; i < poses_v1_tmp.size(); ++i) {
+                    if (!find_view_in(*out_opt_poses_views, i, poses_v1_tmp[i].id)) return false;
+                }
+                has_poses_v1 = true;
+            } else {
+                f.seekg(static_cast<std::streamoff>(payload), std::ios::cur);
+                if (!f) return false;
+            }
+            offset += payload;
+        } else if (tag == kTagPosesV2) {
+            uint64_t payload = 0u;
+            if (!checked_mul_u64(count, sizeof(SavedPoseRecordV2), payload) || rem < payload) return false;
+            if (out_opt_poses_views && !out_opt_poses_views->empty()) {
+                if (count != out_opt_poses_views->size()) return false;
+                poses_v2_tmp.resize(count);
+                f.read(reinterpret_cast<char*>(poses_v2_tmp.data()), static_cast<std::streamsize>(payload));
+                if (!f) return false;
+                for (size_t i = 0; i < poses_v2_tmp.size(); ++i) {
+                    if (!find_view_in(*out_opt_poses_views, i, poses_v2_tmp[i].id)) return false;
+                }
+                has_poses_v2 = true;
+            } else {
+                f.seekg(static_cast<std::streamoff>(payload), std::ios::cur);
+                if (!f) return false;
+            }
+            offset += payload;
+        } else if (tag == kTagSceneSig) {
+            if (count != 1u || rem < sizeof(SavedSceneSig)) return false;
+            SavedSceneSig sig{};
+            f.read(reinterpret_cast<char*>(&sig), sizeof(sig));
+            if (!f) return false;
+            if (scene_views && !scene_views->empty()) {
+                if (sig.num_views != static_cast<uint32_t>(scene_views->size()) ||
+                    sig.hash != compute_scene_signature(*scene_views)) {
+                    return false;
+                }
+            }
+            offset += sizeof(SavedSceneSig);
+        } else {
+            return false;  // Reject unknown/corrupt trailing tag.
+        }
+    }
+    if (offset != total_size) return false;
+
+    // Commit phase: all sections validated and staged in memory.
     fp16_sh_moments_ = saved_fp16;
     reset_optimizer();
     step_ = hdr.step;
 
-    auto read_buf = [&](MetalBuffer& buf, size_t bytes) -> bool {
-        if (bytes == 0u) return true;
-        if (!buf.valid() || buf.size_bytes() < bytes) return false;
-        f.read(static_cast<char*>(buf.data()), static_cast<std::streamsize>(bytes));
-        return static_cast<bool>(f);
+    size_t base_cursor = 0u;
+    auto copy_base = [&](MetalBuffer& buf, size_t bytes) {
+        if (bytes == 0u) return;
+        std::memcpy(buf.data(), staged_base.data() + base_cursor, bytes);
+        base_cursor += bytes;
     };
-    auto skip_bytes = [&](size_t bytes) -> bool {
-        f.seekg(static_cast<std::streamoff>(bytes), std::ios::cur);
-        return static_cast<bool>(f);
-    };
-    if (!read_buf(m_means3D_, p3) || !read_buf(v_means3D_, p3) ||
-        !read_buf(m_scales_, p3) || !read_buf(v_scales_, p3) ||
-        !read_buf(m_rotations_, p4) || !read_buf(v_rotations_, p4) ||
-        !read_buf(m_opacities_, p1) || !read_buf(v_opacities_, p1) ||
-        !read_buf(m_sh_dc_, p3) || !read_buf(v_sh_dc_, p3) ||
-        !read_buf(m_sh_rest_, p45_m) || !read_buf(v_sh_rest_, p45_m)) {
-        reset_optimizer();
-        return false;
+    copy_base(m_means3D_, p3);    copy_base(v_means3D_, p3);
+    copy_base(m_scales_, p3);     copy_base(v_scales_, p3);
+    copy_base(m_rotations_, p4);  copy_base(v_rotations_, p4);
+    copy_base(m_opacities_, p1);  copy_base(v_opacities_, p1);
+    copy_base(m_sh_dc_, p3);      copy_base(v_sh_dc_, p3);
+    copy_base(m_sh_rest_, p45_m); copy_base(v_sh_rest_, p45_m);
+
+    if (has_bg) {
+        bilagrid_steps_ = std::move(bg_steps_tmp);
+        std::memcpy(bilagrid_grids_.data(), bg_grids_tmp.data(), bg_grids_tmp.size());
+        std::memcpy(bilagrid_m_.data(), bg_m_tmp.data(), bg_m_tmp.size());
+        std::memcpy(bilagrid_v_.data(), bg_v_tmp.data(), bg_v_tmp.size());
     }
-
-    // Parse all tagged optional sections (IGSB, IGSA, IGSR, IGSP) sequentially until EOF.
-    while (f.tellg() >= 0 && static_cast<uint64_t>(total_size) >= static_cast<uint64_t>(f.tellg()) + 8u) {
-        uint32_t tag_hdr[2] = {0u, 0u};
-        f.read(reinterpret_cast<char*>(tag_hdr), sizeof(tag_hdr));
-        if (!f) break;
-        const uint32_t tag = tag_hdr[0];
-        const uint32_t count = tag_hdr[1];
-        const uint64_t rem = (f.tellg() >= 0) ? (static_cast<uint64_t>(total_size) - static_cast<uint64_t>(f.tellg())) : 0u;
-
-        if (tag == kTagBilaGrid) {
-            const uint64_t payload = static_cast<uint64_t>(count) *
-                (sizeof(uint32_t) + 3ull * 16u * 16u * 8u * 12u * sizeof(float));
-            if (rem < payload) break;
-            if (count == bilagrid_views_ && bilagrid_views_ > 0u) {
-                const size_t grid_bytes = static_cast<size_t>(bilagrid_views_) * 16u * 16u * 8u * 12u * sizeof(float);
-                std::vector<uint32_t> tmp_steps(bilagrid_views_);
-                f.read(reinterpret_cast<char*>(tmp_steps.data()),
-                       static_cast<std::streamsize>(bilagrid_views_ * sizeof(uint32_t)));
-                if (f && read_buf(bilagrid_grids_, grid_bytes) && read_buf(bilagrid_m_, grid_bytes) && read_buf(bilagrid_v_, grid_bytes)) {
-                    bilagrid_steps_ = std::move(tmp_steps);
-                } else {
-                    break;
-                }
-            } else {
-                if (!skip_bytes(static_cast<size_t>(payload))) break;
-            }
-        } else if (tag == kTagAppear) {
-            const uint64_t payload = static_cast<uint64_t>(count) *
-                (sizeof(uint32_t) + 3ull * 12u * sizeof(float));
-            if (rem < payload) break;
-            if (count == appearance_views_ && appearance_views_ > 0u) {
-                const size_t app_bytes = static_cast<size_t>(appearance_views_) * 12u * sizeof(float);
-                std::vector<uint32_t> tmp_steps(appearance_views_);
-                f.read(reinterpret_cast<char*>(tmp_steps.data()),
-                       static_cast<std::streamsize>(appearance_views_ * sizeof(uint32_t)));
-                if (f && read_buf(app_params_, app_bytes) && read_buf(app_m_, app_bytes) && read_buf(app_v_, app_bytes)) {
-                    app_steps_ = std::move(tmp_steps);
-                } else {
-                    break;
-                }
-            } else {
-                if (!skip_bytes(static_cast<size_t>(payload))) break;
-            }
-        } else if (tag == kTagRawGeom) {
-            const uint64_t payload = static_cast<uint64_t>(count) * 4ull * sizeof(float);
-            if (rem < payload) break;
-            if (count == P && rast_.scales_raw_buf().valid() && rast_.opacities_buf().valid()) {
-                if (!read_buf(rast_.scales_raw_buf(), p3) || !read_buf(rast_.opacities_buf(), p1)) {
-                    break;
-                }
-            } else {
-                if (!skip_bytes(static_cast<size_t>(payload))) break;
-            }
-        } else if (tag == kTagPoses) {
-            const uint64_t payload = static_cast<uint64_t>(count) * sizeof(SavedPoseRecord);
-            if (rem < payload) break;
-            if (out_opt_poses_views && !out_opt_poses_views->empty()) {
-                std::vector<SavedPoseRecord> recs(count);
-                f.read(reinterpret_cast<char*>(recs.data()), static_cast<std::streamsize>(payload));
-                if (!f) break;
-                for (size_t i = 0; i < recs.size(); ++i) {
-                    const auto& rec = recs[i];
-                    ColmapView* dst = nullptr;
-                    if (i < out_opt_poses_views->size() && (*out_opt_poses_views)[i].id == rec.id) {
-                        dst = &(*out_opt_poses_views)[i];
-                    } else {
-                        for (auto& v : *out_opt_poses_views) {
-                            if (v.id == rec.id) { dst = &v; break; }
-                        }
-                    }
-                    if (!dst) continue;
-                    for (int k = 0; k < 3; ++k) dst->position[k] = rec.position[k];
-                    for (int k = 0; k < 9; ++k) dst->rotation[k] = rec.rotation[k];
-                    for (int k = 0; k < 16; ++k) dst->camera.viewmatrix[k] = rec.viewmatrix[k];
-                    for (int k = 0; k < 3; ++k) dst->camera.campos[k] = rec.campos[k];
-                }
-            } else {
-                if (!skip_bytes(static_cast<size_t>(payload))) break;
-            }
-        } else if (tag == kTagPosesV2) {
-            const uint64_t payload = static_cast<uint64_t>(count) * sizeof(SavedPoseRecordV2);
-            if (rem < payload) break;
-            if (out_opt_poses_views && !out_opt_poses_views->empty()) {
-                std::vector<SavedPoseRecordV2> recs(count);
-                f.read(reinterpret_cast<char*>(recs.data()), static_cast<std::streamsize>(payload));
-                if (!f) break;
-                for (size_t i = 0; i < recs.size(); ++i) {
-                    const auto& rec = recs[i];
-                    ColmapView* dst = nullptr;
-                    if (i < out_opt_poses_views->size() && (*out_opt_poses_views)[i].id == rec.id) {
-                        dst = &(*out_opt_poses_views)[i];
-                    } else {
-                        for (auto& v : *out_opt_poses_views) {
-                            if (v.id == rec.id) { dst = &v; break; }
-                        }
-                    }
-                    if (!dst) continue;
-                    for (int k = 0; k < 3; ++k) dst->position[k] = rec.position[k];
-                    for (int k = 0; k < 9; ++k) dst->rotation[k] = rec.rotation[k];
-                    for (int k = 0; k < 16; ++k) dst->camera.viewmatrix[k] = rec.viewmatrix[k];
-                    for (int k = 0; k < 3; ++k) dst->camera.campos[k] = rec.campos[k];
-                    if (std::isfinite(rec.cx_offset_frac)) dst->camera.cx_offset_frac = rec.cx_offset_frac;
-                    if (std::isfinite(rec.cy_offset_frac)) dst->camera.cy_offset_frac = rec.cy_offset_frac;
-                }
-            } else {
-                if (!skip_bytes(static_cast<size_t>(payload))) break;
-            }
-        } else {
-            break;  // Unknown trailing tag; leave loaded base state intact.
+    if (has_app) {
+        app_steps_ = std::move(app_steps_tmp);
+        std::memcpy(app_params_.data(), app_p_tmp.data(), app_p_tmp.size());
+        std::memcpy(app_m_.data(), app_m_tmp.data(), app_m_tmp.size());
+        std::memcpy(app_v_.data(), app_v_tmp.data(), app_v_tmp.size());
+    }
+    if (has_raw_geom) {
+        std::memcpy(rast_.scales_raw_buf().data(), raw_scales_tmp.data(), raw_scales_tmp.size());
+        std::memcpy(rast_.opacities_buf().data(), raw_ops_tmp.data(), raw_ops_tmp.size());
+    }
+    if (has_poses_v1) {
+        for (size_t i = 0; i < poses_v1_tmp.size(); ++i) {
+            const auto& rec = poses_v1_tmp[i];
+            ColmapView* dst = find_view_in(*out_opt_poses_views, i, rec.id);
+            for (int k = 0; k < 3; ++k) dst->position[k] = rec.position[k];
+            for (int k = 0; k < 9; ++k) dst->rotation[k] = rec.rotation[k];
+            for (int k = 0; k < 16; ++k) dst->camera.viewmatrix[k] = rec.viewmatrix[k];
+            for (int k = 0; k < 3; ++k) dst->camera.campos[k] = rec.campos[k];
+        }
+    }
+    if (has_poses_v2) {
+        for (size_t i = 0; i < poses_v2_tmp.size(); ++i) {
+            const auto& rec = poses_v2_tmp[i];
+            ColmapView* dst = find_view_in(*out_opt_poses_views, i, rec.id);
+            for (int k = 0; k < 3; ++k) dst->position[k] = rec.position[k];
+            for (int k = 0; k < 9; ++k) dst->rotation[k] = rec.rotation[k];
+            for (int k = 0; k < 16; ++k) dst->camera.viewmatrix[k] = rec.viewmatrix[k];
+            for (int k = 0; k < 3; ++k) dst->camera.campos[k] = rec.campos[k];
+            if (std::isfinite(rec.cx_offset_frac)) dst->camera.cx_offset_frac = rec.cx_offset_frac;
+            if (std::isfinite(rec.cy_offset_frac)) dst->camera.cy_offset_frac = rec.cy_offset_frac;
         }
     }
 

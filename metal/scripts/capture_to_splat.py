@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -180,12 +181,43 @@ def frame_sharpness_laplacian(img_path: Path) -> float:
     return float(np.var(lap))
 
 
+_SFM_WORK_MARKER = ".instantgs_sfm_work"
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    """Returns True if resolved paths are equal or one is nested inside the other."""
+    ra = a.resolve()
+    rb = b.resolve()
+    return ra == rb or ra in rb.parents or rb in ra.parents
+
+
+def _validate_owned_or_empty_dir(work_dir: Path) -> None:
+    """Refuses to overwrite or delete a pre-existing directory not owned by staging."""
+    if not work_dir.exists() and not work_dir.is_symlink():
+        return
+    if work_dir.is_symlink() or not work_dir.is_dir():
+        raise ValueError(
+            f"Refusing to delete unowned existing path {work_dir}. Choose a fresh output directory."
+        )
+    if (work_dir / _SFM_WORK_MARKER).is_file():
+        return
+    if any(work_dir.iterdir()):
+        raise ValueError(
+            f"Refusing to delete unowned existing directory {work_dir}. Choose a fresh output directory."
+        )
+
+
 def extract_sharp_video_frames(video_path: Path, out_dir: Path, fps: float = 2.0, max_frames: int = 150) -> Path:
     """Extracts candidate frames with ffmpeg and keeps the sharpest frame per temporal bin."""
     ffmpeg = find_ffmpeg()
     raw_dir = out_dir / "_video_raw_frames"
     work_dir = out_dir / "video_frames"
     img_dir = work_dir / "images"
+    if _paths_overlap(video_path, raw_dir) or _paths_overlap(video_path, work_dir):
+        raise ValueError(
+            f"Output staging directory under {out_dir} overlaps input video {video_path}. "
+            "Choose an output directory outside the input."
+        )
     for d in (raw_dir, img_dir):
         if d.exists():
             shutil.rmtree(d)
@@ -298,133 +330,157 @@ def prepare_unposed_images(
     if len(imgs) < 2:
         raise RuntimeError(f"Need at least 2 images for pose estimation; found {len(imgs)} in {src}")
 
-    work_dir = out_dir / "sfm_work"
-    img_dir = work_dir / "images"
-    dep_dir = work_dir / "depths"
-    if work_dir.exists():
-        shutil.rmtree(work_dir)
-    img_dir.mkdir(parents=True, exist_ok=True)
-
-    # First stage/convert so sharpness scoring works even for HEIC/HEIF.
-    # Enforce unique lowercased stems across all extensions so COLMAP loader and
-    # neural/Plinth depth maps (<stem>.npy) never collide for mixed-format inputs.
-    heic_extract = find_heic_extract_binary()
     search_dir = (src / "images") if (src / "images").is_dir() else src
-    has_heic_or_sidecar = any(p.suffix.lower() in {".heic", ".heif"} for p in imgs)
-    if not has_heic_or_sidecar and search_dir.is_dir():
-        for sp in search_dir.iterdir():
-            low = sp.name.lower()
-            if _is_plinth_sidecar_depth(low) or low.endswith("_gravity.txt"):
-                has_heic_or_sidecar = True
-                break
+    work_dir = out_dir / "sfm_work"
+    if _paths_overlap(work_dir, src) or _paths_overlap(work_dir, search_dir):
+        raise ValueError(
+            f"Output staging directory {work_dir} overlaps input photos in {src}. "
+            "Choose an output directory outside the source photos."
+        )
+    for p in imgs:
+        if _paths_overlap(work_dir, p) or _paths_overlap(work_dir, p.parent):
+            raise ValueError(
+                f"Output staging directory {work_dir} overlaps input photo {p}. "
+                "Choose an output directory outside the source photos."
+            )
+    _validate_owned_or_empty_dir(work_dir)
 
-    staged: list[Path] = []
-    used_stems: set[str] = set()
-    batch_entries: list[dict[str, object]] = []
-    for idx, p in enumerate(imgs):
-        ext = p.suffix.lower()
-        stem = p.stem
-        target_ext = ext if ext in {".jpg", ".jpeg", ".png"} else ".jpg"
-        cand_stem = stem
-        if cand_stem.lower() in used_stems:
-            cand_stem = f"{stem}_{idx:04d}"
-            suffix_n = 1
-            while cand_stem.lower() in used_stems:
-                cand_stem = f"{stem}_{idx:04d}_{suffix_n}"
-                suffix_n += 1
-        used_stems.add(cand_stem.lower())
-        dst = img_dir / f"{cand_stem}{target_ext}"
-        if heic_extract and has_heic_or_sidecar:
-            dep_dir.mkdir(parents=True, exist_ok=True)
-            skip_img = ext in {".jpg", ".jpeg", ".png"}
-            if skip_img:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=".sfm_work_stage_", dir=out_dir))
+    img_dir = stage_dir / "images"
+    dep_dir = stage_dir / "depths"
+    try:
+        (stage_dir / _SFM_WORK_MARKER).write_text("instantgs\n")
+        img_dir.mkdir(parents=True, exist_ok=True)
+
+        # First stage/convert so sharpness scoring works even for HEIC/HEIF.
+        # Enforce unique lowercased stems across all extensions so COLMAP loader and
+        # neural/Plinth depth maps (<stem>.npy) never collide for mixed-format inputs.
+        heic_extract = find_heic_extract_binary()
+        has_heic_or_sidecar = any(p.suffix.lower() in {".heic", ".heif"} for p in imgs)
+        if not has_heic_or_sidecar and search_dir.is_dir():
+            for sp in search_dir.iterdir():
+                low = sp.name.lower()
+                if _is_plinth_sidecar_depth(low) or low.endswith("_gravity.txt"):
+                    has_heic_or_sidecar = True
+                    break
+
+        staged: list[Path] = []
+        used_stems: set[str] = set()
+        batch_entries: list[dict[str, object]] = []
+        for idx, p in enumerate(imgs):
+            ext = p.suffix.lower()
+            stem = p.stem
+            target_ext = ext if ext in {".jpg", ".jpeg", ".png"} else ".jpg"
+            cand_stem = stem
+            if cand_stem.lower() in used_stems:
+                cand_stem = f"{stem}_{idx:04d}"
+                suffix_n = 1
+                while cand_stem.lower() in used_stems:
+                    cand_stem = f"{stem}_{idx:04d}_{suffix_n}"
+                    suffix_n += 1
+            used_stems.add(cand_stem.lower())
+            dst = img_dir / f"{cand_stem}{target_ext}"
+            if heic_extract and has_heic_or_sidecar:
+                dep_dir.mkdir(parents=True, exist_ok=True)
+                skip_img = ext in {".jpg", ".jpeg", ".png"}
+                if skip_img:
+                    try:
+                        os.symlink(p.resolve(), dst)
+                    except OSError:
+                        shutil.copy2(p, dst)
+                batch_entries.append({
+                    # Keep logical (non-resolved) path so sibling sidecars (<stem>_depth.TIF / _gravity.TXT)
+                    # are discovered even when the input directory contains symlinked photos.
+                    "src": os.path.abspath(str(p)),
+                    "dst_image": str(dst),
+                    "dst_depth": str(dep_dir / f"{cand_stem}.npy"),
+                    "stem": cand_stem,
+                    "skip_image_write": skip_img,
+                })
+            elif ext in {".jpg", ".jpeg", ".png"}:
                 try:
                     os.symlink(p.resolve(), dst)
                 except OSError:
                     shutil.copy2(p, dst)
-            batch_entries.append({
-                # Keep logical (non-resolved) path so sibling sidecars (<stem>_depth.TIF / _gravity.TXT)
-                # are discovered even when the input directory contains symlinked photos.
-                "src": os.path.abspath(str(p)),
-                "dst_image": str(dst),
-                "dst_depth": str(dep_dir / f"{cand_stem}.npy"),
-                "stem": cand_stem,
-                "skip_image_write": skip_img,
-            })
-        elif ext in {".jpg", ".jpeg", ".png"}:
+            else:
+                _convert_image_to_jpeg(p, dst)
+            staged.append(dst)
+
+        if batch_entries and heic_extract:
+            manifest_path = stage_dir / "_heic_manifest.json"
+            meta_out = stage_dir / "plinth_meta.json"
+            manifest_path.write_text(json.dumps(batch_entries))
             try:
-                os.symlink(p.resolve(), dst)
-            except OSError:
-                shutil.copy2(p, dst)
-        else:
-            _convert_image_to_jpeg(p, dst)
-        staged.append(dst)
+                subprocess.check_call([
+                    str(heic_extract),
+                    "--batch-manifest", str(manifest_path),
+                    "--out-meta", str(meta_out),
+                ])
+            finally:
+                manifest_path.unlink(missing_ok=True)
+            if dep_dir.is_dir() and not any(dep_dir.glob("*.npy")):
+                shutil.rmtree(dep_dir, ignore_errors=True)
+            if meta_out.is_file():
+                try:
+                    pm = json.loads(meta_out.read_text())
+                    if pm.get("has_depth") or pm.get("has_gravity"):
+                        print(
+                            f"[capture_to_splat] Extracted Plinth HEIC metadata: "
+                            f"{pm.get('depth_count', 0)} depth ({pm.get('metric_depth_count', 0)} metric), "
+                            f"{pm.get('gravity_count', 0)} gravity"
+                        )
+                except Exception:
+                    pass
 
-    if batch_entries and heic_extract:
-        manifest_path = work_dir / "_heic_manifest.json"
-        meta_out = work_dir / "plinth_meta.json"
-        manifest_path.write_text(json.dumps(batch_entries))
-        try:
-            subprocess.check_call([
-                str(heic_extract),
-                "--batch-manifest", str(manifest_path),
-                "--out-meta", str(meta_out),
-            ])
-        finally:
-            manifest_path.unlink(missing_ok=True)
-        if dep_dir.is_dir() and not any(dep_dir.glob("*.npy")):
-            shutil.rmtree(dep_dir, ignore_errors=True)
-        if meta_out.is_file():
-            try:
-                pm = json.loads(meta_out.read_text())
-                if pm.get("has_depth") or pm.get("has_gravity"):
-                    print(
-                        f"[capture_to_splat] Extracted Plinth HEIC metadata: "
-                        f"{pm.get('depth_count', 0)} depth ({pm.get('metric_depth_count', 0)} metric), "
-                        f"{pm.get('gravity_count', 0)} gravity"
-                    )
-            except Exception:
-                pass
+        if blur_filter and len(staged) > 4:
+            scores = [frame_sharpness_laplacian(p) for p in staged]
+            sorted_scores = sorted(scores)
+            median = sorted_scores[len(sorted_scores) // 2]
+            thresh = 0.35 * median
+            kept = [p for p, sc in zip(staged, scores) if sc >= thresh]
+            min_keep = max(2, len(staged) // 2)
+            if len(kept) < min_keep:
+                order = sorted(range(len(staged)), key=lambda i: scores[i], reverse=True)[:min_keep]
+                keep_set = {staged[i] for i in order}
+            else:
+                keep_set = set(kept)
+            dropped = 0
+            for p in staged:
+                if p not in keep_set:
+                    p.unlink(missing_ok=True)
+                    (dep_dir / f"{p.stem}.npy").unlink(missing_ok=True)
+                    dropped += 1
+            staged = [p for p in staged if p in keep_set]
+            if dropped > 0:
+                print(f"[capture_to_splat] Blur filter dropped {dropped} blurry images ({len(staged)} kept)")
 
-    if blur_filter and len(staged) > 4:
-        scores = [frame_sharpness_laplacian(p) for p in staged]
-        sorted_scores = sorted(scores)
-        median = sorted_scores[len(sorted_scores) // 2]
-        thresh = 0.35 * median
-        kept = [p for p, sc in zip(staged, scores) if sc >= thresh]
-        min_keep = max(2, len(staged) // 2)
-        if len(kept) < min_keep:
-            order = sorted(range(len(staged)), key=lambda i: scores[i], reverse=True)[:min_keep]
-            keep_set = {staged[i] for i in order}
-        else:
-            keep_set = set(kept)
-        dropped = 0
-        for p in staged:
-            if p not in keep_set:
-                p.unlink(missing_ok=True)
-                (dep_dir / f"{p.stem}.npy").unlink(missing_ok=True)
-                dropped += 1
-        staged = [p for p in staged if p in keep_set]
-        if dropped > 0:
-            print(f"[capture_to_splat] Blur filter dropped {dropped} blurry images ({len(staged)} kept)")
+        max_f = int(max_frames)
+        if max_f > 0 and len(staged) > max_f:
+            selected: list[Path] = []
+            n = len(staged)
+            for b in range(max_f):
+                lo = (b * n) // max_f
+                hi = max(lo + 1, ((b + 1) * n) // max_f)
+                best = max(staged[lo:hi], key=frame_sharpness_laplacian)
+                selected.append(best)
+            keep_set = set(selected)
+            for p in staged:
+                if p not in keep_set:
+                    p.unlink(missing_ok=True)
+                    (dep_dir / f"{p.stem}.npy").unlink(missing_ok=True)
+            staged = selected
 
-    max_f = int(max_frames)
-    if max_f > 0 and len(staged) > max_f:
-        selected: list[Path] = []
-        n = len(staged)
-        for b in range(max_f):
-            lo = (b * n) // max_f
-            hi = max(lo + 1, ((b + 1) * n) // max_f)
-            best = max(staged[lo:hi], key=frame_sharpness_laplacian)
-            selected.append(best)
-        keep_set = set(selected)
-        for p in staged:
-            if p not in keep_set:
-                p.unlink(missing_ok=True)
-                (dep_dir / f"{p.stem}.npy").unlink(missing_ok=True)
-        staged = selected
+        # Re-validate right before swap so we never clobber an unowned dir.
+        _validate_owned_or_empty_dir(work_dir)
+        if work_dir.exists():
+            shutil.rmtree(work_dir)
+        stage_dir.rename(work_dir)
+    except BaseException:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
 
-    print(f"[capture_to_splat] Staged {len(staged)} unposed images -> {img_dir}")
+    print(f"[capture_to_splat] Staged {len(staged)} unposed images -> {work_dir / 'images'}")
     return work_dir, len(staged)
 
 
@@ -2520,6 +2576,9 @@ def generate_monocular_depths(
             config_matches = False
 
     if not config_matches:
+        # Invalidate manifest before removing or replacing any cached depth map so an
+        # interrupted run can never leave stale config metadata pointing at partial files.
+        manifest_path.unlink(missing_ok=True)
         for stale in list(dep_dir.rglob("*.npy")):
             stale.unlink(missing_ok=True)
 
@@ -2568,6 +2627,10 @@ def generate_monocular_depths(
             _commit_manifest()
         print(f"[capture_to_splat] Reusing {len(image_paths)} cached DA3 disparity maps in {dep_dir}")
         return dep_dir
+
+    # Invalidate manifest before generating replacement depth maps so an interrupted
+    # run with a different model cannot mix results across cache hits.
+    manifest_path.unlink(missing_ok=True)
 
     if backend_fn is not None:
         backend_fn(missing, dep_dir)

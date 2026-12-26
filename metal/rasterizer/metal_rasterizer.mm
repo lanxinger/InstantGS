@@ -140,6 +140,7 @@ void MetalRasterizer::flush_pending_texture() const {
     MetalContext::wait_completed(cb);
     uint32_t total_pairs = 0u;
     const bool overflow = read_indirect_overflow(total_pairs);
+    last_texture_overflow_ = overflow;
     const_cast<MetalRasterizer*>(this)->record_indirect_pairs(total_pairs);
     if (overflow && !indirect_cap_forced_) {
         const_cast<MetalRasterizer*>(this)->ensure_indirect_pair_capacity(
@@ -149,6 +150,7 @@ void MetalRasterizer::flush_pending_texture() const {
 
 void MetalRasterizer::set_gaussian_count(uint32_t count) {
     flush_pending_texture();
+    ++forward_generation_;
     count_ = count;
     if (count == 0u) return;
     void* dev = ctx_.mtl_device();
@@ -214,8 +216,13 @@ void MetalRasterizer::compute_3d_filter(
     has_filter_3d_ = true;
 }
 
+void MetalRasterizer::clear() {
+    upload_gaussians(GaussianScene{});
+}
+
 void MetalRasterizer::upload_gaussians(const GaussianScene& scene) {
     flush_pending_texture();
+    ++forward_generation_;
     count_ = scene.count;
     sh_degree_ = scene.sh_degree;
     compact_box_mult_ = scene.compact_box_mult;
@@ -225,10 +232,19 @@ void MetalRasterizer::upload_gaussians(const GaussianScene& scene) {
         compact_geom_ = MetalBuffer{};
         has_opacity_linear_ = false;
         opacity_linear_ = MetalBuffer{};
+        means3D_ = MetalBuffer{};
+        scales_raw_ = MetalBuffer{};
+        rotations_ = MetalBuffer{};
+        opacities_ = MetalBuffer{};
+        sh_dc_ = MetalBuffer{};
         sh_rest_f_ = MetalBuffer{};
         sh_rest_q_ = MetalBuffer{};
+        filter_3d_var_ = MetalBuffer{};
         sh_rest_is_float_ = false;
+        last_pairs_ = 0u;
         last_sorted_vals_ = nullptr;
+        last_fwd_used_slices_ = false;
+        last_fwd_out_chw_ = nullptr;
         return;
     }
 
@@ -297,6 +313,7 @@ void MetalRasterizer::bind_external_gaussians(
     const ExternalBufferRef& opacities,
     const ExternalBufferRef& sh_dc,
     const ExternalBufferRef& sh_rest_f) {
+    ++forward_generation_;
     compact_fp16_ = false;
     compact_geom_ = MetalBuffer{};
     has_opacity_linear_ = false;
@@ -861,6 +878,7 @@ void MetalRasterizer::encode_training_prepare_and_bin_indirect(
     if (compact_fp16_) {
         throw std::runtime_error("MetalRasterizer: training requires FP32 layout; call disable_compact_fp16() first");
     }
+    ++forward_generation_;
     void* dev = ctx_.mtl_device();
     const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
     const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
@@ -1255,6 +1273,7 @@ RenderTimings MetalRasterizer::render_to_buffer(
     float scale_modifier,
     std::vector<float>& out_chw,
     bool profile_stages) {
+    ++forward_generation_;
     RenderTimings timings{};
     const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
     const size_t out_floats = pixels * 3u;
@@ -1461,6 +1480,7 @@ RenderTimings MetalRasterizer::render_to_texture(
     void* mtl_texture,
     uint64_t* out_signal_value) {
     flush_pending_texture();
+    ++forward_generation_;
     RenderTimings timings{};
     const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
     const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
@@ -1591,6 +1611,7 @@ RenderTimings MetalRasterizer::render_depth_to_texture(
     void* mtl_texture,
     uint64_t* out_signal_value) {
     flush_pending_texture();
+    ++forward_generation_;
     RenderTimings timings{};
     const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
     const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
@@ -1743,6 +1764,7 @@ void* MetalRasterizer::forward_training_prepare_submit_async(
     if (compact_fp16_) {
         throw std::runtime_error("MetalRasterizer: training requires FP32 layout; call disable_compact_fp16() first");
     }
+    ++forward_generation_;
     if (count_ == 0u) return nullptr;
     const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
     const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
@@ -1831,6 +1853,7 @@ uint32_t MetalRasterizer::forward_training_prepare(
         void* cb1 = forward_training_prepare_submit_async(cam, width, height, scale_modifier);
         return forward_training_prepare_finish_async(cb1, width, height, out_chw_buf, timings);
     }
+    ++forward_generation_;
 
     void* dev = ctx_.mtl_device();
     const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
@@ -2214,6 +2237,7 @@ RenderTimings MetalRasterizer::render_temporal_to_textures(
     void* out_motion_tex,
     uint64_t* out_signal_value) {
     flush_pending_texture();
+    ++forward_generation_;
     RenderTimings timings{};
     const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
     const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
@@ -2359,6 +2383,7 @@ RenderTimings MetalRasterizer::forward_training(
     if (compact_fp16_) {
         throw std::runtime_error("MetalRasterizer: training requires FP32 layout; call disable_compact_fp16() first");
     }
+    ++forward_generation_;
     RenderTimings timings{};
     forward_training_prepare(cam, width, height, scale_modifier, out_chw_buf, &timings, profile_stages);
 
