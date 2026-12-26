@@ -338,6 +338,52 @@ struct PlinthToolbarButtonStyle: ButtonStyle {
     }
 }
 
+struct PlinthToolbarToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        PlinthToolbarToggleBody(configuration: configuration)
+    }
+
+    private struct PlinthToolbarToggleBody: View {
+        let configuration: ToggleStyle.Configuration
+        @Environment(\.isEnabled) private var isEnabled
+        @State private var isHovered = false
+
+        var body: some View {
+            let isOn = configuration.isOn
+            Button {
+                configuration.isOn.toggle()
+            } label: {
+                configuration.label
+                    .font(PlinthDesign.bodyFont(11))
+                    .foregroundStyle(isOn ? Color.white : PlinthDesign.text)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background {
+                        RoundedRectangle(cornerRadius: PlinthDesign.smallCornerRadius, style: .continuous)
+                            .fill(
+                                isOn
+                                    ? PlinthDesign.purple.opacity(isHovered ? 0.92 : 1.0)
+                                    : (isHovered && isEnabled ? PlinthDesign.purple.opacity(0.12) : PlinthDesign.surface.opacity(0.55))
+                            )
+                    }
+                    .overlay {
+                        if !isOn {
+                            RoundedRectangle(cornerRadius: PlinthDesign.smallCornerRadius, style: .continuous)
+                                .strokeBorder(PlinthDesign.separator.opacity(0.65), lineWidth: 0.75)
+                        }
+                    }
+                    .opacity(isEnabled ? 1.0 : 0.45)
+                    .contentShape(RoundedRectangle(cornerRadius: PlinthDesign.smallCornerRadius, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(isOn ? "On" : "Off")
+            .accessibilityAddTraits(isOn ? .isSelected : [])
+            .accessibilityRemoveTraits(isOn ? [] : .isSelected)
+            .onHover { isHovered = $0 }
+        }
+    }
+}
+
 struct PlinthIconButtonStyle: ButtonStyle {
     var size: CGFloat = 26
 

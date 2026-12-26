@@ -203,11 +203,10 @@ struct ConsoleLogDrawer: View {
                 Spacer()
                 Button("Clear") { vm.logs.removeAll() }
                     .buttonStyle(PlinthToolbarButtonStyle())
-                Button {
+                Button("Close Console", systemImage: "xmark") {
                     vm.showLogDrawer = false
-                } label: {
-                    Image(systemName: "xmark")
                 }
+                .labelStyle(.iconOnly)
                 .buttonStyle(PlinthIconButtonStyle(size: 22))
             }
             .padding(.horizontal, 12)

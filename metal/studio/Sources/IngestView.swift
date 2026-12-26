@@ -188,16 +188,12 @@ struct PhotoArea: View {
                 }
 
                 if !vm.metricsHistory.isEmpty {
-                    Button("Charts") {
-                        vm.showChartsStrip.toggle()
-                    }
-                    .buttonStyle(PlinthToolbarButtonStyle(isActive: vm.showChartsStrip))
+                    Toggle("Charts", isOn: $vm.showChartsStrip)
+                        .toggleStyle(PlinthToolbarToggleStyle())
                 }
 
-                Button("Logs") {
-                    vm.showLogDrawer.toggle()
-                }
-                .buttonStyle(PlinthToolbarButtonStyle(isActive: vm.showLogDrawer))
+                Toggle("Logs", isOn: $vm.showLogDrawer)
+                    .toggleStyle(PlinthToolbarToggleStyle())
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
@@ -259,19 +255,17 @@ struct PhotoCard: View {
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 4) {
-                Button {
+                Button("Previous Photo", systemImage: "chevron.left") {
                     vm.stepPhoto(-1)
-                } label: {
-                    Image(systemName: "chevron.left")
                 }
+                .labelStyle(.iconOnly)
                 .buttonStyle(PlinthIconButtonStyle(size: 24))
                 .help("Previous photo (⌘←)")
 
-                Button {
+                Button("Next Photo", systemImage: "chevron.right") {
                     vm.stepPhoto(1)
-                } label: {
-                    Image(systemName: "chevron.right")
                 }
+                .labelStyle(.iconOnly)
                 .buttonStyle(PlinthIconButtonStyle(size: 24))
                 .help("Next photo (⌘→)")
 
@@ -282,11 +276,10 @@ struct PhotoCard: View {
 
                 Spacer(minLength: 4)
 
-                Button {
+                Button("Close", systemImage: "xmark") {
                     vm.selectPhoto(nil)
-                } label: {
-                    Image(systemName: "xmark")
                 }
+                .labelStyle(.iconOnly)
                 .buttonStyle(PlinthIconButtonStyle(size: 22))
                 .keyboardShortcut(vm.isWorkingPhase ? nil : .cancelAction)
                 .help("Close")

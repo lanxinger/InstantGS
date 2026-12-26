@@ -90,23 +90,18 @@ struct MetalViewportView: View {
                     .onChange(of: vm.renderMode) { _, _ in vm.bumpViewport() }
 
                     if vm.snapshot.splitGTAvailable {
-                        Button("Split GT") {
-                            vm.splitGT.toggle()
-                            vm.bumpViewport()
-                        }
-                        .buttonStyle(PlinthToolbarButtonStyle(isActive: vm.splitGT))
-                        .help("Compare against Ground Truth (⌘G)")
+                        Toggle("Split GT", isOn: $vm.splitGT)
+                            .toggleStyle(PlinthToolbarToggleStyle())
+                            .help("Compare against Ground Truth (⌘G)")
+                            .onChange(of: vm.splitGT) { _, _ in vm.bumpViewport() }
                     }
 
                     if vm.snapshot.cameraCount > 0 {
-                        Button {
-                            vm.showCameras.toggle()
-                            vm.bumpViewport()
-                        } label: {
-                            Image(systemName: "camera.viewfinder")
-                        }
-                        .buttonStyle(PlinthToolbarButtonStyle(isActive: vm.showCameras))
-                        .help("Show or hide 3D camera frustums (⌘K)")
+                        Toggle("Cameras", systemImage: "camera.viewfinder", isOn: $vm.showCameras)
+                            .toggleStyle(PlinthToolbarToggleStyle())
+                            .labelStyle(.iconOnly)
+                            .help("Show or hide 3D camera frustums (⌘K)")
+                            .onChange(of: vm.showCameras) { _, _ in vm.bumpViewport() }
                     }
 
                     if !vm.snapshot.isLiveTraining {
@@ -114,31 +109,30 @@ struct MetalViewportView: View {
                             vm.toggleFP16()
                         }
                         .buttonStyle(PlinthToolbarButtonStyle(isActive: vm.compactFP16))
+                        .accessibilityLabel("Compact FP16 Layout")
+                        .accessibilityValue(vm.compactFP16 ? "On" : "Off")
+                        .accessibilityAddTraits(vm.compactFP16 ? .isSelected : [])
+                        .accessibilityRemoveTraits(vm.compactFP16 ? [] : .isSelected)
                         .help("Toggle compact 24B FP16 inference layout")
                     }
 
-                    Button {
-                        vm.turntable.toggle()
-                    } label: {
-                        Image(systemName: "arrow.trianglehead.2.clockwise.rotate.90")
-                    }
-                    .buttonStyle(PlinthToolbarButtonStyle(isActive: vm.turntable))
-                    .help("Turntable orbit")
+                    Toggle("Turntable", systemImage: "arrow.trianglehead.2.clockwise.rotate.90", isOn: $vm.turntable)
+                        .toggleStyle(PlinthToolbarToggleStyle())
+                        .labelStyle(.iconOnly)
+                        .help("Turntable orbit")
 
-                    Button {
+                    Button("Show Everything", systemImage: "arrow.up.left.and.arrow.down.right") {
                         vm.resetCameraOverview()
-                    } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
                     }
                     .buttonStyle(PlinthToolbarButtonStyle())
+                    .labelStyle(.iconOnly)
                     .help("Reset camera view (⌘0)")
 
-                    Button {
+                    Button("Snapshot", systemImage: "camera") {
                         vm.saveSnapshotPNG()
-                    } label: {
-                        Image(systemName: "camera")
                     }
                     .buttonStyle(PlinthToolbarButtonStyle())
+                    .labelStyle(.iconOnly)
                     .help("Save 1080p PNG snapshot (⇧⌘S)")
                 }
                 .padding(6)
