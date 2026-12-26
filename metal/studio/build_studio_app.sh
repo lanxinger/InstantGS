@@ -63,6 +63,7 @@ SWIFT_FILES=(
     "${STUDIO_DIR}/Sources/StudioModels.swift"
     "${STUDIO_DIR}/Sources/QuickLookHelper.swift"
     "${STUDIO_DIR}/Sources/NativeCoreMLRunner.swift"
+    "${STUDIO_DIR}/Sources/VGGTMuRunner.swift"
     "${STUDIO_DIR}/Sources/NativeCapturePipeline.swift"
     "${STUDIO_DIR}/Sources/StudioViewModel.swift"
     "${STUDIO_DIR}/Sources/MetalViewportView.swift"

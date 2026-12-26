@@ -336,14 +336,23 @@ struct ConfigureInspectorView: View {
             .font(.caption)
 
             if vm.preprocess.poseBackend == .auto {
-                gossamerNote("Tries Metal SfM first; automatically falls back to DA3-Pose / VGGT-1B if SfM fails or registers < \(Int(vm.preprocess.minRegFrac * 100))% (≤ 64 views).")
+                gossamerNote("Tries Metal SfM first (with Vision pairs on unordered sets > 32); automatically falls back to DA3-Pose / VGGT-1B if SfM fails or registers < \(Int(vm.preprocess.minRegFrac * 100))% (≤ 64 views).")
+            }
+
+            if vm.preprocess.poseBackend == .vggtmuHybrid {
+                gossamerNote(
+                    VGGTMuRunner.isCoreMLAvailable
+                        ? "VGGT-μ CoreML ready (zero-Python): rough cameras on ≤ 100 photos → proximity SIFT matching → joint BA."
+                        : "Export VGGT-μ CoreML bundle (Models & Add-ons) or install Python vggtmu to enable rough → exact cameras."
+                )
             }
 
             if vm.probe != nil && vm.probe!.viewCount > 0 && vm.probe!.viewCount <= 16 {
-                gossamerNote("Sparse capture (≤ 16 photos): consider DA3-Pose or VGGT-1B for glossy or low-texture objects.")
+                gossamerNote("Sparse capture (≤ 16 photos): consider VGGT-μ Hybrid, DA3-Pose, or VGGT-1B for glossy or low-texture objects.")
             }
 
             if vm.preprocess.poseBackend == .auto || vm.preprocess.poseBackend == .colmapSparse ||
+                vm.preprocess.poseBackend == .vggtmuHybrid ||
                 vm.preprocess.poseBackend == .colmapMetal || vm.preprocess.poseBackend == .glomap ||
                 vm.preprocess.poseBackend == .colmap {
                 Picker("Camera Model", selection: $vm.preprocess.sfmCameraModel) {

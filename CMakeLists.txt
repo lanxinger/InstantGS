@@ -372,8 +372,16 @@ if(INSTANTGS_BUILD_CLI)
             "${CMAKE_CURRENT_BINARY_DIR}/_deps/colmap_sparse"
         )
         foreach(_r ${_cs_roots})
-            if(EXISTS "${_r}/Artifacts/ColmapSparse.xcframework/macos-arm64/libColmapSparseNative.a" AND
-               EXISTS "${_r}/ios/Sources/ColmapSparse/Resources/macosx/sift.metallib")
+            if(EXISTS "${_r}/build-ios/slices/macosx-arm64/lib/libColmapSparseNative.a" AND
+               EXISTS "${_r}/build-ios/slices/macosx-arm64/resources/sift.metallib")
+                set(COLMAP_SPARSE_LIB "${_r}/build-ios/slices/macosx-arm64/lib/libColmapSparseNative.a")
+                set(COLMAP_SPARSE_INCLUDE_DIR "${_r}/build-ios/slices/macosx-arm64/include")
+                set(COLMAP_SPARSE_METALLIB "${_r}/build-ios/slices/macosx-arm64/resources/sift.metallib")
+                set(COLMAP_SPARSE_NOTICES "${_r}/ios/THIRD_PARTY_NOTICES.md")
+                set(COLMAP_SPARSE_FOUND ON)
+                break()
+            elseif(EXISTS "${_r}/Artifacts/ColmapSparse.xcframework/macos-arm64/libColmapSparseNative.a" AND
+                   EXISTS "${_r}/ios/Sources/ColmapSparse/Resources/macosx/sift.metallib")
                 set(COLMAP_SPARSE_LIB "${_r}/Artifacts/ColmapSparse.xcframework/macos-arm64/libColmapSparseNative.a")
                 set(COLMAP_SPARSE_INCLUDE_DIR "${_r}/Artifacts/ColmapSparse.xcframework/macos-arm64/Headers/ColmapSparseNative")
                 set(COLMAP_SPARSE_METALLIB "${_r}/ios/Sources/ColmapSparse/Resources/macosx/sift.metallib")

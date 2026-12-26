@@ -75,6 +75,15 @@ struct ModelsManagerView: View {
                         ForEach(CoreMLModelKind.allCases) { kind in
                             coreMLCard(kind)
                         }
+
+                        extraToolCard(
+                            title: "VGGT-μ Rough Cameras (CoreML)",
+                            subtitle: "Hybrid rough → exact cameras for up to 100 photos (MIT + Meta DINOv3 License — export locally, not bundled).",
+                            statusText: VGGTMuRunner.isCoreMLAvailable ? "Installed" : "Local export",
+                            isInstalled: VGGTMuRunner.isCoreMLAvailable,
+                            command: VGGTMuRunner.localExportCommand,
+                            buttonTitle: "Copy Export Command"
+                        )
                     }
 
                     // Built-in Native Pipeline

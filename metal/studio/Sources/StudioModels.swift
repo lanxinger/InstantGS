@@ -209,6 +209,7 @@ enum BiRefNetPreset: String, CaseIterable, Identifiable {
 enum PoseBackend: String, CaseIterable, Identifiable {
     case auto = "auto"
     case colmapSparse = "colmap-sparse"
+    case vggtmuHybrid = "vggtmu-hybrid"
     case colmapMetal = "colmap-metal"
     case glomap = "glomap"
     case colmap = "colmap"
@@ -220,6 +221,7 @@ enum PoseBackend: String, CaseIterable, Identifiable {
         switch self {
         case .auto: return "Auto (Metal SfM → colmap-metal → Neural)"
         case .colmapSparse: return "Built-in Metal SfM (ColmapSparse)"
+        case .vggtmuHybrid: return "VGGT-μ Rough → Exact (SIFT + BA)"
         case .colmapMetal: return "COLMAP-Metal (Global SfM)"
         case .glomap: return "GLOMAP Global SfM"
         case .colmap: return "COLMAP Incremental SfM"
@@ -242,6 +244,7 @@ enum SfMCameraModel: String, CaseIterable, Identifiable {
 
 enum SfMMatcher: String, CaseIterable, Identifiable {
     case auto = "auto"
+    case visionPairs = "vision-pairs"
     case exhaustive = "exhaustive"
     case sequential = "sequential"
 
@@ -249,6 +252,7 @@ enum SfMMatcher: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .auto: return "Auto"
+        case .visionPairs: return "Vision Pairs (unordered, zero-Python)"
         case .exhaustive: return "Exhaustive (unordered photos)"
         case .sequential: return "Sequential (video / walk-around)"
         }
