@@ -76,6 +76,7 @@ final class StudioViewModel: ObservableObject {
 
     var hasBiRefNetCoreML: Bool { installedModels[.biRefNet] != nil }
     var hasDA3CoreML: Bool { installedModels[.da3Depth] != nil }
+    var hasVGGTMuCoreML: Bool { installedModels[.vggtmu] != nil }
     var isDownloadingBiRefNet: Bool { downloadState(for: .biRefNet).isDownloading }
     var biRefNetDownloadProgress: Double { downloadState(for: .biRefNet).progress }
     var biRefNetDownloadStatus: String { downloadState(for: .biRefNet).status }
@@ -858,7 +859,7 @@ final class StudioViewModel: ObservableObject {
                 let explicit = explicitPaths[kind] ?? ""
                 if let u = NativeCoreMLRunner.installedModelURL(for: kind, explicit: explicit) {
                     urls[kind] = u
-                    sizes[kind] = NativeCoreMLRunner.installedModelSizeBytes(at: u)
+                    sizes[kind] = NativeCoreMLRunner.installedModelSizeBytes(for: kind, at: u)
                 }
             }
             Task { @MainActor [weak self] in
@@ -873,17 +874,24 @@ final class StudioViewModel: ObservableObject {
         refreshModelAvailability()
     }
 
+    func acceptLicenseAndDownload(_ kind: CoreMLModelKind) {
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "plinth.licenseAccepted.\(kind.rawValue)")
+        log(.info, "Accepted license terms for \(kind.displayName)")
+        downloadModel(kind)
+    }
+
     func downloadModel(_ kind: CoreMLModelKind) {
         guard !isDownloading(kind) else { return }
         let nextEpoch = (modelDownloadEpochs[kind] ?? 0) &+ 1
         modelDownloadEpochs[kind] = nextEpoch
         lastError = nil
+        let sourceLabel = kind.primarySourceLabel
         modelDownloads[kind] = ModelDownloadState(
             isDownloading: true,
             progress: 0.0,
-            status: "Connecting to Hugging Face…"
+            status: "Connecting to \(sourceLabel)…"
         )
-        log(.info, "Downloading \(kind.displayName) (\(kind.archiveSizeMB) MB) from Hugging Face…")
+        log(.info, "Downloading \(kind.displayName) (\(kind.archiveSizeMB) MB) from \(sourceLabel)…")
         modelDownloadTasks[kind] = NativeCoreMLRunner.downloadModel(
             kind,
             onProgress: { [weak self] frac, status in

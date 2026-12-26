@@ -45,21 +45,7 @@ enum VGGTMuRunner {
     }
 
     static func installedBundleURL() -> URL? {
-        let fm = FileManager.default
-        let dir = defaultBundleDirectory
-        let required = [
-            "VGGTMu_Encoder_256x192.mlpackage",
-            "VGGTMu_Encoder_192x256.mlpackage",
-            "VGGTMu_Trunk.mlpackage",
-            "VGGTMu_RelHead.mlpackage",
-            "rope_tables.json",
-        ]
-        for name in required {
-            if !fm.fileExists(atPath: dir.appendingPathComponent(name).path) {
-                return nil
-            }
-        }
-        return dir
+        NativeCoreMLRunner.installedModelURL(for: .vggtmu)
     }
 
     static var isCoreMLAvailable: Bool { installedBundleURL() != nil }

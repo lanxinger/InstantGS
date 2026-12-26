@@ -430,7 +430,23 @@ if(INSTANTGS_BUILD_CLI)
 endif()
 
 if(INSTANTGS_BUILD_VIEWER)
-    find_package(glfw3 3.3 REQUIRED HINTS /opt/homebrew/opt/glfw /usr/local/opt/glfw)
+    # Prefer static libglfw3.a for self-contained distributable apps and CLI binaries.
+    find_path(GLFW_INCLUDE_DIR
+        NAMES GLFW/glfw3.h
+        HINTS /opt/homebrew/opt/glfw/include /usr/local/opt/glfw/include /opt/homebrew/include /usr/local/include
+    )
+    find_library(GLFW_STATIC_LIB
+        NAMES libglfw3.a
+        HINTS /opt/homebrew/opt/glfw/lib /usr/local/opt/glfw/lib
+    )
+    if(GLFW_INCLUDE_DIR AND GLFW_STATIC_LIB)
+        set(IGS_GLFW_TARGET "${GLFW_STATIC_LIB}")
+        message(STATUS "Viewer GLFW: using static libglfw3.a (${GLFW_STATIC_LIB})")
+    else()
+        find_package(glfw3 3.3 REQUIRED HINTS /opt/homebrew/opt/glfw /usr/local/opt/glfw)
+        set(IGS_GLFW_TARGET glfw)
+        message(STATUS "Viewer GLFW: using shared/package target glfw")
+    endif()
 
     # Native Metal viewer executable (reuses pure-C++ InstantGS model/camera + ImGui Metal backend).
     set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/viewer/third_party/imgui")
@@ -443,10 +459,13 @@ if(INSTANTGS_BUILD_VIEWER)
         "${IMGUI_DIR}/backends/imgui_impl_metal.mm"
     )
     target_include_directories(imgui_metal PUBLIC "${IMGUI_DIR}" "${IMGUI_DIR}/backends")
+    if(GLFW_INCLUDE_DIR AND GLFW_STATIC_LIB)
+        target_include_directories(imgui_metal PUBLIC "${GLFW_INCLUDE_DIR}")
+    endif()
     target_compile_options(imgui_metal PRIVATE -O2)
     set_source_files_properties("${IMGUI_DIR}/backends/imgui_impl_metal.mm" PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     target_link_libraries(imgui_metal PUBLIC
-        glfw
+        ${IGS_GLFW_TARGET}
         "-framework Metal"
         "-framework MetalKit"
         "-framework QuartzCore"

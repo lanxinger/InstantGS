@@ -7,6 +7,7 @@ struct ConfigureInspectorView: View {
     @State private var showPoseSection = false
     @State private var showDepthMaskSection = false
     @State private var showTrainingSection = false
+    @State private var licensePromptKind: CoreMLModelKind? = nil
 
     var body: some View {
         let pr = vm.probe
@@ -232,6 +233,21 @@ struct ConfigureInspectorView: View {
         }
         .padding(18)
         .frame(maxHeight: .infinity, alignment: .top)
+        .sheet(item: $licensePromptKind) { kind in
+            ModelLicenseSheet(
+                kind: kind,
+                onCopyLocalExport: kind == .vggtmu ? {
+                    vm.copyCommand(VGGTMuRunner.localExportCommand, label: kind.displayName)
+                } : nil,
+                onAccept: {
+                    licensePromptKind = nil
+                    vm.acceptLicenseAndDownload(kind)
+                },
+                onCancel: {
+                    licensePromptKind = nil
+                }
+            )
+        }
     }
 
     private var headerTitle: String {
@@ -340,11 +356,7 @@ struct ConfigureInspectorView: View {
             }
 
             if vm.preprocess.poseBackend == .vggtmuHybrid {
-                gossamerNote(
-                    VGGTMuRunner.isCoreMLAvailable
-                        ? "VGGT-μ CoreML ready (zero-Python): rough cameras on up to 100 keyframes (up to 256 photos via Vision + incremental SfM) → joint BA."
-                        : "Export VGGT-μ CoreML bundle (Models & Add-ons) or install Python vggtmu to enable rough → exact cameras."
-                )
+                modelDownloadControl(for: .vggtmu)
             }
 
             if vm.probe != nil && vm.probe!.viewCount > 0 && vm.probe!.viewCount <= 16 {
@@ -775,23 +787,38 @@ struct ConfigureInspectorView: View {
         } else if !isInstalled {
             VStack(alignment: .leading, spacing: 3) {
                 Button {
-                    vm.downloadModel(kind)
+                    if kind.requiresLicenseAcceptance {
+                        licensePromptKind = kind
+                    } else {
+                        vm.downloadModel(kind)
+                    }
                 } label: {
-                    Label("Download \(kind.displayName) (\(kind.archiveSizeMB) MB)", systemImage: "arrow.down.circle")
-                        .frame(maxWidth: .infinity)
+                    Label(
+                        kind.requiresLicenseAcceptance
+                            ? "Review Terms & Download (\(kind.archiveSizeMB) MB)"
+                            : "Download \(kind.displayName) (\(kind.archiveSizeMB) MB)",
+                        systemImage: kind.requiresLicenseAcceptance ? "doc.text.magnifyingglass" : "arrow.down.circle"
+                    )
+                    .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                 .disabled(vm.isPreprocessing)
                 if kind == .biRefNet {
                     gossamerNote("Optional — uses Apple Vision until downloaded.")
-                } else {
+                } else if kind == .da3Depth {
                     gossamerNote("Optional — adds zero-LiDAR depth supervision on-device.")
+                } else {
+                    gossamerNote("MIT + Meta DINOv3 License — rough cameras on ≤ 100 keyframes (≤ 256 photos via Vision + SfM).")
                 }
             }
         } else {
-            Label("\(kind.displayName) ready", systemImage: "cpu")
-                .font(PlinthDesign.bodyFont(10.5))
-                .foregroundStyle(PlinthDesign.secondaryText)
+            if kind == .vggtmu {
+                gossamerNote("VGGT-μ CoreML ready (zero-Python): rough cameras on up to 100 keyframes (up to 256 photos via Vision + incremental SfM) → joint BA.")
+            } else {
+                Label("\(kind.displayName) ready", systemImage: "cpu")
+                    .font(PlinthDesign.bodyFont(10.5))
+                    .foregroundStyle(PlinthDesign.secondaryText)
+            }
         }
     }
 

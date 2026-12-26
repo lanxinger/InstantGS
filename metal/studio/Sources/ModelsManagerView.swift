@@ -3,6 +3,7 @@ import SwiftUI
 struct ModelsManagerView: View {
     @ObservedObject var vm: StudioViewModel
     @Environment(\.dismiss) private var dismiss
+    @State private var licensePromptKind: CoreMLModelKind? = nil
 
     private let brewCommand = "brew install colmap glomap"
     private let pythonCommand = NativeCoreMLRunner.neuralPoseSetupCommand
@@ -75,15 +76,6 @@ struct ModelsManagerView: View {
                         ForEach(CoreMLModelKind.allCases) { kind in
                             coreMLCard(kind)
                         }
-
-                        extraToolCard(
-                            title: "VGGT-μ Rough Cameras (CoreML)",
-                            subtitle: "Hybrid rough → exact cameras for up to 256 photos (100 keyframes + Vision/SfM; MIT + Meta DINOv3 License — export locally).",
-                            statusText: VGGTMuRunner.isCoreMLAvailable ? "Installed" : "Local export",
-                            isInstalled: VGGTMuRunner.isCoreMLAvailable,
-                            command: VGGTMuRunner.localExportCommand,
-                            buttonTitle: "Copy Export Command"
-                        )
                     }
 
                     // Built-in Native Pipeline
@@ -134,9 +126,24 @@ struct ModelsManagerView: View {
             .scrollBounceBehavior(.basedOnSize)
         }
         .padding(18)
-        .frame(width: 620, height: 530)
+        .frame(width: 620, height: 560)
         .onAppear {
             vm.refreshModelAvailability()
+        }
+        .sheet(item: $licensePromptKind) { kind in
+            ModelLicenseSheet(
+                kind: kind,
+                onCopyLocalExport: kind == .vggtmu ? {
+                    vm.copyCommand(VGGTMuRunner.localExportCommand, label: kind.displayName)
+                } : nil,
+                onAccept: {
+                    licensePromptKind = nil
+                    vm.acceptLicenseAndDownload(kind)
+                },
+                onCancel: {
+                    licensePromptKind = nil
+                }
+            )
         }
     }
 
@@ -220,9 +227,18 @@ struct ModelsManagerView: View {
                     } else {
                         Spacer()
                         Button {
-                            vm.downloadModel(kind)
+                            if kind.requiresLicenseAcceptance {
+                                licensePromptKind = kind
+                            } else {
+                                vm.downloadModel(kind)
+                            }
                         } label: {
-                            Label("Download (\(kind.archiveSizeMB) MB)", systemImage: "arrow.down.circle")
+                            Label(
+                                kind.requiresLicenseAcceptance
+                                    ? "Review Terms & Download (\(kind.archiveSizeMB) MB)"
+                                    : "Download (\(kind.archiveSizeMB) MB)",
+                                systemImage: kind.requiresLicenseAcceptance ? "doc.text.magnifyingglass" : "arrow.down.circle"
+                            )
                         }
                         .buttonStyle(PlinthPrimaryButtonStyle(compact: true))
                         .disabled(vm.isPreprocessing)
@@ -292,5 +308,140 @@ struct ModelsManagerView: View {
 
     private func builtinPill(_ text: String) -> some View {
         PlinthBadge(text: text, icon: "checkmark.circle.fill", color: PlinthDesign.success)
+    }
+}
+
+struct ModelLicenseSheet: View {
+    let kind: CoreMLModelKind
+    let onCopyLocalExport: (() -> Void)?
+    let onAccept: () -> Void
+    let onCancel: () -> Void
+    @State private var showLocalExport = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                PlinthLogoView(size: 28, style: .badge)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(kind.licenseTitle)
+                        .font(PlinthDesign.titleFont(17))
+                        .foregroundStyle(PlinthDesign.text)
+                    HStack(spacing: 8) {
+                        Text("Please review and accept before downloading (\(kind.archiveSizeMB) MB).")
+                            .font(PlinthDesign.bodyFont(11))
+                            .foregroundStyle(PlinthDesign.secondaryText)
+                        if kind == .vggtmu {
+                            PlinthBadge(text: "Built with DINOv3", color: PlinthDesign.accentText)
+                        }
+                    }
+                }
+                Spacer()
+            }
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if kind == .vggtmu {
+                        Text("This CoreML bundle packages converted weights from:")
+                            .font(PlinthDesign.bodyMediumFont(11.5))
+                            .foregroundStyle(PlinthDesign.text)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            bullet("VGGT-μ (davnords/VGGT-Mu) — licensed under the MIT License.")
+                            bullet("DINOv3 ViT-B/16 encoder weights (facebookresearch/dinov3) — governed by and redistributed under Meta's DINOv3 License (Last Updated August 19, 2025).")
+                        }
+
+                        Text("Key terms (summary — see full upstream licenses below):")
+                            .font(PlinthDesign.bodyMediumFont(11.5))
+                            .foregroundStyle(PlinthDesign.text)
+                            .padding(.top, 4)
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            bullet("Commercial use, modification, and derivative works are permitted.")
+                            bullet("Redistributing the weights or derivative weights is subject to the DINOv3 License and must include a copy of that agreement.")
+                            bullet("Research publications using these weights must acknowledge DINOv3 (\"Built with DINOv3\").")
+                            bullet("Use must comply with Trade Controls and applicable laws; prohibited end-uses include ITAR, military/warfare, nuclear industries, espionage, and guns or illegal weapons.")
+                            bullet("Do not reverse engineer, decompile, or attempt to discover underlying components.")
+                            bullet("Provided \"AS IS\" without warranties of any kind. Verbatim LICENSE-DINOV3.md, LICENSE-VGGTMU.txt, and NOTICE.txt are saved alongside the installed model.")
+                        }
+                    } else {
+                        Text("By downloading \(kind.displayName), you agree to its upstream license terms.")
+                            .font(PlinthDesign.bodyFont(11.5))
+                            .foregroundStyle(PlinthDesign.text)
+                    }
+
+                    if !kind.licenseLinks.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Full license texts:")
+                                .font(PlinthDesign.bodyMediumFont(11))
+                                .foregroundStyle(PlinthDesign.secondaryText)
+                            ForEach(kind.licenseLinks, id: \.label) { item in
+                                Link(destination: item.url) {
+                                    Label(item.label, systemImage: "arrow.up.right.square")
+                                        .font(PlinthDesign.bodyFont(11))
+                                }
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+
+                    if kind == .vggtmu, let onCopyLocalExport {
+                        DisclosureGroup("Export locally instead (Python)", isExpanded: $showLocalExport) {
+                            HStack(spacing: 8) {
+                                Text(VGGTMuRunner.localExportCommand)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(PlinthDesign.text.opacity(0.85))
+                                    .lineLimit(2)
+                                    .padding(6)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(PlinthDesign.background, in: RoundedRectangle(cornerRadius: PlinthDesign.smallCornerRadius, style: .continuous))
+                                Button("Copy") {
+                                    onCopyLocalExport()
+                                }
+                                .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
+                            }
+                            .padding(.top, 6)
+                        }
+                        .font(PlinthDesign.bodyFont(11))
+                        .foregroundStyle(PlinthDesign.secondaryText)
+                        .padding(.top, 4)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .background(PlinthDesign.card, in: RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous)
+                    .strokeBorder(PlinthDesign.cardBorder, lineWidth: 1)
+            )
+
+            HStack {
+                Button("Cancel", action: onCancel)
+                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(action: onAccept) {
+                    Label("I Accept & Download (\(kind.archiveSizeMB) MB)", systemImage: "arrow.down.circle.fill")
+                }
+                .buttonStyle(PlinthPrimaryButtonStyle(compact: true))
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 540, height: 470)
+    }
+
+    private func bullet(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Text("•")
+                .font(PlinthDesign.bodyFont(11))
+                .foregroundStyle(PlinthDesign.secondaryText)
+            Text(text)
+                .font(PlinthDesign.bodyFont(11))
+                .foregroundStyle(PlinthDesign.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }

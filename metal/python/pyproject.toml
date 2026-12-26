@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "instantgs-metal"
-version = "1.4.0"
+version = "1.4.1"
 description = "Plinth Splat — Apple Silicon (Metal 4.1, macOS 27+) 3DGS rasterizer and zero-copy PyTorch MPS bindings"
 readme = "README.md"
 requires-python = ">=3.10"
