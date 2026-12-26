@@ -24,7 +24,7 @@ struct InstantGSStudioApp: App {
     @StateObject private var vm = StudioViewModel()
 
     var body: some Scene {
-        Window("InstantGS Studio", id: "main") {
+        Window("Plinth Splat", id: "main") {
             ContentView(vm: vm)
                 .onAppear {
                     appDelegate.onOpenURLs = { urls in
