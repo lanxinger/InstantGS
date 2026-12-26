@@ -205,6 +205,7 @@ try:
                         ctx.camera, ctx.width, ctx.height, ctx.bg, ctx.scale_modifier,
                         _mps_buf_tuple(replay_out),
                     )
+                    ctx._out_keepalive = replay_out
                     replay_keepalive = replay_out
 
                 g_out_c = _mps_contiguous_f32(grad_output)

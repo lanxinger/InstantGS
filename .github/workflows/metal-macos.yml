@@ -46,7 +46,7 @@ jobs:
       - name: Run Metal verification tests (when GPU is available)
         run: |
           if swift -e 'import Metal; exit(MTLCreateSystemDefaultDevice() == nil ? 1 : 0)'; then
-            ctest --test-dir build --output-on-failure
+            PATH="$PWD/build/ci_venv/bin:$PATH" ctest --test-dir build --output-on-failure
             PYTHONPATH="$PWD/build/python" build/ci_venv/bin/python -c "import instantgs_metal as igm; ctx = igm.MetalContext(); print('Python MetalContext OK:', ctx.device_name())"
             build/ci_venv/bin/python -m unittest metal.tests.test_unposed_pipeline -v
           else

@@ -443,6 +443,8 @@ def test_multiview_autograd_parity():
         l0 = view_loss(cam0)
         _ = view_loss(cam90)  # overwrite rasterizer state before replaying l0 twice
         g0_a = torch.autograd.grad(l0, params, retain_graph=True)
+        # Allocate churn on MPS to catch dangling replay_out keepalive under tile slicing.
+        _ = torch.empty((3, 64, 96), device="mps").fill_(999.0)
         g0_b = torch.autograd.grad(l0, params, retain_graph=False)
         for name, a, b in zip(("position", "scale", "rotation", "opacity", "DC", "rest"), g0_a, g0_b):
             assert torch.allclose(a, b, rtol=1e-4, atol=1e-6), f"retain_graph mismatch ({staging}, {name})"
