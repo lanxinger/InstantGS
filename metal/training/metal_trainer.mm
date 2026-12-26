@@ -143,7 +143,7 @@ uint32_t MetalTrainer::replay_indirect_b1_sync(const PendingIndirectStep& st, do
         apply_adam_on_encoder(enc, st.adam_cfg, &rast_.indirect_state_buf(), true);
         if (st.use_bilagrid) encode_bilagrid_adam(enc, st.view_id, st.adam_cfg, &rast_.indirect_state_buf(), false);
         else if (st.use_app) encode_appearance_adam(enc, st.view_id, st.adam_cfg, &rast_.indirect_state_buf(), false);
-        if (st.update_ema) encode_ema_update(enc, st.ema_decay, true);
+        if (st.update_ema) encode_ema_update(enc, st.ema_decay, &rast_.indirect_state_buf(), true);
         MetalContext::end_compute_encoder(enc);
 
         out_ms = MetalContext::commit_and_wait(cb);
@@ -961,7 +961,9 @@ void MetalTrainer::reset_ema() {
     ema_scales_opacity_ = MetalBuffer{};
 }
 
-void MetalTrainer::encode_ema_update(void* encoder, float decay, bool barrier_before) {
+void MetalTrainer::encode_ema_update(void* encoder, float decay,
+                                     const MetalBuffer* indirect_state,
+                                     bool barrier_before) {
     const uint32_t P = rast_.gaussian_count();
     if (P == 0u) return;
     const bool need_init = (!ema_initialized_ || ema_count_ != P || !ema_scales_opacity_.valid() ||
@@ -973,11 +975,20 @@ void MetalTrainer::encode_ema_update(void* encoder, float decay, bool barrier_be
     u.count = P;
     u.init_mode = need_init ? 1u : 0u;
     u.decay = std::clamp(decay, 0.0f, 1.0f);
-    ctx_.encode_compute(encoder, "ema_update_scales_opacity",
-                        {rast_.scales_raw_buf().binding(),
-                         rast_.opacities_buf().binding(),
-                         ema_scales_opacity_.binding()},
-                        {{&u, sizeof(u)}}, P, 1, 1, 256, 1, 1, barrier_before);
+    const std::vector<BufferBinding> bufs = {
+        rast_.scales_raw_buf().binding(),
+        rast_.opacities_buf().binding(),
+        ema_scales_opacity_.binding(),
+    };
+    if (indirect_state != nullptr && indirect_state->valid()) {
+        // Match adam_step_geometry_dc's args_adam_g (tg=128) so indirect overflow skips EMA too.
+        ctx_.encode_compute_indirect(encoder, "ema_update_scales_opacity", bufs, {{&u, sizeof(u)}},
+                                     indirect_state->binding(offsetof(IndirectPipelineState, args_adam_g)),
+                                     128, 1, 1, barrier_before);
+    } else {
+        ctx_.encode_compute(encoder, "ema_update_scales_opacity", bufs, {{&u, sizeof(u)}},
+                            P, 1, 1, 256, 1, 1, barrier_before);
+    }
     ema_initialized_ = true;
     ema_count_ = P;
 }
@@ -988,7 +999,7 @@ void MetalTrainer::update_ema_scales_opacity(float decay) {
     if (P == 0u) return;
     void* cb = ctx_.begin_command_buffer();
     void* enc = ctx_.begin_compute_encoder(cb);
-    encode_ema_update(enc, decay, false);
+    encode_ema_update(enc, decay, nullptr, false);
     MetalContext::end_compute_encoder(enc);
     MetalContext::commit_and_wait(cb);
 }
@@ -1161,7 +1172,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                 apply_adam_on_encoder(enc, adam_cfg, &rast_.indirect_state_buf(), true);
                 if (use_bg) encode_bilagrid_adam(enc, view_id, adam_cfg, &rast_.indirect_state_buf(), false);
                 else if (use_app) encode_appearance_adam(enc, view_id, adam_cfg, &rast_.indirect_state_buf(), false);
-                if (opts.update_ema) encode_ema_update(enc, opts.ema_decay, true);
+                if (opts.update_ema) encode_ema_update(enc, opts.ema_decay, &rast_.indirect_state_buf(), true);
                 MetalContext::end_compute_encoder(enc);
 
                 if (use_async) {
@@ -1336,7 +1347,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
             apply_adam_on_encoder(enc, adam_cfg);
             if (use_bg) encode_bilagrid_adam(enc, view_id, adam_cfg);
             else if (use_app) encode_appearance_adam(enc, view_id, adam_cfg);
-            if (opts.update_ema) encode_ema_update(enc, opts.ema_decay, true);
+            if (opts.update_ema) encode_ema_update(enc, opts.ema_decay, nullptr, true);
         }
         MetalContext::end_compute_encoder(enc);
 
@@ -1377,7 +1388,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
             apply_adam_on_encoder(enc_a, adam_cfg);
             if (use_bg) encode_bilagrid_adam(enc_a, view_id, adam_cfg);
             else if (use_app) encode_appearance_adam(enc_a, view_id, adam_cfg);
-            if (opts.update_ema) encode_ema_update(enc_a, opts.ema_decay, true);
+            if (opts.update_ema) encode_ema_update(enc_a, opts.ema_decay, nullptr, true);
             MetalContext::end_compute_encoder(enc_a);
             res.adam_ms = MetalContext::commit_and_wait(cb_a);
         }
@@ -1540,7 +1551,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
     std::swap(grad_sh_rest_, acc_rest_);
 
     apply_adam_on_encoder(enc_step, adam_cfg);
-    if (opts.update_ema) encode_ema_update(enc_step, opts.ema_decay, true);
+    if (opts.update_ema) encode_ema_update(enc_step, opts.ema_decay, nullptr, true);
     MetalContext::end_compute_encoder(enc_step);
     res.adam_ms = MetalContext::commit_and_wait(cb_step);
 

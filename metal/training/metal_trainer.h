@@ -394,7 +394,9 @@ private:
                                 const MetalBuffer* indirect_state = nullptr, bool barrier_before = true);
     void apply_adam_on_encoder(void* encoder, const AdamConfig& cfg,
                                const MetalBuffer* indirect_state = nullptr, bool barrier_before = true);
-    void encode_ema_update(void* encoder, float decay, bool barrier_before = false);
+    void encode_ema_update(void* encoder, float decay,
+                           const MetalBuffer* indirect_state = nullptr,
+                           bool barrier_before = false);
     double apply_adam_all(const AdamConfig& cfg, void* external_cmd_buf = nullptr);
 
     MetalContext& ctx_;

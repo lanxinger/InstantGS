@@ -3,6 +3,7 @@
 #include "metal/runtime/metal_context.h"
 #include "metal/shaders/shader_types.h"
 #include "metal/training/camera_pose_optimizer.h"
+#include "metal/training/metal_densification.h"
 #include "metal/training/metal_trainer.h"
 
 #include <algorithm>
@@ -285,7 +286,16 @@ bool test_ema_math(MetalContext& ctx) {
         max_err = std::max(max_err, std::fabs(double(op[i]) - ref[i][3]));
     }
     std::printf("[Wave17 3/4] EMA math check: max_err=%.2e\n", max_err);
-    return max_err < 1.0e-5;
+    if (max_err >= 1.0e-5) return false;
+
+    // Verify count-preserving Morton reorder invalidates EMA so stale entries are never mixed.
+    DensityManager density(ctx, rast, trainer);
+    density.reorder_morton();
+    if (trainer.ema_initialized()) {
+        std::fprintf(stderr, "FAIL: reorder_morton() did not reset EMA!\n");
+        return false;
+    }
+    return true;
 }
 
 bool test_color_match(MetalContext& ctx) {
