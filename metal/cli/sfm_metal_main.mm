@@ -663,10 +663,26 @@ int run_refine_arquickscan(
                 if (![fn isKindOfClass:[NSString class]] || fn.length == 0) continue;
                 fs::path src = qs_dir / [fn UTF8String];
                 fs::path dst = out_p / [fn UTF8String];
-                if (fs::is_regular_file(src) && !fs::exists(dst)) {
-                    std::error_code ec;
-                    fs::create_symlink(src, dst, ec);
-                    if (ec) fs::copy_file(src, dst, ec);
+                if (!fs::is_regular_file(src)) continue;
+                if (fs::exists(dst)) continue;
+                std::error_code ec;
+                if (!dst.parent_path().empty()) {
+                    fs::create_directories(dst.parent_path(), ec);
+                    if (ec) {
+                        std::cerr << "instantgs-sfm-metal: failed creating directory "
+                                  << dst.parent_path() << ": " << ec.message() << "\n";
+                        return 1;
+                    }
+                }
+                fs::create_symlink(src, dst, ec);
+                if (ec) {
+                    ec.clear();
+                    fs::copy_file(src, dst, ec);
+                    if (ec) {
+                        std::cerr << "instantgs-sfm-metal: failed staging asset "
+                                  << dst << ": " << ec.message() << "\n";
+                        return 1;
+                    }
                 }
             }
         }

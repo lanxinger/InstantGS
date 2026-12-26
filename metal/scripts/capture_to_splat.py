@@ -553,32 +553,44 @@ def find_colmap_binary(explicit: Optional[str] = None) -> Optional[str]:
 
 
 def _remap_plinth_after_colmap_sparse(work_dir: Path, name_map_path: Path) -> None:
-    """Adds published 000001.jpg aliases to plinth_meta.json and depths/*.npy."""
+    """Remaps plinth_meta.json and depths/*.npy via fresh staging dicts/dirs to avoid collisions."""
     if not name_map_path.is_file():
         return
     name_map = json.loads(name_map_path.read_text())
     dep_dir = work_dir / "depths"
     if dep_dir.is_dir():
+        remapped_dep = work_dir / "_depths_cs_remap"
+        if remapped_dep.exists():
+            shutil.rmtree(remapped_dep)
+        remapped_dep.mkdir(parents=True, exist_ok=True)
         for pub_name, info in name_map.items():
             orig_stem = info.get("orig_stem", "")
             pub_stem = Path(pub_name).stem
             src_d = dep_dir / f"{orig_stem}.npy"
-            dst_d = dep_dir / f"{pub_stem}.npy"
-            if src_d.is_file() and not dst_d.exists():
-                try:
-                    os.symlink(src_d.name, dst_d)
-                except OSError:
-                    shutil.copy2(src_d, dst_d)
+            if src_d.is_file():
+                dst_d = remapped_dep / f"{pub_stem}.npy"
+                shutil.copy2(src_d, dst_d)
+        if any(remapped_dep.glob("*.npy")):
+            old_dep = work_dir / "_depths_pre_cs"
+            if old_dep.exists():
+                shutil.rmtree(old_dep)
+            dep_dir.rename(old_dep)
+            remapped_dep.rename(dep_dir)
+            shutil.rmtree(old_dep, ignore_errors=True)
+        else:
+            shutil.rmtree(remapped_dep, ignore_errors=True)
     meta_path = work_dir / "plinth_meta.json"
     if meta_path.is_file():
         pm = json.loads(meta_path.read_text())
-        by_name = pm.setdefault("by_name", {})
-        by_stem = pm.setdefault("by_stem", {})
+        orig_by_name = dict(pm.get("by_name", {}))
+        orig_by_stem = dict(pm.get("by_stem", {}))
+        new_by_name: dict[str, dict] = {}
+        new_by_stem: dict[str, dict] = {}
         for pub_name, info in name_map.items():
             orig_name = info.get("orig_name", "")
             orig_stem = info.get("orig_stem", "")
             pub_stem = Path(pub_name).stem
-            entry = by_name.get(orig_name) or by_stem.get(orig_stem)
+            entry = orig_by_name.get(orig_name) or orig_by_stem.get(orig_stem)
             if not entry:
                 continue
             alias = dict(entry)
@@ -586,9 +598,70 @@ def _remap_plinth_after_colmap_sparse(work_dir: Path, name_map_path: Path) -> No
             alias["stem"] = pub_stem
             if alias.get("has_depth") and (dep_dir / f"{pub_stem}.npy").is_file():
                 alias["depth_name"] = f"{pub_stem}.npy"
-            by_name[pub_name] = alias
-            by_stem[pub_stem] = alias
+            new_by_name[pub_name] = alias
+            new_by_stem[pub_stem] = alias
+        pm["by_name"] = new_by_name
+        pm["by_stem"] = new_by_stem
         meta_path.write_text(json.dumps(pm, indent=2, sort_keys=True))
+
+
+def _remap_masks_after_colmap_sparse(dataset_dir: Path, masks_dir_str: str) -> Optional[str]:
+    """Aliases explicit masks from original filenames to ColmapSparse 000001.jpg names."""
+    name_map_path = dataset_dir / "_cs_name_map.json"
+    if not name_map_path.is_file():
+        return masks_dir_str
+    src_masks = Path(masks_dir_str)
+    if not src_masks.is_dir():
+        return masks_dir_str
+    name_map = json.loads(name_map_path.read_text())
+    dst_masks = dataset_dir / "masks"
+    same_dir = src_masks.resolve() == dst_masks.resolve()
+    staging_masks = dataset_dir / "_masks_cs_remap"
+    if staging_masks.exists():
+        shutil.rmtree(staging_masks)
+    staging_masks.mkdir(parents=True, exist_ok=True)
+    # Build stem -> mask file lookup (case-insensitive).
+    by_stem: dict[str, Path] = {}
+    for mp in sorted(src_masks.iterdir()):
+        if mp.is_file() and not mp.name.startswith("."):
+            by_stem.setdefault(mp.stem.lower(), mp)
+            by_stem.setdefault(mp.name.lower(), mp)
+    copied = 0
+    for pub_name, info in name_map.items():
+        orig_name = info.get("orig_name", "")
+        orig_stem = info.get("orig_stem", "")
+        pub_stem = Path(pub_name).stem
+        mp = (
+            by_stem.get(orig_name.lower())
+            or by_stem.get(orig_stem.lower())
+            or by_stem.get(f"{orig_name}.png".lower())
+        )
+        if mp is not None:
+            dst = staging_masks / f"{pub_stem}{mp.suffix}"
+            if same_dir:
+                shutil.copy2(mp, dst)
+            else:
+                try:
+                    os.symlink(mp.resolve(), dst)
+                except OSError:
+                    shutil.copy2(mp, dst)
+            copied += 1
+    if copied == 0:
+        shutil.rmtree(staging_masks, ignore_errors=True)
+        return masks_dir_str
+    old_masks = dataset_dir / "_masks_pre_cs"
+    if old_masks.exists():
+        shutil.rmtree(old_masks)
+    if dst_masks.exists():
+        dst_masks.rename(old_masks)
+    staging_masks.rename(dst_masks)
+    if old_masks.exists():
+        shutil.rmtree(old_masks, ignore_errors=True)
+    print(f"[capture_to_splat] Remapped {copied} masks to ColmapSparse names -> {dst_masks}")
+    return str(dst_masks)
+
+
+COLMAP_SPARSE_CAMERA_MODELS = ("PINHOLE", "SIMPLE_RADIAL", "RADIAL", "OPENCV")
 
 
 def run_colmap_sparse_metal(
@@ -606,6 +679,11 @@ def run_colmap_sparse_metal(
             "Built-in Metal SfM binary (instantgs-sfm-metal) not found. "
             "Rebuild with INSTANTGS_USE_COLMAP_SPARSE=ON or pick another pose backend."
         )
+    if camera_model not in COLMAP_SPARSE_CAMERA_MODELS:
+        raise RuntimeError(
+            f"Built-in ColmapSparse does not support camera model '{camera_model}' "
+            f"(supported: {', '.join(COLMAP_SPARSE_CAMERA_MODELS)}). Use --pose-backend colmap-metal or colmap."
+        )
     img_dir = work_dir / "images"
     cs_out = work_dir / "_cs_out"
     name_map = work_dir / "_cs_name_map.json"
@@ -613,7 +691,7 @@ def run_colmap_sparse_metal(
         shutil.rmtree(cs_out)
     name_map.unlink(missing_ok=True)
 
-    cs_model = camera_model if camera_model in ("PINHOLE", "SIMPLE_RADIAL", "RADIAL", "OPENCV") else "SIMPLE_RADIAL"
+    cs_model = camera_model
     cmd = [
         str(sfm_bin),
         "--images", str(img_dir),
@@ -1385,7 +1463,7 @@ def detect_capture(
     refine_arquickscan: bool = False,
 ) -> tuple[Path, str, Optional[Path], int]:
     """Returns (dataset_dir, capture_kind, depths_dir, image_count)."""
-    def _run_best_sfm(work_dir: Path, n_imgs: int, ordered: bool) -> tuple[int, str]:
+    def _run_best_sfm(work_dir: Path, n_imgs: int, ordered: bool) -> tuple[Optional[Path], int, str]:
         sfm_metal = find_sfm_metal_binary()
         colmap_path = find_colmap_binary(colmap_bin)
         colmap_is_metal = bool(colmap_path and probe_colmap_capabilities(colmap_path)["is_metal"])
@@ -1394,20 +1472,21 @@ def detect_capture(
                 work_dir, n_imgs, camera_model=camera_model,
                 shared_intrinsics=shared_intrinsics, matcher=matcher,
             )
-            return reg, used
+            return None, reg, used
         if pose_backend == "auto":
-            # Prefer built-in zero-install ColmapSparse Metal SfM for <=256 capture images,
-            # unless >128 unordered images are requested with desktop colmap-metal global_mapper.
+            # Prefer built-in zero-install ColmapSparse Metal SfM only when image count and camera model
+            # are supported (<=256 images, non-fisheye), and defer >128 unordered sets to desktop colmap-metal.
+            cs_model_ok = camera_model in COLMAP_SPARSE_CAMERA_MODELS
             prefer_desktop_metal = (
-                colmap_is_metal and not ordered and (n_imgs > 128 or (matcher == "exhaustive" and n_imgs > 128))
+                colmap_is_metal and not ordered and n_imgs > 128
             )
-            if sfm_metal is not None and 2 <= n_imgs <= 256 and not prefer_desktop_metal:
+            if sfm_metal is not None and cs_model_ok and 2 <= n_imgs <= 256 and not prefer_desktop_metal:
                 try:
                     _, reg, used = run_colmap_sparse_metal(
                         work_dir, n_imgs, camera_model=camera_model,
                         shared_intrinsics=shared_intrinsics, matcher=matcher,
                     )
-                    return reg, used
+                    return None, reg, used
                 except Exception as exc:
                     if colmap_path is not None:
                         print(f"[capture_to_splat] Built-in ColmapSparse failed ({exc}); falling back to {colmap_path}.")
@@ -1419,15 +1498,28 @@ def detect_capture(
                     camera_model=camera_model, shared_intrinsics=shared_intrinsics,
                     matcher=matcher, ordered_sequence=ordered, colmap_bin=colmap_path,
                 )
-                return reg, used
-            return 0, ""
+                return None, reg, used
+            # Neither ColmapSparse (unsupported count/model) nor desktop COLMAP is usable: try neural pose.
+            from neural_pose import try_auto_neural_pose_pipeline
+            auto_res = try_auto_neural_pose_pipeline(
+                work_dir, out_dir, model_id=neural_model,
+                max_points=neural_max_points, conf_percentile=neural_conf_percentile,
+            )
+            if auto_res is not None:
+                dep_dir, reg, used = auto_res
+                return dep_dir, reg, used
+            raise RuntimeError(
+                f"No pose backend available for {n_imgs} images with camera model '{camera_model}'. "
+                "Install colmap-metal / COLMAP ('brew install colmap') or a neural pose backend (DA3 / VGGT), "
+                "or cap images to <=256 with PINHOLE/SIMPLE_RADIAL/RADIAL/OPENCV."
+            )
         _, reg, used = run_sfm(
             work_dir, n_imgs,
             sfm_backend=pose_backend if pose_backend in ("colmap-metal", "glomap", "colmap") else "auto",
             camera_model=camera_model, shared_intrinsics=shared_intrinsics,
             matcher=matcher, ordered_sequence=ordered, colmap_bin=colmap_path,
         )
-        return reg, used
+        return None, reg, used
 
     if src.is_file() and src.suffix.lower() in VIDEO_EXTENSIONS:
         work_dir = extract_sharp_video_frames(src, out_dir, fps=video_fps, max_frames=max_frames)
@@ -1448,8 +1540,8 @@ def detect_capture(
             if auto_res is not None:
                 dep_dir, reg, used = auto_res
                 return work_dir, f"Video+{used}", dep_dir, reg
-        reg, used = _run_best_sfm(work_dir, n_imgs, ordered=True)
-        return work_dir, f"Video+{used}", None, reg
+        dep_dir, reg, used = _run_best_sfm(work_dir, n_imgs, ordered=True)
+        return work_dir, f"Video+{used}", dep_dir, reg
 
     if (src / "ARQuickScan.json").is_file():
         qs = json.loads((src / "ARQuickScan.json").read_text())
@@ -1459,14 +1551,21 @@ def detect_capture(
             if sfm_bin is None:
                 raise RuntimeError("instantgs-sfm-metal not found for --refine-arquickscan")
             refined_dir = out_dir / "refined_quickscan"
-            if refined_dir.exists():
-                shutil.rmtree(refined_dir)
+            if src.resolve() == refined_dir.resolve():
+                print(f"[capture_to_splat] Input is already refined at {refined_dir}; reusing without deleting.")
+                return refined_dir, "PlinthQuickScan+Refined+Depth", None, n_frames
+            staging_dir = out_dir / f".refined_quickscan_stage_{os.getpid()}"
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir)
             print(f"[capture_to_splat] Refining {n_frames} ARQuickScan poses with Metal SIFT BA...")
             subprocess.check_call([
                 str(sfm_bin),
                 "--refine-arquickscan", str(src),
-                "--out", str(refined_dir),
+                "--out", str(staging_dir),
             ])
+            if refined_dir.exists():
+                shutil.rmtree(refined_dir)
+            staging_dir.rename(refined_dir)
             return refined_dir, "PlinthQuickScan+Refined+Depth", None, n_frames
         return src, "PlinthQuickScan+Depth", None, n_frames
 
@@ -1571,8 +1670,7 @@ def detect_capture(
                     if p_grav:
                         kind += "+Gravity"
                 return work_dir, kind, dep_dir, reg
-        reg, used = _run_best_sfm(work_dir, n_imgs, ordered=False)
-        dep_dir = None
+        dep_dir, reg, used = _run_best_sfm(work_dir, n_imgs, ordered=False)
         kind = f"UnposedImages+{used}"
         if plinth_meta.is_file():
             p_has_dep, p_dm, p_grav = align_colmap_with_plinth_meta(work_dir, plinth_meta)
@@ -2096,6 +2194,8 @@ def main() -> int:
         return False
 
     resolved_masks_dir: Optional[str] = args.masks
+    if resolved_masks_dir is not None and resolved_masks_dir != "none" and "ColmapSparse" in kind:
+        resolved_masks_dir = _remap_masks_after_colmap_sparse(dataset_dir, resolved_masks_dir)
     if args.masks is None and args.auto_mask != "off":
         if args.auto_mask == "auto" and _dataset_has_existing_masks(dataset_dir):
             print(f"[capture_to_splat] Existing masks detected for {dataset_dir}; skipping BiRefNet auto-mask.")

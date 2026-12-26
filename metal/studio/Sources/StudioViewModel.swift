@@ -917,6 +917,9 @@ final class StudioViewModel: ObservableObject {
                             self.params.gravityReg = max(self.params.gravityReg, 0.02)
                         }
                         let kindStr = (obj["capture_kind"] as? String) ?? newProbe.kind
+                        if kindStr.contains("Refined") {
+                            self.preprocess.refineQuickScanPoses = false
+                        }
                         let reg = (obj["registered_views"] as? Int) ?? newProbe.viewCount
                         self.log(.success, "Pose estimation complete (\(kindStr), \(reg) views) -> handing off to Live Metal 4.1 training")
                         self.startLiveTraining(at: dsURL)
