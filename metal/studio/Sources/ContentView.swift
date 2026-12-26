@@ -147,7 +147,8 @@ private struct SceneArea: View {
             }
         }
         .overlay(alignment: .bottomLeading) {
-            if let idx = vm.selectedPhotoIndex, idx >= 0, idx < vm.displayPhotoPaths.count {
+            let maxCount = !vm.photoDiagnostics.isEmpty ? vm.photoDiagnostics.count : vm.displayPhotoPaths.count
+            if let idx = vm.selectedPhotoIndex, idx >= 0, idx < maxCount {
                 PhotoCard(vm: vm, index: idx)
                     .padding(10)
             }

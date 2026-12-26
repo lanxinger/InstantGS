@@ -3473,6 +3473,16 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     u.point_size = 3.0f;
     u.ellipsoid_scale = 1.0f;
     u.camera_scale = std::max(0.02f, static_cast<float>(0.03 * extent));
+    if (_useActiveTrainPP && _camIndex >= 0) {
+        const size_t ci = static_cast<size_t>(_camIndex);
+        if (_live && ci < _live->scene().train_views.size()) {
+            u.cx_shift = 2.0f * _live->scene().train_views[ci].camera.cx_offset_frac;
+            u.cy_shift = 2.0f * _live->scene().train_views[ci].camera.cy_offset_frac;
+        } else if (ci < _trainPPs.size()) {
+            u.cx_shift = 2.0f * _trainPPs[ci][0];
+            u.cy_shift = 2.0f * _trainPPs[ci][1];
+        }
+    }
 
     [enc setDepthStencilState:_overlayDepthState];
     if (drawPts) {
@@ -3516,6 +3526,17 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     const float fy = 1.0f / std::max(1e-4f, ic.tan_fovy);
     const float hw = 0.5f * float(width);
     const float hh = 0.5f * float(height);
+    float cx_shift = 0.0f, cy_shift = 0.0f;
+    if (_useActiveTrainPP && _camIndex >= 0) {
+        const size_t ci = static_cast<size_t>(_camIndex);
+        if (_live && ci < _live->scene().train_views.size()) {
+            cx_shift = 2.0f * _live->scene().train_views[ci].camera.cx_offset_frac;
+            cy_shift = 2.0f * _live->scene().train_views[ci].camera.cy_offset_frac;
+        } else if (ci < _trainPPs.size()) {
+            cx_shift = 2.0f * _trainPPs[ci][0];
+            cy_shift = 2.0f * _trainPPs[ci][1];
+        }
+    }
 
     NSInteger bestIdx = -1;
     float bestDist = radiusPx;
@@ -3529,8 +3550,8 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         const float vy = ic.view[1]*wx + ic.view[5]*wy + ic.view[9]*wz  + ic.view[13];
         const float vz = ic.view[2]*wx + ic.view[6]*wy + ic.view[10]*wz + ic.view[14];
         if (vz <= 0.05f) continue;
-        const float sx = (fx * (vx / vz) + 1.0f) * hw;
-        const float sy = (fy * (vy / vz) + 1.0f) * hh;
+        const float sx = (fx * (vx / vz) + cx_shift + 1.0f) * hw;
+        const float sy = (fy * (vy / vz) + cy_shift + 1.0f) * hh;
         const float d = std::hypot(sx - px, sy - py);
         if (d <= bestDist && (d < bestDist - 0.5f || vz < bestZ)) {
             bestDist = d;

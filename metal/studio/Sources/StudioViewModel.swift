@@ -214,6 +214,7 @@ final class StudioViewModel: ObservableObject {
         minDistByName: [String: Double]? = nil
     ) {
         let dsPath = datasetDir.path
+        let expectedEpoch = inputEpoch
         let shDict = sharpnessByName?.mapValues { NSNumber(value: $0) }
         let mdDict = minDistByName?.mapValues { NSNumber(value: $0) }
         workerQueue.async { [weak self] in
@@ -236,7 +237,7 @@ final class StudioViewModel: ObservableObject {
                 )
             }
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, expectedEpoch == self.inputEpoch else { return }
                 self.photoDiagnostics = items
             }
         }
@@ -1360,7 +1361,15 @@ final class StudioViewModel: ObservableObject {
                     } else if !liveRaw.isEmpty {
                         let byName = Dictionary(uniqueKeysWithValues: liveRaw.map { ($0.fileName, $0) })
                         self.photoDiagnostics = self.photoDiagnostics.map { item in
-                            guard let live = byName[item.fileName] else { return item }
+                            guard let live = byName[item.fileName] else {
+                                // Clear stale sparse-preview camera index for held-out test views or dropped items.
+                                return PhotoDiagnosticItem(
+                                    id: item.id, imagePath: item.imagePath, fileName: item.fileName,
+                                    status: item.status, reason: item.reason,
+                                    supportPoints: item.supportPoints, exposureGain: item.exposureGain,
+                                    cameraIndex: -1
+                                )
+                            }
                             let g = live.exposureGain
                             let st: PhotoDiagnosticStatus = (item.status == .doubtful && item.reason == "few_points")
                                 ? .doubtful

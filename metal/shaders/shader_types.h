@@ -253,8 +253,8 @@ struct ViewerOverlayUniforms {
     float point_size;
     float ellipsoid_scale;
     float camera_scale;
-    float pad0;
-    float pad1;
+    float cx_shift;
+    float cy_shift;
     float pad2;
 };
 IGS_STATIC_ASSERT(sizeof(ViewerOverlayUniforms) == 112, "ViewerOverlayUniforms size");
