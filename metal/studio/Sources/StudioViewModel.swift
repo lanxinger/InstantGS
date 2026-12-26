@@ -1421,7 +1421,7 @@ final class StudioViewModel: ObservableObject {
         }
         let sel = exportSelection
         let baseDir = URL(fileURLWithPath: sel.outputDir.isEmpty
-            ? (probe?.recommendedOutputDir ?? NSHomeDirectory() + "/Desktop/InstantGS_Export")
+            ? (probe?.recommendedOutputDir ?? NSHomeDirectory() + "/Desktop/PlinthSplat_Export")
             : sel.outputDir)
         let base = sel.baseName.isEmpty ? "scene" : sel.baseName
 

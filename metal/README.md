@@ -1,8 +1,8 @@
-# InstantGS — Apple Silicon (Metal 4.1) Port
+# Plinth Splat — Technical Reference & Wave Log (Metal 4.1)
 
-Native macOS / Apple Silicon port of [InstantGS](https://github.com/jonggul2/InstantGS) built directly on **Metal 4.1** (`-std=metal4.1`, macOS 27+), **MetalFX**, **unified memory (`MTLResourceStorageModeShared`)**, **ImageIO**, and **ImGui Metal**. All existing Linux/CUDA files are left untouched.
+See the repository root [README.md](../README.md) for the quick-start overview, Plinth ecosystem context, and credits. This document holds the detailed architecture notes, full CLI flag reference, and wave-by-wave Apple M4 Pro benchmark log for the native **Metal 4.1** (`-std=metal4.1`, macOS 27+) engine built on **MetalFX**, **unified memory (`MTLResourceStorageModeShared`)**, **ImageIO**, and **ImGui Metal**. All original upstream Linux/CUDA files remain untouched.
 
-> **macOS version note:** Wave 7 / `0.5.0` targets **macOS 27+ (Metal 4.1)**. For the final Metal 3.1 release (macOS 14–26), see [v0.4.0-metal](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal).
+> **macOS version note:** Wave 7 / `0.5.0`+ targets **macOS 27+ (Metal 4.1)**. For the final Metal 3.1 release (macOS 14–26), see [v0.4.0-metal](https://github.com/lanxinger/plinth-splat/releases/tag/v0.4.0-metal).
 
 ## Architecture & Key Apple Silicon Adaptations
 
@@ -522,7 +522,7 @@ Replaces CPU-only macOS COLMAP/GLOMAP with two complementary Metal-accelerated S
   - `COLMAP-Metal-Global` (`global_mapper`): **12/12 views, `9.63s`**.
 
 ### Releases & Continuous Integration
-- Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.9.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.9.0-metal) (`instantgs-metal-v0.9.0-macos-arm64.tar.gz`, `InstantGSStudio-v0.9.0-macos-arm64.app.zip`, `InstantGS-v0.9.0-macos-arm64.app.zip`, `instantgs_metal-0.9.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal).
+- Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.9.0-metal Release](https://github.com/lanxinger/plinth-splat/releases/tag/v0.9.0-metal) (`instantgs-metal-v0.9.0-macos-arm64.tar.gz`, `InstantGSStudio-v0.9.0-macos-arm64.app.zip`, `InstantGS-v0.9.0-macos-arm64.app.zip`, `instantgs_metal-0.9.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/plinth-splat/releases/tag/v0.4.0-metal).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
 
 ### Running Verification Suites
@@ -544,6 +544,7 @@ Replaces CPU-only macOS COLMAP/GLOMAP with two complementary Metal-accelerated S
 ./build/instantgs-metal-wave16-test
 ./build/instantgs-metal-wave17-test
 ./build/instantgs-metal-wave19-test
+./build/instantgs-metal-wave20-test
 ./build/instantgs-studio-test
 ```
 

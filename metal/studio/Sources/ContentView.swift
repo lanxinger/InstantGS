@@ -47,7 +47,7 @@ struct ContentView: View {
             return true
         }
         .alert(
-            "InstantGS Studio",
+            "Plinth Splat",
             isPresented: Binding(
                 get: { vm.lastError != nil },
                 set: { if !$0 { vm.lastError = nil } }

@@ -1,9 +1,9 @@
 class InstantgsMetal < Formula
-  desc "Apple Silicon (Metal 4.1, macOS 27+) port of InstantGS 3D Gaussian Splatting trainer & viewer"
-  homepage "https://github.com/lanxinger/InstantGS"
-  url "https://github.com/lanxinger/InstantGS/archive/refs/tags/v0.9.0-metal.tar.gz"
+  desc "Plinth Splat — Apple Silicon (Metal 4.1, macOS 27+) 3D Gaussian Splatting trainer & viewer"
+  homepage "https://github.com/lanxinger/plinth-splat"
+  url "https://github.com/lanxinger/plinth-splat/archive/refs/tags/v0.9.0-metal.tar.gz"
   sha256 "7d835ec83e2eb27ac86ca72b15bd9d520b0c02eefd309185a998bd6c11e26513"
-  head "https://github.com/lanxinger/InstantGS.git", branch: "main"
+  head "https://github.com/lanxinger/plinth-splat.git", branch: "main"
   license "Apache-2.0"
 
   depends_on arch: :arm64
