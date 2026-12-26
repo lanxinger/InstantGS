@@ -425,6 +425,33 @@ struct PreTrainingPhotoPreview: View {
             .padding(.vertical, 8)
             .background(Color.black.opacity(0.32))
 
+            if vm.isPreprocessing && vm.isMaskingPreview {
+                HStack(spacing: 10) {
+                    if let frac = vm.preprocessingProgress {
+                        ProgressView(value: min(max(frac, 0), 1))
+                            .tint(PlinthDesign.purple)
+                            .frame(width: 140)
+                    } else {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(PlinthDesign.purple)
+                    }
+                    Text(vm.statusMessage)
+                        .font(PlinthDesign.bodyFont(11))
+                        .foregroundStyle(.white.opacity(0.88))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer()
+                    Button("Stop") {
+                        vm.cancelPreprocess()
+                    }
+                    .buttonStyle(PlinthDestructiveButtonStyle(compact: true))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.45))
+            }
+
             GeometryReader { _ in
                 FastThumbnailTile(
                     path: path,

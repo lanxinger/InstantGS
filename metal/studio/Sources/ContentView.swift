@@ -146,7 +146,7 @@ private struct SceneArea: View {
         ZStack {
             if vm.hasScene {
                 MetalViewportView(vm: vm)
-            } else if let idx = selectedIdx, !vm.isLoadingScene && !vm.isPreprocessing {
+            } else if let idx = selectedIdx, !vm.isLoadingScene && (!vm.isPreprocessing || vm.isMaskingPreview) {
                 PreTrainingPhotoPreview(vm: vm, index: idx)
             } else {
                 PlinthDesign.viewportBackground
