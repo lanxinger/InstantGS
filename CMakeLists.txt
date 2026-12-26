@@ -13,6 +13,8 @@ set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 option(INSTANTGS_BUILD_VIEWER "Build native Metal viewer (requires GLFW3)" ON)
 option(INSTANTGS_BUILD_CLI "Build standalone native training CLI" ON)
 option(INSTANTGS_BUILD_TESTS "Build C++ Metal verification tests" ON)
+option(INSTANTGS_USE_COLMAP_SPARSE "Build built-in Metal SfM CLI (instantgs-sfm-metal) using ColmapSparse" ON)
+set(INSTANTGS_COLMAP_SPARSE_DIR "" CACHE PATH "Optional path to colmap-metal checkout or ColmapSparse.xcframework")
 
 # Compile Metal shaders into a single metallib placed alongside executables.
 set(METAL_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders")
@@ -259,6 +261,18 @@ if(INSTANTGS_BUILD_TESTS)
         "-framework AVFoundation"
         "-framework CoreVideo"
     )
+
+    # Wave 20 verification executable (ColmapSparse built-in Metal SfM + desktop colmap-metal global_mapper).
+    add_executable(instantgs-metal-wave20-test
+        metal/tests/test_wave20.mm
+    )
+    target_compile_options(instantgs-metal-wave20-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(instantgs-metal-wave20-test PRIVATE
+        instantgs_metal
+        "-framework ImageIO"
+        "-framework CoreGraphics"
+        "-framework UniformTypeIdentifiers"
+    )
 endif()
 
 if(INSTANTGS_BUILD_CLI)
@@ -290,6 +304,69 @@ if(INSTANTGS_BUILD_CLI)
         "-framework CoreGraphics"
         "-framework UniformTypeIdentifiers"
     )
+
+    # Optional built-in Metal SfM CLI (ColmapSparse from lanxinger/colmap-metal).
+    set(COLMAP_SPARSE_FOUND OFF)
+    if(INSTANTGS_USE_COLMAP_SPARSE)
+        set(_cs_roots "")
+        if(INSTANTGS_COLMAP_SPARSE_DIR)
+            list(APPEND _cs_roots "${INSTANTGS_COLMAP_SPARSE_DIR}")
+        endif()
+        if(DEFINED ENV{COLMAP_METAL_DIR} AND NOT "$ENV{COLMAP_METAL_DIR}" STREQUAL "")
+            list(APPEND _cs_roots "$ENV{COLMAP_METAL_DIR}")
+        endif()
+        list(APPEND _cs_roots
+            "/Users/markus/GIT/colmap-metal"
+            "${CMAKE_CURRENT_BINARY_DIR}/_deps/colmap_sparse"
+        )
+        foreach(_r ${_cs_roots})
+            if(EXISTS "${_r}/Artifacts/ColmapSparse.xcframework/macos-arm64/libColmapSparseNative.a" AND
+               EXISTS "${_r}/ios/Sources/ColmapSparse/Resources/macosx/sift.metallib")
+                set(COLMAP_SPARSE_LIB "${_r}/Artifacts/ColmapSparse.xcframework/macos-arm64/libColmapSparseNative.a")
+                set(COLMAP_SPARSE_INCLUDE_DIR "${_r}/Artifacts/ColmapSparse.xcframework/macos-arm64/Headers/ColmapSparseNative")
+                set(COLMAP_SPARSE_METALLIB "${_r}/ios/Sources/ColmapSparse/Resources/macosx/sift.metallib")
+                set(COLMAP_SPARSE_NOTICES "${_r}/ios/THIRD_PARTY_NOTICES.md")
+                set(COLMAP_SPARSE_FOUND ON)
+                break()
+            elseif(EXISTS "${_r}/macos-arm64/libColmapSparseNative.a" AND EXISTS "${_r}/sift.metallib")
+                set(COLMAP_SPARSE_LIB "${_r}/macos-arm64/libColmapSparseNative.a")
+                set(COLMAP_SPARSE_INCLUDE_DIR "${_r}/macos-arm64/Headers/ColmapSparseNative")
+                set(COLMAP_SPARSE_METALLIB "${_r}/sift.metallib")
+                set(COLMAP_SPARSE_NOTICES "${_r}/THIRD_PARTY_NOTICES.md")
+                set(COLMAP_SPARSE_FOUND ON)
+                break()
+            endif()
+        endforeach()
+    endif()
+
+    if(COLMAP_SPARSE_FOUND)
+        message(STATUS "ColmapSparse Metal SfM: enabled (${COLMAP_SPARSE_LIB})")
+        configure_file("${COLMAP_SPARSE_METALLIB}" "${CMAKE_CURRENT_BINARY_DIR}/sift.metallib" COPYONLY)
+        if(EXISTS "${COLMAP_SPARSE_NOTICES}")
+            configure_file("${COLMAP_SPARSE_NOTICES}" "${CMAKE_CURRENT_BINARY_DIR}/ColmapSparse_THIRD_PARTY_NOTICES.md" COPYONLY)
+        endif()
+        add_executable(instantgs-sfm-metal
+            metal/cli/sfm_metal_main.mm
+        )
+        target_include_directories(instantgs-sfm-metal PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}"
+            "${COLMAP_SPARSE_INCLUDE_DIR}"
+        )
+        target_compile_options(instantgs-sfm-metal PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+        target_link_libraries(instantgs-sfm-metal PRIVATE
+            instantgs_metal
+            "${COLMAP_SPARSE_LIB}"
+            sqlite3
+            "-framework Foundation"
+            "-framework CoreGraphics"
+            "-framework ImageIO"
+            "-framework Accelerate"
+            "-framework Metal"
+            "-framework UniformTypeIdentifiers"
+        )
+    else()
+        message(STATUS "ColmapSparse Metal SfM: disabled (ColmapSparse.xcframework not found)")
+    endif()
 endif()
 
 if(INSTANTGS_BUILD_VIEWER)
@@ -403,6 +480,7 @@ if(INSTANTGS_BUILD_STUDIO)
             "${STUDIO_SHARPYUV_LIB}"
         DEPENDS instantgs_studio_bridge instantgs_metallib
             $<$<TARGET_EXISTS:instantgs-heic-extract>:instantgs-heic-extract>
+            $<$<TARGET_EXISTS:instantgs-sfm-metal>:instantgs-sfm-metal>
             ${STUDIO_SWIFT_SOURCES}
             "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/Bridge/IGSStudioEngine.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/Bridge/InstantGSStudio-Bridging-Header.h"

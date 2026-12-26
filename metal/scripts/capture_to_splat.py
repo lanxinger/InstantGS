@@ -342,7 +342,9 @@ def prepare_unposed_images(
                 except OSError:
                     shutil.copy2(p, dst)
             batch_entries.append({
-                "src": str(p.resolve()),
+                # Keep logical (non-resolved) path so sibling sidecars (<stem>_depth.TIF / _gravity.TXT)
+                # are discovered even when the input directory contains symlinked photos.
+                "src": os.path.abspath(str(p)),
                 "dst_image": str(dst),
                 "dst_depth": str(dep_dir / f"{cand_stem}.npy"),
                 "stem": cand_stem,
@@ -478,6 +480,177 @@ def _select_largest_sparse_component(sparse_dir: Path) -> int:
     return best_n
 
 
+_COLMAP_CAPS_CACHE: dict[str, dict[str, bool]] = {}
+
+
+def find_sfm_metal_binary(explicit: Optional[str] = None) -> Optional[Path]:
+    if explicit:
+        p = Path(explicit)
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    candidates = [
+        repo_root / "build" / "instantgs-sfm-metal",
+        repo_root / "build" / "InstantGSStudio.app" / "Contents" / "MacOS" / "instantgs-sfm-metal",
+        Path.cwd() / "build" / "instantgs-sfm-metal",
+        Path(__file__).resolve().parent / "instantgs-sfm-metal",
+        Path(__file__).resolve().parent.parent / "MacOS" / "instantgs-sfm-metal",
+    ]
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return c
+    found = shutil.which("instantgs-sfm-metal")
+    return Path(found) if found else None
+
+
+def probe_colmap_capabilities(colmap_bin: str) -> dict[str, bool]:
+    cached = _COLMAP_CAPS_CACHE.get(colmap_bin)
+    if cached is not None:
+        return cached
+    caps = {"is_metal": False, "has_global_mapper": False}
+    try:
+        res = subprocess.run([colmap_bin, "-h"], capture_output=True, text=True, timeout=10)
+        text = (res.stdout or "") + "\n" + (res.stderr or "")
+        caps["is_metal"] = "with Metal" in text
+        caps["has_global_mapper"] = "global_mapper" in text
+    except Exception:
+        pass
+    _COLMAP_CAPS_CACHE[colmap_bin] = caps
+    return caps
+
+
+def find_colmap_binary(explicit: Optional[str] = None) -> Optional[str]:
+    if explicit:
+        if os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+            return explicit
+        return None
+    env_bin = os.environ.get("COLMAP_BIN")
+    if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+        return env_bin
+
+    candidates: list[str] = []
+    for name in ("colmap-metal", "colmap"):
+        found = shutil.which(name)
+        if found and found not in candidates:
+            candidates.append(found)
+    for fixed in (
+        "/opt/homebrew/bin/colmap",
+        "/usr/local/bin/colmap",
+        "/Users/markus/GIT/colmap-metal/build-mac/mvs-ON/src/colmap/exe/colmap",
+        "/Users/markus/GIT/colmap-metal/build-mac/mvs-OFF/src/colmap/exe/colmap",
+        "/Users/markus/GIT/colmap-metal/build-metal/src/colmap/exe/colmap",
+        "/Users/markus/GIT/colmap-metal/install/bin/colmap",
+    ):
+        if os.path.isfile(fixed) and os.access(fixed, os.X_OK) and fixed not in candidates:
+            candidates.append(fixed)
+    if not candidates:
+        return None
+    # Prefer Metal-enabled colmap builds over CPU-only builds.
+    for c in candidates:
+        if probe_colmap_capabilities(c)["is_metal"]:
+            return c
+    return candidates[0]
+
+
+def _remap_plinth_after_colmap_sparse(work_dir: Path, name_map_path: Path) -> None:
+    """Adds published 000001.jpg aliases to plinth_meta.json and depths/*.npy."""
+    if not name_map_path.is_file():
+        return
+    name_map = json.loads(name_map_path.read_text())
+    dep_dir = work_dir / "depths"
+    if dep_dir.is_dir():
+        for pub_name, info in name_map.items():
+            orig_stem = info.get("orig_stem", "")
+            pub_stem = Path(pub_name).stem
+            src_d = dep_dir / f"{orig_stem}.npy"
+            dst_d = dep_dir / f"{pub_stem}.npy"
+            if src_d.is_file() and not dst_d.exists():
+                try:
+                    os.symlink(src_d.name, dst_d)
+                except OSError:
+                    shutil.copy2(src_d, dst_d)
+    meta_path = work_dir / "plinth_meta.json"
+    if meta_path.is_file():
+        pm = json.loads(meta_path.read_text())
+        by_name = pm.setdefault("by_name", {})
+        by_stem = pm.setdefault("by_stem", {})
+        for pub_name, info in name_map.items():
+            orig_name = info.get("orig_name", "")
+            orig_stem = info.get("orig_stem", "")
+            pub_stem = Path(pub_name).stem
+            entry = by_name.get(orig_name) or by_stem.get(orig_stem)
+            if not entry:
+                continue
+            alias = dict(entry)
+            alias["image_name"] = pub_name
+            alias["stem"] = pub_stem
+            if alias.get("has_depth") and (dep_dir / f"{pub_stem}.npy").is_file():
+                alias["depth_name"] = f"{pub_stem}.npy"
+            by_name[pub_name] = alias
+            by_stem[pub_stem] = alias
+        meta_path.write_text(json.dumps(pm, indent=2, sort_keys=True))
+
+
+def run_colmap_sparse_metal(
+    work_dir: Path,
+    n_frames: int,
+    camera_model: str = "OPENCV",
+    shared_intrinsics: bool = True,
+    matcher: str = "auto",
+    min_reg_frac: float = 0.5,
+) -> tuple[Path, int, str]:
+    """Runs built-in ColmapSparse Metal SfM (instantgs-sfm-metal) in-process."""
+    sfm_bin = find_sfm_metal_binary()
+    if sfm_bin is None:
+        raise RuntimeError(
+            "Built-in Metal SfM binary (instantgs-sfm-metal) not found. "
+            "Rebuild with INSTANTGS_USE_COLMAP_SPARSE=ON or pick another pose backend."
+        )
+    img_dir = work_dir / "images"
+    cs_out = work_dir / "_cs_out"
+    name_map = work_dir / "_cs_name_map.json"
+    if cs_out.exists():
+        shutil.rmtree(cs_out)
+    name_map.unlink(missing_ok=True)
+
+    cs_model = camera_model if camera_model in ("PINHOLE", "SIMPLE_RADIAL", "RADIAL", "OPENCV") else "SIMPLE_RADIAL"
+    cmd = [
+        str(sfm_bin),
+        "--images", str(img_dir),
+        "--out", str(cs_out),
+        "--name-map", str(name_map),
+        "--camera-model", cs_model,
+        "--shared-intrinsics", "1" if shared_intrinsics else "0",
+        "--matcher", matcher,
+        "--min-reg-frac", f"{min_reg_frac:.3f}",
+    ]
+    plinth_meta = work_dir / "plinth_meta.json"
+    if plinth_meta.is_file():
+        cmd.extend(["--plinth-meta", str(plinth_meta)])
+    print(f"[capture_to_splat] Running built-in Metal SfM (ColmapSparse, {n_frames} images, {cs_model})...")
+    subprocess.check_call(cmd)
+
+    sparse_dst = work_dir / "sparse"
+    if sparse_dst.exists():
+        shutil.rmtree(sparse_dst)
+    sparse_dst.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(cs_out / "sparse" / "0"), str(sparse_dst / "0"))
+    # Replace staged images with ColmapSparse's registered exported images/ so filenames match sparse/0.
+    old_imgs = work_dir / "_images_pre_cs"
+    if old_imgs.exists():
+        shutil.rmtree(old_imgs)
+    img_dir.rename(old_imgs)
+    shutil.move(str(cs_out / "images"), str(img_dir))
+    shutil.rmtree(old_imgs, ignore_errors=True)
+    shutil.rmtree(cs_out, ignore_errors=True)
+    _remap_plinth_after_colmap_sparse(work_dir, name_map)
+
+    registered = _count_colmap_registered_images(sparse_dst / "0")
+    if registered < 2:
+        raise RuntimeError(f"ColmapSparse registered fewer than 2 views ({registered}).")
+    return work_dir, registered, "ColmapSparse-Metal"
+
+
 def run_sfm(
     work_dir: Path,
     n_frames: int,
@@ -486,23 +659,40 @@ def run_sfm(
     shared_intrinsics: bool = True,
     matcher: str = "auto",
     ordered_sequence: bool = False,
+    colmap_bin: Optional[str] = None,
 ) -> tuple[Path, int, str]:
-    """Runs GLOMAP or COLMAP SfM on work_dir/images. Returns (work_dir, registered_views, backend_used)."""
-    colmap = _find_tool("colmap")
+    """Runs colmap-metal (global_mapper/mapper), GLOMAP, or COLMAP SfM on work_dir/images."""
+    colmap = find_colmap_binary(colmap_bin)
     glomap = _find_tool("glomap")
     img_dir = work_dir / "images"
 
     if sfm_backend == "glomap" and not glomap:
-        raise RuntimeError(
-            "GLOMAP not found (install via 'brew install glomap' or switch pose backend to COLMAP / Neural)."
-        )
+        if colmap and probe_colmap_capabilities(colmap)["has_global_mapper"]:
+            sfm_backend = "colmap-metal"
+        else:
+            raise RuntimeError(
+                "GLOMAP not found (install via 'brew install glomap' or switch pose backend to COLMAP-Metal / Neural)."
+            )
     if not colmap:
         raise RuntimeError(
             f"Prepared images are saved in {img_dir}; "
-            "install COLMAP ('brew install colmap', and optionally 'brew install glomap') or use a neural pose backend (VGGT / DA3)."
+            "use built-in ColmapSparse, install colmap-metal / COLMAP ('brew install colmap'), or pick DA3 / VGGT."
         )
 
-    use_glomap = (sfm_backend == "glomap") or (sfm_backend == "auto" and glomap is not None)
+    caps = probe_colmap_capabilities(colmap)
+    is_metal = caps["is_metal"]
+    has_global = caps["has_global_mapper"]
+    if sfm_backend == "colmap-metal" and not has_global:
+        print("[capture_to_splat] Warning: colmap binary lacks global_mapper; falling back to incremental mapper.")
+
+    use_colmap_global = (
+        (sfm_backend == "colmap-metal" and has_global)
+        or (sfm_backend == "auto" and has_global and glomap is None)
+    )
+    use_glomap = (not use_colmap_global) and (
+        sfm_backend == "glomap" or (sfm_backend == "auto" and glomap is not None)
+    )
+
     db_path = work_dir / "database.db"
     sparse_dir = work_dir / "sparse"
     if sparse_dir.exists():
@@ -512,21 +702,37 @@ def run_sfm(
         db_path.unlink()
 
     cam_model = camera_model if camera_model in SFM_CAMERA_MODELS else "OPENCV"
-    subprocess.check_call([
+    fe_cmd = [
         colmap, "feature_extractor",
         "--database_path", str(db_path),
         "--image_path", str(img_dir),
         "--ImageReader.camera_model", cam_model,
         "--ImageReader.single_camera", "1" if shared_intrinsics else "0",
-    ])
+    ]
+    if is_metal:
+        fe_cmd.extend(["--FeatureExtraction.use_gpu", "1"])
+    subprocess.check_call(fe_cmd)
 
     if matcher == "sequential" or (matcher == "auto" and ordered_sequence and n_frames > 120):
         matcher_cmd = "sequential_matcher"
     else:
         matcher_cmd = "exhaustive_matcher"
-    subprocess.check_call([colmap, matcher_cmd, "--database_path", str(db_path)])
+    m_cmd = [colmap, matcher_cmd, "--database_path", str(db_path)]
+    if is_metal:
+        m_cmd.extend(["--FeatureMatching.use_gpu", "1", "--FeatureMatching.guided_matching", "1"])
+    subprocess.check_call(m_cmd)
 
-    if use_glomap and glomap:
+    if use_colmap_global:
+        tag = "COLMAP-Metal-Global" if is_metal else "COLMAP-Global"
+        print(f"[capture_to_splat] Running {tag} ({n_frames} images, {cam_model}, {matcher_cmd})...")
+        subprocess.check_call([
+            colmap, "global_mapper",
+            "--database_path", str(db_path),
+            "--image_path", str(img_dir),
+            "--output_path", str(sparse_dir),
+        ])
+        backend_used = tag
+    elif use_glomap and glomap:
         print(f"[capture_to_splat] Running GLOMAP global mapper ({n_frames} images, {cam_model}, {matcher_cmd})...")
         subprocess.check_call([
             glomap, "mapper",
@@ -534,16 +740,17 @@ def run_sfm(
             "--image_path", str(img_dir),
             "--output_path", str(sparse_dir),
         ])
-        backend_used = "GLOMAP"
+        backend_used = "GLOMAP+MetalSIFT" if is_metal else "GLOMAP"
     else:
-        print(f"[capture_to_splat] Running COLMAP incremental mapper ({n_frames} images, {cam_model}, {matcher_cmd})...")
+        tag = "COLMAP-Metal" if is_metal else "COLMAP"
+        print(f"[capture_to_splat] Running {tag} incremental mapper ({n_frames} images, {cam_model}, {matcher_cmd})...")
         subprocess.check_call([
             colmap, "mapper",
             "--database_path", str(db_path),
             "--image_path", str(img_dir),
             "--output_path", str(sparse_dir),
         ])
-        backend_used = "COLMAP"
+        backend_used = tag
 
     registered = _select_largest_sparse_component(sparse_dir)
     if registered < 2:
@@ -1174,8 +1381,54 @@ def detect_capture(
     neural_model: Optional[str] = None,
     neural_max_points: int = 120000,
     neural_conf_percentile: float = 25.0,
+    colmap_bin: Optional[str] = None,
+    refine_arquickscan: bool = False,
 ) -> tuple[Path, str, Optional[Path], int]:
     """Returns (dataset_dir, capture_kind, depths_dir, image_count)."""
+    def _run_best_sfm(work_dir: Path, n_imgs: int, ordered: bool) -> tuple[int, str]:
+        sfm_metal = find_sfm_metal_binary()
+        colmap_path = find_colmap_binary(colmap_bin)
+        colmap_is_metal = bool(colmap_path and probe_colmap_capabilities(colmap_path)["is_metal"])
+        if pose_backend == "colmap-sparse":
+            _, reg, used = run_colmap_sparse_metal(
+                work_dir, n_imgs, camera_model=camera_model,
+                shared_intrinsics=shared_intrinsics, matcher=matcher,
+            )
+            return reg, used
+        if pose_backend == "auto":
+            # Prefer built-in zero-install ColmapSparse Metal SfM for <=256 capture images,
+            # unless >128 unordered images are requested with desktop colmap-metal global_mapper.
+            prefer_desktop_metal = (
+                colmap_is_metal and not ordered and (n_imgs > 128 or (matcher == "exhaustive" and n_imgs > 128))
+            )
+            if sfm_metal is not None and 2 <= n_imgs <= 256 and not prefer_desktop_metal:
+                try:
+                    _, reg, used = run_colmap_sparse_metal(
+                        work_dir, n_imgs, camera_model=camera_model,
+                        shared_intrinsics=shared_intrinsics, matcher=matcher,
+                    )
+                    return reg, used
+                except Exception as exc:
+                    if colmap_path is not None:
+                        print(f"[capture_to_splat] Built-in ColmapSparse failed ({exc}); falling back to {colmap_path}.")
+                    else:
+                        raise
+            if colmap_path is not None:
+                _, reg, used = run_sfm(
+                    work_dir, n_imgs, sfm_backend="auto",
+                    camera_model=camera_model, shared_intrinsics=shared_intrinsics,
+                    matcher=matcher, ordered_sequence=ordered, colmap_bin=colmap_path,
+                )
+                return reg, used
+            return 0, ""
+        _, reg, used = run_sfm(
+            work_dir, n_imgs,
+            sfm_backend=pose_backend if pose_backend in ("colmap-metal", "glomap", "colmap") else "auto",
+            camera_model=camera_model, shared_intrinsics=shared_intrinsics,
+            matcher=matcher, ordered_sequence=ordered, colmap_bin=colmap_path,
+        )
+        return reg, used
+
     if src.is_file() and src.suffix.lower() in VIDEO_EXTENSIONS:
         work_dir = extract_sharp_video_frames(src, out_dir, fps=video_fps, max_frames=max_frames)
         n_imgs = sum(1 for p in (work_dir / "images").glob("*.jpg"))
@@ -1186,7 +1439,7 @@ def detect_capture(
                 max_points=neural_max_points, conf_percentile=neural_conf_percentile,
             )
             return work_dir, f"Video+{pose_backend.upper()}", dep_dir, reg
-        if pose_backend == "auto" and not _find_tool("colmap"):
+        if pose_backend == "auto" and find_sfm_metal_binary() is None and find_colmap_binary(colmap_bin) is None:
             from neural_pose import try_auto_neural_pose_pipeline
             auto_res = try_auto_neural_pose_pipeline(
                 work_dir, out_dir, model_id=neural_model,
@@ -1195,19 +1448,26 @@ def detect_capture(
             if auto_res is not None:
                 dep_dir, reg, used = auto_res
                 return work_dir, f"Video+{used}", dep_dir, reg
-        _, reg, used = run_sfm(
-            work_dir, n_imgs,
-            sfm_backend=pose_backend if pose_backend in ("auto", "glomap", "colmap") else "auto",
-            camera_model=camera_model,
-            shared_intrinsics=shared_intrinsics,
-            matcher=matcher,
-            ordered_sequence=True,
-        )
+        reg, used = _run_best_sfm(work_dir, n_imgs, ordered=True)
         return work_dir, f"Video+{used}", None, reg
 
     if (src / "ARQuickScan.json").is_file():
         qs = json.loads((src / "ARQuickScan.json").read_text())
         n_frames = len(qs.get("frames", []))
+        if refine_arquickscan:
+            sfm_bin = find_sfm_metal_binary()
+            if sfm_bin is None:
+                raise RuntimeError("instantgs-sfm-metal not found for --refine-arquickscan")
+            refined_dir = out_dir / "refined_quickscan"
+            if refined_dir.exists():
+                shutil.rmtree(refined_dir)
+            print(f"[capture_to_splat] Refining {n_frames} ARQuickScan poses with Metal SIFT BA...")
+            subprocess.check_call([
+                str(sfm_bin),
+                "--refine-arquickscan", str(src),
+                "--out", str(refined_dir),
+            ])
+            return refined_dir, "PlinthQuickScan+Refined+Depth", None, n_frames
         return src, "PlinthQuickScan+Depth", None, n_frames
 
     if (src / "metadata").is_file() and (src / "rgbd").is_dir():
@@ -1294,7 +1554,7 @@ def detect_capture(
                 if p_grav:
                     kind += "+Gravity"
             return work_dir, kind, dep_dir, reg
-        if pose_backend == "auto" and not _find_tool("colmap"):
+        if pose_backend == "auto" and find_sfm_metal_binary() is None and find_colmap_binary(colmap_bin) is None:
             from neural_pose import try_auto_neural_pose_pipeline
             auto_res = try_auto_neural_pose_pipeline(
                 work_dir, out_dir, model_id=neural_model,
@@ -1311,14 +1571,7 @@ def detect_capture(
                     if p_grav:
                         kind += "+Gravity"
                 return work_dir, kind, dep_dir, reg
-        _, reg, used = run_sfm(
-            work_dir, n_imgs,
-            sfm_backend=pose_backend if pose_backend in ("auto", "glomap", "colmap") else "auto",
-            camera_model=camera_model,
-            shared_intrinsics=shared_intrinsics,
-            matcher=matcher,
-            ordered_sequence=False,
-        )
+        reg, used = _run_best_sfm(work_dir, n_imgs, ordered=False)
         dep_dir = None
         kind = f"UnposedImages+{used}"
         if plinth_meta.is_file():
@@ -1745,8 +1998,11 @@ def main() -> int:
     ap.add_argument("--video-fps", type=float, default=2.0, help="Candidate frame rate when input is a video file")
     ap.add_argument("--max-frames", type=int, default=150, help="Max sharp frames kept when input is a video file")
     ap.add_argument("--photo-max-frames", type=int, default=0, help="Optional max images kept for unposed photo folders (0=all)")
-    ap.add_argument("--pose-backend", choices=("auto", "glomap", "colmap", "vggt", "da3"), default="auto",
+    ap.add_argument("--pose-backend", choices=("auto", "colmap-sparse", "colmap-metal", "glomap", "colmap", "vggt", "da3"), default="auto",
                     help="Pose estimation backend for unposed photo folders and videos")
+    ap.add_argument("--colmap-bin", default=None, help="Explicit path to colmap / colmap-metal executable")
+    ap.add_argument("--refine-arquickscan", action="store_true",
+                    help="Refine ARQuickScan.json camera poses with built-in Metal SIFT bundle adjustment")
     ap.add_argument("--camera-model", choices=SFM_CAMERA_MODELS, default="OPENCV",
                     help="COLMAP/GLOMAP camera distortion model")
     ap.add_argument("--per-image-intrinsics", action="store_true",
@@ -1791,6 +2047,8 @@ def main() -> int:
         neural_model=args.neural_model,
         neural_max_points=args.neural_max_points,
         neural_conf_percentile=args.neural_conf_percentile,
+        colmap_bin=args.colmap_bin,
+        refine_arquickscan=args.refine_arquickscan,
     )
     print(f"[capture_to_splat] Detected {kind} ({n_imgs} views) at {dataset_dir}")
 

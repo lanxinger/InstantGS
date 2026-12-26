@@ -1088,8 +1088,36 @@ void populate_transforms_probe(
     return _compactFP16Atomic.load(std::memory_order_relaxed);
 }
 
+bool bundled_tool_available(const char* name) {
+    NSString* execPath = [[NSBundle mainBundle] executablePath];
+    if (execPath) {
+        const fs::path cand = fs::path([execPath UTF8String]).parent_path() / name;
+        if (access(cand.c_str(), X_OK) == 0) return true;
+    }
+    const fs::path build_cand = fs::current_path() / "build" / name;
+    if (access(build_cand.c_str(), X_OK) == 0) return true;
+    return tool_available(name);
+}
+
+bool colmap_metal_cli_available() {
+    std::vector<std::string> cands;
+    if (const char* env_bin = std::getenv("COLMAP_BIN"); env_bin && *env_bin) {
+        cands.emplace_back(env_bin);
+    }
+    cands.emplace_back("/Users/markus/GIT/colmap-metal/build-mac/mvs-ON/src/colmap/exe/colmap");
+    cands.emplace_back("/Users/markus/GIT/colmap-metal/build-mac/mvs-OFF/src/colmap/exe/colmap");
+    cands.emplace_back("/Users/markus/GIT/colmap-metal/build-metal/src/colmap/exe/colmap");
+    cands.emplace_back("/Users/markus/GIT/colmap-metal/install/bin/colmap");
+    for (const auto& c : cands) {
+        if (access(c.c_str(), X_OK) == 0) return true;
+    }
+    return tool_available("colmap-metal");
+}
+
 + (NSDictionary<NSString *, NSNumber *> *)detectLocalTools {
     return @{
+        @"colmap_sparse": @(bundled_tool_available("instantgs-sfm-metal")),
+        @"colmap_metal": @(colmap_metal_cli_available()),
         @"glomap": @(tool_available("glomap")),
         @"colmap": @(tool_available("colmap")),
         @"ffmpeg": @(tool_available("ffmpeg")),
