@@ -18,6 +18,7 @@ enum NativeCoreMLError: LocalizedError {
 enum CoreMLModelKind: String, CaseIterable, Identifiable {
     case biRefNet
     case da3Depth
+    case vggtmu
 
     var id: String { rawValue }
 
@@ -25,6 +26,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return "BiRefNet CoreML"
         case .da3Depth: return "Depth Anything 3 CoreML"
+        case .vggtmu: return "VGGT-μ Rough Cameras"
         }
     }
 
@@ -34,6 +36,8 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
             return "High-precision foreground masking for hair, whiskers, and fine edges (1024px, MIT)."
         case .da3Depth:
             return "Zero-LiDAR monocular depth supervision for regular photos and video (504px, Apache-2.0)."
+        case .vggtmu:
+            return "Hybrid rough → exact cameras up to 256 photos (100 keyframes + Vision/SfM; MIT + Meta DINOv3 License)."
         }
     }
 
@@ -53,13 +57,25 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
                 URL(string: "https://huggingface.co/mlboydaisuke/coreml-zoo/resolve/c01cbd3a49a6b4a33605572fbfc0c31501de41b7/depth_anything_v3/DepthAnythingV3_small_504.mlpackage.zip")!,
                 URL(string: "https://github.com/lanxinger/plinth-splat/releases/download/models-v1/DepthAnythingV3_small_504.mlpackage.zip")!,
             ]
+        case .vggtmu:
+            return [
+                URL(string: "https://github.com/lanxinger/plinth-splat/releases/download/models-v1/VGGTMu-CoreML-v1.zip")!,
+            ]
         }
+    }
+
+    var primarySourceLabel: String {
+        let host = downloadURL.host?.lowercased() ?? ""
+        if host.contains("github.com") { return "GitHub Releases" }
+        if host.contains("huggingface.co") { return "Hugging Face" }
+        return host.isEmpty ? "server" : host
     }
 
     var expectedSHA256: String {
         switch self {
         case .biRefNet: return "46e7f3306069d1385761c0db86d65913dc3f980bf5348eb0c3db429e3f8414b7"
         case .da3Depth: return "c10f8afa01fdc1d22682014824d8e40df67921f96c328f69118ecb725641f78d"
+        case .vggtmu: return "d5c6e05d46833f196f693c8822f2a40c8151be034bf2d445371f2cfb3e7db70e"
         }
     }
 
@@ -67,6 +83,34 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return 82
         case .da3Depth: return 46
+        case .vggtmu: return 703
+        }
+    }
+
+    var isMultiPackageBundle: Bool {
+        self == .vggtmu
+    }
+
+    var requiresLicenseAcceptance: Bool {
+        self == .vggtmu
+    }
+
+    var licenseTitle: String {
+        switch self {
+        case .vggtmu: return "VGGT-μ & Meta DINOv3 License"
+        default: return "\(displayName) License"
+        }
+    }
+
+    var licenseLinks: [(label: String, url: URL)] {
+        switch self {
+        case .vggtmu:
+            return [
+                ("Meta DINOv3 License (LICENSE.md)", URL(string: "https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md")!),
+                ("VGGT-μ MIT License", URL(string: "https://github.com/davnords/VGGT-Mu/blob/main/LICENSE")!),
+            ]
+        default:
+            return []
         }
     }
 
@@ -74,6 +118,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return "BiRefNetLite-1024-FP16Compute-FP32IO.mlpackage"
         case .da3Depth: return "DepthAnythingV3_small_504.mlpackage"
+        case .vggtmu: return "VGGTMu"
         }
     }
 
@@ -81,6 +126,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return "BiRefNet.mlpackage"
         case .da3Depth: return "DA3MONO.mlpackage"
+        case .vggtmu: return "VGGTMu"
         }
     }
 
@@ -88,6 +134,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return ["BiRefNet.mlpackage", "BiRefNet.mlmodelc"]
         case .da3Depth: return ["DA3MONO.mlpackage", "DA3MONO.mlmodelc", "DA3.mlpackage", "DA3.mlmodelc"]
+        case .vggtmu: return ["VGGTMu"]
         }
     }
 
@@ -95,6 +142,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return "PLINTH_BIREFNET_COREML"
         case .da3Depth: return "PLINTH_DA3_COREML"
+        case .vggtmu: return "PLINTH_VGGTMU_COREML"
         }
     }
 
@@ -102,6 +150,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return ["BiRefNet.mlpackage", "BiRefNet.mlmodelc", "birefnet.mlpackage", "birefnet.mlmodelc"]
         case .da3Depth: return ["DA3MONO.mlpackage", "DA3MONO.mlmodelc", "DA3.mlpackage", "DA3.mlmodelc", "da3.mlpackage", "da3.mlmodelc"]
+        case .vggtmu: return ["VGGTMu"]
         }
     }
 
@@ -109,6 +158,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return "BiRefNet-LICENSES"
         case .da3Depth: return "DA3-LICENSES"
+        case .vggtmu: return "VGGTMu-LICENSES"
         }
     }
 
@@ -117,6 +167,8 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         case .biRefNet, .da3Depth:
             // Verified on M4 Pro: .cpuAndGPU loads 7x-48x faster than .all with best steady-state latency and 0 NaNs.
             return [.cpuAndGPU, .cpuOnly, .all]
+        case .vggtmu:
+            return [.cpuAndGPU, .cpuOnly]
         }
     }
 
@@ -124,6 +176,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return ["mask_logits", "mask", "logits", "output"]
         case .da3Depth: return ["depth", "disparity", "depth_map", "output"]
+        case .vggtmu: return []
         }
     }
 
@@ -131,6 +184,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return "person.crop.rectangle"
         case .da3Depth: return "waveform.path.ecg"
+        case .vggtmu: return "camera.metering.matrix"
         }
     }
 }
@@ -145,6 +199,28 @@ enum NativeCoreMLRunner {
         guard ext == "mlpackage" || ext == "mlmodelc" else { return false }
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    static let vggtmuRequiredFiles = [
+        "VGGTMu_Encoder_256x192.mlpackage",
+        "VGGTMu_Encoder_192x256.mlpackage",
+        "VGGTMu_Trunk.mlpackage",
+        "VGGTMu_RelHead.mlpackage",
+        "rope_tables.json",
+    ]
+
+    static func isValidModel(_ kind: CoreMLModelKind, at url: URL) -> Bool {
+        let fm = FileManager.default
+        if kind == .vggtmu {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+                return false
+            }
+            return vggtmuRequiredFiles.allSatisfy {
+                fm.fileExists(atPath: url.appendingPathComponent($0).path)
+            }
+        }
+        return isValidCoreMLBundle(at: url)
     }
 
     static func findCoreMLModel(explicit: String, envKey: String, defaultNames: [String]) -> URL? {
@@ -204,7 +280,27 @@ enum NativeCoreMLRunner {
     }
 
     static func installedModelURL(for kind: CoreMLModelKind, explicit: String = "") -> URL? {
-        findCoreMLModel(explicit: explicit, envKey: kind.envKey, defaultNames: kind.defaultSearchNames)
+        if kind.isMultiPackageBundle {
+            var cands: [URL] = []
+            let trimmed = explicit.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { cands.append(URL(fileURLWithPath: trimmed)) }
+            if let env = ProcessInfo.processInfo.environment[kind.envKey], !env.isEmpty {
+                cands.append(URL(fileURLWithPath: env))
+            }
+            if let res = Bundle.main.resourceURL {
+                for name in kind.defaultSearchNames {
+                    cands.append(res.appendingPathComponent("Models/\(name)", isDirectory: true))
+                }
+            }
+            for name in kind.defaultSearchNames {
+                cands.append(defaultModelsDirectory.appendingPathComponent(name, isDirectory: true))
+            }
+            for cand in cands where isValidModel(kind, at: cand) {
+                return cand
+            }
+            return nil
+        }
+        return findCoreMLModel(explicit: explicit, envKey: kind.envKey, defaultNames: kind.defaultSearchNames)
     }
 
     static func installedModelSizeBytes(at url: URL) -> UInt64 {
@@ -212,9 +308,14 @@ enum NativeCoreMLRunner {
         return directoryOrFileSizeBytes(at: url)
     }
 
+    static func installedModelSizeBytes(for kind: CoreMLModelKind, at url: URL) -> UInt64 {
+        guard isValidModel(kind, at: url) else { return 0 }
+        return directoryOrFileSizeBytes(at: url)
+    }
+
     static func installedModelSizeBytes(for kind: CoreMLModelKind, explicit: String = "") -> UInt64? {
         guard let url = installedModelURL(for: kind, explicit: explicit) else { return nil }
-        return installedModelSizeBytes(at: url)
+        return installedModelSizeBytes(for: kind, at: url)
     }
 
     static func isRemovableModel(_ kind: CoreMLModelKind, url: URL) -> Bool {
@@ -327,7 +428,11 @@ enum NativeCoreMLRunner {
         }
 
         private func sourceLabel(for index: Int) -> String {
-            index == 0 ? "Hugging Face" : "GitHub mirror"
+            guard index < urls.count else { return "server" }
+            let host = urls[index].host?.lowercased() ?? ""
+            if host.contains("github.com") { return "GitHub Releases" }
+            if host.contains("huggingface.co") { return "Hugging Face" }
+            return host.isEmpty ? "server" : host
         }
 
         private func finish(_ result: Result<URL, Error>, session: URLSession?) {
@@ -425,9 +530,90 @@ enum NativeCoreMLRunner {
                     throw NativeCoreMLError.message("Failed extracting \(kind.displayName) archive: \(msg.trimmingCharacters(in: .whitespacesAndNewlines))")
                 }
 
+                let modelsDir = NativeCoreMLRunner.defaultModelsDirectory
+                let installURL = modelsDir.appendingPathComponent(kind.installFileName, isDirectory: true)
+                var licenseFiles: [URL] = []
+
+                if kind.isMultiPackageBundle {
+                    var foundDir: URL?
+                    let direct = stageDir.appendingPathComponent(kind.packageNameInZip, isDirectory: true)
+                    if NativeCoreMLRunner.isValidModel(kind, at: direct) {
+                        foundDir = direct
+                    } else if let en = fm.enumerator(at: stageDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+                        for case let u as URL in en {
+                            if u.lastPathComponent == "VGGTMu_Trunk.mlpackage" {
+                                let parent = u.deletingLastPathComponent()
+                                if NativeCoreMLRunner.isValidModel(kind, at: parent) {
+                                    foundDir = parent
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    guard let bundleDir = foundDir else {
+                        throw NativeCoreMLError.message("Archive did not contain a valid \(kind.displayName) bundle.")
+                    }
+                    if let items = try? fm.contentsOfDirectory(at: bundleDir, includingPropertiesForKeys: nil) {
+                        for u in items {
+                            let name = u.lastPathComponent
+                            if name.hasPrefix("LICENSE") || name.hasPrefix("NOTICE") {
+                                licenseFiles.append(u)
+                            }
+                        }
+                    }
+                    try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+                    let backupURL = modelsDir.appendingPathComponent(".\(kind.installFileName).bak_\(UUID().uuidString)", isDirectory: true)
+                    let hadOld = fm.fileExists(atPath: installURL.path)
+                    if hadOld {
+                        try fm.moveItem(at: installURL, to: backupURL)
+                    }
+                    do {
+                        try fm.moveItem(at: bundleDir, to: installURL)
+                        onProgress(0.95, "Verifying \(kind.displayName) on Apple Silicon…")
+                        let relHead = installURL.appendingPathComponent("VGGTMu_RelHead.mlpackage", isDirectory: true)
+                        var lastCompileErr: Error?
+                        var compiledOK = false
+                        for cu in kind.preferredComputeOrder {
+                            do {
+                                _ = try NativeCoreMLRunner.loadCompiledModel(at: relHead, computeUnits: cu)
+                                compiledOK = true
+                                break
+                            } catch {
+                                lastCompileErr = error
+                            }
+                        }
+                        if !compiledOK {
+                            throw lastCompileErr ?? NativeCoreMLError.message("Failed verifying \(kind.displayName).")
+                        }
+                        let licDir = modelsDir.appendingPathComponent(kind.licenseDirName, isDirectory: true)
+                        try? fm.removeItem(at: licDir)
+                        if !licenseFiles.isEmpty {
+                            try fm.createDirectory(at: licDir, withIntermediateDirectories: true)
+                            for lf in licenseFiles {
+                                let installedLF = installURL.appendingPathComponent(lf.lastPathComponent)
+                                let dst = licDir.appendingPathComponent(lf.lastPathComponent)
+                                if fm.fileExists(atPath: installedLF.path) {
+                                    try? fm.copyItem(at: installedLF, to: dst)
+                                }
+                            }
+                        }
+                        if hadOld { try? fm.removeItem(at: backupURL) }
+                    } catch {
+                        if fm.fileExists(atPath: installURL.path) {
+                            try? fm.removeItem(at: installURL)
+                        }
+                        if hadOld && fm.fileExists(atPath: backupURL.path) {
+                            try? fm.moveItem(at: backupURL, to: installURL)
+                        }
+                        throw error
+                    }
+                    onProgress(1.0, "\(kind.displayName) ready")
+                    finish(.success(installURL), session: session)
+                    return
+                }
+
                 var foundPkg: URL?
                 var fallbackPkg: URL?
-                var licenseFiles: [URL] = []
                 if let en = fm.enumerator(at: stageDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
                     for case let u as URL in en {
                         let name = u.lastPathComponent
@@ -437,7 +623,7 @@ enum NativeCoreMLRunner {
                         } else if fallbackPkg == nil && u.pathExtension.lowercased() == "mlpackage" {
                             fallbackPkg = u
                             en.skipDescendants()
-                        } else if name.hasPrefix("LICENSE") || name == "NOTICE" {
+                        } else if name.hasPrefix("LICENSE") || name.hasPrefix("NOTICE") {
                             licenseFiles.append(u)
                         }
                     }
@@ -446,8 +632,6 @@ enum NativeCoreMLRunner {
                     throw NativeCoreMLError.message("Archive did not contain \(kind.packageNameInZip).")
                 }
 
-                let modelsDir = NativeCoreMLRunner.defaultModelsDirectory
-                let installURL = modelsDir.appendingPathComponent(kind.installFileName, isDirectory: true)
                 try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
                 for oldName in kind.oldInstallNames {
                     let oldURL = modelsDir.appendingPathComponent(oldName)
@@ -505,7 +689,7 @@ enum NativeCoreMLRunner {
         let handle = ModelDownloadHandle()
         let delegate = ModelDownloadDelegate(kind: kind, handle: handle, onProgress: onProgress, completion: completion)
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForResource = 600
+        config.timeoutIntervalForResource = 1800
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         delegate.start(session: session)
         return handle
