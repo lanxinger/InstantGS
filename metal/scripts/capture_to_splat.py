@@ -1813,6 +1813,8 @@ def detect_capture(
 
                 best_partial_reg = 0
                 best_partial_used = ""
+                best_partial_is_cs = False
+                best_partial_masks_dir: Optional[str] = None
                 partial_bak = work_dir / "_sparse_partial_bak"
                 orig_imgs_bak = work_dir / "_images_orig_bak"
                 orig_depths_bak = work_dir / "_depths_orig_bak"
@@ -1837,6 +1839,52 @@ def detect_capture(
                         os.link(src_p, dst_p)
                     except OSError:
                         shutil.copy2(src_p, dst_p)
+
+                def _save_partial_snapshot(is_cs: bool) -> None:
+                    nonlocal best_partial_is_cs, best_partial_masks_dir
+                    if partial_bak.exists():
+                        shutil.rmtree(partial_bak, ignore_errors=True)
+                    partial_bak.mkdir(parents=True, exist_ok=True)
+                    if (work_dir / "sparse").is_dir():
+                        shutil.copytree(work_dir / "sparse", partial_bak / "sparse")
+                    if (work_dir / "images").is_dir():
+                        shutil.copytree(work_dir / "images", partial_bak / "images", copy_function=_link_copy_fallback)
+                    if (work_dir / "depths").is_dir():
+                        shutil.copytree(work_dir / "depths", partial_bak / "depths", copy_function=_link_copy_fallback)
+                    if (work_dir / "masks").is_dir():
+                        shutil.copytree(work_dir / "masks", partial_bak / "masks", copy_function=_link_copy_fallback)
+                    if (work_dir / "plinth_meta.json").is_file():
+                        shutil.copy2(work_dir / "plinth_meta.json", partial_bak / "plinth_meta.json")
+                    if (work_dir / "_cs_name_map.json").is_file():
+                        shutil.copy2(work_dir / "_cs_name_map.json", partial_bak / "_cs_name_map.json")
+                    best_partial_is_cs = is_cs
+                    best_partial_masks_dir = out_state.get("masks_dir") if out_state is not None else None
+
+                def _restore_partial_snapshot() -> None:
+                    if not partial_bak.is_dir():
+                        return
+                    if (partial_bak / "sparse").is_dir():
+                        shutil.rmtree(work_dir / "sparse", ignore_errors=True)
+                        shutil.copytree(partial_bak / "sparse", work_dir / "sparse")
+                    if (partial_bak / "images").is_dir():
+                        shutil.rmtree(work_dir / "images", ignore_errors=True)
+                        shutil.copytree(partial_bak / "images", work_dir / "images", copy_function=_link_copy_fallback)
+                    if (partial_bak / "depths").is_dir():
+                        shutil.rmtree(work_dir / "depths", ignore_errors=True)
+                        shutil.copytree(partial_bak / "depths", work_dir / "depths", copy_function=_link_copy_fallback)
+                    if (partial_bak / "masks").is_dir():
+                        shutil.rmtree(work_dir / "masks", ignore_errors=True)
+                        shutil.copytree(partial_bak / "masks", work_dir / "masks", copy_function=_link_copy_fallback)
+                    if (partial_bak / "plinth_meta.json").is_file():
+                        shutil.copy2(partial_bak / "plinth_meta.json", work_dir / "plinth_meta.json")
+                    if (partial_bak / "_cs_name_map.json").is_file():
+                        shutil.copy2(partial_bak / "_cs_name_map.json", work_dir / "_cs_name_map.json")
+                    if out_state is not None and best_partial_masks_dir is not None:
+                        out_state["masks_dir"] = best_partial_masks_dir
+                        if best_partial_is_cs:
+                            out_state["masks_remapped"] = True
+                        else:
+                            out_state.pop("masks_remapped", None)
 
                 def _backup_orig_safe() -> None:
                     if orig_imgs_bak.exists():
@@ -1869,11 +1917,6 @@ def detect_capture(
                             if cand == "colmap-sparse":
                                 m_dir, _ = _ensure_masked_images()
                                 _backup_orig_safe()
-                                # Preserve any better desktop partial sparse/0 in case ColmapSparse fails or under-registers.
-                                if best_partial_reg >= 2 and (work_dir / "sparse").is_dir():
-                                    if partial_bak.exists():
-                                        shutil.rmtree(partial_bak)
-                                    shutil.copytree(work_dir / "sparse", partial_bak)
                                 _, reg, used = run_colmap_sparse_metal(
                                     work_dir, n_imgs, camera_model=camera_model,
                                     shared_intrinsics=shared_intrinsics, matcher=matcher,
@@ -1885,10 +1928,8 @@ def detect_capture(
                                     return None, reg, used
                                 if reg > best_partial_reg:
                                     best_partial_reg, best_partial_used = reg, used
-                                    if partial_bak.exists():
-                                        shutil.rmtree(partial_bak, ignore_errors=True)
-                                    shutil.copytree(work_dir / "sparse", partial_bak)
                                     _record_final_masks(remapped_for_cs=True)
+                                    _save_partial_snapshot(is_cs=True)
                                 last_err = RuntimeError(
                                     f"{used} registered only {reg}/{n_imgs} views (< {min_required} required)."
                                 )
@@ -1909,10 +1950,8 @@ def detect_capture(
                                     return None, reg, used
                                 if reg > best_partial_reg:
                                     best_partial_reg, best_partial_used = reg, used
-                                    if partial_bak.exists():
-                                        shutil.rmtree(partial_bak, ignore_errors=True)
-                                    shutil.copytree(work_dir / "sparse", partial_bak)
                                     _record_final_masks(remapped_for_cs=False)
+                                    _save_partial_snapshot(is_cs=False)
                                 last_err = RuntimeError(
                                     f"{used} registered only {reg}/{n_imgs} views (< {min_required} required)."
                                 )
@@ -1928,16 +1967,24 @@ def detect_capture(
                     if can_neural:
                         from neural_pose import try_auto_neural_pose_pipeline
                         _restore_orig_safe()
+                        # Clear any stale partial SfM model before publishing neural fallback output
+                        # so colmap_loader.mm never mixes old .bin cameras/points with neural depths.
+                        shutil.rmtree(work_dir / "sparse", ignore_errors=True)
                         m_dir, m_paths = _ensure_masked_images()
                         print(
                             f"[capture_to_splat] SfM did not meet {min_required}/{n_imgs} views; "
                             "attempting automatic neural pose fallback (DA3-Pose / VGGT-1B)..."
                         )
-                        auto_res = try_auto_neural_pose_pipeline(
-                            work_dir, out_dir, model_id=neural_model,
-                            max_points=neural_max_points, conf_percentile=neural_conf_percentile,
-                            inference_images_dir=m_dir, mask_paths=m_paths, invert_masks=invert_masks,
-                        )
+                        auto_res = None
+                        try:
+                            auto_res = try_auto_neural_pose_pipeline(
+                                work_dir, out_dir, model_id=neural_model,
+                                max_points=neural_max_points, conf_percentile=neural_conf_percentile,
+                                inference_images_dir=m_dir, mask_paths=m_paths, invert_masks=invert_masks,
+                            )
+                        except Exception as exc:
+                            last_err = exc
+                            print(f"[capture_to_splat] WARNING: Neural pose fallback failed ({exc}).")
                         if auto_res is not None:
                             dep_dir, reg, used = auto_res
                             _record_final_masks(remapped_for_cs=False)
@@ -1950,9 +1997,7 @@ def detect_capture(
                         )
 
                     if best_partial_reg >= 2:
-                        if partial_bak.is_dir():
-                            shutil.rmtree(work_dir / "sparse", ignore_errors=True)
-                            partial_bak.rename(work_dir / "sparse")
+                        _restore_partial_snapshot()
                         print(
                             f"[capture_to_splat] WARNING: Keeping partial SfM reconstruction "
                             f"{best_partial_used} ({best_partial_reg}/{n_imgs} views)."
@@ -2007,7 +2052,12 @@ def detect_capture(
             if pre_pose_masks is not None and out_state is not None:
                 out_state["masks_dir"] = str(pre_pose_masks)
             return work_dir, f"Video+{pose_backend.upper()}{tt_suffix}", dep_dir, reg
-        if pose_backend == "auto" and find_sfm_metal_binary() is None and find_colmap_binary(colmap_bin) is None:
+        if (
+            pose_backend == "auto"
+            and find_sfm_metal_binary() is None
+            and find_colmap_binary(colmap_bin) is None
+            and (neural_fallback_max_views <= 0 or n_imgs <= neural_fallback_max_views)
+        ):
             from neural_pose import try_auto_neural_pose_pipeline
             m_dir = None
             m_paths = None
@@ -2159,7 +2209,12 @@ def detect_capture(
                 if p_grav:
                     kind += "+Gravity"
             return work_dir, kind, dep_dir, reg
-        if pose_backend == "auto" and find_sfm_metal_binary() is None and find_colmap_binary(colmap_bin) is None:
+        if (
+            pose_backend == "auto"
+            and find_sfm_metal_binary() is None
+            and find_colmap_binary(colmap_bin) is None
+            and (neural_fallback_max_views <= 0 or n_imgs <= neural_fallback_max_views)
+        ):
             from neural_pose import try_auto_neural_pose_pipeline
             m_dir = None
             m_paths = None

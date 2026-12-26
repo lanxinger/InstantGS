@@ -323,12 +323,122 @@ def test_real_colmap_metal_mask_path_smoke() -> None:
         print(f"PASS test_real_colmap_metal_mask_path_smoke ({used}: {reg}/6 views registered with mask_path)")
 
 
+def test_codex_fixes_stale_bin_cs_partial_neural_exc_and_no_sfm_cap() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        src = root / "src"
+        out = root / "out"
+        prep = root / "prep"
+        masks = root / "masks"
+        for i in range(6):
+            _make_rgb_image(src / f"orig_{i}.jpg", 64, 48, (30 + i * 20, 40, 200))
+            _make_rgb_image(prep / "images" / f"orig_{i}.jpg", 64, 48, (30 + i * 20, 40, 200))
+            _make_center_mask(masks / f"orig_{i}.png", 64, 48)
+
+        # 1) Stale .bin files cleared before neural fallback publishes .txt
+        def _fake_bin_partial(wd, n, **kw):
+            sp = wd / "sparse" / "0"
+            sp.mkdir(parents=True, exist_ok=True)
+            (sp / "cameras.bin").write_bytes(b"STALE_CAM")
+            (sp / "images.bin").write_bytes(b"STALE_IMG")
+            (sp / "points3D.bin").write_bytes(b"STALE_PTS")
+            return wd, 2, "COLMAP-Metal-Global"
+
+        def _fake_neural_assert_clean(wd, out_d, **kw):
+            assert not (wd / "sparse" / "0" / "cameras.bin").exists(), "Stale cameras.bin leaked!"
+            assert not (wd / "sparse" / "0" / "images.bin").exists(), "Stale images.bin leaked!"
+            assert not (wd / "sparse" / "0" / "points3D.bin").exists(), "Stale points3D.bin leaked!"
+            dep_d = out_d / "_neural_depths"
+            dep_d.mkdir(parents=True, exist_ok=True)
+            return dep_d, 6, "DA3"
+
+        with (
+            mock.patch.object(cts, "prepare_unposed_images", return_value=(prep, 6)),
+            mock.patch.object(cts, "find_sfm_metal_binary", return_value=None),
+            mock.patch.object(cts, "find_colmap_binary", return_value="/fake/colmap"),
+            mock.patch.object(cts, "probe_colmap_capabilities", return_value={"is_metal": True, "has_global_mapper": True}),
+            mock.patch.object(cts, "run_sfm", side_effect=_fake_bin_partial),
+            mock.patch.object(npos, "try_auto_neural_pose_pipeline", side_effect=_fake_neural_assert_clean),
+        ):
+            _, kind, _, reg = cts.detect_capture(src, out, pose_backend="auto", min_reg_frac=0.5)
+            assert kind == "UnposedImages+DA3-Fallback" and reg == 6
+
+        # 2) ColmapSparse partial (2/6 < 50%) + neural exception recovers matching 000001.jpg images, masks, and sparse/0
+        prep2 = root / "prep2"
+        for i in range(6):
+            _make_rgb_image(prep2 / "images" / f"orig_{i}.jpg", 64, 48, (30 + i * 20, 40, 200))
+
+        def _fake_cs_partial(wd, n, **kw):
+            sp = wd / "sparse" / "0"
+            sp.mkdir(parents=True, exist_ok=True)
+            (sp / "images.txt").write_text("# hdr\n1 1 0 0 0 0 0 0 1 000001.jpg\n\n2 1 0 0 0 1 0 0 1 000002.jpg\n\n")
+            shutil.rmtree(wd / "images")
+            (wd / "images").mkdir(parents=True)
+            _make_rgb_image(wd / "images" / "000001.jpg", 64, 48, (30, 40, 200))
+            _make_rgb_image(wd / "images" / "000002.jpg", 64, 48, (50, 40, 200))
+            (wd / "_cs_name_map.json").write_text(json.dumps({
+                "000001.jpg": {"orig_name": "orig_0.jpg", "orig_stem": "orig_0"},
+                "000002.jpg": {"orig_name": "orig_1.jpg", "orig_stem": "orig_1"},
+            }))
+            return wd, 2, "ColmapSparse-Metal"
+
+        state2: dict = {}
+        with (
+            mock.patch.object(cts, "prepare_unposed_images", return_value=(prep2, 6)),
+            mock.patch.object(cts, "find_sfm_metal_binary", return_value=Path("/fake/sfm")),
+            mock.patch.object(cts, "find_colmap_binary", return_value=None),
+            mock.patch.object(cts, "run_colmap_sparse_metal", side_effect=_fake_cs_partial),
+            mock.patch.object(npos, "try_auto_neural_pose_pipeline", side_effect=RuntimeError("HF download failed")),
+        ):
+            _, kind2, dep2, reg2 = cts.detect_capture(
+                src, root / "out2", pose_backend="auto", turntable=True,
+                masks_dir=str(masks), min_reg_frac=0.5, out_state=state2,
+            )
+        assert kind2 == "UnposedImages+ColmapSparse-Metal+Turntable", kind2
+        assert dep2 is None and reg2 == 2
+        assert (prep2 / "images" / "000001.jpg").is_file(), "ColmapSparse partial images missing!"
+        assert (prep2 / "images" / "000002.jpg").is_file(), "ColmapSparse partial images missing!"
+        assert (prep2 / "masks" / "000001.png").is_file(), "ColmapSparse partial remapped masks missing!"
+        assert state2.get("masks_dir") == str(prep2 / "masks"), state2
+
+        # 3) No-SfM shortcut enforces neural_fallback_max_views cap
+        with (
+            mock.patch.object(cts, "prepare_unposed_images", return_value=(prep, 6)),
+            mock.patch.object(cts, "find_sfm_metal_binary", return_value=None),
+            mock.patch.object(cts, "find_colmap_binary", return_value=None),
+            mock.patch.object(npos, "try_auto_neural_pose_pipeline") as m_neural,
+        ):
+            try:
+                cts.detect_capture(src, root / "out3", pose_backend="auto", neural_fallback_max_views=4)
+                raise AssertionError("Expected RuntimeError when n_imgs > neural_fallback_max_views with no SfM")
+            except RuntimeError as e:
+                assert "No pose backend" in str(e), str(e)
+            assert m_neural.call_count == 0, "No-SfM shortcut bypassed neural_fallback_max_views!"
+
+        # 4) export_neural_colmap_dataset itself removes stale .bin files
+        sp4 = root / "work4" / "sparse" / "0"
+        sp4.mkdir(parents=True)
+        (sp4 / "cameras.bin").write_bytes(b"OLD")
+        _make_rgb_image(root / "work4" / "images" / "a.jpg", 32, 32, (0, 255, 0))
+        _make_rgb_image(root / "work4" / "images" / "b.jpg", 32, 32, (0, 255, 0))
+        npos.export_neural_colmap_dataset(
+            root / "work4", root / "out4",
+            [root / "work4" / "images" / "a.jpg", root / "work4" / "images" / "b.jpg"],
+            np.stack([np.eye(3, 4), np.eye(3, 4)]),
+            np.stack([np.array([[20.0, 0, 16], [0, 20.0, 16], [0, 0, 1]])] * 2),
+            np.full((2, 32, 32), 2.0, dtype=np.float32),
+        )
+        assert not (sp4 / "cameras.bin").exists() and (sp4 / "cameras.txt").is_file()
+    print("PASS test_codex_fixes_stale_bin_cs_partial_neural_exc_and_no_sfm_cap")
+
+
 def main() -> int:
     test_sfm_failure_falls_back_to_neural()
     test_low_reg_falls_back_and_retains_partial_or_caps_views()
     test_turntable_desktop_colmap_mask_path_and_invert()
     test_turntable_colmap_sparse_masked_input_and_unmasked_restore()
     test_turntable_neural_pose_foreground_only_points()
+    test_codex_fixes_stale_bin_cs_partial_neural_exc_and_no_sfm_cap()
     test_real_colmap_metal_mask_path_smoke()
     print("ALL WAVE 21 TESTS PASSED!")
     return 0

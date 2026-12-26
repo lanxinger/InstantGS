@@ -297,6 +297,9 @@ def export_neural_colmap_dataset(
 
     sparse_dir = work_dir / "sparse" / "0"
     sparse_dir.mkdir(parents=True, exist_ok=True)
+    # Remove any stale COLMAP binary/text model files so colmap_loader.mm never prefers old .bin over neural .txt.
+    for stale_name in ("cameras.bin", "images.bin", "points3D.bin", "cameras.txt", "images.txt", "points3D.txt", "points3D.ply"):
+        (sparse_dir / stale_name).unlink(missing_ok=True)
     dep_dir = out_dir / "_neural_depths"
     dep_dir.mkdir(parents=True, exist_ok=True)
 
