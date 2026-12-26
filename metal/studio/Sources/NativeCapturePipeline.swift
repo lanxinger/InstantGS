@@ -977,6 +977,11 @@ enum NativeCapturePipeline {
         return bestCount
     }
 
+    private static func visionPairTopK(forImageCount count: Int) -> Int {
+        guard count > 1 else { return 0 }
+        return min(count - 1, min(20, max(12, count / 4)))
+    }
+
     private static func findNeuralPosePython() -> String? {
         let fm = FileManager.default
         let cands = [
@@ -1173,9 +1178,10 @@ enum NativeCapturePipeline {
             let urls = NativeCoreMLRunner.discoverImages(in: imgDir).map { $0.url }
             if urls.count >= 3 && (matcher == "vision-pairs" || urls.count > 32) {
                 do {
-                    onStatus("Computing Apple Vision top-24 pair retrieval…")
+                    let topK = visionPairTopK(forImageCount: urls.count)
+                    onStatus("Computing Apple Vision top-\(topK) pair retrieval…")
                     let vis = try NativeCoreMLRunner.computeVisionTopKPairs(
-                        imageURLs: urls, topK: 24,
+                        imageURLs: urls, topK: topK,
                         shouldCancel: { cancelToken.isCancelled },
                         onProgress: { _, _, msg in onStatus(msg) }
                     )
@@ -1184,7 +1190,7 @@ enum NativeCapturePipeline {
                         let pairsFile = workDir.appendingPathComponent("vision_pairs.txt")
                         let content = vis.pairs.map { "\($0.0) \($0.1)" }.joined(separator: "\n") + "\n"
                         try content.write(to: pairsFile, atomically: true, encoding: .utf8)
-                        onLog("[native] Vision top-24 retrieval generated \(vis.pairs.count) pairs (vs \(nFrames * (nFrames - 1) / 2) exhaustive)")
+                        onLog("[native] Vision top-\(topK) retrieval generated \(vis.pairs.count) pairs (vs \(nFrames * (nFrames - 1) / 2) exhaustive)")
                         onStatus("Matching Vision-retrieved pairs (\(caps.isMetal ? "Metal" : "CPU"))…")
                         var miArgs = [
                             "matches_importer",
@@ -1566,9 +1572,10 @@ enum NativeCapturePipeline {
                         let urls = NativeCoreMLRunner.discoverImages(in: sfmDir ?? workDir.appendingPathComponent("images")).map { $0.url }
                         if urls.count >= 3 {
                             do {
-                                onStatus("Computing Apple Vision top-24 pair retrieval…")
+                                let topK = visionPairTopK(forImageCount: urls.count)
+                                onStatus("Computing Apple Vision top-\(topK) pair retrieval…")
                                 let vis = try NativeCoreMLRunner.computeVisionTopKPairs(
-                                    imageURLs: urls, topK: min(24, urls.count - 1),
+                                    imageURLs: urls, topK: topK,
                                     shouldCancel: { cancelToken.isCancelled },
                                     onProgress: { _, _, msg in onStatus(msg) }
                                 )
@@ -1578,7 +1585,7 @@ enum NativeCapturePipeline {
                                     let content = vis.pairs.map { "\($0.0) \($0.1)" }.joined(separator: "\n") + "\n"
                                     try content.write(to: pf, atomically: true, encoding: .utf8)
                                     visionPairsURL = pf
-                                    onLog("[native] Vision top-24 retrieval generated \(vis.pairs.count) pairs for built-in Metal SfM")
+                                    onLog("[native] Vision top-\(topK) retrieval generated \(vis.pairs.count) pairs for built-in Metal SfM")
                                 }
                             } catch {
                                 if cancelToken.isCancelled { throw error }
