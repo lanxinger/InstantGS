@@ -659,15 +659,144 @@ def try_auto_neural_pose_pipeline(
     return None
 
 
+def compute_camera_proximity_pairs(
+    extrinsics_w2c: np.ndarray,
+    top_k: int = 20,
+    min_pair_count: int = 1,
+) -> list[tuple[int, int]]:
+    """Select closest-camera pairs from rough camera extrinsics (N, 3, 4) w2c.
+
+    Ranks neighbors by normalized camera-center distance + viewing-direction angle
+    (matching VGGT-mu's reconstruction pairing rather than raw confidence logits).
+    """
+    n = extrinsics_w2c.shape[0]
+    if n < 2:
+        return []
+    R = extrinsics_w2c[:, :, :3].astype(np.float64)
+    t = extrinsics_w2c[:, :, 3].astype(np.float64)
+    # Camera centers: C = -R^T t, forward axes: z = R^T [0, 0, 1] (3rd row of R)
+    centers = -np.einsum("nji,nj->ni", R, t)
+    forwards = R[:, 2, :]
+    forwards = forwards / np.maximum(np.linalg.norm(forwards, axis=1, keepdims=True), 1e-8)
+
+    dmat = np.linalg.norm(centers[:, None, :] - centers[None, :, :], axis=-1)
+    d_scale = max(float(np.median(dmat[dmat > 1e-6])) if np.any(dmat > 1e-6) else 1.0, 1e-6)
+    ang = np.arccos(np.clip(forwards @ forwards.T, -1.0, 1.0))  # [0, pi]
+    # Combined proximity cost: smaller is closer & better overlapping
+    cost = (dmat / d_scale) + 1.5 * ang
+    np.fill_diagonal(cost, np.inf)
+
+    k = max(1, min(n - 1, int(top_k)))
+    pair_set: set[tuple[int, int]] = set()
+    for i in range(n):
+        nn_idx = np.argsort(cost[i])[:k]
+        for j in nn_idx:
+            a, b = (int(i), int(j)) if i < j else (int(j), int(i))
+            pair_set.add((a, b))
+    pairs = sorted(pair_set)
+    if len(pairs) < min_pair_count and n >= 2:
+        return [(0, 1)]
+    return pairs
+
+
+def export_vggtmu_rough_cameras(
+    image_paths: list[Path],
+    out_json: Path,
+    pairs_out: Optional[Path] = None,
+    weights: Optional[str] = None,
+    top_k: int = 20,
+    resolution: int = 256,
+) -> dict:
+    """Run VGGT-mu on Apple Silicon MPS/CPU and emit rough poses JSON + proximity pairs."""
+    import json
+    import torch
+    try:
+        from vggtmu import VGGTMu, load_images  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError(
+            "vggtmu is not installed. Install it via:\n"
+            "  pip install git+https://github.com/davnords/VGGT-Mu.git"
+        ) from exc
+
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    print(f"[neural_pose] Loading VGGT-mu on {device}...")
+    model = VGGTMu.from_pretrained(weights).to(device)
+    model.eval()
+
+    imgs = load_images(image_paths, resolution).to(device)
+    with torch.no_grad():
+        out = model.predict(imgs)
+    extr = out["extrinsics"][0].detach().float().cpu().numpy()  # (N, 3, 4) w2c
+    intr = out["intrinsics"][0].detach().float().cpu().numpy()  # (N, 3, 3) at res
+    th, tw = int(imgs.shape[-2]), int(imgs.shape[-1])
+    pairs = compute_camera_proximity_pairs(extr, top_k=top_k)
+
+    cameras = []
+    from PIL import Image
+    for i, p in enumerate(image_paths):
+        with Image.open(p) as im:
+            ow, oh = im.size
+        fx = float(intr[i, 0, 0]) * (ow / float(tw))
+        fy = float(intr[i, 1, 1]) * (oh / float(th))
+        cx = float(ow) * 0.5
+        cy = float(oh) * 0.5
+        R = extr[i, :, :3]
+        t = extr[i, :, 3]
+        # Convert to OpenCV column-major 4x4 c2w
+        c = -(R.T @ t)
+        c2w = np.eye(4, dtype=np.float64)
+        c2w[:3, :3] = R.T
+        c2w[:3, 3] = c
+        c2w_colmajor = [float(x) for x in c2w.T.reshape(-1)]
+        cameras.append({
+            "name": p.name,
+            "index": i,
+            "c2w_colmajor": c2w_colmajor,
+            "fx": fx,
+            "fy": fy,
+            "cx": cx,
+            "cy": cy,
+        })
+
+    payload = {
+        "backend": "vggtmu",
+        "scale": float(out["scale"][0].detach().cpu().item()),
+        "top_k": int(top_k),
+        "cameras": cameras,
+        "pairs": [[a, b] for a, b in pairs],
+    }
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(payload, indent=2))
+    if pairs_out is not None:
+        pairs_out.parent.mkdir(parents=True, exist_ok=True)
+        lines = [f"{image_paths[a].name} {image_paths[b].name}" for a, b in pairs]
+        pairs_out.write_text("\n".join(lines) + "\n")
+    print(f"[neural_pose] Wrote VGGT-mu rough poses ({len(cameras)} cams, {len(pairs)} pairs) -> {out_json}")
+    return payload
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("work_dir", type=Path, help="Dataset directory containing images/")
-    ap.add_argument("-o", "--out", type=Path, required=True, help="Output directory for depth maps")
-    ap.add_argument("--backend", choices=("da3", "vggt"), default="da3")
-    ap.add_argument("--model", default=None, help="Optional Hugging Face model ID override")
+    ap.add_argument("-o", "--out", type=Path, required=True, help="Output directory for depth maps (or rough poses JSON path when --backend vggtmu)")
+    ap.add_argument("--backend", choices=("da3", "vggt", "vggtmu"), default="da3")
+    ap.add_argument("--model", default=None, help="Optional Hugging Face model ID or local weights path override")
     ap.add_argument("--max-points", type=int, default=120000)
     ap.add_argument("--conf-percentile", type=float, default=25.0)
+    ap.add_argument("--top-k", type=int, default=20, help="Nearest-camera pairs per view for vggtmu")
+    ap.add_argument("--pairs-out", type=Path, default=None, help="Optional text pairs output path for vggtmu")
     args = ap.parse_args()
+
+    if args.backend == "vggtmu":
+        imgs = _list_work_images(args.work_dir.resolve())
+        export_vggtmu_rough_cameras(
+            imgs,
+            args.out.resolve(),
+            pairs_out=args.pairs_out.resolve() if args.pairs_out else None,
+            weights=args.model,
+            top_k=args.top_k,
+        )
+        return 0
 
     run_neural_pose_pipeline(
         args.work_dir.resolve(),

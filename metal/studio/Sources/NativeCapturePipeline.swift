@@ -977,6 +977,28 @@ enum NativeCapturePipeline {
         return bestCount
     }
 
+    private static func findNeuralPosePython() -> String? {
+        let fm = FileManager.default
+        let cands = [
+            NativeCoreMLRunner.defaultNeuralPoseVenvURL.appendingPathComponent("bin/python").path,
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+        ]
+        return cands.first { fm.isExecutableFile(atPath: $0) }
+    }
+
+    private static func findScript(_ name: String) -> URL? {
+        let fm = FileManager.default
+        var cands: [URL] = []
+        if let res = Bundle.main.resourceURL {
+            cands.append(res.appendingPathComponent(name))
+        }
+        let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+        cands.append(exeDir.appendingPathComponent("../Resources/\(name)").standardized)
+        cands.append(URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("metal/scripts/\(name)"))
+        return cands.first { fm.isReadableFile(atPath: $0.path) }
+    }
+
     private static func runColmapSparse(
         workDir: URL,
         cameraModel: String,
@@ -987,6 +1009,8 @@ enum NativeCapturePipeline {
         matcher: String,
         minRegFrac: Double,
         sfmImagesDir: URL?,
+        pairsFile: URL? = nil,
+        roughPosesJSON: URL? = nil,
         cancelToken: NativePipelineCancelToken,
         onStatus: @escaping (String) -> Void,
         onLog: @escaping (String) -> Void,
@@ -1020,6 +1044,8 @@ enum NativeCapturePipeline {
         ]
         let meta = workDir.appendingPathComponent("plinth_meta.json")
         if fm.fileExists(atPath: meta.path) { args += ["--plinth-meta", meta.path] }
+        if let pf = pairsFile, fm.fileExists(atPath: pf.path) { args += ["--pairs-file", pf.path] }
+        if let rp = roughPosesJSON, fm.fileExists(atPath: rp.path) { args += ["--rough-poses", rp.path] }
 
         let rc = try runSubprocess(executable: sfmBin, arguments: args, cancelToken: cancelToken) { line in
             if line.hasPrefix("SFM_PROGRESS ") {
@@ -1438,6 +1464,8 @@ enum NativeCapturePipeline {
         switch preprocess.poseBackend {
         case .colmapSparse:
             candidates = ["colmap-sparse"]
+        case .vggtmuHybrid:
+            candidates = ["vggtmu-hybrid"]
         case .colmapMetal, .glomap, .colmap:
             candidates = ["desktop"]
         case .auto:
@@ -1466,9 +1494,48 @@ enum NativeCapturePipeline {
         for cand in candidates {
             if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
             do {
-                if cand == "colmap-sparse" {
+                if cand == "vggtmu-hybrid" {
                     let sfmDir: URL? = try prePoseMasks.map {
                         try createMaskedSfmImages(imgDir: workDir.appendingPathComponent("images"), maskDir: $0, outDir: maskedImgDir, invert: invertMasks)
+                    }
+                    let srcImgDir = sfmDir ?? workDir.appendingPathComponent("images")
+                    let imgURLs = NativeCoreMLRunner.discoverImages(in: srcImgDir).map { $0.url }
+                    let roughJSON = workDir.appendingPathComponent("_vggtmu_rough_poses.json")
+                    let pairsFile = workDir.appendingPathComponent("_vggtmu_pairs.txt")
+                    defer {
+                        try? fm.removeItem(at: roughJSON)
+                        try? fm.removeItem(at: pairsFile)
+                    }
+                    guard imgURLs.count <= VGGTMuRunner.maxViews else {
+                        throw NativePipelineError.message("VGGT-μ rough cameras supports up to \(VGGTMuRunner.maxViews) photos (got \(imgURLs.count)). Use Built-in Metal SfM with Vision Pairs instead.")
+                    }
+                    if VGGTMuRunner.isCoreMLAvailable {
+                        onLog("[native] Running zero-Python VGGT-μ CoreML rough cameras (\(imgURLs.count) photos)…")
+                        let rough = try VGGTMuRunner.predictRoughCameras(
+                            imageURLs: imgURLs,
+                            topK: min(20, max(2, imgURLs.count - 1)),
+                            shouldCancel: { cancelToken.isCancelled },
+                            onStatus: onStatus
+                        )
+                        try VGGTMuRunner.writeRoughPosesJSON(rough, to: roughJSON)
+                        try VGGTMuRunner.writePairsFile(rough, to: pairsFile)
+                        onLog("[native] VGGT-μ CoreML finished in \(String(format: "%.2f", rough.elapsedSeconds))s (\(rough.pairs.count) proximity pairs)")
+                    } else if let py = findNeuralPosePython(), let script = findScript("neural_pose.py") {
+                        onStatus("Running VGGT-μ rough cameras (Python MPS)…")
+                        onLog("[native] VGGT-μ CoreML bundle not found; using Python MPS fallback")
+                        let pyRC = try runSubprocess(
+                            executable: URL(fileURLWithPath: py),
+                            arguments: [script.path, workDir.path, "-o", roughJSON.path, "--backend", "vggtmu",
+                                        "--top-k", String(min(20, max(2, imgURLs.count - 1))),
+                                        "--pairs-out", pairsFile.path],
+                            cancelToken: cancelToken,
+                            onLine: onLog
+                        )
+                        guard pyRC == 0, fm.fileExists(atPath: roughJSON.path) else {
+                            throw NativePipelineError.message("VGGT-μ Python MPS exited with status \(pyRC)")
+                        }
+                    } else {
+                        throw NativePipelineError.message("VGGT-μ requires the CoreML bundle in Models/VGGTMu (see Models & Add-ons) or the optional Python vggtmu environment.")
                     }
                     let res = try runColmapSparse(
                         workDir: workDir, cameraModel: camModel,
@@ -1479,12 +1546,64 @@ enum NativeCapturePipeline {
                         matcher: preprocess.sfmMatcher.rawValue,
                         minRegFrac: preprocess.minRegFrac,
                         sfmImagesDir: sfmDir,
+                        pairsFile: pairsFile,
+                        roughPosesJSON: roughJSON,
+                        cancelToken: cancelToken, onStatus: onStatus, onLog: onLog,
+                        onProgress: onProgress, onSparseSnapshot: onSparseSnapshot
+                    )
+                    let remapped = prePoseMasks.map { remapMasksAfterColmapSparse(workDir: workDir, srcMaskDir: $0) }
+                    regViews = res.reg; usedTag = "VGGTmu+ColmapSparse"; finalMasksDir = remapped; break
+                } else if cand == "colmap-sparse" {
+                    let sfmDir: URL? = try prePoseMasks.map {
+                        try createMaskedSfmImages(imgDir: workDir.appendingPathComponent("images"), maskDir: $0, outDir: maskedImgDir, invert: invertMasks)
+                    }
+                    var visionPairsURL: URL? = nil
+                    let wantVisionPairs = (preprocess.sfmMatcher == .visionPairs) ||
+                        (preprocess.sfmMatcher == .auto && !ordered && nImgs > 32)
+                    if wantVisionPairs && nImgs >= 3 {
+                        let urls = NativeCoreMLRunner.discoverImages(in: sfmDir ?? workDir.appendingPathComponent("images")).map { $0.url }
+                        if urls.count >= 3 {
+                            do {
+                                onStatus("Computing Apple Vision top-24 pair retrieval…")
+                                let vis = try NativeCoreMLRunner.computeVisionTopKPairs(
+                                    imageURLs: urls, topK: min(24, urls.count - 1),
+                                    shouldCancel: { cancelToken.isCancelled },
+                                    onProgress: { _, _, msg in onStatus(msg) }
+                                )
+                                if !vis.minDistByName.isEmpty { minFeatureDistByName = vis.minDistByName }
+                                if !vis.pairs.isEmpty {
+                                    let pf = workDir.appendingPathComponent("_vision_pairs.txt")
+                                    let content = vis.pairs.map { "\($0.0) \($0.1)" }.joined(separator: "\n") + "\n"
+                                    try content.write(to: pf, atomically: true, encoding: .utf8)
+                                    visionPairsURL = pf
+                                    onLog("[native] Vision top-24 retrieval generated \(vis.pairs.count) pairs for built-in Metal SfM")
+                                }
+                            } catch {
+                                if cancelToken.isCancelled { throw error }
+                                onLog("[native] WARNING: Vision pair retrieval failed (\(error.localizedDescription)); using default pair schedule")
+                            }
+                        }
+                    }
+                    defer { if let pf = visionPairsURL { try? fm.removeItem(at: pf) } }
+                    let res = try runColmapSparse(
+                        workDir: workDir, cameraModel: camModel,
+                        sharedIntrinsics: preprocess.sfmSharedIntrinsics,
+                        multiLensGrouping: preprocess.sfmMultiLensGrouping,
+                        refinePP: preprocess.sfmRefinePrincipalPoint,
+                        poseRetry: preprocess.sfmPoseRetry,
+                        matcher: preprocess.sfmMatcher.rawValue,
+                        minRegFrac: preprocess.minRegFrac,
+                        sfmImagesDir: sfmDir,
+                        pairsFile: visionPairsURL,
                         cancelToken: cancelToken, onStatus: onStatus, onLog: onLog,
                         onProgress: onProgress, onSparseSnapshot: onSparseSnapshot
                     )
                     let remapped = prePoseMasks.map { remapMasksAfterColmapSparse(workDir: workDir, srcMaskDir: $0) }
                     if res.reg >= minRequired || preprocess.poseBackend == .colmapSparse {
-                        regViews = res.reg; usedTag = res.tag; finalMasksDir = remapped; break
+                        regViews = res.reg
+                        usedTag = (visionPairsURL != nil) ? "ColmapSparse-Metal+VisionPairs" : res.tag
+                        finalMasksDir = remapped
+                        break
                     }
                     if res.reg > bestPartial {
                         bestPartial = res.reg; bestPartialTag = res.tag; bestPartialMasks = remapped

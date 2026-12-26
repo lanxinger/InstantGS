@@ -16,8 +16,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -227,6 +229,175 @@ size_t count_make_pairs(size_t n, uint32_t overlap, uint32_t stride) {
     return count;
 }
 
+bool load_pairs_file(const std::string& path,
+                     const std::vector<fs::path>& inputs,
+                     std::vector<cm_sparse_pair>& out_pairs) {
+    out_pairs.clear();
+    if (path.empty()) return false;
+    std::ifstream in(path);
+    if (!in.is_open()) {
+        std::cerr << "instantgs-sfm-metal: failed opening pairs file: " << path << "\n";
+        return false;
+    }
+    std::unordered_map<std::string, uint32_t> by_name;
+    std::unordered_map<std::string, uint32_t> by_stem;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        by_name[inputs[i].filename().string()] = static_cast<uint32_t>(i);
+        by_stem[inputs[i].stem().string()] = static_cast<uint32_t>(i);
+    }
+    auto resolve = [&](const std::string& tok, uint32_t& idx) -> bool {
+        auto it = by_name.find(tok);
+        if (it != by_name.end()) { idx = it->second; return true; }
+        auto sit = by_stem.find(fs::path(tok).stem().string());
+        if (sit != by_stem.end()) { idx = sit->second; return true; }
+        char* endp = nullptr;
+        unsigned long v = std::strtoul(tok.c_str(), &endp, 10);
+        if (endp != tok.c_str() && *endp == '\0' && v < inputs.size()) {
+            idx = static_cast<uint32_t>(v);
+            return true;
+        }
+        return false;
+    };
+    std::string line;
+    while (std::getline(in, line)) {
+        std::istringstream iss(line);
+        std::string a, b;
+        if (!(iss >> a >> b)) continue;
+        if (!a.empty() && a[0] == '#') continue;
+        uint32_t ia = 0, ib = 0;
+        if (resolve(a, ia) && resolve(b, ib) && ia != ib) {
+            out_pairs.push_back({std::min(ia, ib), std::max(ia, ib)});
+        }
+    }
+    std::sort(out_pairs.begin(), out_pairs.end(), [](const cm_sparse_pair& x, const cm_sparse_pair& y) {
+        return (x.image_index1 != y.image_index1) ? (x.image_index1 < y.image_index1) : (x.image_index2 < y.image_index2);
+    });
+    out_pairs.erase(std::unique(out_pairs.begin(), out_pairs.end(), [](const cm_sparse_pair& x, const cm_sparse_pair& y) {
+        return x.image_index1 == y.image_index1 && x.image_index2 == y.image_index2;
+    }), out_pairs.end());
+    return !out_pairs.empty();
+}
+
+struct RoughCameraEntry {
+    cm_sparse_pose pose{};
+    bool has_pose = false;
+    double fx = 0.0;
+    double fy = 0.0;
+    double cx = 0.0;
+    double cy = 0.0;
+    bool has_intrinsics = false;
+};
+
+bool load_rough_poses_json(const std::string& path,
+                           const std::vector<fs::path>& inputs,
+                           std::vector<RoughCameraEntry>& out_entries,
+                           std::vector<cm_sparse_pair>& out_pairs) {
+    out_entries.assign(inputs.size(), RoughCameraEntry{});
+    out_pairs.clear();
+    if (path.empty()) return false;
+    @autoreleasepool {
+        NSData* data = [NSData dataWithContentsOfURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]]];
+        if (!data) {
+            std::cerr << "instantgs-sfm-metal: failed reading rough poses JSON: " << path << "\n";
+            return false;
+        }
+        NSDictionary* root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![root isKindOfClass:[NSDictionary class]]) {
+            std::cerr << "instantgs-sfm-metal: invalid rough poses JSON root\n";
+            return false;
+        }
+        NSArray* cams = root[@"cameras"];
+        if (![cams isKindOfClass:[NSArray class]]) {
+            std::cerr << "instantgs-sfm-metal: rough poses JSON missing 'cameras' array\n";
+            return false;
+        }
+        std::unordered_map<std::string, size_t> by_name;
+        std::unordered_map<std::string, size_t> by_stem;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            by_name[inputs[i].filename().string()] = i;
+            by_stem[inputs[i].stem().string()] = i;
+        }
+        size_t matched = 0;
+        for (NSDictionary* entry in cams) {
+            if (![entry isKindOfClass:[NSDictionary class]]) continue;
+            NSString* nm = entry[@"name"];
+            size_t idx = inputs.size();
+            if ([nm isKindOfClass:[NSString class]]) {
+                std::string s = [nm UTF8String];
+                auto it = by_name.find(s);
+                if (it != by_name.end()) idx = it->second;
+                else {
+                    auto sit = by_stem.find(fs::path(s).stem().string());
+                    if (sit != by_stem.end()) idx = sit->second;
+                }
+            } else if ([entry[@"index"] isKindOfClass:[NSNumber class]]) {
+                const long long v = [entry[@"index"] longLongValue];
+                if (v >= 0 && size_t(v) < inputs.size()) idx = size_t(v);
+            }
+            if (idx >= inputs.size()) continue;
+            RoughCameraEntry rc;
+            NSArray* c2w = entry[@"c2w_colmajor"];
+            if ([c2w isKindOfClass:[NSArray class]] && c2w.count == 16) {
+                for (int k = 0; k < 16; ++k) rc.pose.camera_to_world[k] = [c2w[k] doubleValue];
+                rc.has_pose = true;
+            } else if ([entry[@"w2c"] isKindOfClass:[NSArray class]] && [entry[@"w2c"] count] >= 12) {
+                NSArray* w2c = entry[@"w2c"];
+                double R[9];
+                double t[3];
+                for (int r = 0; r < 3; ++r) {
+                    R[r * 3 + 0] = [w2c[r * 4 + 0] doubleValue];
+                    R[r * 3 + 1] = [w2c[r * 4 + 1] doubleValue];
+                    R[r * 3 + 2] = [w2c[r * 4 + 2] doubleValue];
+                    t[r] = [w2c[r * 4 + 3] doubleValue];
+                }
+                double c[3] = {
+                    -(R[0] * t[0] + R[3] * t[1] + R[6] * t[2]),
+                    -(R[1] * t[0] + R[4] * t[1] + R[7] * t[2]),
+                    -(R[2] * t[0] + R[5] * t[1] + R[8] * t[2]),
+                };
+                for (int col = 0; col < 3; ++col) {
+                    for (int row = 0; row < 3; ++row) {
+                        rc.pose.camera_to_world[col * 4 + row] = R[col * 3 + row];
+                    }
+                    rc.pose.camera_to_world[col * 4 + 3] = 0.0;
+                }
+                rc.pose.camera_to_world[12] = c[0];
+                rc.pose.camera_to_world[13] = c[1];
+                rc.pose.camera_to_world[14] = c[2];
+                rc.pose.camera_to_world[15] = 1.0;
+                rc.has_pose = true;
+            }
+            if ([entry[@"fx"] isKindOfClass:[NSNumber class]] && [entry[@"fy"] isKindOfClass:[NSNumber class]]) {
+                rc.fx = [entry[@"fx"] doubleValue];
+                rc.fy = [entry[@"fy"] doubleValue];
+                rc.cx = [entry[@"cx"] isKindOfClass:[NSNumber class]] ? [entry[@"cx"] doubleValue] : 0.0;
+                rc.cy = [entry[@"cy"] isKindOfClass:[NSNumber class]] ? [entry[@"cy"] doubleValue] : 0.0;
+                rc.has_intrinsics = (rc.fx > 1.0 && rc.fy > 1.0);
+            }
+            if (rc.has_pose) {
+                out_entries[idx] = rc;
+                ++matched;
+            }
+        }
+        if (matched < inputs.size()) {
+            std::cerr << "instantgs-sfm-metal: rough poses JSON matched only " << matched << "/" << inputs.size() << " images\n";
+            return false;
+        }
+        NSArray* pairs = root[@"pairs"];
+        if ([pairs isKindOfClass:[NSArray class]]) {
+            for (NSArray* p in pairs) {
+                if (![p isKindOfClass:[NSArray class]] || p.count != 2) continue;
+                uint32_t a = [p[0] unsignedIntValue];
+                uint32_t b = [p[1] unsignedIntValue];
+                if (a < inputs.size() && b < inputs.size() && a != b) {
+                    out_pairs.push_back({std::min(a, b), std::max(a, b)});
+                }
+            }
+        }
+        return true;
+    }
+}
+
 struct PlinthPhotoMeta {
     double focal_px = 0.0;
     std::string camera_model;
@@ -341,6 +512,8 @@ int run_sparse_reconstruct(
     const std::string& metallib_path,
     const std::string& name_map_path,
     const std::string& plinth_meta_path,
+    const std::string& pairs_file_path,
+    const std::string& rough_poses_path,
     const std::string& matcher,
     cm_sparse_camera_model model,
     bool shared_intrinsics,
@@ -466,9 +639,42 @@ int run_sparse_reconstruct(
         items.push_back(std::move(it));
     }
 
+    std::vector<cm_sparse_pair> custom_pairs;
+    std::vector<RoughCameraEntry> rough_entries;
+    const bool use_rough_poses = !rough_poses_path.empty();
+    if (use_rough_poses) {
+        if (!load_rough_poses_json(rough_poses_path, inputs, rough_entries, custom_pairs)) {
+            return 1;
+        }
+        std::printf("SFM_ROUGH_POSES loaded=%zu pairs=%zu\n", rough_entries.size(), custom_pairs.size());
+        std::fflush(stdout);
+    }
+    if (!pairs_file_path.empty()) {
+        std::vector<cm_sparse_pair> file_pairs;
+        if (!load_pairs_file(pairs_file_path, inputs, file_pairs)) {
+            std::cerr << "instantgs-sfm-metal: pairs file produced no valid pairs: " << pairs_file_path << "\n";
+            return 1;
+        }
+        custom_pairs = std::move(file_pairs);
+        std::printf("SFM_CUSTOM_PAIRS count=%zu\n", custom_pairs.size());
+        std::fflush(stdout);
+    }
+    if (custom_pairs.size() > 8192u) {
+        custom_pairs.resize(8192u);
+    }
+
     // Assign calibration_id: shared per EXIF lens group (when multi_lens=1) or per (width, height).
     std::vector<cm_sparse_image> c_imgs(items.size());
+    std::vector<cm_sparse_pose> c_rough_poses(use_rough_poses ? items.size() : 0);
     std::vector<std::string> path_strs(items.size());
+    if (use_rough_poses) {
+        for (size_t i = 0; i < items.size(); ++i) {
+            c_rough_poses[i] = rough_entries[i].pose;
+            if (rough_entries[i].has_intrinsics) {
+                items[i].f = 0.5 * (rough_entries[i].fx + rough_entries[i].fy);
+            }
+        }
+    }
     if (shared_intrinsics) {
         std::map<std::string, std::vector<double>> f_groups;
         auto group_key_of = [&](const PrepItem& it) -> std::string {
@@ -537,9 +743,32 @@ int run_sparse_reconstruct(
                         cm_sparse_result& out_res, std::string& out_err) -> cm_sparse_status {
         char err_buf[1024] = {};
         cm_sparse_job* job = nullptr;
-        cm_sparse_status jst = cm_sparse_job_create(
-            c_imgs.data(), c_imgs.size(), &run_opts, dst_dir.c_str(), metallib_path.c_str(),
-            &job, err_buf, sizeof(err_buf));
+        cm_sparse_status jst = CM_SPARSE_INTERNAL_ERROR;
+        if (use_rough_poses) {
+            cm_sparse_rough_pose_options ropts = cm_sparse_default_rough_pose_options();
+            ropts.refine_intrinsics = 1u;
+            ropts.refine_principal_point = refine_pp ? 1u : 0u;
+            ropts.ba_passes = 2u;
+            ropts.max_ba_iterations = 50u;
+            ropts.initial_max_reproj_error = 15.0;
+            ropts.min_tri_angle_deg = 1.0;
+            ropts.minimum_registered_fraction = std::clamp(min_reg_frac, 0.1, 1.0);
+            jst = cm_sparse_job_create_with_rough_poses(
+                c_imgs.data(), c_rough_poses.data(), c_imgs.size(),
+                custom_pairs.empty() ? nullptr : custom_pairs.data(), custom_pairs.size(),
+                &run_opts, &ropts, dst_dir.c_str(), metallib_path.c_str(),
+                &job, err_buf, sizeof(err_buf));
+        } else if (!custom_pairs.empty()) {
+            jst = cm_sparse_job_create_with_pairs(
+                c_imgs.data(), c_imgs.size(),
+                custom_pairs.data(), custom_pairs.size(),
+                &run_opts, dst_dir.c_str(), metallib_path.c_str(),
+                &job, err_buf, sizeof(err_buf));
+        } else {
+            jst = cm_sparse_job_create(
+                c_imgs.data(), c_imgs.size(), &run_opts, dst_dir.c_str(), metallib_path.c_str(),
+                &job, err_buf, sizeof(err_buf));
+        }
         if (jst != CM_SPARSE_SUCCESS || !job) {
             out_err = err_buf;
             return jst == CM_SPARSE_SUCCESS ? CM_SPARSE_INTERNAL_ERROR : jst;
@@ -561,7 +790,7 @@ int run_sparse_reconstruct(
     }
 
     // Automatic single retry with boosted overlap & features if registration failed or < 90%.
-    const bool need_retry = pose_retry && N >= 4u &&
+    const bool need_retry = pose_retry && !use_rough_poses && custom_pairs.empty() && N >= 4u &&
                             (st != CM_SPARSE_SUCCESS ||
                              (res.registered_images < res.input_images &&
                               double(res.registered_images) < 0.90 * double(res.input_images)));
@@ -869,6 +1098,7 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, handle_signal);
 
     std::string images_dir, out_dir, metallib_arg, name_map_path, plinth_meta_path, refine_qs_dir;
+    std::string pairs_file_path, rough_poses_path;
     std::string camera_model = "SIMPLE_RADIAL";
     std::string matcher = "auto";
     bool shared_intrinsics = true;
@@ -897,6 +1127,8 @@ int main(int argc, char** argv) {
         else if (a == "--metallib") metallib_arg = next();
         else if (a == "--name-map") name_map_path = next();
         else if (a == "--plinth-meta") plinth_meta_path = next();
+        else if (a == "--pairs-file") pairs_file_path = next();
+        else if (a == "--rough-poses") rough_poses_path = next();
         else if (a == "--camera-model") camera_model = next();
         else if (a == "--matcher") matcher = next();
         else if (a == "--shared-intrinsics") shared_intrinsics = (std::stoi(next()) != 0);
@@ -937,7 +1169,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     return run_sparse_reconstruct(
-        images_dir, out_dir, metallib, name_map_path, plinth_meta_path, matcher,
+        images_dir, out_dir, metallib, name_map_path, plinth_meta_path,
+        pairs_file_path, rough_poses_path, matcher,
         parse_camera_model(camera_model), shared_intrinsics, multi_lens,
         refine_pp, refine_pp_per_image, pose_retry,
         max_image_size, max_features, overlap, stride, min_reg_frac, threads);
