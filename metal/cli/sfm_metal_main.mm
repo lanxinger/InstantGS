@@ -382,8 +382,9 @@ bool load_rough_poses_json(const std::string& path,
                 out_entries[idx] = rc;
             }
         }
-        if (matched < 3u) {
-            std::cerr << "instantgs-sfm-metal: rough poses JSON matched only " << matched << "/" << inputs.size() << " images (need >= 3)\n";
+        const size_t min_matched = (inputs.size() >= 3u) ? 3u : inputs.size();
+        if (matched < min_matched) {
+            std::cerr << "instantgs-sfm-metal: rough poses JSON matched only " << matched << "/" << inputs.size() << " images (need >= " << min_matched << ")\n";
             return false;
         }
         if (matched < inputs.size()) {
