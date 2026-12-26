@@ -16,9 +16,12 @@ struct ContentView: View {
         .frame(minWidth: 860, minHeight: 580)
         .overlay {
             if globalDropTargeted && !vm.isWorkingPhase {
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(Color.accentColor, lineWidth: 3)
-                    .background(Color.accentColor.opacity(0.06))
+                RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius + 4, style: .continuous)
+                    .strokeBorder(PlinthDesign.purple, lineWidth: 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius + 4, style: .continuous)
+                            .fill(PlinthDesign.purple.opacity(0.08))
+                    )
                     .padding(6)
                     .allowsHitTesting(false)
             }
@@ -60,10 +63,12 @@ struct ContentView: View {
         .sheet(isPresented: $vm.showLiveExportSheet) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
+                    PlinthLogoView(size: 22, style: .badge)
                     Text("Export Current Splat")
-                        .font(.title3.weight(.semibold))
+                        .font(PlinthDesign.titleFont(17))
                     Spacer()
                     Button("Done") { vm.showLiveExportSheet = false }
+                        .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                         .keyboardShortcut(.cancelAction)
                 }
                 Divider()
@@ -114,7 +119,7 @@ private struct MainScreen: View {
             Divider()
             StudioSidebar(vm: vm)
                 .frame(width: 296)
-                .background(Color(nsColor: .windowBackgroundColor))
+                .background(PlinthDesign.background)
         }
     }
 
@@ -133,15 +138,21 @@ private struct SceneArea: View {
             if vm.hasScene {
                 MetalViewportView(vm: vm)
             } else {
-                Color.black
+                PlinthDesign.viewportBackground
                     .overlay {
-                        VStack(spacing: 8) {
-                            Image(systemName: "camera.metering.center.weighted")
-                                .font(.system(size: 34))
+                        VStack(spacing: 12) {
+                            if vm.isLoadingScene || vm.isPreprocessing {
+                                ProgressView()
+                                    .controlSize(.regular)
+                                    .tint(PlinthDesign.purple)
+                            } else {
+                                PlinthLogoView(size: 52, style: .badge)
+                                    .opacity(0.9)
+                            }
                             Text(placeholderText)
-                                .font(.callout)
+                                .font(PlinthDesign.bodyFont(12.5))
                         }
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(.white.opacity(0.72))
                         .allowsHitTesting(false)
                     }
             }
@@ -187,22 +198,20 @@ struct ConsoleLogDrawer: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Label("Console", systemImage: "terminal")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(PlinthDesign.bodyMediumFont(11))
+                    .foregroundStyle(PlinthDesign.secondaryText)
                 Spacer()
                 Button("Clear") { vm.logs.removeAll() }
-                    .controlSize(.mini)
-                Button {
+                    .buttonStyle(PlinthToolbarButtonStyle())
+                Button("Close Console", systemImage: "xmark") {
                     vm.showLogDrawer = false
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption)
                 }
-                .buttonStyle(.borderless)
+                .labelStyle(.iconOnly)
+                .buttonStyle(PlinthIconButtonStyle(size: 22))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(Color(nsColor: .controlBackgroundColor))
+            .background(PlinthDesign.background)
 
             Divider()
 
@@ -239,10 +248,10 @@ struct ConsoleLogDrawer: View {
 
     private func logColor(_ level: LogEntry.Level) -> Color {
         switch level {
-        case .info: return .primary.opacity(0.88)
-        case .success: return .green
-        case .warning: return .orange
-        case .error: return .red
+        case .info: return PlinthDesign.text.opacity(0.88)
+        case .success: return PlinthDesign.success
+        case .warning: return PlinthDesign.warning
+        case .error: return PlinthDesign.coral
         }
     }
 }

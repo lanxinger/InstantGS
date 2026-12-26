@@ -26,6 +26,7 @@ struct InstantGSStudioApp: App {
     var body: some Scene {
         Window("Plinth Splat", id: "main") {
             ContentView(vm: vm)
+                .tint(PlinthDesign.purple)
                 .onAppear {
                     appDelegate.onOpenURLs = { urls in
                         Task { @MainActor in vm.ingestMultiple(urls: urls) }

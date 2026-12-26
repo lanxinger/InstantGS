@@ -9,7 +9,11 @@
     <key>CFBundleExecutable</key>
     <string>PlinthSplat</string>
     <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
+    <string>Plinth</string>
+    <key>CFBundleIconName</key>
+    <string>Plinth</string>
+    <key>ATSApplicationFontsPath</key>
+    <string>.</string>
     <key>CFBundleIdentifier</key>
     <string>it.plinth.splat</string>
     <key>CFBundleInfoDictionaryVersion</key>

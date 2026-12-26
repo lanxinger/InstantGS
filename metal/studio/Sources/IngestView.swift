@@ -6,25 +6,28 @@ struct EmptyScreen: View {
     @ObservedObject var vm: StudioViewModel
 
     var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "photo.on.rectangle.angled")
-                .font(.system(size: 52))
-                .foregroundStyle(.secondary)
+        VStack(spacing: 16) {
+            PlinthLogoView(size: 84, style: .badge)
+                .padding(.bottom, 4)
 
-            Text("Drop photos, a capture folder, video, or splat")
-                .font(.title2.weight(.semibold))
+            Text("Plinth Splat")
+                .font(PlinthDesign.titleFont(28))
+                .foregroundStyle(PlinthDesign.text)
 
-            Text("Use COLMAP, Polycam, Record3D, Plinth HEIC / Quick Scan, Nerfstudio, unposed photos, a walkthrough movie, or an existing .sog / .spz / .splat / .ply scene.")
-                .foregroundStyle(.secondary)
+            Text("Drop photos, a capture folder, video, or an existing .sog / .spz / .splat / .ply scene.")
+                .font(PlinthDesign.bodyFont(12.5))
+                .foregroundStyle(PlinthDesign.secondaryText)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 440)
+                .frame(maxWidth: 460)
 
             if vm.isLoadingScene {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(PlinthDesign.purple)
                     Text(vm.statusMessage)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(PlinthDesign.bodyFont(12))
+                        .foregroundStyle(PlinthDesign.secondaryText)
                 }
                 .padding(.top, 4)
             } else {
@@ -32,50 +35,73 @@ struct EmptyScreen: View {
                     Button("Choose Photos, Video, or Scene…") {
                         vm.openPanelForInput()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.blue)
-                    .controlSize(.large)
+                    .buttonStyle(PlinthPrimaryButtonStyle())
                     .keyboardShortcut(.defaultAction)
 
                     Button("Batch Queue…") {
                         vm.showBatchQueue = true
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
+                    .buttonStyle(PlinthSecondaryButtonStyle())
                 }
-                .padding(.top, 4)
+                .padding(.top, 6)
             }
 
             if !vm.localSamples.isEmpty {
                 Divider()
-                    .frame(maxWidth: 420)
+                    .frame(maxWidth: 460)
                     .padding(.vertical, 8)
 
-                VStack(spacing: 8) {
-                    Text("Workspace Captures")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
+                VStack(spacing: 10) {
+                    Text("WORKSPACE CAPTURES")
+                        .font(PlinthDesign.bodyMediumFont(10.5))
+                        .tracking(1.0)
+                        .foregroundStyle(PlinthDesign.secondaryText)
 
-                    HStack(spacing: 8) {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 180, maximum: 240), spacing: 8)],
+                        spacing: 8
+                    ) {
                         ForEach(vm.localSamples.prefix(6)) { item in
                             Button {
                                 vm.ingest(url: item.url)
                             } label: {
-                                Label(item.name, systemImage: "folder")
-                                    .font(.callout)
+                                HStack(spacing: 8) {
+                                    Image(systemName: "folder.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(PlinthDesign.accentText)
+                                    Text(item.name)
+                                        .font(PlinthDesign.bodyFont(11.5))
+                                        .foregroundStyle(PlinthDesign.text)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    PlinthBadge(text: item.kind, color: PlinthDesign.purple)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(PlinthDesign.card, in: RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous)
+                                        .strokeBorder(PlinthDesign.cardBorder, lineWidth: 1)
+                                )
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .buttonStyle(.plain)
                             .help("\(item.kind) · \(item.detail)")
                         }
                     }
                     .frame(maxWidth: 680)
                 }
             }
+
+            Text("COLMAP · Polycam · Record3D · Plinth HEIC / Quick Scan · Nerfstudio · Unposed Photos · Video")
+                .font(PlinthDesign.bodyFont(10.5))
+                .foregroundStyle(PlinthDesign.tertiaryText)
+                .multilineTextAlignment(.center)
+                .padding(.top, 8)
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(PlinthDesign.background)
     }
 }
 
@@ -104,53 +130,52 @@ struct PhotoArea: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 if hasDiags {
-                    Picker("Show", selection: $vm.showNeedsAttentionOnly) {
-                        Text("All \(diags.count.formatted())").tag(false)
-                        Text("Needs Attention \(problemIndices.count.formatted())").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .fixedSize()
-                    .controlSize(.small)
+                    PlinthSegmentedPicker(
+                        selection: $vm.showNeedsAttentionOnly,
+                        items: [false, true],
+                        label: { $0 ? "Needs Attention \(problemIndices.count.formatted())" : "All \(diags.count.formatted())" },
+                        compact: true
+                    )
+                    .frame(width: 220)
                     .disabled(problemIndices.isEmpty && !vm.showNeedsAttentionOnly)
 
                     HStack(spacing: 8) {
                         if usedCount > 0 {
                             Label("\(usedCount)", systemImage: "checkmark.circle.fill")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.green)
+                                .font(PlinthDesign.monoFont(11))
+                                .foregroundStyle(PlinthDesign.success)
                                 .help("\(usedCount) used")
                         }
                         if doubtfulCount > 0 {
                             Label("\(doubtfulCount)", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.orange)
+                                .font(PlinthDesign.monoFont(11))
+                                .foregroundStyle(PlinthDesign.warning)
                                 .help("\(doubtfulCount) used with doubts")
                         }
                         if leftOutCount > 0 {
                             Label("\(leftOutCount)", systemImage: "xmark.circle.fill")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.red)
+                                .font(PlinthDesign.monoFont(11))
+                                .foregroundStyle(PlinthDesign.coral)
                                 .help("\(leftOutCount) left out")
                         }
                     }
                 } else {
                     Text("\(paths.count.formatted()) \(paths.count == 1 ? "photo" : "photos")")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(.primary)
+                        .font(PlinthDesign.bodyMediumFont(12))
+                        .foregroundStyle(PlinthDesign.text)
                 }
 
                 if pr?.hasSensorDepth == true {
-                    metaLabel(pr?.hasMetricDepth == true ? "LiDAR" : "Depth", systemImage: "waveform.path.ecg")
+                    PlinthBadge(text: pr?.hasMetricDepth == true ? "LiDAR" : "Depth", icon: "waveform.path.ecg", color: PlinthDesign.cyan)
                 }
                 if pr?.hasGravity == true {
-                    metaLabel("Gravity", systemImage: "level")
+                    PlinthBadge(text: "Gravity", icon: "level", color: PlinthDesign.accentText)
                 }
                 if hasMasks {
-                    metaLabel("Masks", systemImage: "theatermasks")
+                    PlinthBadge(text: "Masks", icon: "theatermasks", color: PlinthDesign.teal)
                 }
                 if pr?.hasSparsePoints == true {
-                    metaLabel("Sparse PCD", systemImage: "circle.dotted")
+                    PlinthBadge(text: "Sparse PCD", icon: "circle.dotted", color: PlinthDesign.purple)
                 }
 
                 Spacer()
@@ -158,20 +183,18 @@ struct PhotoArea: View {
                 if hasMasks {
                     Toggle("Mask Overlay", isOn: $vm.showMaskOverlay)
                         .toggleStyle(.checkbox)
+                        .font(PlinthDesign.bodyFont(11))
                         .controlSize(.small)
                 }
 
                 if !vm.metricsHistory.isEmpty {
                     Toggle("Charts", isOn: $vm.showChartsStrip)
-                        .toggleStyle(.button)
-                        .controlSize(.small)
+                        .toggleStyle(PlinthToolbarToggleStyle())
                 }
 
                 Toggle("Logs", isOn: $vm.showLogDrawer)
-                    .toggleStyle(.button)
-                    .controlSize(.small)
+                    .toggleStyle(PlinthToolbarToggleStyle())
             }
-            .font(.callout)
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
 
@@ -210,13 +233,7 @@ struct PhotoArea: View {
                 }
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
-    }
-
-    private func metaLabel(_ text: String, systemImage: String) -> some View {
-        Label(text, systemImage: systemImage)
-            .font(.caption)
-            .foregroundStyle(.secondary)
+        .background(PlinthDesign.background)
     }
 }
 
@@ -237,19 +254,23 @@ struct PhotoCard: View {
         let masksDir = (vm.showMaskOverlay && pr != nil) ? vm.effectiveMasksDirForPreview(probe: pr!) : ""
 
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 Button("Previous Photo", systemImage: "chevron.left") {
                     vm.stepPhoto(-1)
                 }
+                .labelStyle(.iconOnly)
+                .buttonStyle(PlinthIconButtonStyle(size: 24))
                 .help("Previous photo (⌘←)")
 
                 Button("Next Photo", systemImage: "chevron.right") {
                     vm.stepPhoto(1)
                 }
+                .labelStyle(.iconOnly)
+                .buttonStyle(PlinthIconButtonStyle(size: 24))
                 .help("Next photo (⌘→)")
 
                 Text(name)
-                    .font(.callout.weight(.medium))
+                    .font(PlinthDesign.bodyMediumFont(11.5))
                     .lineLimit(1)
                     .truncationMode(.middle)
 
@@ -258,11 +279,11 @@ struct PhotoCard: View {
                 Button("Close", systemImage: "xmark") {
                     vm.selectPhoto(nil)
                 }
+                .labelStyle(.iconOnly)
+                .buttonStyle(PlinthIconButtonStyle(size: 22))
                 .keyboardShortcut(vm.isWorkingPhase ? nil : .cancelAction)
                 .help("Close")
             }
-            .labelStyle(.iconOnly)
-            .buttonStyle(.borderless)
 
             FastThumbnailTile(
                 path: path,
@@ -311,7 +332,11 @@ struct PhotoCard: View {
         }
         .padding(10)
         .frame(width: 264)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous)
+                .strokeBorder(PlinthDesign.separator.opacity(0.55), lineWidth: 1)
+        )
     }
 }
 
@@ -362,14 +387,14 @@ struct FastThumbnailTile: View {
                         .padding(4)
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .clipShape(RoundedRectangle(cornerRadius: PlinthDesign.smallCornerRadius, style: .continuous))
             .overlay {
                 if isSelected {
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(Color.blue, lineWidth: 3)
+                    RoundedRectangle(cornerRadius: PlinthDesign.smallCornerRadius, style: .continuous)
+                        .strokeBorder(PlinthDesign.purple, lineWidth: 3)
                 } else if maskImage != nil {
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(Color.green.opacity(0.65), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: PlinthDesign.smallCornerRadius, style: .continuous)
+                        .strokeBorder(PlinthDesign.teal.opacity(0.75), lineWidth: 1.5)
                 }
             }
             .contentShape(Rectangle())
@@ -424,7 +449,7 @@ struct FastThumbnailTile: View {
     }
 }
 
-// Shared Gossamer-style sidebar helpers
+// Shared Plinth sidebar helpers
 func gossamerChoice<Value: Hashable>(
     _ title: String,
     _ selection: Binding<Value>,
@@ -434,38 +459,36 @@ func gossamerChoice<Value: Hashable>(
 ) -> some View {
     VStack(alignment: .leading, spacing: 6) {
         Text(title)
-            .font(.headline)
-        Picker(title, selection: selection) {
-            ForEach(items, id: \.self) { item in
-                Text(label(item)).tag(item)
-            }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
+            .font(PlinthDesign.titleFont(13))
+            .foregroundStyle(PlinthDesign.text)
+        PlinthSegmentedPicker(selection: selection, items: items, label: label)
         gossamerNote(description)
     }
 }
 
 func gossamerNote(_ text: String) -> some View {
     Text(text)
-        .font(.callout)
-        .foregroundStyle(.secondary)
+        .font(PlinthDesign.bodyFont(11))
+        .foregroundStyle(PlinthDesign.secondaryText)
         .fixedSize(horizontal: false, vertical: true)
 }
 
 func detailGridRow(_ name: String, _ value: String) -> some View {
     GridRow {
         Text(name)
-            .foregroundStyle(.secondary)
+            .font(PlinthDesign.bodyFont(11))
+            .foregroundStyle(PlinthDesign.secondaryText)
         Text(value)
-            .monospacedDigit()
+            .font(PlinthDesign.monoFont(11.5))
+            .foregroundStyle(PlinthDesign.text)
     }
 }
 
 func inspectorCard<Content: View>(_ title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
     VStack(alignment: .leading, spacing: 10) {
         Label(title, systemImage: icon)
-            .font(.subheadline.weight(.semibold))
+            .font(PlinthDesign.titleFont(13))
+            .foregroundStyle(PlinthDesign.text)
         content()
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -474,11 +497,12 @@ func inspectorCard<Content: View>(_ title: String, icon: String, @ViewBuilder co
 func infoRow(_ label: String, _ value: String) -> some View {
     HStack {
         Text(label)
-            .font(.callout)
-            .foregroundStyle(.secondary)
+            .font(PlinthDesign.bodyFont(11))
+            .foregroundStyle(PlinthDesign.secondaryText)
         Spacer()
         Text(value)
-            .font(.callout.monospacedDigit())
+            .font(PlinthDesign.monoFont(11.5))
+            .foregroundStyle(PlinthDesign.text)
             .lineLimit(1)
     }
 }

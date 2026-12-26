@@ -11,17 +11,15 @@ struct ExportStudioInspectorView: View {
                     // Destination
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Destination")
-                            .font(.headline)
+                            .font(PlinthDesign.titleFont(13))
                         TextField("File base name", text: $vm.exportSelection.baseName)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.callout.monospaced())
+                            .plinthTextFieldStyle(compact: true)
                         TextField("Output folder", text: $vm.exportSelection.outputDir)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption.monospaced())
+                            .plinthTextFieldStyle(compact: true)
                         Button("Choose Folder…") {
                             vm.chooseOutputFolder(forExport: true)
                         }
-                        .controlSize(.small)
+                        .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                     }
 
                     Divider()
@@ -29,19 +27,24 @@ struct ExportStudioInspectorView: View {
                     // Splat formats
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Splat Formats")
-                            .font(.headline)
+                            .font(PlinthDesign.titleFont(13))
                         Toggle("PlayCanvas SOG v3 (.sog)", isOn: $vm.exportSelection.exportSOG)
-                            .font(.callout)
+                            .font(PlinthDesign.bodyFont(11.5))
                         if vm.exportSelection.exportSOG {
-                            Picker("SOG SH Palette", selection: $vm.exportSelection.sogPaletteSize) {
-                                Text("Auto").tag(0)
-                                Text("1k").tag(1024)
-                                Text("4k").tag(4096)
-                                Text("16k").tag(16384)
-                                Text("64k").tag(65536)
-                            }
-                            .pickerStyle(.segmented)
-                            .font(.caption)
+                            PlinthSegmentedPicker(
+                                selection: $vm.exportSelection.sogPaletteSize,
+                                items: [0, 1024, 4096, 16384, 65536],
+                                label: {
+                                    switch $0 {
+                                    case 1024: return "1k"
+                                    case 4096: return "4k"
+                                    case 16384: return "16k"
+                                    case 65536: return "64k"
+                                    default: return "Auto"
+                                    }
+                                },
+                                compact: true
+                            )
                         }
                         Toggle("Scaniverse SPZ v2 (.spz)", isOn: $vm.exportSelection.exportSPZ)
                             .font(.callout)
@@ -90,13 +93,12 @@ struct ExportStudioInspectorView: View {
                             Stepper("Target Faces: \(formatCount(vm.exportSelection.meshTargetFaces))",
                                     value: $vm.exportSelection.meshTargetFaces, in: 5_000...150_000, step: 5_000)
                                 .font(.caption)
-                            Picker("Atlas Size", selection: $vm.exportSelection.meshAtlasRes) {
-                                Text("1024").tag(1024)
-                                Text("2048").tag(2048)
-                                Text("4096").tag(4096)
-                            }
-                            .pickerStyle(.segmented)
-                            .font(.caption)
+                            PlinthSegmentedPicker(
+                                selection: $vm.exportSelection.meshAtlasRes,
+                                items: [1024, 2048, 4096],
+                                label: { "\($0)" },
+                                compact: true
+                            )
                         }
                         .padding(.top, 6)
                     }
@@ -107,23 +109,22 @@ struct ExportStudioInspectorView: View {
                     // Turntable Video
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Turntable Preview Video")
-                            .font(.headline)
+                            .font(PlinthDesign.titleFont(13))
                         Toggle("360° Turntable Video (.mp4)", isOn: $vm.exportSelection.exportMP4)
-                            .font(.callout)
+                            .font(PlinthDesign.bodyFont(11.5))
                         if vm.exportSelection.exportMP4 {
-                            Picker("Video Res", selection: $vm.exportSelection.mp4Resolution) {
-                                Text("720p").tag(720)
-                                Text("1080p").tag(1080)
-                            }
-                            .pickerStyle(.segmented)
-                            .font(.caption)
-                            Picker("Duration", selection: $vm.exportSelection.mp4Seconds) {
-                                Text("4s").tag(4)
-                                Text("6s").tag(6)
-                                Text("8s").tag(8)
-                            }
-                            .pickerStyle(.segmented)
-                            .font(.caption)
+                            PlinthSegmentedPicker(
+                                selection: $vm.exportSelection.mp4Resolution,
+                                items: [720, 1080],
+                                label: { "\($0)p" },
+                                compact: true
+                            )
+                            PlinthSegmentedPicker(
+                                selection: $vm.exportSelection.mp4Seconds,
+                                items: [4, 6, 8],
+                                label: { "\($0)s" },
+                                compact: true
+                            )
                         }
                     }
 
@@ -132,34 +133,33 @@ struct ExportStudioInspectorView: View {
                         Divider()
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Recent Outputs")
-                                .font(.headline)
+                                .font(PlinthDesign.titleFont(13))
                             ForEach(vm.artifacts) { art in
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack {
-                                        Text(art.format)
-                                            .font(.caption.weight(.semibold))
+                                        PlinthBadge(text: art.format, color: PlinthDesign.purple)
                                         Spacer()
                                         Text(formatBytes(art.sizeBytes))
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
+                                            .font(PlinthDesign.monoFont(11))
+                                            .foregroundStyle(PlinthDesign.secondaryText)
                                     }
                                     Text(art.summary)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .font(PlinthDesign.bodyFont(10.5))
+                                        .foregroundStyle(PlinthDesign.secondaryText)
                                     HStack(spacing: 6) {
                                         Button("Quick Look") { vm.previewArtifact(art.url) }
                                         Button("Finder") { vm.revealInFinder(art.url) }
                                         Button("Copy") { vm.copyPath(art.url) }
                                         Spacer()
                                         Text(String(format: "%.2fs", art.elapsedSec))
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.tertiary)
+                                            .font(PlinthDesign.monoFont(10))
+                                            .foregroundStyle(PlinthDesign.tertiaryText)
                                     }
-                                    .controlSize(.mini)
+                                    .buttonStyle(PlinthToolbarButtonStyle())
                                 }
                                 .padding(8)
-                                .background(Color.igsCard, in: RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.igsCardBorder, lineWidth: 1))
+                                .background(PlinthDesign.card, in: RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous).strokeBorder(PlinthDesign.cardBorder, lineWidth: 1))
                             }
                         }
                     }
@@ -171,10 +171,10 @@ struct ExportStudioInspectorView: View {
             VStack(spacing: 8) {
                 if !vm.exportStatusText.isEmpty {
                     HStack(spacing: 6) {
-                        if vm.isExporting { ProgressView().controlSize(.small) }
+                        if vm.isExporting { ProgressView().controlSize(.small).tint(PlinthDesign.purple) }
                         Text(vm.exportStatusText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(PlinthDesign.bodyFont(11))
+                            .foregroundStyle(PlinthDesign.secondaryText)
                         Spacer()
                     }
                 }
@@ -184,9 +184,7 @@ struct ExportStudioInspectorView: View {
                     Text(vm.isExporting ? "Exporting…" : "Export Selected Formats")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.blue)
-                .controlSize(.large)
+                .buttonStyle(PlinthPrimaryButtonStyle())
                 .disabled(!vm.hasScene || vm.isExporting)
             }
         }

@@ -13,14 +13,18 @@ struct ConfigureInspectorView: View {
         VStack(alignment: .leading, spacing: 14) {
             // Header
             VStack(alignment: .leading, spacing: 4) {
-                Text(headerTitle)
-                    .font(.title2.weight(.semibold))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                HStack(spacing: 8) {
+                    PlinthLogoView(size: 22, style: .badge)
+                    Text(headerTitle)
+                        .font(PlinthDesign.titleFont(18))
+                        .foregroundStyle(PlinthDesign.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
                 if let pr = vm.probe {
                     Text(pr.detailSummary)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(PlinthDesign.bodyFont(11.5))
+                        .foregroundStyle(PlinthDesign.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -31,7 +35,7 @@ struct ConfigureInspectorView: View {
                     // Preset selector
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Preset")
-                            .font(.headline)
+                            .font(PlinthDesign.titleFont(13))
                         Picker("Preset", selection: Binding(
                             get: { vm.params.preset },
                             set: { vm.params.apply($0) }
@@ -60,28 +64,28 @@ struct ConfigureInspectorView: View {
                         }
                     }
 
-                    // Key Gossamer-inspired quick toggles
+                    // Key Plinth-styled quick toggles
                     VStack(alignment: .leading, spacing: 4) {
                         Toggle("Match Color", isOn: $vm.params.colorMatch)
-                            .font(.headline)
+                            .font(PlinthDesign.bodyMediumFont(12))
                         gossamerNote("Evens out exposure and white balance between photos.")
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
                         Toggle("Refine Principal Point", isOn: $vm.params.optPP)
-                            .font(.headline)
+                            .font(PlinthDesign.bodyMediumFont(12))
                         gossamerNote("Refines per-camera optical center (cx, cy) within ±1%.")
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
                         Toggle("EXIF Exposure Compensation", isOn: $vm.params.exifExposure)
-                            .font(.headline)
+                            .font(PlinthDesign.bodyMediumFont(12))
                         gossamerNote("Normalizes exposure drift across iOS photos using EV100 EXIF tags.")
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
                         Toggle("Visual-Hull Floater Culling", isOn: $vm.params.visualHullCull)
-                            .font(.headline)
+                            .font(PlinthDesign.bodyMediumFont(12))
                         gossamerNote("Prunes background floaters outside masked silhouettes during training.")
                     }
 
@@ -95,7 +99,7 @@ struct ConfigureInspectorView: View {
                     if vm.probe?.kind == "PlinthQuickScan" && vm.localTools["colmap_sparse"] == true {
                         VStack(alignment: .leading, spacing: 4) {
                             Toggle("Refine ARKit Poses", isOn: $vm.preprocess.refineQuickScanPoses)
-                                .font(.headline)
+                                .font(PlinthDesign.bodyMediumFont(12))
                             gossamerNote("Runs Metal SIFT bundle adjustment on ARKit poses before training.")
                         }
                     }
@@ -141,8 +145,8 @@ struct ConfigureInspectorView: View {
             VStack(spacing: 8) {
                 if let err = vm.lastError {
                     Text(err)
-                        .font(.caption)
-                        .foregroundStyle(.red)
+                        .font(PlinthDesign.bodyFont(11))
+                        .foregroundStyle(PlinthDesign.coral)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -153,8 +157,7 @@ struct ConfigureInspectorView: View {
                     Text(primaryButtonTitle)
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.blue)
+                .buttonStyle(PlinthPrimaryButtonStyle())
                 .keyboardShortcut(.defaultAction)
                 .disabled(vm.selectedURL == nil || vm.isLoadingScene || vm.isPreprocessing)
 
@@ -164,6 +167,7 @@ struct ConfigureInspectorView: View {
                     Text("Choose Different Input…")
                         .frame(maxWidth: .infinity)
                 }
+                .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                 .disabled(vm.isPreprocessing)
 
                 Button {
@@ -172,9 +176,9 @@ struct ConfigureInspectorView: View {
                     Text("Remove All")
                         .frame(maxWidth: .infinity)
                 }
+                .buttonStyle(PlinthTextButtonStyle())
                 .disabled(vm.isPreprocessing)
             }
-            .controlSize(.large)
         }
         .padding(18)
         .frame(maxHeight: .infinity, alignment: .top)
@@ -283,8 +287,7 @@ struct ConfigureInspectorView: View {
 
             if vm.preprocess.poseBackend == .da3 || vm.preprocess.poseBackend == .vggt {
                 TextField("Model override (optional)", text: $vm.preprocess.neuralModel)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption.monospaced())
+                    .plinthTextFieldStyle(compact: true)
                 Stepper("Init Points: \(formatCount(vm.preprocess.neuralMaxPoints))",
                         value: $vm.preprocess.neuralMaxPoints, in: 20_000...500_000, step: 20_000)
                     .font(.caption)
@@ -320,19 +323,17 @@ struct ConfigureInspectorView: View {
             }
             .font(.caption)
             TextField("Model ID", text: $vm.preprocess.depthModel)
-                .textFieldStyle(.roundedBorder)
-                .font(.caption.monospaced())
+                .plinthTextFieldStyle(compact: true)
             HStack(spacing: 6) {
                 TextField("CoreML .mlpackage (optional)", text: $vm.preprocess.coremlPath)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption.monospaced())
+                    .plinthTextFieldStyle(compact: true)
                 Button("Choose…") { vm.pickCoreMLModel(forMask: false) }
-                    .controlSize(.small)
+                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
             }
             if !vm.preprocessedDepthsDir.isEmpty {
                 Label("Depth maps ready", systemImage: "checkmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.green)
+                    .font(PlinthDesign.bodyFont(11))
+                    .foregroundStyle(PlinthDesign.success)
             } else if vm.probe?.isVideo == false && vm.probe?.isUnposedImages == false {
                 Button {
                     vm.runDA3MonoDepthOnly()
@@ -340,7 +341,7 @@ struct ConfigureInspectorView: View {
                     Label(vm.isPreprocessing ? "Running DA3…" : "Generate DA3 Depths", systemImage: "sparkles")
                         .frame(maxWidth: .infinity)
                 }
-                .controlSize(.small)
+                .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                 .disabled(vm.isPreprocessing || vm.snapshot.isLiveTraining || vm.isRunningTraining || vm.isLoadingScene)
             }
 
@@ -352,10 +353,9 @@ struct ConfigureInspectorView: View {
             gossamerNote("Uses CoreML BiRefNet when a .mlpackage is set, otherwise built-in macOS Vision foreground masking (zero Python or downloads).")
             HStack(spacing: 6) {
                 TextField("BiRefNet CoreML .mlpackage (optional)", text: $vm.preprocess.maskCoremlPath)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption.monospaced())
+                    .plinthTextFieldStyle(compact: true)
                 Button("Choose…") { vm.pickCoreMLModel(forMask: true) }
-                    .controlSize(.small)
+                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
             }
             if vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true {
                 Picker("Auto-Mask", selection: $vm.preprocess.autoMaskMode) {
@@ -376,15 +376,13 @@ struct ConfigureInspectorView: View {
                 vm.preprocess.maskRes = newPreset.recommendedRes
             }
             TextField("Model ID", text: $vm.preprocess.maskModel)
-                .textFieldStyle(.roundedBorder)
-                .font(.caption.monospaced())
-            Picker("Resolution", selection: $vm.preprocess.maskRes) {
-                Text("512").tag(512)
-                Text("1024").tag(1024)
-                Text("2048").tag(2048)
-            }
-            .pickerStyle(.segmented)
-            .font(.caption)
+                .plinthTextFieldStyle(compact: true)
+            PlinthSegmentedPicker(
+                selection: $vm.preprocess.maskRes,
+                items: [512, 1024, 2048],
+                label: { "\($0)" },
+                compact: true
+            )
             HStack {
                 Text("Threshold")
                     .font(.caption)
@@ -399,8 +397,8 @@ struct ConfigureInspectorView: View {
                 .font(.caption)
             if !vm.preprocessedMasksDir.isEmpty {
                 Label("BiRefNet masks ready", systemImage: "checkmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.green)
+                    .font(PlinthDesign.bodyFont(11))
+                    .foregroundStyle(PlinthDesign.success)
             }
             if vm.probe?.isVideo == false && vm.probe?.isUnposedImages == false {
                 Button {
@@ -412,14 +410,14 @@ struct ConfigureInspectorView: View {
                     Label(label, systemImage: "sparkles")
                         .frame(maxWidth: .infinity)
                 }
-                .controlSize(.small)
+                .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                 .disabled(vm.isPreprocessing || vm.snapshot.isLiveTraining || vm.isRunningTraining || vm.isLoadingScene)
             }
             if vm.isPreprocessing {
                 Button("Cancel", role: .destructive) {
                     vm.cancelPreprocess()
                 }
-                .controlSize(.small)
+                .buttonStyle(PlinthDestructiveButtonStyle(compact: true))
             }
         }
     }
@@ -443,22 +441,19 @@ struct ConfigureInspectorView: View {
                 step: 500
             )
 
-            Picker("Quality Profile", selection: $vm.params.qualityPreset) {
-                Text("Auto").tag(0)
-                Text("Fast").tag(1)
-                Text("Quality").tag(2)
-            }
-            .pickerStyle(.segmented)
-            .font(.caption)
+            PlinthSegmentedPicker(
+                selection: $vm.params.qualityPreset,
+                items: [0, 1, 2],
+                label: { $0 == 0 ? "Auto" : ($0 == 1 ? "Fast" : "Quality") },
+                compact: true
+            )
 
-            Picker("Max SH Degree", selection: $vm.params.maxSHDegree) {
-                Text("0").tag(0)
-                Text("1").tag(1)
-                Text("2").tag(2)
-                Text("3").tag(3)
-            }
-            .pickerStyle(.segmented)
-            .font(.caption)
+            PlinthSegmentedPicker(
+                selection: $vm.params.maxSHDegree,
+                items: [0, 1, 2, 3],
+                label: { "SH \($0)" },
+                compact: true
+            )
 
             Toggle("Eval Holdout Split (every 8th)", isOn: $vm.params.evalSplit)
                 .font(.caption)
@@ -578,16 +573,14 @@ struct ConfigureInspectorView: View {
                 }
                 Slider(value: $vm.params.lambdaDepth, in: 0.01...1.0, step: 0.01)
                 TextField("Depths dir (blank = auto)", text: $vm.params.depthsDir)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption.monospaced())
+                    .plinthTextFieldStyle(compact: true)
                 HStack {
                     Text("Depth Scale (0 = auto)")
                         .font(.caption)
                     Spacer()
                     TextField("0", value: $vm.params.depthScale, format: .number)
-                        .textFieldStyle(.roundedBorder)
+                        .plinthTextFieldStyle(compact: true)
                         .frame(width: 72)
-                        .font(.caption.monospacedDigit())
                 }
             }
 
@@ -598,8 +591,7 @@ struct ConfigureInspectorView: View {
             Toggle("Native Principal Point (cx, cy)", isOn: $vm.params.nativePrincipalPoint)
                 .font(.caption)
             TextField("Masks dir (blank = auto, 'none' = off)", text: $vm.params.masksDir)
-                .textFieldStyle(.roundedBorder)
-                .font(.caption.monospaced())
+                .plinthTextFieldStyle(compact: true)
             Toggle("Alpha Channel Masks", isOn: $vm.params.alphaMasks)
                 .font(.caption)
             Toggle("Invert Masks", isOn: $vm.params.invertMasks)
@@ -631,32 +623,30 @@ struct ConfigureInspectorView: View {
                 .font(.caption)
             HStack(spacing: 6) {
                 TextField("Resume dir / PLY", text: $vm.params.resumePath)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption.monospaced())
+                    .plinthTextFieldStyle(compact: true)
                 Button("Browse…") {
                     vm.chooseResumeCheckpoint()
                 }
-                .controlSize(.small)
+                .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
             }
 
             Divider()
 
             Text("Output Directory")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .font(PlinthDesign.bodyMediumFont(11))
+                .foregroundStyle(PlinthDesign.secondaryText)
             TextField("Output path", text: $vm.params.outputDir)
-                .textFieldStyle(.roundedBorder)
-                .font(.caption.monospaced())
+                .plinthTextFieldStyle(compact: true)
             Button("Choose Folder…") {
                 vm.chooseOutputFolder(forExport: false)
             }
-            .controlSize(.small)
+            .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
         }
     }
 
     private func toolLabel(_ name: String, available: Bool) -> some View {
         Label(name, systemImage: available ? "checkmark.circle.fill" : "minus.circle")
-            .font(.caption)
-            .foregroundStyle(available ? Color.green : Color.secondary)
+            .font(PlinthDesign.bodyFont(10.5))
+            .foregroundStyle(available ? PlinthDesign.success : PlinthDesign.secondaryText)
     }
 }
