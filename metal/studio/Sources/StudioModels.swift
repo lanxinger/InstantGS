@@ -133,8 +133,28 @@ enum AutoMaskMode: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .off: return "Off"
-        case .on: return "Always On (BiRefNet)"
+        case .on: return "Always On"
         case .auto: return "Auto (if installed & no masks)"
+        }
+    }
+}
+
+enum MaskBackend: String, CaseIterable, Identifiable {
+    case birefnet = "birefnet"
+    case appleVision = "vision"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .birefnet: return "BiRefNet"
+        case .appleVision: return "Apple Vision"
+        }
+    }
+
+    var detailTitle: String {
+        switch self {
+        case .birefnet: return "BiRefNet (Default)"
+        case .appleVision: return "Apple Vision (Fast)"
         }
     }
 }
@@ -229,6 +249,7 @@ struct PreprocessOptions {
     var depthModel: String = "depth-anything/DA3MONO-LARGE"
     var coremlPath: String = ""
     var autoMaskMode: AutoMaskMode = .off
+    var maskBackend: MaskBackend = .birefnet
     var maskPreset: BiRefNetPreset = .general
     var maskModel: String = "ZhengPeng7/BiRefNet"
     var maskRes: Int = 1024

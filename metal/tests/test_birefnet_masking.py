@@ -562,6 +562,84 @@ class TestBiRefNetMasking(unittest.TestCase):
             self.assertTrue((md_notrain / "images" / "main_view.png").is_file())
             self.assertFalse((md_notrain / "images" / "orphan_test.png").exists())
 
+    def test_vision_backend_cache_invalidation_and_cli_forwarding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "scene"
+            out = Path(td) / "out"
+            _write_solid_rgb(ds / "images" / "v0.png", 24, 24, (120, 140, 160))
+            (ds / "transforms.json").write_text(json.dumps({
+                "w": 24, "h": 24, "fl_x": 20.0, "fl_y": 20.0,
+                "frames": [{"file_path": "images/v0.png", "transform_matrix": np.eye(4).tolist()}],
+            }))
+
+            # 1) Invalid backend rejected
+            with self.assertRaises(ValueError):
+                am.generate_birefnet_masks(ds, out, mode="on", backend="unknown")
+
+            # 2) backend="vision" stores vision config with zeroed BiRefNet-only fields
+            with mock.patch.object(am, "iter_apple_vision", return_value=iter([np.full((24, 24), 0.9, dtype=np.float32)])) as iv:
+                md = am.generate_birefnet_masks(ds, out, mode="on", backend="vision", resolution=1024)
+            self.assertEqual(iv.call_count, 1)
+            assert md is not None
+            manifest_v = json.loads((md / ".birefnet_cache_manifest.json").read_text())
+            self.assertEqual(manifest_v["config"]["backend"], "vision")
+            self.assertEqual(manifest_v["config"]["resolution"], 0)
+            self.assertEqual(manifest_v["config"]["model_id"], "")
+
+            # Changing BiRefNet resolution does NOT invalidate Vision cache
+            with mock.patch.object(am, "iter_apple_vision") as iv2:
+                am.generate_birefnet_masks(ds, out, mode="on", backend="vision", resolution=2048)
+            self.assertEqual(iv2.call_count, 0)
+
+            # Switching back to backend="birefnet" DOES invalidate Vision cache
+            with mock.patch.object(am, "iter_birefnet_mps", return_value=iter([np.full((24, 24), 0.1, dtype=np.float32)])) as imps:
+                am.generate_birefnet_masks(ds, out, mode="on", backend="birefnet", resolution=1024)
+            self.assertEqual(imps.call_count, 1)
+            manifest_b = json.loads((md / ".birefnet_cache_manifest.json").read_text())
+            self.assertEqual(manifest_b["config"]["backend"], "mps")
+            self.assertEqual(manifest_b["config"]["resolution"], 1024)
+
+            # 3) capture_to_splat.py forwards default 'birefnet' and explicit 'vision'
+            seen_backends: list[str] = []
+
+            def fake_gen(*args, **kwargs):
+                seen_backends.append(kwargs.get("backend", ""))
+                return out / "_birefnet_masks"
+
+            with mock.patch.object(am, "generate_birefnet_masks", side_effect=fake_gen), \
+                 mock.patch.object(sys, "argv", [
+                     "capture_to_splat.py", str(ds), "-o", str(out),
+                     "--prepare-only", "--mono-depth", "off", "--auto-mask", "on",
+                 ]):
+                self.assertEqual(c2s.main(), 0)
+            with mock.patch.object(am, "generate_birefnet_masks", side_effect=fake_gen), \
+                 mock.patch.object(sys, "argv", [
+                     "capture_to_splat.py", str(ds), "-o", str(out),
+                     "--prepare-only", "--mono-depth", "off", "--auto-mask", "on",
+                     "--mask-backend", "vision",
+                 ]):
+                self.assertEqual(c2s.main(), 0)
+            self.assertEqual(seen_backends, ["birefnet", "vision"])
+
+    def test_apple_vision_binary_end_to_end(self) -> None:
+        vision_bin = am._find_vision_mask_binary()
+        if vision_bin is None:
+            self.skipTest("instantgs-vision-mask not built")
+        with tempfile.TemporaryDirectory() as td:
+            img_p = Path(td) / "obj.png"
+            arr = np.full((128, 128, 3), 240, dtype=np.uint8)
+            arr[36:92, 42:86] = (40, 80, 180)
+            Image.fromarray(arr, mode="RGB").save(img_p)
+            mattes = list(am.iter_apple_vision([img_p], vision_bin=vision_bin))
+            self.assertEqual(len(mattes), 1)
+            m = mattes[0]
+            self.assertEqual(m.dtype, np.float32)
+            self.assertEqual(m.ndim, 2)
+            self.assertGreater(m.shape[0], 0)
+            self.assertGreater(m.shape[1], 0)
+            self.assertGreaterEqual(float(m.min()), 0.0)
+            self.assertLessEqual(float(m.max()), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

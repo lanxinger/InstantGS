@@ -94,6 +94,10 @@ if [[ -f "${BUILD_DIR}/instantgs-heic-extract" ]]; then
     cp "${BUILD_DIR}/instantgs-heic-extract" "${MACOS}/instantgs-heic-extract"
     chmod +x "${MACOS}/instantgs-heic-extract"
 fi
+if [[ -f "${BUILD_DIR}/instantgs-vision-mask" ]]; then
+    cp "${BUILD_DIR}/instantgs-vision-mask" "${MACOS}/instantgs-vision-mask"
+    chmod +x "${MACOS}/instantgs-vision-mask"
+fi
 if [[ -f "${BUILD_DIR}/instantgs-sfm-metal" ]]; then
     cp "${BUILD_DIR}/instantgs-sfm-metal" "${MACOS}/instantgs-sfm-metal"
     chmod +x "${MACOS}/instantgs-sfm-metal"

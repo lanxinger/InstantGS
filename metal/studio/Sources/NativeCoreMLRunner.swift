@@ -474,9 +474,9 @@ enum NativeCoreMLRunner {
         }
     }
 
-    private static func runVisionForegroundMask(url: URL) throws -> (data: [Float], width: Int, height: Int) {
+    private static func runVisionForegroundMask(cgImage: CGImage) throws -> (data: [Float], width: Int, height: Int) {
         let req = VNGenerateForegroundInstanceMaskRequest()
-        let handler = VNImageRequestHandler(url: url, options: [:])
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
         try handler.perform([req])
         guard let obs = req.results?.first, !obs.allInstances.isEmpty else {
             return ([], 0, 0)
@@ -545,6 +545,7 @@ enum NativeCoreMLRunner {
     static func generateMasks(
         datasetURL: URL,
         outDir: URL,
+        backend: MaskBackend = .birefnet,
         coremlPath: String,
         coremlOutput: String = "logits",
         resolution: Int = 1024,
@@ -564,11 +565,14 @@ enum NativeCoreMLRunner {
         try fm.createDirectory(at: maskDir, withIntermediateDirectories: true)
         let manifestURL = maskDir.appendingPathComponent(".birefnet_cache_manifest.json")
 
-        let modelURL = findCoreMLModel(
-            explicit: coremlPath,
-            envKey: "PLINTH_BIREFNET_COREML",
-            defaultNames: ["BiRefNet.mlpackage", "BiRefNet.mlmodelc", "birefnet.mlpackage", "birefnet.mlmodelc"]
-        )
+        let modelURL: URL? = (backend == .birefnet)
+            ? findCoreMLModel(
+                explicit: coremlPath,
+                envKey: "PLINTH_BIREFNET_COREML",
+                defaultNames: ["BiRefNet.mlpackage", "BiRefNet.mlmodelc", "birefnet.mlpackage", "birefnet.mlmodelc"]
+            )
+            : nil
+        let isVision = (modelURL == nil)
         let backendTag: String
         if let murl = modelURL {
             let canonPath = murl.standardizedFileURL.resolvingSymlinksInPath().path
@@ -578,8 +582,8 @@ enum NativeCoreMLRunner {
         }
         let cfgDict: [String: Any] = [
             "backend": backendTag,
-            "coreml_output": coremlOutput,
-            "res": resolution,
+            "coreml_output": isVision ? "" : coremlOutput,
+            "res": isVision ? 0 : resolution,
             "threshold": threshold,
             "dilate": dilatePx,
             "erode": erodePx,
@@ -597,12 +601,19 @@ enum NativeCoreMLRunner {
         }
         if !configMatches {
             try? fm.removeItem(at: manifestURL)
+            if let en = fm.enumerator(at: maskDir, includingPropertiesForKeys: nil) {
+                for case let u as URL in en where u.pathExtension.lowercased() == "png" {
+                    try? fm.removeItem(at: u)
+                }
+            }
         }
 
         var loadedModel: MLModel?
         if let murl = modelURL {
             onProgress(0, images.count, "Loading CoreML BiRefNet (\(murl.lastPathComponent))…")
             loadedModel = try loadCompiledModel(at: murl)
+        } else if backend == .birefnet {
+            onProgress(0, images.count, "No CoreML BiRefNet .mlpackage found; falling back to Apple Vision…")
         } else {
             onProgress(0, images.count, "Using built-in Apple Vision foreground masking…")
         }
@@ -648,7 +659,7 @@ enum NativeCoreMLRunner {
                     rawPlane = res.data.map { max(0, min(1, $0.isFinite ? $0 : 0)) }
                 }
             } else {
-                let vres = try runVisionForegroundMask(url: item.url)
+                let vres = try runVisionForegroundMask(cgImage: cg)
                 if vres.data.isEmpty {
                     rawPlane = [Float](repeating: 1.0, count: origW * origH)
                     pw = origW; ph = origH
