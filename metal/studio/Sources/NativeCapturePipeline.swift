@@ -413,43 +413,61 @@ enum NativeCapturePipeline {
                 kCVPixelBufferWidthKey as String: rw,
                 kCVPixelBufferHeightKey as String: rh,
             ])
-            output.alwaysCopiesSampleData = false
             if reader.canAdd(output) {
-                reader.add(output)
-                if reader.startReading() {
+                let provider = reader.outputProvider(for: output)
+                if (try? reader.start()) != nil {
                     onStatus("Scanning video motion & sharpness…")
                     var scanned: [(time: CMTime, way: Float, sharpness: Float)] = []
                     var prevGrid: [Int32]?
                     var way: Float = 0.0
-                    while let sample = output.copyNextSampleBuffer() {
-                        if cancelToken.isCancelled {
+                    var scanCancelled = false
+                    let scanSem = DispatchSemaphore(value: 0)
+                    Task {
+                        defer {
                             reader.cancelReading()
-                            throw NativePipelineError.message("Cancelled")
+                            scanSem.signal()
                         }
-                        autoreleasepool {
-                            guard let pb = CMSampleBufferGetImageBuffer(sample) else { return }
-                            CVPixelBufferLockBaseAddress(pb, .readOnly)
-                            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-                            guard let base = CVPixelBufferGetBaseAddressOfPlane(pb, 0) else { return }
-                            let w = CVPixelBufferGetWidthOfPlane(pb, 0)
-                            let h = CVPixelBufferGetHeightOfPlane(pb, 0)
-                            let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
-                            let ptr = base.assumingMemoryBound(to: UInt8.self)
-                            let grid = yPlaneMotionGrid(base: ptr, width: w, height: h, stride: stride)
-                            let sharp = yPlaneLaplacianVariance(base: ptr, width: w, height: h, stride: stride)
-                            if let prev = prevGrid {
-                                way += estimateGridTravel(prev: prev, cur: grid)
+                        do {
+                            while let sample = try await provider.next() {
+                                if cancelToken.isCancelled {
+                                    scanCancelled = true
+                                    break
+                                }
+                                autoreleasepool {
+                                    sample.withUnsafeSampleBuffer { sb in
+                                        guard let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+                                        CVPixelBufferLockBaseAddress(pb, .readOnly)
+                                        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+                                        guard let base = CVPixelBufferGetBaseAddressOfPlane(pb, 0) else { return }
+                                        let w = CVPixelBufferGetWidthOfPlane(pb, 0)
+                                        let h = CVPixelBufferGetHeightOfPlane(pb, 0)
+                                        let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+                                        let ptr = base.assumingMemoryBound(to: UInt8.self)
+                                        let grid = yPlaneMotionGrid(base: ptr, width: w, height: h, stride: stride)
+                                        let sharp = yPlaneLaplacianVariance(base: ptr, width: w, height: h, stride: stride)
+                                        if let prev = prevGrid {
+                                            way += estimateGridTravel(prev: prev, cur: grid)
+                                        }
+                                        prevGrid = grid
+                                        let ts = CMSampleBufferGetPresentationTimeStamp(sb)
+                                        scanned.append((time: ts, way: way, sharpness: sharp))
+                                        if scanned.count % 30 == 1 {
+                                            let pct = Int(min(100.0, (CMTimeGetSeconds(ts) / max(durSec, 0.01)) * 100.0))
+                                            onStatus("Scanning video motion (\(pct)%)…")
+                                        }
+                                    }
+                                }
                             }
-                            prevGrid = grid
-                            let ts = CMSampleBufferGetPresentationTimeStamp(sample)
-                            scanned.append((time: ts, way: way, sharpness: sharp))
-                            if scanned.count % 30 == 1 {
-                                let pct = Int(min(100.0, (CMTimeGetSeconds(ts) / max(durSec, 0.01)) * 100.0))
-                                onStatus("Scanning video motion (\(pct)%)…")
+                        } catch {
+                            if cancelToken.isCancelled {
+                                scanCancelled = true
                             }
                         }
                     }
-                    reader.cancelReading()
+                    scanSem.wait()
+                    if scanCancelled {
+                        throw NativePipelineError.message("Cancelled")
+                    }
                     scannedCount = scanned.count
                     totalWay = way
                     if scanned.count >= 2 && totalWay >= 0.03 {
