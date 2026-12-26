@@ -154,12 +154,21 @@ int run_batch(const std::string& manifest_path, const std::string& out_meta_path
             bool ok = false;
             if (copy_raw) {
                 m = igs_metal::probe_heic_capture(src);
+                // Symlinked JPEG/PNG stays in raw (unrotated) sensor layout when decoded by ImageIO/COLMAP,
+                // so keep extracted depth, dimensions, and camera gravity in the exact same raw raster frame.
+                if (m.exif_orientation != 1) {
+                    m.oriented_width = m.raw_width;
+                    m.oriented_height = m.raw_height;
+                    if (m.has_gravity) {
+                        m.gravity_cam = igs_metal::device_gravity_to_opencv_camera(m.gravity_dev, 1);
+                    }
+                }
                 ok = true;
                 if (!dst_dep.empty() && m.has_depth) {
                     uint32_t dw = 0u, dh = 0u;
                     std::vector<float> df32;
                     bool is_metric = false, is_disp = false;
-                    if (igs_metal::extract_heic_depth_f32(src, true, dw, dh, df32, &is_metric, &is_disp) &&
+                    if (igs_metal::extract_heic_depth_f32(src, /*apply_exif_orientation=*/false, dw, dh, df32, &is_metric, &is_disp) &&
                         igs_metal::write_npy_f32(dst_dep, df32.data(), dw, dh)) {
                         m.depth_width = dw;
                         m.depth_height = dh;

@@ -1834,6 +1834,67 @@ bool load_gravity_map(
     }
 }
 
+void estimate_or_validate_world_gravity(ColmapScene& scene) {
+    if (scene.gravity_view_count == 0u) return;
+    std::vector<std::array<double, 3>> gws;
+    auto gather = [&](const std::vector<ColmapView>& views) {
+        for (const auto& v : views) {
+            if (!v.has_gravity) continue;
+            const auto& Rc = v.rotation;  // row-major camera-to-world
+            const auto& gc = v.gravity_cam;
+            double gx = Rc[0] * gc[0] + Rc[1] * gc[1] + Rc[2] * gc[2];
+            double gy = Rc[3] * gc[0] + Rc[4] * gc[1] + Rc[5] * gc[2];
+            double gz = Rc[6] * gc[0] + Rc[7] * gc[1] + Rc[8] * gc[2];
+            const double n = std::sqrt(gx * gx + gy * gy + gz * gz);
+            if (std::isfinite(n) && n > 1.0e-6) {
+                gws.push_back({gx / n, gy / n, gz / n});
+            }
+        }
+    };
+    gather(scene.train_views);
+    gather(scene.test_views);
+    if (gws.empty()) {
+        scene.gravity_view_count = 0u;
+        return;
+    }
+    auto mean_unit = [](const std::vector<std::array<double, 3>>& vecs) -> std::array<double, 3> {
+        double sx = 0.0, sy = 0.0, sz = 0.0;
+        for (const auto& g : vecs) { sx += g[0]; sy += g[1]; sz += g[2]; }
+        const double n = std::sqrt(sx * sx + sy * sy + sz * sz);
+        return (n > 1.0e-9) ? std::array<double, 3>{sx / n, sy / n, sz / n}
+                            : std::array<double, 3>{0.0, 1.0, 0.0};
+    };
+    auto g_mean = mean_unit(gws);
+    if (gws.size() >= 3u) {
+        const double cos25 = std::cos(25.0 * M_PI / 180.0);
+        std::vector<std::array<double, 3>> inliers;
+        for (const auto& g : gws) {
+            if (g[0] * g_mean[0] + g[1] * g_mean[1] + g[2] * g_mean[2] >= cos25) {
+                inliers.push_back(g);
+            }
+        }
+        if (inliers.size() >= 2u) g_mean = mean_unit(inliers);
+    }
+    double ang_sum = 0.0;
+    size_t consistent = 0u;
+    for (const auto& g : gws) {
+        const double d = std::clamp(g[0] * g_mean[0] + g[1] * g_mean[1] + g[2] * g_mean[2], -1.0, 1.0);
+        const double ang = std::acos(d) * (180.0 / M_PI);
+        ang_sum += ang;
+        if (ang <= 15.0) ++consistent;
+    }
+    if ((ang_sum / double(gws.size())) <= 15.0 && consistent >= 1u) {
+        scene.world_gravity = g_mean;
+    } else {
+        std::fprintf(stderr,
+                     "colmap_loader: warning: inconsistent embedded gravity vectors (mean residual %.1f deg); disabling gravity prior.\n",
+                     ang_sum / double(gws.size()));
+        for (auto& v : scene.train_views) v.has_gravity = false;
+        for (auto& v : scene.test_views) v.has_gravity = false;
+        scene.gravity_view_count = 0u;
+    }
+}
+
 void populate_view_heic_and_gravity(
     ColmapView& v,
     ColmapScene& scene,
@@ -1868,7 +1929,10 @@ void populate_view_heic_and_gravity(
         if (!probed) hmeta = probe_heic_capture(v.image_path);
         if (hmeta.has_gravity) {
             v.has_gravity = true;
-            v.gravity_cam = hmeta.gravity_cam;
+            // decode_raw_view() decodes unrotated raw raster pixels; match raw sensor gravity when unrotated.
+            v.gravity_cam = (hmeta.exif_orientation != 1)
+                ? device_gravity_to_opencv_camera(hmeta.gravity_dev, 1)
+                : hmeta.gravity_cam;
             ++scene.gravity_view_count;
         }
     }
@@ -1910,7 +1974,7 @@ ColmapScene load_colmap_impl(
     ColmapScene scene;
     scene.dataset_type = "COLMAP";
     std::unordered_map<std::string, std::array<double, 3>> gravity_map;
-    load_gravity_map(root, gravity_map, scene.world_gravity);
+    const bool has_gravity_json = load_gravity_map(root, gravity_map, scene.world_gravity);
     const fs::path p3d_bin = fs::path(sparse) / "points3D.bin";
     const fs::path p3d_txt = fs::path(sparse) / "points3D.txt";
     const fs::path p3d_ply = fs::path(sparse) / "points3D.ply";
@@ -2040,6 +2104,9 @@ ColmapScene load_colmap_impl(
     }
 
     finalize_scene_extent(scene, std::move(train_views), std::move(test_views));
+    if (!has_gravity_json && scene.gravity_view_count > 0u) {
+        estimate_or_validate_world_gravity(scene);
+    }
     return scene;
 }
 
@@ -2093,7 +2160,8 @@ void append_views_from_transforms_json(
     size_t& masked_count,
     size_t& depth_count,
     size_t& undistorted_count,
-    bool& warned_distortion) {
+    bool& warned_distortion,
+    bool& out_has_metric_depth) {
     @autoreleasepool {
         NSString* nspath = [NSString stringWithUTF8String:json_path.c_str()];
         NSData* data = [NSData dataWithContentsOfFile:nspath];
@@ -2316,6 +2384,7 @@ void append_views_from_transforms_json(
                 }
 
                 std::string depth_full;
+                bool heic_depth_is_metric = false;
                 if (opts.depths_dir != "none") {
                     if (!pf.depth_path.empty()) {
                         const fs::path dp_rel = root_dir / pf.depth_path;
@@ -2330,6 +2399,17 @@ void append_views_from_transforms_json(
                     }
                     if (depth_full.empty()) {
                         depth_full = resolve_transforms_relative_path(root_dir, pf.file_path, depths_folder, resolve_depth_path);
+                    }
+                    // Attach embedded HEIC depth BEFORE building training mipmaps and releasing full-res buffers.
+                    if (depth_full.empty()) {
+                        const std::string ext = to_lower(fs::path(resolved_img).extension().string());
+                        if (ext == ".heic" || ext == ".heif") {
+                            const auto hmeta = probe_heic_capture(resolved_img);
+                            if (hmeta.has_depth) {
+                                depth_full = resolved_img;
+                                heic_depth_is_metric = hmeta.depth_is_metric;
+                            }
+                        }
                     }
                 }
 
@@ -2352,6 +2432,7 @@ void append_views_from_transforms_json(
                 v.image_path = resolved_img;
                 v.mask_path = mask_full;
                 v.depth_path = depth_full;
+                v.depth_is_metric = heic_depth_is_metric;
                 v.depth_scale = opts.depth_scale;
                 v.json_depth_unit_scale = static_cast<float>(json_num(fd, @"depth_unit_scale_factor", g_depth_unit_scale));
                 v.json_depth_scale = static_cast<float>(json_num(fd, @"depth_scale", g_depth_scale));
@@ -2381,7 +2462,10 @@ void append_views_from_transforms_json(
                                            v.depth_f32, v.has_depth);
                 }
                 if (v.has_mask) ++masked_count;
-                if (v.has_depth) ++depth_count;
+                if (v.has_depth) {
+                    ++depth_count;
+                    if (v.depth_is_metric) out_has_metric_depth = true;
+                }
                 if (v.needs_undistort) ++undistorted_count;
 
                 v.fx = fx * (double(v.width) / double(raw_w));
@@ -2431,7 +2515,7 @@ ColmapScene load_transforms_impl(
     ColmapScene scene;
     scene.dataset_type = "transforms.json";
     std::unordered_map<std::string, std::array<double, 3>> gravity_map;
-    load_gravity_map(root, gravity_map, scene.world_gravity);
+    const bool has_gravity_json = load_gravity_map(root, gravity_map, scene.world_gravity);
     std::string ply_file;
     std::set<std::string> seen_paths;
     std::set<std::string> used_stems;
@@ -2442,40 +2526,24 @@ ColmapScene load_transforms_impl(
         append_views_from_transforms_json(ctx, train_json, masks_folder, depths_folder, opts, ViewSplitMode::AllTrain,
                                           ply_file, train_views, test_views,
                                           seen_paths, used_stems, scene.masked_view_count,
-                                          scene.depth_view_count, scene.undistorted_view_count, warned_distortion);
+                                          scene.depth_view_count, scene.undistorted_view_count, warned_distortion,
+                                          scene.has_metric_depth);
         append_views_from_transforms_json(ctx, test_json, masks_folder, depths_folder, opts, ViewSplitMode::AllTest,
                                           ply_file, train_views, test_views,
                                           seen_paths, used_stems, scene.masked_view_count,
-                                          scene.depth_view_count, scene.undistorted_view_count, warned_distortion);
+                                          scene.depth_view_count, scene.undistorted_view_count, warned_distortion,
+                                          scene.has_metric_depth);
     } else {
         append_views_from_transforms_json(ctx, train_json, masks_folder, depths_folder, opts,
                                           opts.eval_split ? ViewSplitMode::EvalEvery8 : ViewSplitMode::AllTrain,
                                           ply_file, train_views, test_views,
                                           seen_paths, used_stems, scene.masked_view_count,
-                                          scene.depth_view_count, scene.undistorted_view_count, warned_distortion);
+                                          scene.depth_view_count, scene.undistorted_view_count, warned_distortion,
+                                          scene.has_metric_depth);
     }
 
     finalize_scene_extent(scene, std::move(train_views), std::move(test_views));
-    auto attach_tf_meta = [&](ColmapView& v) {
-        if (!v.has_depth && opts.depths_dir != "none") {
-            const std::string ext = to_lower(fs::path(v.image_path).extension().string());
-            if (ext == ".heic" || ext == ".heif") {
-                const auto hmeta = probe_heic_capture(v.image_path);
-                if (hmeta.has_depth) {
-                    v.depth_path = v.image_path;
-                    v.depth_is_metric = hmeta.depth_is_metric;
-                    decode_and_align_depth(ctx, v.depth_path, v.depth_scale, v.json_depth_unit_scale, v.json_depth_scale,
-                                           v.width, v.height, v.needs_undistort, v.dist_model_id,
-                                           v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
-                                           v.has_mask ? v.mask_chw.data_as<uint8_t>() : nullptr,
-                                           v.depth_f32, v.has_depth);
-                    if (v.has_depth) {
-                        ++scene.depth_view_count;
-                        if (v.depth_is_metric) scene.has_metric_depth = true;
-                    }
-                }
-            }
-        }
+    auto attach_tf_gravity = [&](ColmapView& v) {
         if (!gravity_map.empty()) {
             auto it = gravity_map.find(v.name);
             if (it == gravity_map.end()) it = gravity_map.find(to_lower(v.name));
@@ -2492,14 +2560,19 @@ ColmapScene load_transforms_impl(
                 const auto hmeta = probe_heic_capture(v.image_path);
                 if (hmeta.has_gravity) {
                     v.has_gravity = true;
-                    v.gravity_cam = hmeta.gravity_cam;
+                    v.gravity_cam = (hmeta.exif_orientation != 1)
+                        ? device_gravity_to_opencv_camera(hmeta.gravity_dev, 1)
+                        : hmeta.gravity_cam;
                     ++scene.gravity_view_count;
                 }
             }
         }
     };
-    for (auto& v : scene.train_views) attach_tf_meta(v);
-    for (auto& v : scene.test_views) attach_tf_meta(v);
+    for (auto& v : scene.train_views) attach_tf_gravity(v);
+    for (auto& v : scene.test_views) attach_tf_gravity(v);
+    if (!has_gravity_json && scene.gravity_view_count > 0u) {
+        estimate_or_validate_world_gravity(scene);
+    }
 
     if (!ply_file.empty() && fs::is_regular_file(ply_file)) {
         read_points3d_ply(ply_file, scene.points_xyz, scene.points_rgb);

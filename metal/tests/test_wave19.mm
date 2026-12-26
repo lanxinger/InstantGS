@@ -465,7 +465,121 @@ void test_cli_and_python_alignment(const fs::path& tmp) {
     check([po[@"has_depth"] boolValue] && [po[@"has_metric_depth"] boolValue] && [po[@"has_gravity"] boolValue],
           "CLI probe reports depth+metric+gravity");
     check([po[@"image_count"] integerValue] == 3, "CLI probe sees 3 HEIC images");
-    std::printf("  PASS: instantgs-heic-extract CLI verified.\n");
+
+    // Codex Fix 5 regression: skip_image_write=true on EXIF-6 JPEG + sidecar depth must keep raw raster dims & gravity.
+    const fs::path raw_dir = tmp / "raw_exif6";
+    fs::create_directories(raw_dir);
+    const fs::path raw_jpg = raw_dir / "IMG_0010.jpg";
+    {
+        CGImageRef img = make_asymmetric_rgb(W, H);
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:raw_jpg.c_str()]];
+        CGImageDestinationRef dst = CGImageDestinationCreateWithURL(
+            (__bridge CFURLRef)url, (__bridge CFStringRef)UTTypeJPEG.identifier, 1, nullptr);
+        check(dst != nullptr, "exif6 jpeg dest");
+        NSDictionary* props = @{
+            (__bridge NSString*)kCGImagePropertyOrientation: @(6),
+            (__bridge NSString*)kCGImagePropertyTIFFDictionary: @{(__bridge NSString*)kCGImagePropertyTIFFOrientation: @(6)},
+            (__bridge NSString*)kCGImagePropertyExifDictionary: @{
+                (__bridge NSString*)kCGImagePropertyExifUserComment: @"GRAVITY:0.0,-1.0,0.0",
+            },
+        };
+        CGImageDestinationAddImage(dst, img, (__bridge CFDictionaryRef)props);
+        check(CGImageDestinationFinalize(dst), "exif6 jpeg finalize");
+        CFRelease(dst);
+        CGImageRelease(img);
+    }
+    std::vector<uint16_t> mm(size_t(DW) * DH, 1800u);
+    write_depth_tiff_u16_mm(raw_dir / "IMG_0010_depth.TIF", DW, DH, mm);
+    const fs::path manifest_p = tmp / "raw_manifest.json";
+    const fs::path meta_out = tmp / "raw_meta.json";
+    const fs::path npy_out = tmp / "IMG_0010.npy";
+    NSArray* entries = @[@{
+        @"src": [NSString stringWithUTF8String:raw_jpg.c_str()],
+        @"dst_image": [NSString stringWithUTF8String:raw_jpg.c_str()],
+        @"dst_depth": [NSString stringWithUTF8String:npy_out.c_str()],
+        @"stem": @"IMG_0010",
+        @"skip_image_write": @YES,
+    }];
+    NSData* mdata = [NSJSONSerialization dataWithJSONObject:entries options:0 error:nil];
+    check([mdata writeToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:manifest_p.c_str()]] atomically:YES],
+          "write raw manifest");
+    const std::string batch_cmd = "\"" + cli.string() + "\" --batch-manifest \"" + manifest_p.string() +
+                                  "\" --out-meta \"" + meta_out.string() + "\"";
+    check(std::system(batch_cmd.c_str()) == 0, "instantgs-heic-extract --batch-manifest skip_image_write");
+    uint32_t rw = 0, rh = 0;
+    auto dn = read_npy_f32(npy_out.string(), rw, rh);
+    check(rw == DW && rh == DH, "skip_image_write must keep raw unrotated depth dims (not swapped)");
+    check(std::fabs(dn[0] - 1.8f) < 0.01f, "skip_image_write depth value ~1.8m");
+    NSData* rmd = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:meta_out.c_str()]];
+    NSDictionary* rmo = [NSJSONSerialization JSONObjectWithData:rmd options:0 error:nil];
+    NSDictionary* ent = rmo[@"by_stem"][@"IMG_0010"];
+    check([ent[@"width"] unsignedIntValue] == W && [ent[@"height"] unsignedIntValue] == H,
+          "skip_image_write meta dims must match raw raster");
+    NSArray* gc = ent[@"gravity_cam"];
+    const std::array<double, 3> g_raw_exp = igs_metal::device_gravity_to_opencv_camera({0.0, -1.0, 0.0}, 1);
+    const std::array<double, 3> g_raw_got = {[gc[0] doubleValue], [gc[1] doubleValue], [gc[2] doubleValue]};
+    check(angle_deg(g_raw_got, g_raw_exp) < 1.0e-3, "skip_image_write gravity_cam must match raw orientation=1");
+    std::printf("  PASS: instantgs-heic-extract CLI + EXIF-6 raw-frame consistency verified.\n");
+}
+
+void test_transforms_heic_mips_and_world_gravity(igs_metal::MetalContext& ctx, const fs::path& tmp) {
+    std::printf("[5/5] Testing transforms.json embedded HEIC depth mips & estimated world_gravity...\n");
+    const fs::path tf_dir = tmp / "tf_heic";
+    fs::create_directories(tf_dir);
+    constexpr uint32_t W = 64, H = 48, DW = 32, DH = 24;
+    std::vector<float> dep(size_t(DW) * DH, 3.0f);
+
+    // Tilt camera world by +30 deg around X so world_gravity is NOT default (0, 1, 0).
+    const double ang = 30.0 * M_PI / 180.0;
+    const double c = std::cos(ang), s = std::sin(ang);
+    // OpenCV c2w = Rx(+30): col1=(0, c, s) is gravity when g_cam=(0, 1, 0).
+    // OpenGL c2w negates col1 and col2 -> col0=(1,0,0), col1=(0,-c,-s), col2=(0,s,-c).
+    const std::array<double, 3> exp_wg{0.0, c, s};
+    NSMutableArray* frames = [NSMutableArray array];
+    for (int i = 0; i < 3; ++i) {
+        const std::string name = "heic_" + std::to_string(i) + ".HEIC";
+        check(write_synthetic_plinth_heic(tf_dir / name, W, H, DW, DH, dep, 1, {-1.0, 0.0, 0.0}, false),
+              "write tf heic");
+        [frames addObject:@{
+            @"file_path": [NSString stringWithUTF8String:name.c_str()],
+            @"transform_matrix": @[
+                @[@(1.0), @(0.0), @(0.0), @(double(i) * 0.2)],
+                @[@(0.0), @(-c),  @(s),   @(0.0)],
+                @[@(0.0), @(-s),  @(-c),  @(0.0)],
+                @[@(0.0), @(0.0), @(0.0), @(1.0)],
+            ],
+        }];
+    }
+    NSDictionary* tf = @{
+        @"w": @(W), @"h": @(H), @"fl_x": @(50.0), @"fl_y": @(50.0),
+        @"cx": @(31.5), @"cy": @(23.5), @"frames": frames,
+    };
+    NSData* td = [NSJSONSerialization dataWithJSONObject:tf options:NSJSONWritingPrettyPrinted error:nil];
+    check([td writeToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:(tf_dir / "transforms.json").c_str()]] atomically:YES],
+          "write transforms.json");
+
+    // Full-res mode: verify depth_f32, depth_f32_half, depth_f32_quarter are all populated, and world_gravity is estimated.
+    igs_metal::SceneLoadOptions opts{};
+    opts.resolution = 1;
+    auto scene = igs_metal::load_scene(ctx, tf_dir.string(), opts);
+    check(scene.depth_view_count == 3u && scene.has_metric_depth, "transforms HEIC depth loaded + metric");
+    check(scene.train_views[0].depth_f32.valid(), "depth_f32 valid");
+    check(scene.train_views[0].depth_f32_half.valid(), "depth_f32_half valid (Fix 4)");
+    check(scene.train_views[0].depth_f32_quarter.valid(), "depth_f32_quarter valid (Fix 4)");
+    const double wg_err = angle_deg(scene.world_gravity, exp_wg);
+    std::printf("  estimated world_gravity=(%.4f, %.4f, %.4f) err=%.4f deg\n",
+                scene.world_gravity[0], scene.world_gravity[1], scene.world_gravity[2], wg_err);
+    check(wg_err < 0.1, "estimated world_gravity must match tilted pose < 0.1 deg (Fix 3)");
+
+    // Low-VRAM mode: depth_f32 released after mips, half/quarter retained.
+    igs_metal::SceneLoadOptions lv_opts{};
+    lv_opts.resolution = 1;
+    lv_opts.image_cache_mb = 64;
+    auto lv_scene = igs_metal::load_scene(ctx, tf_dir.string(), lv_opts);
+    check(!lv_scene.train_views[0].depth_f32.valid(), "low-VRAM releases full-res depth_f32");
+    check(lv_scene.train_views[0].depth_f32_half.valid(), "low-VRAM retains depth_f32_half");
+    check(lv_scene.train_views[0].depth_f32_quarter.valid(), "low-VRAM retains depth_f32_quarter");
+    std::printf("  PASS: transforms.json HEIC depth mips, low-VRAM & world_gravity verified.\n");
 }
 
 }  // namespace
@@ -482,6 +596,7 @@ int main() {
             test_arquickscan_loader_and_train(ctx, tmp);
             test_so3_gravity_prior();
             test_cli_and_python_alignment(tmp);
+            test_transforms_heic_mips_and_world_gravity(ctx, tmp);
             fs::remove_all(tmp, ec);
             std::printf("\nAll Wave 19 tests PASSED!\n");
             return 0;

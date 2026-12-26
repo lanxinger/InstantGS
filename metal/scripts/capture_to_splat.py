@@ -682,32 +682,150 @@ def _read_colmap_cameras_any(model_dir: Path) -> dict[int, tuple[int, int, int, 
     return cams
 
 
+_PLY_TO_NP_DTYPE = {
+    "char": "<i1", "int8": "<i1",
+    "uchar": "<u1", "uint8": "<u1",
+    "short": "<i2", "int16": "<i2",
+    "ushort": "<u2", "uint16": "<u2",
+    "int": "<i4", "int32": "<i4",
+    "uint": "<u4", "uint32": "<u4",
+    "float": "<f4", "float32": "<f4",
+    "double": "<f8", "float64": "<f8",
+}
+
+
+def _read_ply_vertices(path: Path):
+    """Reads vertex table from binary_little_endian or ASCII PLY with arbitrary scalar properties."""
+    import numpy as np
+
+    header_lines: list[str] = []
+    fmt = ""
+    count = 0
+    in_vertex = False
+    props: list[tuple[str, str]] = []
+    with path.open("rb") as f:
+        while True:
+            raw = f.readline()
+            if not raw:
+                raise RuntimeError(f"Unexpected EOF in PLY header: {path}")
+            line = raw.decode("ascii", errors="replace").rstrip("\r\n")
+            header_lines.append(line)
+            if line == "format binary_little_endian 1.0":
+                fmt = "binary_le"
+            elif line == "format ascii 1.0":
+                fmt = "ascii"
+            elif line.startswith("element vertex "):
+                count = int(line.split()[2])
+                in_vertex = True
+            elif line.startswith("element "):
+                in_vertex = False
+            elif in_vertex and line.startswith("property "):
+                parts = line.split()
+                if len(parts) < 3 or parts[1] == "list":
+                    raise RuntimeError(f"Unsupported PLY vertex property in {path}: {line}")
+                props.append((parts[2], parts[1]))
+            elif line == "end_header":
+                break
+        if fmt not in ("binary_le", "ascii"):
+            raise RuntimeError(f"Unsupported PLY format in {path}: {fmt}")
+        names = [n for n, _ in props]
+        if not all(k in names for k in ("x", "y", "z")):
+            raise RuntimeError(f"PLY missing x/y/z vertex properties: {path}")
+        dtype = np.dtype([(n, _PLY_TO_NP_DTYPE[t]) for n, t in props])
+        if fmt == "binary_le":
+            arr = np.frombuffer(f.read(count * dtype.itemsize), dtype=dtype, count=count).copy()
+            trailing = f.read()
+        else:
+            arr = np.zeros(count, dtype=dtype)
+            for i in range(count):
+                row_tokens = f.readline().decode("ascii", errors="replace").split()
+                for j, (n, t) in enumerate(props):
+                    val = float(row_tokens[j]) if ("f" in _PLY_TO_NP_DTYPE[t]) else int(row_tokens[j])
+                    arr[n][i] = val
+            trailing = f.read()
+    return header_lines, fmt, dtype, arr, trailing
+
+
+def _write_ply_vertices(path: Path, header_lines: list[str], fmt: str, dtype, arr, trailing: bytes) -> None:
+    with path.open("wb") as f:
+        for line in header_lines:
+            f.write((line + "\n").encode("ascii"))
+        if fmt == "binary_le":
+            f.write(arr.astype(dtype, copy=False).tobytes())
+        else:
+            names = list(dtype.names)
+            is_flt = [dtype.fields[n][0].kind == "f" for n in names]
+            for i in range(len(arr)):
+                toks = [f"{float(arr[n][i]):.10g}" if fl else str(int(arr[n][i])) for n, fl in zip(names, is_flt)]
+                f.write((" ".join(toks) + "\n").encode("ascii"))
+        if trailing:
+            f.write(trailing)
+
+
+def _extract_observed_point_ids(rec, is_bin: bool) -> set[int]:
+    """Extracts valid POINT3D_IDs (>= 0) observed in a COLMAP image record."""
+    import struct
+    obs: set[int] = set()
+    if is_bin:
+        blob = rec[10]
+        n = len(blob) // 24
+        for k in range(n):
+            pid = struct.unpack_from("<q", blob, k * 24 + 16)[0]
+            if pid >= 0:
+                obs.add(int(pid))
+    else:
+        tokens = rec[10].split()
+        for k in range(2, len(tokens), 3):
+            pid = int(tokens[k])
+            if pid >= 0:
+                obs.add(pid)
+    return obs
+
+
 def align_colmap_with_plinth_meta(
     work_dir: Path,
     meta_path: Path,
-) -> tuple[bool, bool, bool]:
+) -> tuple[bool, Optional[str], bool]:
     """Levels COLMAP sparse/0 using Plinth gravity and scales to meters via LiDAR depth.
 
-    Returns (has_extracted_depths, is_metric_aligned, has_gravity).
+    Returns (has_extracted_depths, depth_mode_or_none, has_gravity), where depth_mode_or_none is:
+      - "metric"       : metric LiDAR depth aligned to COLMAP world in true meters
+      - "pearson"      : depth-valued maps (e.g. unaligned metric depth when scale alignment skipped)
+      - "pearson_disp" : disparity-valued maps (AVDepthData relative disparity)
+      - None           : no extracted depth maps
     """
     import struct
     import numpy as np
 
     if not meta_path.is_file():
-        return (False, False, False)
+        return (False, None, False)
     pm = json.loads(meta_path.read_text())
     by_stem = pm.get("by_stem", {})
     by_name = pm.get("by_name", {})
     dep_dir = work_dir / "depths"
     has_depths = bool(pm.get("has_depth")) and dep_dir.is_dir() and any(dep_dir.glob("*.npy"))
-    has_any_metric = bool(pm.get("has_metric_depth")) and has_depths
     has_any_gravity = bool(pm.get("has_gravity"))
+
+    # Determine dominant depth representation (depth vs disparity) and drop minority files to avoid mixed units.
+    depth_entries = [e for e in by_stem.values() if isinstance(e, dict) and e.get("has_depth")]
+    disp_count = sum(1 for e in depth_entries if e.get("is_disparity"))
+    depth_count = len(depth_entries) - disp_count
+    dominant_is_disp = has_depths and (disp_count > depth_count)
+    if has_depths and disp_count > 0 and depth_count > 0:
+        for e in depth_entries:
+            if bool(e.get("is_disparity")) != dominant_is_disp:
+                dname = e.get("depth_name") or f"{e.get('stem', '')}.npy"
+                (dep_dir / dname).unlink(missing_ok=True)
+        has_depths = any(dep_dir.glob("*.npy"))
+    has_any_metric = bool(pm.get("has_metric_depth")) and has_depths and not dominant_is_disp
+    fallback_mode = ("pearson_disp" if dominant_is_disp else "pearson") if has_depths else None
+
     if not has_any_gravity and not has_depths:
-        return (False, False, False)
+        return (False, None, False)
 
     model_dir = work_dir / "sparse" / "0"
     if not model_dir.is_dir():
-        return (has_depths, False, False)
+        return (has_depths, fallback_mode, False)
 
     cams = _read_colmap_cameras_any(model_dir)
     is_bin = (model_dir / "images.bin").is_file()
@@ -817,12 +935,15 @@ def align_colmap_with_plinth_meta(
             f"{f', {outliers_15} views > 15 deg' if outliers_15 else ''})"
         )
 
-    # Read points3D (.bin or .txt).
+    # Read points3D (.bin, .txt, and/or .ply — neural_pose.py exports points3D.ply).
     p3d_bin = model_dir / "points3D.bin"
     p3d_txt = model_dir / "points3D.txt"
+    p3d_ply = model_dir / "points3D.ply"
     p3d_is_bin = p3d_bin.is_file()
     p3d_is_txt = (not p3d_is_bin) and p3d_txt.is_file()
+    p3d_has_ply = p3d_ply.is_file()
     pts3d = []
+    pt_by_id: dict[int, tuple[float, float, float]] = {}
     if p3d_is_bin:
         with p3d_bin.open("rb") as f:
             num_pts = struct.unpack("<Q", f.read(8))[0]
@@ -844,19 +965,39 @@ def align_colmap_with_plinth_meta(
             tail = parts[4] if len(parts) > 4 else ""
             pts3d.append([pid, x, y, z, tail])
 
-    if leveled and pts3d:
+    ply_data = _read_ply_vertices(p3d_ply) if p3d_has_ply else None
+    ply_xyz = None
+    if ply_data is not None:
+        ply_arr = ply_data[3]
+        ply_xyz = np.column_stack([
+            np.asarray(ply_arr["x"], dtype=np.float64),
+            np.asarray(ply_arr["y"], dtype=np.float64),
+            np.asarray(ply_arr["z"], dtype=np.float64),
+        ])
+
+    if leveled:
+        R_level_np = np.asarray(R_level, dtype=np.float64)
         for pt in pts3d:
             np_pos = _mat3_vec(R_level, [pt[1], pt[2], pt[3]])
             pt[1], pt[2], pt[3] = np_pos[0], np_pos[1], np_pos[2]
+        if ply_xyz is not None and len(ply_xyz) > 0:
+            ply_xyz = ply_xyz @ R_level_np.T
 
-    # 2. LiDAR metric scale alignment against sparse 3D points.
+    for pt in pts3d:
+        pt_by_id[int(pt[0])] = (float(pt[1]), float(pt[2]), float(pt[3]))
+
+    # 2. LiDAR metric scale alignment against visible sparse 3D points.
     metric_aligned = False
-    if has_any_metric and pts3d:
-        xyz_arr = np.asarray([[pt[1], pt[2], pt[3]] for pt in pts3d], dtype=np.float64)
+    have_any_cloud = bool(pts3d) or (ply_xyz is not None and len(ply_xyz) > 0)
+    if has_any_metric and have_any_cloud:
+        full_xyz = (
+            np.asarray([[pt[1], pt[2], pt[3]] for pt in pts3d], dtype=np.float64)
+            if pts3d else ply_xyz
+        )
         metric_recs = []
         for rec in images:
             entry = _lookup(rec[9])
-            if entry and entry.get("has_depth") and entry.get("is_metric_depth"):
+            if entry and entry.get("has_depth") and entry.get("is_metric_depth") and not entry.get("is_disparity"):
                 dname = entry.get("depth_name") or f"{Path(rec[9]).stem}.npy"
                 dpath = dep_dir / dname
                 if dpath.is_file():
@@ -864,11 +1005,26 @@ def align_colmap_with_plinth_meta(
         if metric_recs:
             step = max(1, len(metric_recs) // 48)
             sampled = metric_recs[::step][:48]
+            # Check whether COLMAP POINT3D_ID observation tracks are present for occlusion-safe matching.
+            obs_sets = [
+                _extract_observed_point_ids(rec, is_bin) if pt_by_id else set()
+                for rec, _, _ in sampled
+            ]
+            use_tracks = bool(pt_by_id) and any(
+                any(pid in pt_by_id for pid in oset) for oset in obs_sets
+            )
             ratios: list[float] = []
-            for rec, dpath, entry in sampled:
+            for (rec, dpath, entry), oset in zip(sampled, obs_sets):
                 cam = cams.get(rec[8])
                 if not cam:
                     continue
+                if use_tracks:
+                    obs_pts = [pt_by_id[pid] for pid in oset if pid in pt_by_id]
+                    if not obs_pts:
+                        continue
+                    xyz_arr = np.asarray(obs_pts, dtype=np.float64)
+                else:
+                    xyz_arr = full_xyz
                 mid, cw, ch, cparams = cam
                 two_focal = mid in (1, 4, 5, 6)
                 fx = cparams[0]
@@ -898,13 +1054,31 @@ def align_colmap_with_plinth_meta(
                 u = u[inb]
                 v = v[inb]
                 zc_v = zc_v[inb]
-                for ui, vi, zi in zip(u.tolist(), v.tolist(), zc_v.tolist()):
-                    patch = depth[vi - 1 : vi + 2, ui - 1 : ui + 2]
-                    if np.all(np.isfinite(patch)) and np.all((patch > 0.1) & (patch < 10.0)):
-                        pmin = float(patch.min())
-                        pmax = float(patch.max())
-                        if pmax <= 1.15 * pmin:
-                            ratios.append(float(depth[vi, ui]) / zi)
+                if use_tracks:
+                    for ui, vi, zi in zip(u.tolist(), v.tolist(), zc_v.tolist()):
+                        patch = depth[vi - 1 : vi + 2, ui - 1 : ui + 2]
+                        if np.all(np.isfinite(patch)) and np.all((patch > 0.1) & (patch < 10.0)):
+                            pmin = float(patch.min())
+                            pmax = float(patch.max())
+                            if pmax <= 1.15 * pmin:
+                                ratios.append(float(depth[vi, ui]) / zi)
+                else:
+                    # Without tracks (e.g., neural PLY clouds), keep only frontmost z-buffer surface pixels.
+                    zbuf = np.full((dh, dw), np.inf, dtype=np.float64)
+                    np.minimum.at(zbuf, (v, u), zc_v)
+                    for ui, vi in zip(*np.where(np.isfinite(zbuf))[::-1]):
+                        if ui < 1 or ui >= dw - 1 or vi < 1 or vi >= dh - 1:
+                            continue
+                        zi = float(zbuf[vi, ui])
+                        zpatch = zbuf[vi - 1 : vi + 2, ui - 1 : ui + 2]
+                        if zi > 1.05 * float(np.min(zpatch)):
+                            continue
+                        patch = depth[vi - 1 : vi + 2, ui - 1 : ui + 2]
+                        if np.all(np.isfinite(patch)) and np.all((patch > 0.1) & (patch < 10.0)):
+                            pmin = float(patch.min())
+                            pmax = float(patch.max())
+                            if pmax <= 1.15 * pmin:
+                                ratios.append(float(depth[vi, ui]) / zi)
             if len(ratios) >= 20:
                 rarr = np.asarray(ratios, dtype=np.float64)
                 med = float(np.median(rarr))
@@ -919,10 +1093,13 @@ def align_colmap_with_plinth_meta(
                         pt[1] *= med
                         pt[2] *= med
                         pt[3] *= med
+                    if ply_xyz is not None and len(ply_xyz) > 0:
+                        ply_xyz = ply_xyz * med
                     metric_aligned = True
                     print(
                         f"[capture_to_splat] Metric-aligned COLMAP scale to LiDAR meters: "
-                        f"scale={med:.4f}x ({len(ratios)} correspondences, rel_mad={rel_mad:.3f})"
+                        f"scale={med:.4f}x ({len(ratios)} correspondences, rel_mad={rel_mad:.3f}, "
+                        f"mode={'tracks' if use_tracks else 'zbuf'})"
                     )
                 else:
                     print(
@@ -964,6 +1141,12 @@ def align_colmap_with_plinth_meta(
             for pt in pts3d:
                 out_lines.append(f"{pt[0]} {pt[1]:.10g} {pt[2]:.10g} {pt[3]:.10g} {pt[4]}\n")
             p3d_txt.write_text("".join(out_lines))
+        if ply_data is not None and ply_xyz is not None:
+            hdr, pfmt, pdtype, parr, ptrailing = ply_data
+            parr["x"] = ply_xyz[:, 0].astype(pdtype.fields["x"][0])
+            parr["y"] = ply_xyz[:, 1].astype(pdtype.fields["y"][0])
+            parr["z"] = ply_xyz[:, 2].astype(pdtype.fields["z"][0])
+            _write_ply_vertices(p3d_ply, hdr, pfmt, pdtype, parr, ptrailing)
 
     # Persist gravity.json for optional --opt_poses SO(3) gravity prior.
     if gravity_views:
@@ -973,7 +1156,8 @@ def align_colmap_with_plinth_meta(
         }
         (work_dir / "gravity.json").write_text(json.dumps(gjson, indent=2, sort_keys=True))
 
-    return (has_depths, metric_aligned, bool(gravity_views))
+    resolved_dm = "metric" if metric_aligned else fallback_mode
+    return (has_depths, resolved_dm, bool(gravity_views))
 
 
 def detect_capture(
@@ -1103,10 +1287,10 @@ def detect_capture(
             )
             kind = f"UnposedImages+{pose_backend.upper()}"
             if plinth_meta.is_file():
-                p_has_dep, p_metric, p_grav = align_colmap_with_plinth_meta(work_dir, plinth_meta)
+                p_has_dep, p_dm, p_grav = align_colmap_with_plinth_meta(work_dir, plinth_meta)
                 if p_has_dep:
                     dep_dir = work_dir / "depths"
-                    kind += "+Depth" if p_metric else "+RelDepth"
+                    kind += "+Depth" if p_dm == "metric" else ("+RelDisparity" if p_dm == "pearson_disp" else "+UnalignedDepth")
                 if p_grav:
                     kind += "+Gravity"
             return work_dir, kind, dep_dir, reg
@@ -1120,10 +1304,10 @@ def detect_capture(
                 dep_dir, reg, used = auto_res
                 kind = f"UnposedImages+{used}"
                 if plinth_meta.is_file():
-                    p_has_dep, p_metric, p_grav = align_colmap_with_plinth_meta(work_dir, plinth_meta)
+                    p_has_dep, p_dm, p_grav = align_colmap_with_plinth_meta(work_dir, plinth_meta)
                     if p_has_dep:
                         dep_dir = work_dir / "depths"
-                        kind += "+Depth" if p_metric else "+RelDepth"
+                        kind += "+Depth" if p_dm == "metric" else ("+RelDisparity" if p_dm == "pearson_disp" else "+UnalignedDepth")
                     if p_grav:
                         kind += "+Gravity"
                 return work_dir, kind, dep_dir, reg
@@ -1138,10 +1322,10 @@ def detect_capture(
         dep_dir = None
         kind = f"UnposedImages+{used}"
         if plinth_meta.is_file():
-            p_has_dep, p_metric, p_grav = align_colmap_with_plinth_meta(work_dir, plinth_meta)
+            p_has_dep, p_dm, p_grav = align_colmap_with_plinth_meta(work_dir, plinth_meta)
             if p_has_dep:
                 dep_dir = work_dir / "depths"
-                kind += "+Depth" if p_metric else "+RelDepth"
+                kind += "+Depth" if p_dm == "metric" else ("+RelDisparity" if p_dm == "pearson_disp" else "+UnalignedDepth")
             if p_grav:
                 kind += "+Gravity"
         return work_dir, kind, dep_dir, reg
@@ -1613,8 +1797,10 @@ def main() -> int:
     is_neural_pose = ("VGGT" in kind) or ("DA3" in kind)
     has_gravity_meta = ("Gravity" in kind) or ("PlinthQuickScan" in kind) or (dataset_dir / "gravity.json").is_file()
     resolved_depth_dir: Optional[Path] = dep_dir
-    if "+RelDepth" in kind and dep_dir is not None:
+    if "+RelDisparity" in kind and dep_dir is not None:
         resolved_depth_mode: Optional[str] = "pearson_disp"
+    elif "+UnalignedDepth" in kind and dep_dir is not None:
+        resolved_depth_mode = "pearson"
     elif "+Depth" in kind and dep_dir is not None:
         resolved_depth_mode = "metric"
     elif is_neural_pose and dep_dir is not None:
@@ -1759,7 +1945,7 @@ def main() -> int:
             cmd.extend(["--depths", str(resolved_depth_dir), "--lambda_depth", str(args.lambda_depth)])
         else:
             cmd.extend(["--lambda_depth", str(args.lambda_depth)])
-        dm = args.depth_mode or (resolved_depth_mode if resolved_depth_mode == "pearson_disp" else None)
+        dm = args.depth_mode or resolved_depth_mode
         if dm:
             cmd.extend(["--depth_mode", dm])
         if args.depth_scale > 0.0:

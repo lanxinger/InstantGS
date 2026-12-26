@@ -880,7 +880,12 @@ final class StudioViewModel: ObservableObject {
                             self.params.depthsDir = depPath
                             self.params.useDepthSupervision = true
                             let dm = (obj["depth_mode"] as? String) ?? "pearson_disp"
-                            self.params.depthMode = (dm == "metric") ? 1 : 3
+                            switch dm {
+                            case "inv": self.params.depthMode = 0
+                            case "metric": self.params.depthMode = 1
+                            case "pearson": self.params.depthMode = 2
+                            default: self.params.depthMode = 3
+                            }
                         }
                         if let maskPath = obj["masks_dir"] as? String, !maskPath.isEmpty {
                             if maskPath.hasSuffix("_birefnet_masks") {
