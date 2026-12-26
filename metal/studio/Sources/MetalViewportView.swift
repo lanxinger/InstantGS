@@ -116,10 +116,10 @@ struct MetalViewportView: View {
                         .help("Toggle compact 24B FP16 inference layout")
                     }
 
-                    Toggle("Turntable", systemImage: "arrow.trianglehead.2.clockwise.rotate.90", isOn: $vm.turntable)
+                    Toggle("Auto-Orbit", systemImage: "arrow.trianglehead.2.clockwise.rotate.90", isOn: $vm.turntable)
                         .toggleStyle(PlinthToolbarToggleStyle())
                         .labelStyle(.iconOnly)
-                        .help("Turntable orbit")
+                        .help("Auto-orbit camera")
 
                     Button("Show Everything", systemImage: "arrow.up.left.and.arrow.down.right") {
                         vm.resetCameraOverview()

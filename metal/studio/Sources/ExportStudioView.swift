@@ -2,7 +2,8 @@ import SwiftUI
 
 struct ExportStudioInspectorView: View {
     @ObservedObject var vm: StudioViewModel
-    @State private var showMeshOptions = true
+    @State private var showExportOptions = false
+    @State private var showMeshOptions = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -30,22 +31,6 @@ struct ExportStudioInspectorView: View {
                             .font(PlinthDesign.titleFont(13))
                         Toggle("PlayCanvas SOG v3 (.sog)", isOn: $vm.exportSelection.exportSOG)
                             .font(PlinthDesign.bodyFont(11.5))
-                        if vm.exportSelection.exportSOG {
-                            PlinthSegmentedPicker(
-                                selection: $vm.exportSelection.sogPaletteSize,
-                                items: [0, 1024, 4096, 16384, 65536],
-                                label: {
-                                    switch $0 {
-                                    case 1024: return "1k"
-                                    case 4096: return "4k"
-                                    case 16384: return "16k"
-                                    case 65536: return "64k"
-                                    default: return "Auto"
-                                    }
-                                },
-                                compact: true
-                            )
-                        }
                         Toggle("Scaniverse SPZ v2 (.spz)", isOn: $vm.exportSelection.exportSPZ)
                             .font(.callout)
                         Toggle("Web-Viewer Splat (.splat)", isOn: $vm.exportSelection.exportSplat)
@@ -54,55 +39,87 @@ struct ExportStudioInspectorView: View {
                                isOn: $vm.exportSelection.exportPLY)
                             .font(.callout)
 
-                        HStack {
-                            Text("Optional Decimate")
-                                .font(.caption)
-                            Spacer()
-                            Text(vm.exportSelection.decimateTarget == 0 ? "Off" : formatCount(vm.exportSelection.decimateTarget))
-                                .font(.caption.monospacedDigit())
+                        DisclosureGroup("Export Options", isExpanded: $showExportOptions) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                if vm.exportSelection.exportSOG {
+                                    Text("SOG Palette Size")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    PlinthSegmentedPicker(
+                                        selection: $vm.exportSelection.sogPaletteSize,
+                                        items: [0, 1024, 4096, 16384, 65536],
+                                        label: {
+                                            switch $0 {
+                                            case 1024: return "1k"
+                                            case 4096: return "4k"
+                                            case 16384: return "16k"
+                                            case 65536: return "64k"
+                                            default: return "Auto"
+                                            }
+                                        },
+                                        compact: true
+                                    )
+                                }
+
+                                HStack {
+                                    Text("Optional Decimate")
+                                        .font(.caption)
+                                    Spacer()
+                                    Text(vm.exportSelection.decimateTarget == 0 ? "Off" : formatCount(vm.exportSelection.decimateTarget))
+                                        .font(.caption.monospacedDigit())
+                                }
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(vm.exportSelection.decimateTarget) },
+                                        set: { vm.exportSelection.decimateTarget = Int($0) }
+                                    ),
+                                    in: 0...500_000,
+                                    step: 25_000
+                                )
+                            }
+                            .padding(.top, 6)
                         }
-                        Slider(
-                            value: Binding(
-                                get: { Double(vm.exportSelection.decimateTarget) },
-                                set: { vm.exportSelection.decimateTarget = Int($0) }
-                            ),
-                            in: 0...500_000,
-                            step: 25_000
-                        )
+                        .font(.caption.weight(.medium))
                     }
 
                     Divider()
 
                     // Textured Mesh formats
-                    DisclosureGroup("TSDF Textured Mesh", isExpanded: $showMeshOptions) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Toggle("Apple Quick Look (.usdz)", isOn: $vm.exportSelection.exportUSDZ)
-                                .font(.callout)
-                            Toggle("glTF Binary (.glb)", isOn: $vm.exportSelection.exportGLB)
-                                .font(.callout)
-                            Toggle("Wavefront OBJ (.obj)", isOn: $vm.exportSelection.exportOBJ)
-                                .font(.callout)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Textured Mesh")
+                            .font(PlinthDesign.titleFont(13))
+                        Toggle("Apple Quick Look (.usdz)", isOn: $vm.exportSelection.exportUSDZ)
+                            .font(.callout)
+                        Toggle("glTF Binary (.glb)", isOn: $vm.exportSelection.exportGLB)
+                            .font(.callout)
+                        Toggle("Wavefront OBJ (.obj)", isOn: $vm.exportSelection.exportOBJ)
+                            .font(.callout)
 
-                            Toggle("Photo-Projected UV Atlas", isOn: $vm.exportSelection.meshPhotoProject)
-                                .font(.caption)
-                            Toggle("Bake Texture Atlas", isOn: $vm.exportSelection.meshBakeTexture)
-                                .font(.caption)
-                            Stepper("TSDF Res: \(vm.exportSelection.meshResolution)",
-                                    value: $vm.exportSelection.meshResolution, in: 128...384, step: 64)
-                                .font(.caption)
-                            Stepper("Target Faces: \(formatCount(vm.exportSelection.meshTargetFaces))",
-                                    value: $vm.exportSelection.meshTargetFaces, in: 5_000...150_000, step: 5_000)
-                                .font(.caption)
-                            PlinthSegmentedPicker(
-                                selection: $vm.exportSelection.meshAtlasRes,
-                                items: [1024, 2048, 4096],
-                                label: { "\($0)" },
-                                compact: true
-                            )
+                        if vm.exportSelection.exportUSDZ || vm.exportSelection.exportGLB || vm.exportSelection.exportOBJ {
+                            DisclosureGroup("Mesh Options", isExpanded: $showMeshOptions) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Toggle("Photo-Projected UV Atlas", isOn: $vm.exportSelection.meshPhotoProject)
+                                        .font(.caption)
+                                    Toggle("Bake Texture Atlas", isOn: $vm.exportSelection.meshBakeTexture)
+                                        .font(.caption)
+                                    Stepper("TSDF Res: \(vm.exportSelection.meshResolution)",
+                                            value: $vm.exportSelection.meshResolution, in: 128...384, step: 64)
+                                        .font(.caption)
+                                    Stepper("Target Faces: \(formatCount(vm.exportSelection.meshTargetFaces))",
+                                            value: $vm.exportSelection.meshTargetFaces, in: 5_000...150_000, step: 5_000)
+                                        .font(.caption)
+                                    PlinthSegmentedPicker(
+                                        selection: $vm.exportSelection.meshAtlasRes,
+                                        items: [1024, 2048, 4096],
+                                        label: { "\($0)" },
+                                        compact: true
+                                    )
+                                }
+                                .padding(.top, 6)
+                            }
+                            .font(.caption.weight(.medium))
                         }
-                        .padding(.top, 6)
                     }
-                    .font(.subheadline.weight(.medium))
 
                     Divider()
 

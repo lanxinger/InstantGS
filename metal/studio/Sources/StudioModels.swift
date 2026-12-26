@@ -59,52 +59,63 @@ enum ReadySidebarTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-enum TrainingPreset: String, CaseIterable, Identifiable {
-    case fastPreview
-    case balanced3DGS
-    case highQuality
-    case surface2DGS
-    case compactMCMC
+enum CaptureMode: String, CaseIterable, Identifiable {
+    case object
+    case environment
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .fastPreview: return "Fast Preview"
-        case .balanced3DGS: return "Balanced 3DGS"
+        case .object: return "Object"
+        case .environment: return "Environment"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .object: return "Masks the foreground subject and removes background floaters."
+        case .environment: return "Trains the full unmasked scene."
+        }
+    }
+}
+
+enum TrainingPreset: String, CaseIterable, Identifiable {
+    case quick
+    case standard
+    case highQuality
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .quick: return "Quick"
+        case .standard: return "Standard"
         case .highQuality: return "High Quality"
-        case .surface2DGS: return "Surface & Mesh"
-        case .compactMCMC: return "Compact MCMC"
         }
     }
 
     var badge: String {
         switch self {
-        case .fastPreview: return "1k · ~5s"
-        case .balanced3DGS: return "3k · BilaGrid"
-        case .highQuality: return "7k · 11×11 SSIM"
-        case .surface2DGS: return "2DGS · Distort"
-        case .compactMCMC: return "150k cap"
+        case .quick: return "3K · Half res"
+        case .standard: return "15K · Auto res"
+        case .highQuality: return "30K · Full res"
         }
     }
 
     var summary: String {
         switch self {
-        case .fastPreview: return "Quick lookdev run with fast 3×3 SSIM and Mip-Splatting."
-        case .balanced3DGS: return "Quality 3DGS with 11×11 SSIM, tail annealing, and bilateral exposure correction."
-        case .highQuality: return "Full-resolution 7k Brush-parity schedule with 11×11 SSIM and standard-3DGS tails (cbm→1.0)."
-        case .surface2DGS: return "Planar 2DGS + normal consistency + Welford L2 depth distortion for crisp meshes."
-        case .compactMCMC: return "Gradient-weighted 3DGS-MCMC capped at 150k splats for tiny exports."
+        case .quick: return "3,000 iterations at half resolution for fast previews and pose checks."
+        case .standard: return "15,000 iterations at balanced resolution with Mip-Splatting, 11×11 SSIM, and BilaGrid."
+        case .highQuality: return "30,000 iterations at full native resolution for maximum detail."
         }
     }
 
     var symbol: String {
         switch self {
-        case .fastPreview: return "hare.fill"
-        case .balanced3DGS: return "sparkles"
+        case .quick: return "hare.fill"
+        case .standard: return "sparkles"
         case .highQuality: return "dial.high.fill"
-        case .surface2DGS: return "hexagon.fill"
-        case .compactMCMC: return "shippingbox.fill"
         }
     }
 }
@@ -248,7 +259,7 @@ struct PreprocessOptions {
     var monoDepthMode: MonoDepthMode = .auto
     var depthModel: String = "depth-anything/DA3MONO-LARGE"
     var coremlPath: String = ""
-    var autoMaskMode: AutoMaskMode = .off
+    var autoMaskMode: AutoMaskMode = .on
     var maskBackend: MaskBackend = .birefnet
     var maskPreset: BiRefNetPreset = .general
     var maskModel: String = "ZhengPeng7/BiRefNet"
@@ -263,9 +274,9 @@ struct PreprocessOptions {
 }
 
 struct TrainingParams {
-    var preset: TrainingPreset = .balanced3DGS
-    var iterations: Int = 3000
-    var resolution: Int = 2   // -1=auto, 1, 2, 4, 8
+    var preset: TrainingPreset = .standard
+    var iterations: Int = 15_000
+    var resolution: Int = -1   // -1=auto, 1, 2, 4, 8
     var maxSHDegree: Int = 3
     var evalSplit: Bool = true
     var progressive: Bool = true
@@ -275,8 +286,8 @@ struct TrainingParams {
     var useBilaGrid: Bool = true
     var useAppearance: Bool = false
     var use2DGS: Bool = false
-    var lambdaNormal: Double = 0.05
-    var lambdaDistort: Double = 2.0
+    var lambdaNormal: Double = 0.0
+    var lambdaDistort: Double = 0.0
     var useMCMC: Bool = false
     var mcmcCap: Int = 150_000
     var mcmcGradWeight: Double = 1.0
@@ -290,10 +301,10 @@ struct TrainingParams {
     var invertMasks: Bool = false
     var optPoses: Bool = false
     var optPP: Bool = false
-    var emaFinal: Bool = false
+    var emaFinal: Bool = true
     var colorMatch: Bool = false
-    var exifExposure: Bool = false
-    var visualHullCull: Bool = false
+    var exifExposure: Bool = true
+    var visualHullCull: Bool = true
     var poseLR: Double = 1.0e-4
     var poseFromIter: Int = 100
     var poseReg: Double = 1.0e-4
@@ -301,7 +312,7 @@ struct TrainingParams {
     var depthScale: Double = 0.0
     var lambdaOpacityReg: Double = 0.0
     var batchSize: Int = 0
-    var qualityPreset: Int = 0       // 0=Auto, 1=Fast, 2=Quality
+    var qualityPreset: Int = 2       // 0=Auto, 1=Fast, 2=Quality
     var useSSIM11x11: Bool = true
     var annealCompactBox: Bool = true
     var nativePrincipalPoint: Bool = false
@@ -313,73 +324,56 @@ struct TrainingParams {
     mutating func apply(_ preset: TrainingPreset) {
         self.preset = preset
         switch preset {
-        case .fastPreview:
-            iterations = 1000
+        case .quick:
+            iterations = 3000
             resolution = 2
-            qualityPreset = 1
-            useSSIM11x11 = false
-            annealCompactBox = false
+            qualityPreset = 0
+            progressive = true
             useMipSplatting = true
+            useSSIM11x11 = true
+            annealCompactBox = true
             useBilaGrid = false
+            emaFinal = false
+            optPP = false
             use2DGS = false
             useMCMC = false
             lambdaNormal = 0.0
             lambdaDistort = 0.0
             lambdaOpacityReg = 0.0
-        case .balanced3DGS:
-            iterations = 3000
-            resolution = 2
-            qualityPreset = 0
+        case .standard:
+            iterations = 15_000
+            resolution = -1
+            qualityPreset = 2
+            progressive = true
+            useMipSplatting = true
             useSSIM11x11 = true
             annealCompactBox = true
-            useMipSplatting = true
             useBilaGrid = true
+            emaFinal = true
+            exifExposure = true
+            optPP = false
             use2DGS = false
             useMCMC = false
             lambdaNormal = 0.0
             lambdaDistort = 0.0
             lambdaOpacityReg = 0.0
         case .highQuality:
-            iterations = 7000
+            iterations = 30_000
             resolution = 1
             qualityPreset = 2
+            progressive = true
+            useMipSplatting = true
             useSSIM11x11 = true
             annealCompactBox = true
-            useMipSplatting = true
-            useBilaGrid = false
+            useBilaGrid = true
+            emaFinal = true
+            exifExposure = true
+            optPP = true
             use2DGS = false
             useMCMC = false
             lambdaNormal = 0.0
             lambdaDistort = 0.0
             lambdaOpacityReg = 0.0
-        case .surface2DGS:
-            iterations = 3000
-            resolution = 2
-            qualityPreset = 0
-            useSSIM11x11 = true
-            annealCompactBox = true
-            useMipSplatting = true
-            useBilaGrid = false
-            use2DGS = true
-            useMCMC = false
-            lambdaNormal = 0.05
-            lambdaDistort = 2.0
-            lambdaOpacityReg = 0.0
-        case .compactMCMC:
-            iterations = 3000
-            resolution = 2
-            qualityPreset = 0
-            useSSIM11x11 = true
-            annealCompactBox = true
-            useMipSplatting = true
-            useBilaGrid = false
-            use2DGS = false
-            useMCMC = true
-            mcmcCap = 150_000
-            mcmcGradWeight = 1.0
-            lambdaNormal = 0.0
-            lambdaDistort = 0.0
-            lambdaOpacityReg = 0.0005
         }
     }
 }

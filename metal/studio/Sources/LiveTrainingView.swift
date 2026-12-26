@@ -12,11 +12,16 @@ struct WorkingSidebarView: View {
         let activeStep = vm.isPreprocessing ? 0 : (vm.isLoadingScene ? 1 : 2)
 
         VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 8) {
-                PlinthLogoView(size: 22, style: .badge)
-                Text("Making your splat")
-                    .font(PlinthDesign.titleFont(18))
-                    .foregroundStyle(PlinthDesign.text)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    PlinthLogoView(size: 22, style: .badge)
+                    Text("Making your splat")
+                        .font(PlinthDesign.titleFont(18))
+                        .foregroundStyle(PlinthDesign.text)
+                }
+                Text(vm.activeModeSummary)
+                    .font(PlinthDesign.bodyFont(11))
+                    .foregroundStyle(PlinthDesign.secondaryText)
             }
 
             // Gossamer-style step checklist
@@ -112,14 +117,16 @@ struct WorkingSidebarView: View {
                     .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                     .disabled(vm.isEvaluating || vm.isLoadingScene)
 
-                    Button {
-                        vm.runEvaluation()
-                    } label: {
-                        Text(vm.isEvaluating ? "Evaluating…" : "Evaluate Train / Test")
-                            .frame(maxWidth: .infinity)
+                    if vm.params.evalSplit {
+                        Button {
+                            vm.runEvaluation()
+                        } label: {
+                            Text(vm.isEvaluating ? "Evaluating…" : "Evaluate Train / Test")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
+                        .disabled(vm.isEvaluating)
                     }
-                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
-                    .disabled(vm.isEvaluating)
 
                     Button {
                         vm.showLiveExportSheet = true

@@ -72,7 +72,39 @@ final class StudioViewModel: ObservableObject {
     private var batchCancelToken: NativePipelineCancelToken?
 
     // Training config & telemetry
+    @Published var captureMode: CaptureMode = .object
     @Published var params = TrainingParams()
+
+    var activeModeSummary: String {
+        let modeLabel: String
+        switch captureMode {
+        case .object:
+            modeLabel = preprocess.turntableMode ? "Object (Turntable)" : "Object (Masked)"
+        case .environment:
+            modeLabel = "Environment"
+        }
+        let iterLabel = params.iterations % 1000 == 0
+            ? "\(params.iterations / 1000)K"
+            : "\(params.iterations)"
+        return "\(modeLabel) · \(params.preset.title) \(iterLabel)"
+    }
+
+    func applyCaptureMode(_ mode: CaptureMode) {
+        captureMode = mode
+        switch mode {
+        case .object:
+            preprocess.autoMaskMode = .on
+            params.visualHullCull = true
+            if params.masksDir.trimmingCharacters(in: .whitespacesAndNewlines) == "none" {
+                params.masksDir = preprocessedMasksDir
+            }
+        case .environment:
+            preprocess.autoMaskMode = .off
+            preprocess.turntableMode = false
+            params.visualHullCull = false
+            params.masksDir = "none"
+        }
+    }
     @Published var snapshot = IGSTrainingSnapshot()
     @Published var evalResult: IGSEvalResult?
     @Published var metricsHistory: [MetricSample] = []
@@ -516,9 +548,10 @@ final class StudioViewModel: ObservableObject {
     }
 
     func effectiveMasksDirForPreview(probe pr: IGSProbeResult) -> String {
-        if !preprocessedMasksDir.isEmpty { return preprocessedMasksDir }
         let explicit = params.masksDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !explicit.isEmpty && explicit != "none" { return explicit }
+        if explicit == "none" { return "" }
+        if !preprocessedMasksDir.isEmpty { return preprocessedMasksDir }
+        if !explicit.isEmpty { return explicit }
         if pr.hasMasks {
             let base = URL(fileURLWithPath: pr.path)
             let dir = base.hasDirectoryPath ? base : base.deletingLastPathComponent()
@@ -557,6 +590,7 @@ final class StudioViewModel: ObservableObject {
         params.depthsDir = ""
         params.masksDir = ""
         params.resumePath = ""
+        applyCaptureMode(captureMode)
 
         if pr.hasSensorDepth {
             params.useDepthSupervision = true
@@ -782,7 +816,6 @@ final class StudioViewModel: ObservableObject {
             nativeCancelToken = token
             lastError = nil
             isPreprocessing = true
-            showLogDrawer = true
             statusMessage = "Running CoreML DA3 depth estimation…"
             log(.info, "Starting native CoreML DA3 depth on \(src.lastPathComponent)…")
             let opts = preprocess
@@ -830,7 +863,6 @@ final class StudioViewModel: ObservableObject {
             return
         }
         isPreprocessing = true
-        showLogDrawer = true
         statusMessage = "Generating Depth Anything V3 disparity maps..."
         log(.info, "Starting DA3 mono depth on \(src.lastPathComponent)...")
 
@@ -904,6 +936,10 @@ final class StudioViewModel: ObservableObject {
     }
 
     func runBiRefNetAutoMaskOnly() {
+        runMaskGeneration(thenStartTraining: false)
+    }
+
+    func runMaskGeneration(thenStartTraining: Bool = false) {
         guard let src = selectedURL else { return }
         if snapshot.isLiveTraining || isRunningTraining || isLoadingScene {
             lastError = "Finish or close the active live training session before regenerating masks."
@@ -916,7 +952,9 @@ final class StudioViewModel: ObservableObject {
         nativeCancelToken = token
         lastError = nil
         isPreprocessing = true
-        showLogDrawer = true
+        if thenStartTraining {
+            stage = .train
+        }
         let opts = preprocess
         let coremlURL: URL? = (opts.maskBackend == .birefnet)
             ? NativeCoreMLRunner.findCoreMLModel(
@@ -1052,6 +1090,9 @@ final class StudioViewModel: ObservableObject {
                     self.lastMaskBackendLabel = backendLabel
                     self.statusMessage = "\(backendLabel) masks ready"
                     self.log(.success, "\(backendLabel) masks saved to \(maskURL.path)")
+                    if thenStartTraining && !token.isCancelled {
+                        self.startLiveTraining(at: src)
+                    }
                 }
             } catch {
                 Task { @MainActor [weak self] in
@@ -1059,9 +1100,14 @@ final class StudioViewModel: ObservableObject {
                     self.isPreprocessing = false
                     self.nativeCancelToken = nil
                     guard jobEpoch == self.inputEpoch else { return }
-                    self.lastError = error.localizedDescription
-                    self.statusMessage = "Mask generation failed"
-                    self.log(.warning, error.localizedDescription)
+                    if thenStartTraining {
+                        self.stage = .configure
+                    }
+                    self.lastError = token.isCancelled ? nil : error.localizedDescription
+                    self.statusMessage = token.isCancelled ? "Mask generation cancelled" : "Mask generation failed"
+                    if !token.isCancelled {
+                        self.log(.warning, error.localizedDescription)
+                    }
                 }
             }
         }
@@ -1105,7 +1151,6 @@ final class StudioViewModel: ObservableObject {
             sfmProgress = nil
             liveSfmCameras = 0
             liveSfmPoints = 0
-            showLogDrawer = true
             stage = .train
             statusMessage = opts.turntableMode
                 ? "Turntable mode: masking background & estimating poses…"
@@ -1249,7 +1294,6 @@ final class StudioViewModel: ObservableObject {
         }
         lastError = nil
         isPreprocessing = true
-        showLogDrawer = true
         stage = .train
         statusMessage = preprocess.turntableMode
             ? "Turntable mode: masking background & estimating poses..."
@@ -1460,6 +1504,13 @@ final class StudioViewModel: ObservableObject {
         if probe?.isVideo == true || probe?.isUnposedImages == true ||
             (probe?.kind == "PlinthQuickScan" && preprocess.refineQuickScanPoses) {
             runPosePreparationAndTrain()
+            return
+        }
+        if captureMode == .object,
+           let pr = probe,
+           effectiveMasksDirForPreview(probe: pr).isEmpty,
+           params.masksDir.trimmingCharacters(in: .whitespacesAndNewlines) != "none" {
+            runMaskGeneration(thenStartTraining: true)
             return
         }
         startLiveTraining(at: src)
@@ -2098,6 +2149,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     func runBatchQueue(
+        captureMode: CaptureMode,
         preset: TrainingPreset,
         turntable: Bool,
         exportSOG: Bool,
@@ -2139,14 +2191,15 @@ final class StudioViewModel: ObservableObject {
                     var hasGravity = probe.hasGravity
                     if probe.isVideo || probe.isUnposedImages {
                         var pp = basePreprocess
-                        pp.turntableMode = turntable
+                        pp.autoMaskMode = (captureMode == .object) ? .on : .off
+                        pp.turntableMode = (captureMode == .object) && turntable
                         let prep = try NativeCapturePipeline.runNativePreparation(
                             src: item.url,
                             outDir: outURL,
                             probeKind: probe.kind,
                             isVideo: probe.isVideo,
                             preprocess: pp,
-                            explicitMasksDir: "",
+                            explicitMasksDir: (captureMode == .environment) ? "none" : "",
                             invertMasks: false,
                             cancelToken: token,
                             onStatus: { msg in
@@ -2162,7 +2215,7 @@ final class StudioViewModel: ObservableObject {
                         }
                         datasetURL = prep.datasetDir
                         depthsDir = prep.depthsDir?.path ?? ""
-                        masksDir = prep.masksDir?.path ?? ""
+                        masksDir = (captureMode == .object) ? (prep.masksDir?.path ?? "") : "none"
                         hasGravity = prep.hasGravity
                         switch prep.depthMode ?? "pearson_disp" {
                         case "inv": depthMode = 0
@@ -2170,13 +2223,46 @@ final class StudioViewModel: ObservableObject {
                         case "pearson": depthMode = 2
                         default: depthMode = 3
                         }
+                    } else if captureMode == .object && !probe.hasMasks {
+                        let backend: MaskBackend
+                        if basePreprocess.maskBackend == .birefnet,
+                           NativeCoreMLRunner.findCoreMLModel(
+                               explicit: basePreprocess.maskCoremlPath,
+                               envKey: "PLINTH_BIREFNET_COREML",
+                               defaultNames: ["BiRefNet.mlpackage", "BiRefNet.mlmodelc", "birefnet.mlpackage", "birefnet.mlmodelc"]
+                           ) != nil {
+                            backend = .birefnet
+                        } else {
+                            backend = .appleVision
+                        }
+                        let mURL = try NativeCoreMLRunner.generateMasks(
+                            datasetURL: item.url,
+                            outDir: outURL,
+                            backend: backend,
+                            coremlPath: backend == .birefnet ? basePreprocess.maskCoremlPath : "",
+                            resolution: basePreprocess.maskRes,
+                            threshold: basePreprocess.maskThreshold,
+                            dilatePx: basePreprocess.maskDilatePx,
+                            erodePx: basePreprocess.maskErodePx,
+                            soft: false,
+                            shouldCancel: { token.isCancelled },
+                            onProgress: { _, _, msg in
+                                Task { @MainActor [weak self] in
+                                    guard let self, idx < self.batchItems.count else { return }
+                                    self.batchItems[idx].detail = msg
+                                }
+                            }
+                        )
+                        masksDir = mURL.path
+                    } else if captureMode == .environment {
+                        masksDir = "none"
                     }
 
                     if token.isCancelled { throw NativePipelineError.message("Cancelled") }
                     var tp = TrainingParams()
                     tp.apply(preset)
                     tp.exifExposure = true
-                    tp.visualHullCull = turntable || !masksDir.isEmpty
+                    tp.visualHullCull = (captureMode == .object)
                     if hasGravity { tp.gravityReg = 0.02 }
 
                     let metallibURL = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("instantgs_metal.metallib")
@@ -2204,6 +2290,8 @@ final class StudioViewModel: ObservableObject {
                     cfg.useSSIM11x11 = tp.useSSIM11x11
                     cfg.annealCompactBox = tp.annealCompactBox
                     cfg.qualityPreset = UInt32(tp.qualityPreset)
+                    cfg.emaFinal = tp.emaFinal
+                    cfg.optPP = tp.optPP
                     cfg.exifExposure = tp.exifExposure
                     cfg.visualHullCull = tp.visualHullCull
                     cfg.gravityReg = Float(tp.gravityReg)

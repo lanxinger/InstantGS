@@ -27,6 +27,11 @@ struct ReadySidebarView: View {
                         .font(PlinthDesign.bodyFont(11.5))
                         .foregroundStyle(PlinthDesign.secondaryText)
                 }
+                if !isOpenedScene {
+                    Text(vm.activeModeSummary)
+                        .font(PlinthDesign.bodyFont(11))
+                        .foregroundStyle(PlinthDesign.secondaryText)
+                }
             }
 
             PlinthSegmentedPicker(
@@ -34,6 +39,11 @@ struct ReadySidebarView: View {
                 items: Array(ReadySidebarTab.allCases),
                 label: { $0.rawValue }
             )
+            .onChange(of: vm.readyTab) { _, tab in
+                if tab == .edit && vm.snapshot.isLiveTraining && !vm.isProcessingEdit {
+                    vm.handoffToEdit()
+                }
+            }
 
             switch vm.readyTab {
             case .summary:
@@ -161,18 +171,29 @@ struct InspectEditInspectorView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if vm.snapshot.isLiveTraining {
-                        VStack(alignment: .leading, spacing: 8) {
-                            gossamerNote("Hand off the live session to bake the 3D Mip filter and enable cropping, leveling, and decimation.")
-                            Button {
-                                vm.handoffToEdit()
-                            } label: {
-                                Text("Hand Off to Edit Scene")
-                                    .frame(maxWidth: .infinity)
+                        if vm.isProcessingEdit {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(PlinthDesign.purple)
+                                Text("Preparing edit scene…")
+                                    .font(PlinthDesign.bodyFont(11.5))
+                                    .foregroundStyle(PlinthDesign.secondaryText)
                             }
-                            .buttonStyle(PlinthPrimaryButtonStyle())
-                            .disabled(vm.isProcessingEdit)
+                            .padding(.vertical, 4)
+                        } else {
+                            VStack(alignment: .leading, spacing: 8) {
+                                gossamerNote("Hand off the live session to bake the 3D Mip filter and enable cropping, leveling, and decimation.")
+                                Button {
+                                    vm.handoffToEdit()
+                                } label: {
+                                    Text("Hand Off to Edit Scene")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(PlinthPrimaryButtonStyle())
+                            }
+                            Divider()
                         }
-                        Divider()
                     }
 
                     // Viewport
@@ -201,14 +222,6 @@ struct InspectEditInspectorView: View {
                                 vm.engine.setCameraFovY(Float(v))
                                 vm.bumpViewport()
                             }
-
-                        if isEditing {
-                            Toggle("FP16 Compact Layout (24 B/G)", isOn: Binding(
-                                get: { vm.compactFP16 },
-                                set: { _ in vm.toggleFP16() }
-                            ))
-                            .font(.caption)
-                        }
                     }
 
                     Divider()

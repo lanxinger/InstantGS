@@ -2,13 +2,17 @@ import SwiftUI
 
 struct ConfigureInspectorView: View {
     @ObservedObject var vm: StudioViewModel
+    @State private var showAdvanced = false
+    @State private var showCalibrationSection = false
     @State private var showPoseSection = false
-    @State private var showPreprocessSection = false
-    @State private var showTrainingSection = false
     @State private var showDepthMaskSection = false
+    @State private var showTrainingSection = false
 
     var body: some View {
-        let isUnposedOrVideo = (vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true)
+        let pr = vm.probe
+        let isUnposedOrVideo = (pr?.isVideo == true || pr?.isUnposedImages == true)
+        let supportsTurntable = isUnposedOrVideo || pr?.kind == "PlinthQuickScan"
+        let hasMasks = pr.map { !vm.effectiveMasksDirForPreview(probe: $0).isEmpty } ?? !vm.preprocessedMasksDir.isEmpty
 
         VStack(alignment: .leading, spacing: 14) {
             // Header
@@ -21,7 +25,7 @@ struct ConfigureInspectorView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                if let pr = vm.probe {
+                if let pr {
                     Text(pr.detailSummary)
                         .font(PlinthDesign.bodyFont(11.5))
                         .foregroundStyle(PlinthDesign.secondaryText)
@@ -32,107 +36,134 @@ struct ConfigureInspectorView: View {
             // Scrollable settings
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    // Preset selector
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Preset")
+                    // 1. Capture Type (Object vs Environment, with Turntable option under Object)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Capture Type")
                             .font(PlinthDesign.titleFont(13))
-                        Picker("Preset", selection: Binding(
-                            get: { vm.params.preset },
-                            set: { vm.params.apply($0) }
-                        )) {
-                            ForEach(TrainingPreset.allCases) { p in
-                                Text(p.title).tag(p)
+                            .foregroundStyle(PlinthDesign.text)
+                        PlinthSegmentedPicker(
+                            selection: Binding(
+                                get: { vm.captureMode },
+                                set: { vm.applyCaptureMode($0) }
+                            ),
+                            items: Array(CaptureMode.allCases),
+                            label: { $0.title }
+                        )
+                        gossamerNote(vm.captureMode.description)
+
+                        if vm.captureMode == .object {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Toggle("Turntable capture", isOn: $vm.preprocess.turntableMode)
+                                    .font(PlinthDesign.bodyMediumFont(12))
+                                    .disabled(!supportsTurntable)
+                                gossamerNote(
+                                    !supportsTurntable
+                                        ? "Already posed — foreground masks applied during training."
+                                        : (vm.preprocess.turntableMode
+                                            ? "Masks background before estimating poses."
+                                            : "Uses full background to align photos, then masks during training.")
+                                )
+
+                                HStack(spacing: 8) {
+                                    Button {
+                                        vm.runBiRefNetAutoMaskOnly()
+                                    } label: {
+                                        let title = vm.isPreprocessing
+                                            ? "Generating Masks…"
+                                            : (hasMasks ? "Regenerate Masks" : "Preview Masks")
+                                        Text(title)
+                                    }
+                                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
+                                    .disabled(vm.isPreprocessing || pr?.isVideo == true || vm.snapshot.isLiveTraining || vm.isRunningTraining || vm.isLoadingScene)
+
+                                    if hasMasks {
+                                        let badgeText = vm.lastMaskBackendLabel.isEmpty ? "Masks ready" : vm.lastMaskBackendLabel
+                                        PlinthBadge(text: badgeText, icon: "checkmark.circle.fill", color: PlinthDesign.success)
+                                    }
+                                }
                             }
-                        }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
-                        gossamerNote(vm.params.preset.summary)
-                    }
-
-                    // Image Size (segmented like Gossamer)
-                    gossamerChoice(
-                        "Image Size",
-                        $vm.params.resolution,
-                        [4, 2, 1, -1],
-                        imageSizeNote
-                    ) { r in
-                        switch r {
-                        case 4: return "Quarter"
-                        case 2: return "Half"
-                        case 1: return "Full"
-                        default: return "Auto"
+                            .padding(.top, 2)
                         }
                     }
 
-                    // Key Plinth-styled quick toggles
-                    VStack(alignment: .leading, spacing: 4) {
-                        Toggle("Match Color", isOn: $vm.params.colorMatch)
-                            .font(PlinthDesign.bodyMediumFont(12))
-                        gossamerNote("Evens out exposure and white balance between photos.")
+                    // 2. Quality (Quick 3K / Standard 15K / High Quality 30K)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Quality")
+                            .font(PlinthDesign.titleFont(13))
+                            .foregroundStyle(PlinthDesign.text)
+                        PlinthSegmentedPicker(
+                            selection: Binding(
+                                get: { vm.params.preset },
+                                set: { vm.params.apply($0) }
+                            ),
+                            items: Array(TrainingPreset.allCases),
+                            label: { $0.title }
+                        )
+                        gossamerNote("\(vm.params.preset.badge) — \(vm.params.preset.summary)")
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Toggle("Refine Principal Point", isOn: $vm.params.optPP)
-                            .font(PlinthDesign.bodyMediumFont(12))
-                        gossamerNote("Refines per-camera optical center (cx, cy) within ±1%.")
+                    // 3. Video Frames (only when input is video)
+                    if pr?.isVideo == true {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Video Frames")
+                                    .font(PlinthDesign.titleFont(13))
+                                    .foregroundStyle(PlinthDesign.text)
+                                Spacer()
+                                Text("\(vm.preprocess.maxFrames)")
+                                    .font(PlinthDesign.monoFont(11.5))
+                                    .foregroundStyle(PlinthDesign.secondaryText)
+                            }
+                            Slider(
+                                value: Binding(
+                                    get: { Double(min(300, max(30, vm.preprocess.maxFrames))) },
+                                    set: { vm.preprocess.maxFrames = Int($0) }
+                                ),
+                                in: 30...300,
+                                step: 10
+                            )
+                            gossamerNote("Motion-spaced sharp frames extracted from video.")
+                        }
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Toggle("EXIF Exposure Compensation", isOn: $vm.params.exifExposure)
-                            .font(PlinthDesign.bodyMediumFont(12))
-                        gossamerNote("Normalizes exposure drift across iOS photos using EV100 EXIF tags.")
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Toggle("Visual-Hull Floater Culling", isOn: $vm.params.visualHullCull)
-                            .font(PlinthDesign.bodyMediumFont(12))
-                        gossamerNote("Prunes background floaters outside masked silhouettes during training.")
-                    }
-
-                    if vm.probe != nil && vm.probe!.viewCount > 0 && vm.probe!.viewCount < 50 {
+                    if let pr, pr.viewCount > 0 && pr.viewCount < 50 {
                         gossamerNote("With fewer than 50 photos, parts of the scene may be missing or blurry.")
                     }
 
                     Divider()
 
-                    // Quick Scan pose refinement toggle when built-in Metal SfM is available
-                    if vm.probe?.kind == "PlinthQuickScan" && vm.localTools["colmap_sparse"] == true {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Toggle("Refine ARKit Poses", isOn: $vm.preprocess.refineQuickScanPoses)
-                                .font(PlinthDesign.bodyMediumFont(12))
-                            gossamerNote("Runs Metal SIFT bundle adjustment on ARKit poses before training.")
+                    // Single collapsed Advanced Settings group preserving all power-user controls
+                    DisclosureGroup("Advanced Settings", isExpanded: $showAdvanced) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            DisclosureGroup("Resolution & Calibration", isExpanded: $showCalibrationSection) {
+                                calibrationControls
+                                    .padding(.top, 6)
+                            }
+                            .font(.subheadline.weight(.medium))
+
+                            if isUnposedOrVideo || pr?.kind == "PlinthQuickScan" {
+                                DisclosureGroup("Pose Estimation (SfM / Neural)", isExpanded: $showPoseSection) {
+                                    poseEstimationControls
+                                        .padding(.top, 6)
+                                }
+                                .font(.subheadline.weight(.medium))
+                            }
+
+                            if pr != nil && pr?.isTrainedScene == false {
+                                DisclosureGroup("Masking & Depth", isExpanded: $showDepthMaskSection) {
+                                    maskingAndDepthControls
+                                        .padding(.top, 6)
+                                }
+                                .font(.subheadline.weight(.medium))
+                            }
+
+                            DisclosureGroup("Training & Geometry", isExpanded: $showTrainingSection) {
+                                trainingControls
+                                    .padding(.top, 6)
+                            }
+                            .font(.subheadline.weight(.medium))
                         }
-                    }
-
-                    // Pose Estimation (shown when video or unposed photos)
-                    if isUnposedOrVideo {
-                        DisclosureGroup("Pose Estimation (SfM / Neural)", isExpanded: $showPoseSection) {
-                            poseEstimationControls
-                                .padding(.top, 6)
-                        }
-                        .font(.subheadline.weight(.medium))
-                    }
-
-                    // Preprocessing (DA3 Depth & Auto-Masking)
-                    if vm.probe != nil && vm.probe?.isTrainedScene == false {
-                        DisclosureGroup("DA3 Depth & Auto-Masking", isExpanded: $showPreprocessSection) {
-                            preprocessControls
-                                .padding(.top, 6)
-                        }
-                        .font(.subheadline.weight(.medium))
-                    }
-
-                    // Training & Geometry
-                    DisclosureGroup("Training & Geometry", isExpanded: $showTrainingSection) {
-                        trainingControls
-                            .padding(.top, 6)
-                    }
-                    .font(.subheadline.weight(.medium))
-
-                    // Depth, Masks, Resume & Output
-                    DisclosureGroup("Depth, Masks, Resume & Output", isExpanded: $showDepthMaskSection) {
-                        depthMaskResumeControls
-                            .padding(.top, 6)
+                        .padding(.top, 8)
                     }
                     .font(.subheadline.weight(.medium))
                 }
@@ -161,19 +192,18 @@ struct ConfigureInspectorView: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(vm.selectedURL == nil || vm.isLoadingScene || vm.isPreprocessing)
 
+                if vm.isPreprocessing {
+                    Button("Cancel", role: .destructive) {
+                        vm.cancelPreprocess()
+                    }
+                    .buttonStyle(PlinthDestructiveButtonStyle(compact: true))
+                    .frame(maxWidth: .infinity)
+                }
+
                 Button {
                     vm.openPanelForInput()
                 } label: {
-                    Text("Choose Different Input…")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
-                .disabled(vm.isPreprocessing)
-
-                Button {
-                    vm.startOver()
-                } label: {
-                    Text("Remove All")
+                    Text("Change Input")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(PlinthTextButtonStyle())
@@ -182,14 +212,6 @@ struct ConfigureInspectorView: View {
         }
         .padding(18)
         .frame(maxHeight: .infinity, alignment: .top)
-        .onAppear {
-            if isUnposedOrVideo {
-                showPoseSection = true
-            }
-        }
-        .onChange(of: vm.probe?.path) { _, _ in
-            showPoseSection = (vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true)
-        }
     }
 
     private var headerTitle: String {
@@ -216,8 +238,62 @@ struct ConfigureInspectorView: View {
     }
 
     @ViewBuilder
+    private var calibrationControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            gossamerChoice(
+                "Image Size",
+                $vm.params.resolution,
+                [4, 2, 1, -1],
+                imageSizeNote
+            ) { r in
+                switch r {
+                case 4: return "Quarter"
+                case 2: return "Half"
+                case 1: return "Full"
+                default: return "Auto"
+                }
+            }
+
+            Toggle("Match Color", isOn: $vm.params.colorMatch)
+                .font(.caption)
+            gossamerNote("Evens out exposure and white balance between photos.")
+
+            Toggle("Refine Principal Point", isOn: $vm.params.optPP)
+                .font(.caption)
+            gossamerNote("Refines per-camera optical center (cx, cy) within ±1%.")
+
+            Toggle("EXIF Exposure Compensation", isOn: $vm.params.exifExposure)
+                .font(.caption)
+            gossamerNote("Normalizes exposure drift across iOS photos using EV100 EXIF tags.")
+
+            Toggle("Visual-Hull Floater Culling", isOn: $vm.params.visualHullCull)
+                .font(.caption)
+            gossamerNote("Prunes background floaters outside masked silhouettes during training.")
+
+            Divider()
+
+            Text("Output Directory")
+                .font(PlinthDesign.bodyMediumFont(11))
+                .foregroundStyle(PlinthDesign.secondaryText)
+            TextField("Output path", text: $vm.params.outputDir)
+                .plinthTextFieldStyle(compact: true)
+            Button("Choose Folder…") {
+                vm.chooseOutputFolder(forExport: false)
+            }
+            .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
+        }
+    }
+
+    @ViewBuilder
     private var poseEstimationControls: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if vm.probe?.kind == "PlinthQuickScan" && vm.localTools["colmap_sparse"] == true {
+                Toggle("Refine ARKit Poses", isOn: $vm.preprocess.refineQuickScanPoses)
+                    .font(.caption.weight(.medium))
+                gossamerNote("Runs Metal SIFT bundle adjustment on ARKit poses before training.")
+                Divider()
+            }
+
             if vm.probe?.isVideo == true {
                 HStack {
                     Text("Sample FPS")
@@ -245,12 +321,6 @@ struct ConfigureInspectorView: View {
 
             if vm.probe != nil && vm.probe!.viewCount > 0 && vm.probe!.viewCount <= 16 {
                 gossamerNote("Sparse capture (≤ 16 photos): consider DA3-Pose or VGGT-1B for glossy or low-texture objects.")
-            }
-
-            Toggle("Turntable Capture (Mask Before Posing)", isOn: $vm.preprocess.turntableMode)
-                .font(.caption.weight(.medium))
-            if vm.preprocess.turntableMode {
-                gossamerNote("Runs \(vm.preprocess.maskBackend.title) (or explicit masks) before posing to exclude static background features, then reuses those masks for training.")
             }
 
             if vm.preprocess.poseBackend == .auto || vm.preprocess.poseBackend == .colmapSparse ||
@@ -311,42 +381,8 @@ struct ConfigureInspectorView: View {
     }
 
     @ViewBuilder
-    private var preprocessControls: some View {
+    private var maskingAndDepthControls: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Zero-LiDAR Depth (DA3)")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Picker("Mode", selection: $vm.preprocess.monoDepthMode) {
-                ForEach(MonoDepthMode.allCases) { m in
-                    Text(m.title).tag(m)
-                }
-            }
-            .font(.caption)
-            TextField("Model ID", text: $vm.preprocess.depthModel)
-                .plinthTextFieldStyle(compact: true)
-            HStack(spacing: 6) {
-                TextField("CoreML .mlpackage (optional)", text: $vm.preprocess.coremlPath)
-                    .plinthTextFieldStyle(compact: true)
-                Button("Choose…") { vm.pickCoreMLModel(forMask: false) }
-                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
-            }
-            if !vm.preprocessedDepthsDir.isEmpty {
-                Label("Depth maps ready", systemImage: "checkmark.circle.fill")
-                    .font(PlinthDesign.bodyFont(11))
-                    .foregroundStyle(PlinthDesign.success)
-            } else if vm.probe?.isVideo == false && vm.probe?.isUnposedImages == false {
-                Button {
-                    vm.runDA3MonoDepthOnly()
-                } label: {
-                    Label(vm.isPreprocessing ? "Running DA3…" : "Generate DA3 Depths", systemImage: "sparkles")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
-                .disabled(vm.isPreprocessing || vm.snapshot.isLiveTraining || vm.isRunningTraining || vm.isLoadingScene)
-            }
-
-            Divider()
-
             Text("Auto-Masking")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
@@ -409,6 +445,12 @@ struct ConfigureInspectorView: View {
                 .font(.caption)
             Stepper("Erode: \(vm.preprocess.maskErodePx) px", value: $vm.preprocess.maskErodePx, in: 0...16)
                 .font(.caption)
+            TextField("Masks dir (blank = auto, 'none' = off)", text: $vm.params.masksDir)
+                .plinthTextFieldStyle(compact: true)
+            Toggle("Alpha Channel Masks", isOn: $vm.params.alphaMasks)
+                .font(.caption)
+            Toggle("Invert Masks", isOn: $vm.params.invertMasks)
+                .font(.caption)
             if !vm.preprocessedMasksDir.isEmpty {
                 let readyName = vm.lastMaskBackendLabel.isEmpty ? "Foreground" : vm.lastMaskBackendLabel
                 Label("\(readyName) masks ready", systemImage: "checkmark.circle.fill")
@@ -429,11 +471,71 @@ struct ConfigureInspectorView: View {
                 .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                 .disabled(vm.isPreprocessing || vm.snapshot.isLiveTraining || vm.isRunningTraining || vm.isLoadingScene)
             }
-            if vm.isPreprocessing {
-                Button("Cancel", role: .destructive) {
-                    vm.cancelPreprocess()
+
+            Divider()
+
+            Text("Zero-LiDAR Depth (DA3)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Picker("Mode", selection: $vm.preprocess.monoDepthMode) {
+                ForEach(MonoDepthMode.allCases) { m in
+                    Text(m.title).tag(m)
                 }
-                .buttonStyle(PlinthDestructiveButtonStyle(compact: true))
+            }
+            .font(.caption)
+            TextField("Model ID", text: $vm.preprocess.depthModel)
+                .plinthTextFieldStyle(compact: true)
+            HStack(spacing: 6) {
+                TextField("CoreML .mlpackage (optional)", text: $vm.preprocess.coremlPath)
+                    .plinthTextFieldStyle(compact: true)
+                Button("Choose…") { vm.pickCoreMLModel(forMask: false) }
+                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
+            }
+            if !vm.preprocessedDepthsDir.isEmpty {
+                Label("Depth maps ready", systemImage: "checkmark.circle.fill")
+                    .font(PlinthDesign.bodyFont(11))
+                    .foregroundStyle(PlinthDesign.success)
+            } else if vm.probe?.isVideo == false && vm.probe?.isUnposedImages == false {
+                Button {
+                    vm.runDA3MonoDepthOnly()
+                } label: {
+                    Label(vm.isPreprocessing ? "Running DA3…" : "Generate DA3 Depths", systemImage: "sparkles")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
+                .disabled(vm.isPreprocessing || vm.snapshot.isLiveTraining || vm.isRunningTraining || vm.isLoadingScene)
+            }
+
+            Divider()
+
+            Toggle("Depth Supervision", isOn: $vm.params.useDepthSupervision)
+                .font(.caption)
+            if vm.params.useDepthSupervision {
+                Picker("Depth Mode", selection: $vm.params.depthMode) {
+                    Text("Inverse").tag(0)
+                    Text("Metric (m)").tag(1)
+                    Text("Pearson").tag(2)
+                    Text("Pearson Disp").tag(3)
+                }
+                .font(.caption)
+                HStack {
+                    Text("Weight (λ_depth)")
+                        .font(.caption)
+                    Spacer()
+                    Text(String(format: "%.2f", vm.params.lambdaDepth))
+                        .font(.caption.monospacedDigit())
+                }
+                Slider(value: $vm.params.lambdaDepth, in: 0.01...1.0, step: 0.01)
+                TextField("Depths dir (blank = auto)", text: $vm.params.depthsDir)
+                    .plinthTextFieldStyle(compact: true)
+                HStack {
+                    Text("Depth Scale (0 = auto)")
+                        .font(.caption)
+                    Spacer()
+                    TextField("0", value: $vm.params.depthScale, format: .number)
+                        .plinthTextFieldStyle(compact: true)
+                        .frame(width: 72)
+                }
             }
         }
     }
@@ -453,7 +555,7 @@ struct ConfigureInspectorView: View {
                     get: { Double(vm.params.iterations) },
                     set: { vm.params.iterations = Int($0) }
                 ),
-                in: 500...15000,
+                in: 500...30_000,
                 step: 500
             )
 
@@ -564,41 +666,6 @@ struct ConfigureInspectorView: View {
                 }
                 Slider(value: $vm.params.mcmcGradWeight, in: 0.0...2.0, step: 0.1)
             }
-        }
-    }
-
-    @ViewBuilder
-    private var depthMaskResumeControls: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Toggle("Depth Supervision", isOn: $vm.params.useDepthSupervision)
-                .font(.caption)
-            if vm.params.useDepthSupervision {
-                Picker("Depth Mode", selection: $vm.params.depthMode) {
-                    Text("Inverse").tag(0)
-                    Text("Metric (m)").tag(1)
-                    Text("Pearson").tag(2)
-                    Text("Pearson Disp").tag(3)
-                }
-                .font(.caption)
-                HStack {
-                    Text("Weight (λ_depth)")
-                        .font(.caption)
-                    Spacer()
-                    Text(String(format: "%.2f", vm.params.lambdaDepth))
-                        .font(.caption.monospacedDigit())
-                }
-                Slider(value: $vm.params.lambdaDepth, in: 0.01...1.0, step: 0.01)
-                TextField("Depths dir (blank = auto)", text: $vm.params.depthsDir)
-                    .plinthTextFieldStyle(compact: true)
-                HStack {
-                    Text("Depth Scale (0 = auto)")
-                        .font(.caption)
-                    Spacer()
-                    TextField("0", value: $vm.params.depthScale, format: .number)
-                        .plinthTextFieldStyle(compact: true)
-                        .frame(width: 72)
-                }
-            }
 
             Divider()
 
@@ -606,15 +673,6 @@ struct ConfigureInspectorView: View {
                 .font(.caption)
             Toggle("Native Principal Point (cx, cy)", isOn: $vm.params.nativePrincipalPoint)
                 .font(.caption)
-            TextField("Masks dir (blank = auto, 'none' = off)", text: $vm.params.masksDir)
-                .plinthTextFieldStyle(compact: true)
-            Toggle("Alpha Channel Masks", isOn: $vm.params.alphaMasks)
-                .font(.caption)
-            Toggle("Invert Masks", isOn: $vm.params.invertMasks)
-                .font(.caption)
-
-            Divider()
-
             Stepper("LRU Cache: \(vm.params.lowVramMB == 0 ? "Off" : "\(vm.params.lowVramMB) MB")",
                     value: $vm.params.lowVramMB, in: 0...4096, step: 256)
                 .font(.caption)
@@ -645,18 +703,6 @@ struct ConfigureInspectorView: View {
                 }
                 .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
             }
-
-            Divider()
-
-            Text("Output Directory")
-                .font(PlinthDesign.bodyMediumFont(11))
-                .foregroundStyle(PlinthDesign.secondaryText)
-            TextField("Output path", text: $vm.params.outputDir)
-                .plinthTextFieldStyle(compact: true)
-            Button("Choose Folder…") {
-                vm.chooseOutputFolder(forExport: false)
-            }
-            .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
         }
     }
 
