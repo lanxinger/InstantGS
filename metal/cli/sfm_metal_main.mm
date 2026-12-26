@@ -1,0 +1,776 @@
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <mach-o/dyld.h>
+
+#include "ColmapSparse.h"
+#include "metal/cli/heic_capture.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+std::atomic<bool> g_cancel_requested{false};
+std::atomic<cm_sparse_job*> g_active_job{nullptr};
+
+void handle_signal(int) {
+    g_cancel_requested.store(true, std::memory_order_relaxed);
+    if (cm_sparse_job* j = g_active_job.load(std::memory_order_relaxed)) {
+        cm_sparse_job_cancel(j);
+    }
+}
+
+const char* stage_name(cm_sparse_stage s) {
+    switch (s) {
+        case CM_SPARSE_PREPARING: return "preparing";
+        case CM_SPARSE_EXTRACTING: return "extracting";
+        case CM_SPARSE_MATCHING: return "matching";
+        case CM_SPARSE_MAPPING: return "mapping";
+        case CM_SPARSE_EXPORTING: return "exporting";
+        case CM_SPARSE_FINISHED: return "finished";
+    }
+    return "working";
+}
+
+void on_progress(void*, cm_sparse_stage stage, uint32_t completed, uint32_t total) {
+    if (g_cancel_requested.load(std::memory_order_relaxed)) {
+        if (cm_sparse_job* j = g_active_job.load(std::memory_order_relaxed)) {
+            cm_sparse_job_cancel(j);
+        }
+    }
+    std::printf("SFM_PROGRESS stage=%s completed=%u total=%u\n", stage_name(stage), completed, total);
+    std::fflush(stdout);
+}
+
+std::string to_lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string exe_dir() {
+    uint32_t sz = 0;
+    _NSGetExecutablePath(nullptr, &sz);
+    std::string buf(sz, '\0');
+    if (_NSGetExecutablePath(buf.data(), &sz) != 0) return ".";
+    return fs::path(buf.c_str()).parent_path().string();
+}
+
+std::string find_metallib(const std::string& explicit_path) {
+    std::vector<fs::path> cands;
+    if (!explicit_path.empty()) cands.emplace_back(explicit_path);
+    const fs::path ed(exe_dir());
+    cands.push_back(ed / "sift.metallib");
+    cands.push_back(ed / ".." / "Resources" / "sift.metallib");
+    cands.push_back(fs::current_path() / "build" / "sift.metallib");
+    cands.push_back(fs::current_path() / "sift.metallib");
+    for (const auto& c : cands) {
+        if (fs::is_regular_file(c)) return fs::canonical(c).string();
+    }
+    return "";
+}
+
+bool is_colmap_sparse_native_ext(const std::string& ext) {
+    return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".heic";
+}
+
+bool is_input_photo_ext(const std::string& ext) {
+    return is_colmap_sparse_native_ext(ext) || ext == ".heif" || ext == ".tif" || ext == ".tiff" || ext == ".webp";
+}
+
+cm_sparse_camera_model parse_camera_model(const std::string& name) {
+    const std::string up = [&] {
+        std::string s = name;
+        for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return s;
+    }();
+    if (up == "PINHOLE") return CM_SPARSE_PINHOLE;
+    if (up == "SIMPLE_RADIAL") return CM_SPARSE_SIMPLE_RADIAL;
+    if (up == "RADIAL") return CM_SPARSE_RADIAL;
+    if (up == "OPENCV") return CM_SPARSE_OPENCV;
+    return CM_SPARSE_SIMPLE_RADIAL;
+}
+
+bool probe_raw_dims(const fs::path& p, uint32_t& out_w, uint32_t& out_h) {
+    @autoreleasepool {
+        out_w = out_h = 0u;
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:p.c_str()]];
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+        if (!src) return false;
+        NSDictionary* props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr));
+        CFRelease(src);
+        if (!props) return false;
+        out_w = [props[(__bridge NSString*)kCGImagePropertyPixelWidth] unsignedIntValue];
+        out_h = [props[(__bridge NSString*)kCGImagePropertyPixelHeight] unsignedIntValue];
+        return out_w > 0u && out_h > 0u;
+    }
+}
+
+bool transcode_capped_jpeg(const fs::path& src_path, const fs::path& dst_path,
+                           uint32_t max_pixels, uint32_t max_edge,
+                           uint32_t& out_w, uint32_t& out_h) {
+    @autoreleasepool {
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:src_path.c_str()]];
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+        if (!src) return false;
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+        NSDictionary* src_props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr));
+        CFRelease(src);
+        if (!img) return false;
+
+        const uint32_t sw = static_cast<uint32_t>(CGImageGetWidth(img));
+        const uint32_t sh = static_cast<uint32_t>(CGImageGetHeight(img));
+        double scale = 1.0;
+        const uint64_t pixels = uint64_t(sw) * uint64_t(sh);
+        if (pixels > max_pixels) {
+            scale = std::min(scale, std::sqrt(double(max_pixels) / double(pixels)) * 0.995);
+        }
+        if (sw > max_edge || sh > max_edge) {
+            scale = std::min(scale, double(max_edge) / double(std::max(sw, sh)));
+        }
+        const uint32_t dw = std::max(32u, static_cast<uint32_t>(std::floor(double(sw) * scale)));
+        const uint32_t dh = std::max(32u, static_cast<uint32_t>(std::floor(double(sh) * scale)));
+
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef gc = CGBitmapContextCreate(
+            nullptr, dw, dh, 8, dw * 4u, cs,
+            static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipLast) | static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Big));
+        CGColorSpaceRelease(cs);
+        if (!gc) {
+            CGImageRelease(img);
+            return false;
+        }
+        CGContextSetInterpolationQuality(gc, kCGInterpolationHigh);
+        CGContextDrawImage(gc, CGRectMake(0, 0, double(dw), double(dh)), img);
+        CGImageRelease(img);
+        CGImageRef out_img = CGBitmapContextCreateImage(gc);
+        CGContextRelease(gc);
+        if (!out_img) return false;
+
+        NSMutableDictionary* dst_props = [NSMutableDictionary dictionary];
+        if (src_props) {
+            if (id ori = src_props[(__bridge NSString*)kCGImagePropertyOrientation]) {
+                dst_props[(__bridge NSString*)kCGImagePropertyOrientation] = ori;
+            }
+            if (id exif = src_props[(__bridge NSString*)kCGImagePropertyExifDictionary]) {
+                dst_props[(__bridge NSString*)kCGImagePropertyExifDictionary] = exif;
+            }
+        }
+        dst_props[(__bridge NSString*)kCGImageDestinationLossyCompressionQuality] = @(0.95);
+        NSURL* durl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:dst_path.c_str()]];
+        CGImageDestinationRef dst = CGImageDestinationCreateWithURL(
+            (__bridge CFURLRef)durl, (__bridge CFStringRef)UTTypeJPEG.identifier, 1, nullptr);
+        if (!dst) {
+            CGImageRelease(out_img);
+            return false;
+        }
+        CGImageDestinationAddImage(dst, out_img, (__bridge CFDictionaryRef)dst_props);
+        const bool ok = CGImageDestinationFinalize(dst);
+        CFRelease(dst);
+        CGImageRelease(out_img);
+        out_w = dw;
+        out_h = dh;
+        return ok;
+    }
+}
+
+size_t count_make_pairs(size_t n, uint32_t overlap, uint32_t stride) {
+    size_t count = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const size_t end = std::min(n, i + size_t(overlap) + 1u);
+        count += (end > i + 1u) ? (end - i - 1u) : 0u;
+    }
+    if (stride > 0u) {
+        std::vector<size_t> kf;
+        for (size_t i = 0; i < n; i += stride) kf.push_back(i);
+        if (kf.back() != n - 1u) kf.push_back(n - 1u);
+        for (size_t i = 0; i < kf.size(); ++i) {
+            for (size_t j = i + 1u; j < kf.size(); ++j) {
+                if (kf[j] - kf[i] > overlap) ++count;
+            }
+        }
+    }
+    return count;
+}
+
+std::unordered_map<std::string, double> load_plinth_focal_map(const std::string& path) {
+    std::unordered_map<std::string, double> out;
+    if (path.empty() || !fs::is_regular_file(path)) return out;
+    @autoreleasepool {
+        NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path.c_str()]];
+        if (!data) return out;
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![obj isKindOfClass:[NSDictionary class]]) return out;
+        NSDictionary* by_name = ((NSDictionary*)obj)[@"by_name"];
+        if ([by_name isKindOfClass:[NSDictionary class]]) {
+            for (NSString* k in by_name) {
+                NSDictionary* e = by_name[k];
+                if (![e isKindOfClass:[NSDictionary class]]) continue;
+                NSNumber* f = e[@"focal_px"];
+                if ([f isKindOfClass:[NSNumber class]] && [f doubleValue] > 1.0) {
+                    out[[k UTF8String]] = [f doubleValue];
+                }
+            }
+        }
+        NSDictionary* by_stem = ((NSDictionary*)obj)[@"by_stem"];
+        if ([by_stem isKindOfClass:[NSDictionary class]]) {
+            for (NSString* k in by_stem) {
+                NSDictionary* e = by_stem[k];
+                if (![e isKindOfClass:[NSDictionary class]]) continue;
+                NSNumber* f = e[@"focal_px"];
+                if ([f isKindOfClass:[NSNumber class]] && [f doubleValue] > 1.0) {
+                    out.emplace([k UTF8String], [f doubleValue]);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+cm_sparse_camera make_camera(uint32_t cal_id, cm_sparse_camera_model model,
+                             uint32_t w, uint32_t h, double f, double cx, double cy) {
+    cm_sparse_camera cam{};
+    cam.calibration_id = cal_id;
+    cam.model = model;
+    cam.width = w;
+    cam.height = h;
+    if (model == CM_SPARSE_PINHOLE) {
+        cam.params[0] = f;
+        cam.params[1] = f;
+        cam.params[2] = cx;
+        cam.params[3] = cy;
+    } else if (model == CM_SPARSE_SIMPLE_RADIAL) {
+        cam.params[0] = f;
+        cam.params[1] = cx;
+        cam.params[2] = cy;
+        cam.params[3] = 0.0;
+    } else if (model == CM_SPARSE_RADIAL) {
+        cam.params[0] = f;
+        cam.params[1] = cx;
+        cam.params[2] = cy;
+        cam.params[3] = 0.0;
+        cam.params[4] = 0.0;
+    } else {
+        cam.params[0] = f;
+        cam.params[1] = f;
+        cam.params[2] = cx;
+        cam.params[3] = cy;
+        cam.params[4] = 0.0;
+        cam.params[5] = 0.0;
+        cam.params[6] = 0.0;
+        cam.params[7] = 0.0;
+    }
+    return cam;
+}
+
+void arkit_toggle_opencv_pose_colmajor(const double in16[16], double out16[16]) {
+    // T_cv = T_arkit * diag(1, -1, -1, 1) (involution: negates columns 1 and 2).
+    std::memcpy(out16, in16, 16 * sizeof(double));
+    for (int r = 0; r < 4; ++r) {
+        out16[4 + r] = -out16[4 + r];
+        out16[8 + r] = -out16[8 + r];
+    }
+}
+
+struct TempDirGuard {
+    fs::path path;
+    ~TempDirGuard() {
+        if (!path.empty()) {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    }
+};
+
+int run_sparse_reconstruct(
+    const std::string& images_dir,
+    const std::string& out_dir,
+    const std::string& metallib_path,
+    const std::string& name_map_path,
+    const std::string& plinth_meta_path,
+    const std::string& matcher,
+    cm_sparse_camera_model model,
+    bool shared_intrinsics,
+    uint32_t max_image_size,
+    uint32_t max_features,
+    uint32_t req_overlap,
+    uint32_t req_stride,
+    double min_reg_frac,
+    uint32_t threads) {
+    if (!fs::is_directory(images_dir)) {
+        std::cerr << "instantgs-sfm-metal: images directory not found: " << images_dir << "\n";
+        return 1;
+    }
+    std::vector<fs::path> inputs;
+    for (const auto& e : fs::directory_iterator(images_dir)) {
+        if (!e.is_regular_file()) continue;
+        const std::string fn = e.path().filename().string();
+        if (!fn.empty() && fn[0] == '.') continue;
+        if (igs_metal::is_plinth_sidecar_depth_file(fn)) continue;
+        if (is_input_photo_ext(to_lower(e.path().extension().string()))) {
+            inputs.push_back(e.path());
+        }
+    }
+    std::sort(inputs.begin(), inputs.end(), [](const fs::path& a, const fs::path& b) {
+        return a.filename().string() < b.filename().string();
+    });
+    if (inputs.size() < 2u || inputs.size() > 256u) {
+        std::cerr << "instantgs-sfm-metal: expected 2..256 images (got " << inputs.size() << ")\n";
+        return 2;
+    }
+
+    const fs::path out_p = fs::absolute(out_dir).lexically_normal();
+    if (!out_p.parent_path().empty()) {
+        std::error_code ec;
+        fs::create_directories(out_p.parent_path(), ec);
+    }
+    if (fs::exists(out_p)) {
+        std::cerr << "instantgs-sfm-metal: output directory already exists: " << out_p << "\n";
+        return 1;
+    }
+
+    TempDirGuard stage_guard;
+    const fs::path stage_dir = out_p.parent_path() / (".igs_sfm_stage_" + std::to_string(getpid()));
+    const auto focal_map = load_plinth_focal_map(plinth_meta_path);
+
+    struct PrepItem {
+        fs::path orig_path;
+        fs::path used_path;
+        std::string pub_name;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        double f = 0.0;
+    };
+    std::vector<PrepItem> items;
+    items.reserve(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto& p = inputs[i];
+        uint32_t w = 0u, h = 0u;
+        if (!probe_raw_dims(p, w, h)) {
+            std::cerr << "instantgs-sfm-metal: failed probing image dims: " << p << "\n";
+            return 1;
+        }
+        const std::string ext = to_lower(p.extension().string());
+        const bool need_transcode = !is_colmap_sparse_native_ext(ext) ||
+                                    (uint64_t(w) * uint64_t(h) > 16000000ull) ||
+                                    w > 8192u || h > 8192u || w < 32u || h < 32u;
+        PrepItem it;
+        it.orig_path = p;
+        it.used_path = p;
+        std::string out_ext = need_transcode ? ".jpg" : ext;
+        if (need_transcode) {
+            if (stage_guard.path.empty()) {
+                fs::create_directories(stage_dir);
+                stage_guard.path = stage_dir;
+            }
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "cap_%06zu.jpg", i + 1);
+            fs::path dst = stage_dir / buf;
+            uint32_t nw = 0u, nh = 0u;
+            if (!transcode_capped_jpeg(p, dst, 16000000u, 8192u, nw, nh)) {
+                std::cerr << "instantgs-sfm-metal: failed transcoding image: " << p << "\n";
+                return 1;
+            }
+            const double sx = double(nw) / double(std::max(1u, w));
+            it.used_path = dst;
+            it.f = 0.0;
+            auto fit = focal_map.find(p.filename().string());
+            if (fit == focal_map.end()) fit = focal_map.find(p.stem().string());
+            if (fit != focal_map.end()) it.f = fit->second * sx;
+            w = nw;
+            h = nh;
+        } else {
+            auto fit = focal_map.find(p.filename().string());
+            if (fit == focal_map.end()) fit = focal_map.find(p.stem().string());
+            if (fit != focal_map.end()) it.f = fit->second;
+            else {
+                const auto hm = igs_metal::probe_heic_capture(p.string());
+                if (hm.focal_px > 1.0) it.f = hm.focal_px;
+            }
+        }
+        if (!(it.f > 1.0)) {
+            it.f = 1.2 * double(std::max(w, h));
+        }
+        it.w = w;
+        it.h = h;
+        char pbuf[32];
+        std::snprintf(pbuf, sizeof(pbuf), "%06zu%s", i + 1, out_ext.c_str());
+        it.pub_name = pbuf;
+        items.push_back(std::move(it));
+    }
+
+    // Assign calibration_id: shared per (width, height) using median focal length when requested.
+    std::vector<cm_sparse_image> c_imgs(items.size());
+    std::vector<std::string> path_strs(items.size());
+    if (shared_intrinsics) {
+        std::map<std::pair<uint32_t, uint32_t>, std::vector<double>> f_groups;
+        for (const auto& it : items) f_groups[{it.w, it.h}].push_back(it.f);
+        std::map<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, double>> group_cal;
+        uint32_t next_id = 1u;
+        for (auto& [wh, fs_vec] : f_groups) {
+            std::sort(fs_vec.begin(), fs_vec.end());
+            group_cal[wh] = {next_id++, fs_vec[fs_vec.size() / 2u]};
+        }
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto& [cid, med_f] = group_cal.at({items[i].w, items[i].h});
+            path_strs[i] = items[i].used_path.string();
+            c_imgs[i].path = path_strs[i].c_str();
+            c_imgs[i].camera = make_camera(cid, model, items[i].w, items[i].h, med_f,
+                                           0.5 * double(items[i].w), 0.5 * double(items[i].h));
+        }
+    } else {
+        for (size_t i = 0; i < items.size(); ++i) {
+            path_strs[i] = items[i].used_path.string();
+            c_imgs[i].path = path_strs[i].c_str();
+            c_imgs[i].camera = make_camera(static_cast<uint32_t>(i + 1u), model, items[i].w, items[i].h,
+                                           items[i].f, 0.5 * double(items[i].w), 0.5 * double(items[i].h));
+        }
+    }
+
+    const size_t N = items.size();
+    uint32_t overlap = std::clamp(req_overlap, 1u, static_cast<uint32_t>(std::min<size_t>(30u, N - 1u)));
+    uint32_t stride = req_stride;
+    if (matcher == "exhaustive" && (N * (N - 1u)) / 2u <= 8192u) {
+        overlap = static_cast<uint32_t>(std::min<size_t>(30u, N - 1u));
+        stride = 1u;
+    } else {
+        if (stride == 0u) stride = (N <= 48u) ? 4u : ((N <= 128u) ? 8u : 12u);
+        while (count_make_pairs(N, overlap, stride) > 8192u && stride < 256u) {
+            ++stride;
+        }
+        while (count_make_pairs(N, overlap, stride) > 8192u && overlap > 1u) {
+            --overlap;
+        }
+        if (count_make_pairs(N, overlap, stride) > 8192u) {
+            stride = 0u;
+        }
+    }
+
+    cm_sparse_options opts = cm_sparse_default_options();
+    opts.max_image_size = std::clamp(max_image_size, 128u, 1600u);
+    opts.max_num_features = std::clamp(max_features, 128u, 8192u);
+    opts.num_threads = std::clamp(threads, 1u, 4u);
+    opts.sequential_overlap = overlap;
+    opts.keyframe_stride = stride;
+    opts.max_images = 256u;
+    opts.max_num_pairs = 8192u;
+    opts.max_runtime_seconds = 1800u;
+    opts.matching_cache_bytes = 64ull * 1024ull * 1024ull;
+    opts.minimum_registered_fraction = std::clamp(min_reg_frac, 0.1, 1.0);
+    opts.refine_intrinsics = 1u;
+
+    char err_buf[1024] = {};
+    cm_sparse_job* job = nullptr;
+    cm_sparse_status st = cm_sparse_job_create(
+        c_imgs.data(), c_imgs.size(), &opts, out_p.c_str(), metallib_path.c_str(),
+        &job, err_buf, sizeof(err_buf));
+    if (st != CM_SPARSE_SUCCESS || !job) {
+        std::cerr << "instantgs-sfm-metal: job_create failed (" << int(st) << "): " << err_buf << "\n";
+        return 1;
+    }
+
+    g_active_job.store(job, std::memory_order_relaxed);
+    cm_sparse_result res{};
+    st = cm_sparse_job_run(job, on_progress, nullptr, &res);
+    const std::string run_err = cm_sparse_job_error(job) ? cm_sparse_job_error(job) : "";
+    g_active_job.store(nullptr, std::memory_order_relaxed);
+    cm_sparse_job_destroy(job);
+
+    if (st != CM_SPARSE_SUCCESS) {
+        std::cerr << "instantgs-sfm-metal: reconstruction failed (" << int(st) << "): " << run_err << "\n";
+        return (st == CM_SPARSE_CANCELLED) ? 130 : 1;
+    }
+
+    if (!name_map_path.empty()) {
+        @autoreleasepool {
+            NSMutableDictionary* map = [NSMutableDictionary dictionaryWithCapacity:items.size()];
+            for (const auto& it : items) {
+                map[[NSString stringWithUTF8String:it.pub_name.c_str()]] = @{
+                    @"orig_name": [NSString stringWithUTF8String:it.orig_path.filename().string().c_str()],
+                    @"orig_stem": [NSString stringWithUTF8String:it.orig_path.stem().string().c_str()],
+                    @"orig_path": [NSString stringWithUTF8String:it.orig_path.string().c_str()],
+                };
+            }
+            NSData* data = [NSJSONSerialization dataWithJSONObject:map
+                                                           options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
+                                                             error:nil];
+            const fs::path np(name_map_path);
+            if (!np.parent_path().empty()) {
+                std::error_code ec;
+                fs::create_directories(np.parent_path(), ec);
+            }
+            if (data) {
+                [data writeToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:name_map_path.c_str()]]
+                      atomically:YES];
+            }
+        }
+    }
+
+    std::printf("SFM_RESULT registered=%u input=%u points=%llu reproj_px=%.4f elapsed=%.3f\n",
+                res.registered_images, res.input_images,
+                static_cast<unsigned long long>(res.points),
+                res.mean_reprojection_error, res.elapsed_seconds);
+    std::fflush(stdout);
+    return 0;
+}
+
+int run_refine_arquickscan(
+    const std::string& qs_dir_str,
+    const std::string& out_dir_str,
+    const std::string& metallib_path,
+    uint32_t max_image_size,
+    uint32_t max_features,
+    uint32_t threads) {
+    if (!fs::is_directory(qs_dir_str)) {
+        std::cerr << "instantgs-sfm-metal: ARQuickScan directory not found: " << qs_dir_str << "\n";
+        return 1;
+    }
+    const fs::path qs_dir = fs::canonical(qs_dir_str);
+    const fs::path manifest_path = qs_dir / "ARQuickScan.json";
+    if (!fs::is_regular_file(manifest_path)) {
+        std::cerr << "instantgs-sfm-metal: ARQuickScan.json not found in " << qs_dir << "\n";
+        return 1;
+    }
+
+    @autoreleasepool {
+        NSData* data = [NSData dataWithContentsOfURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:manifest_path.c_str()]]];
+        if (!data) return 1;
+        NSDictionary* manifest = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSArray* frames = [manifest isKindOfClass:[NSDictionary class]] ? manifest[@"frames"] : nil;
+        if (![frames isKindOfClass:[NSArray class]] || frames.count < 3 || frames.count > 256) {
+            std::cerr << "instantgs-sfm-metal: ARQuickScan requires 3..256 frames\n";
+            return 2;
+        }
+
+        const fs::path out_p = fs::absolute(out_dir_str).lexically_normal();
+        if (fs::exists(out_p)) {
+            std::cerr << "instantgs-sfm-metal: output directory already exists: " << out_p << "\n";
+            return 1;
+        }
+        const fs::path tmp_cs = out_p.parent_path() / (".igs_qs_ba_" + std::to_string(getpid()));
+        TempDirGuard tg{tmp_cs};
+
+        std::vector<cm_sparse_image> c_imgs(frames.count);
+        std::vector<cm_sparse_pose> c_poses(frames.count);
+        std::vector<std::string> path_strs(frames.count);
+
+        for (NSUInteger i = 0; i < frames.count; ++i) {
+            NSDictionary* f = frames[i];
+            NSString* fn = f[@"imageFilename"];
+            NSArray* K = f[@"intrinsics"];
+            NSArray* T = f[@"cameraTransform"];
+            const uint32_t w = [f[@"imageWidth"] unsignedIntValue];
+            const uint32_t h = [f[@"imageHeight"] unsignedIntValue];
+            if (!fn || K.count < 9 || T.count < 16 || w < 32u || h < 32u) {
+                std::cerr << "instantgs-sfm-metal: invalid ARQuickScan frame " << i << "\n";
+                return 1;
+            }
+            path_strs[i] = (qs_dir / [fn UTF8String]).string();
+            c_imgs[i].path = path_strs[i].c_str();
+            cm_sparse_camera cam{};
+            cam.calibration_id = static_cast<uint32_t>(i + 1u);
+            cam.model = CM_SPARSE_PINHOLE;
+            cam.width = w;
+            cam.height = h;
+            cam.params[0] = [K[0] doubleValue];
+            cam.params[1] = [K[4] doubleValue];
+            cam.params[2] = [K[6] doubleValue];
+            cam.params[3] = [K[7] doubleValue];
+            c_imgs[i].camera = cam;
+
+            double t_arkit[16]{};
+            for (int k = 0; k < 16; ++k) t_arkit[k] = [T[k] doubleValue];
+            arkit_toggle_opencv_pose_colmajor(t_arkit, c_poses[i].camera_to_world);
+        }
+
+        const size_t N = frames.count;
+        uint32_t overlap = static_cast<uint32_t>(std::min<size_t>(10u, N - 1u));
+        uint32_t stride = (N <= 48u) ? 4u : ((N <= 128u) ? 8u : 12u);
+        while (count_make_pairs(N, overlap, stride) > 8192u && stride < 256u) ++stride;
+
+        cm_sparse_options opts = cm_sparse_default_options();
+        opts.max_image_size = std::clamp(max_image_size, 128u, 1600u);
+        opts.max_num_features = std::clamp(max_features, 128u, 8192u);
+        opts.num_threads = std::clamp(threads, 1u, 4u);
+        opts.sequential_overlap = overlap;
+        opts.keyframe_stride = stride;
+        opts.max_images = 256u;
+        opts.max_num_pairs = 8192u;
+        opts.max_runtime_seconds = 1800u;
+        opts.matching_cache_bytes = 64ull * 1024ull * 1024ull;
+        opts.refine_intrinsics = 0u;
+
+        cm_sparse_pose_refinement_options ropts = cm_sparse_default_pose_refinement_options();
+        char err_buf[1024] = {};
+        cm_sparse_job* job = nullptr;
+        cm_sparse_status st = cm_sparse_job_create_with_poses(
+            c_imgs.data(), c_poses.data(), c_imgs.size(), &opts, &ropts,
+            tmp_cs.c_str(), metallib_path.c_str(), &job, err_buf, sizeof(err_buf));
+        if (st != CM_SPARSE_SUCCESS || !job) {
+            std::cerr << "instantgs-sfm-metal: refine create failed (" << int(st) << "): " << err_buf << "\n";
+            return 1;
+        }
+        g_active_job.store(job, std::memory_order_relaxed);
+        cm_sparse_result res{};
+        st = cm_sparse_job_run(job, on_progress, nullptr, &res);
+        std::vector<cm_sparse_pose> refined(frames.count);
+        if (st == CM_SPARSE_SUCCESS) {
+            st = cm_sparse_job_copy_refined_poses(job, refined.data(), refined.size());
+        }
+        const std::string run_err = cm_sparse_job_error(job) ? cm_sparse_job_error(job) : "";
+        g_active_job.store(nullptr, std::memory_order_relaxed);
+        cm_sparse_job_destroy(job);
+
+        if (st != CM_SPARSE_SUCCESS) {
+            std::cerr << "instantgs-sfm-metal: refine failed (" << int(st) << "): " << run_err << "\n";
+            return (st == CM_SPARSE_CANCELLED) ? 130 : 1;
+        }
+
+        // Write refined ARQuickScan.json + symlinks to original images & depth/confidence bins.
+        fs::create_directories(out_p);
+        NSMutableDictionary* new_manifest = [manifest mutableCopy];
+        NSMutableArray* new_frames = [NSMutableArray arrayWithCapacity:frames.count];
+        for (NSUInteger i = 0; i < frames.count; ++i) {
+            NSMutableDictionary* nf = [frames[i] mutableCopy];
+            double t_arkit[16]{};
+            arkit_toggle_opencv_pose_colmajor(refined[i].camera_to_world, t_arkit);
+            NSMutableArray* t_arr = [NSMutableArray arrayWithCapacity:16];
+            for (int k = 0; k < 16; ++k) [t_arr addObject:@(t_arkit[k])];
+            if (!nf[@"captureTransform"] && nf[@"cameraTransform"]) {
+                nf[@"captureTransform"] = nf[@"cameraTransform"];
+            }
+            nf[@"cameraTransform"] = t_arr;
+            [new_frames addObject:nf];
+
+            for (NSString* key in @[@"imageFilename", @"depthFilename", @"confidenceFilename",
+                                    @"smoothedDepthFilename", @"smoothedConfidenceFilename"]) {
+                NSString* fn = nf[key];
+                if (![fn isKindOfClass:[NSString class]] || fn.length == 0) continue;
+                fs::path src = qs_dir / [fn UTF8String];
+                fs::path dst = out_p / [fn UTF8String];
+                if (!fs::is_regular_file(src)) continue;
+                if (fs::exists(dst)) continue;
+                std::error_code ec;
+                if (!dst.parent_path().empty()) {
+                    fs::create_directories(dst.parent_path(), ec);
+                    if (ec) {
+                        std::cerr << "instantgs-sfm-metal: failed creating directory "
+                                  << dst.parent_path() << ": " << ec.message() << "\n";
+                        return 1;
+                    }
+                }
+                fs::create_symlink(src, dst, ec);
+                if (ec) {
+                    ec.clear();
+                    fs::copy_file(src, dst, ec);
+                    if (ec) {
+                        std::cerr << "instantgs-sfm-metal: failed staging asset "
+                                  << dst << ": " << ec.message() << "\n";
+                        return 1;
+                    }
+                }
+            }
+        }
+        new_manifest[@"frames"] = new_frames;
+        NSData* out_data = [NSJSONSerialization dataWithJSONObject:new_manifest
+                                                           options:NSJSONWritingPrettyPrinted
+                                                             error:nil];
+        if (!out_data || ![out_data writeToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:(out_p / "ARQuickScan.json").c_str()]] atomically:YES]) {
+            std::cerr << "instantgs-sfm-metal: failed writing refined ARQuickScan.json\n";
+            return 1;
+        }
+        std::printf("SFM_RESULT registered=%u input=%u points=%llu reproj_px=%.4f elapsed=%.3f\n",
+                    res.registered_images, res.input_images,
+                    static_cast<unsigned long long>(res.points),
+                    res.mean_reprojection_error, res.elapsed_seconds);
+        std::fflush(stdout);
+        return 0;
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+
+    std::string images_dir, out_dir, metallib_arg, name_map_path, plinth_meta_path, refine_qs_dir;
+    std::string camera_model = "SIMPLE_RADIAL";
+    std::string matcher = "auto";
+    bool shared_intrinsics = true;
+    uint32_t max_image_size = 1600u;
+    uint32_t max_features = 8192u;
+    uint32_t overlap = 12u;
+    uint32_t stride = 0u;
+    double min_reg_frac = 0.5;
+    uint32_t threads = 4u;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&]() -> const char* {
+            if (++i >= argc) {
+                std::cerr << "instantgs-sfm-metal: missing value for " << a << "\n";
+                std::exit(1);
+            }
+            return argv[i];
+        };
+        if (a == "--images") images_dir = next();
+        else if (a == "--out") out_dir = next();
+        else if (a == "--metallib") metallib_arg = next();
+        else if (a == "--name-map") name_map_path = next();
+        else if (a == "--plinth-meta") plinth_meta_path = next();
+        else if (a == "--camera-model") camera_model = next();
+        else if (a == "--matcher") matcher = next();
+        else if (a == "--shared-intrinsics") shared_intrinsics = (std::stoi(next()) != 0);
+        else if (a == "--max-image-size") max_image_size = static_cast<uint32_t>(std::max(128, std::stoi(next())));
+        else if (a == "--max-features") max_features = static_cast<uint32_t>(std::max(128, std::stoi(next())));
+        else if (a == "--overlap") overlap = static_cast<uint32_t>(std::max(1, std::stoi(next())));
+        else if (a == "--keyframe-stride") stride = static_cast<uint32_t>(std::max(0, std::stoi(next())));
+        else if (a == "--min-reg-frac") min_reg_frac = std::stod(next());
+        else if (a == "--threads") threads = static_cast<uint32_t>(std::max(1, std::stoi(next())));
+        else if (a == "--refine-arquickscan") refine_qs_dir = next();
+        else if (a == "-h" || a == "--help") {
+            std::cout << "Usage:\n"
+                      << "  instantgs-sfm-metal --images <dir> --out <dir> [options]\n"
+                      << "  instantgs-sfm-metal --refine-arquickscan <dir> --out <dir> [options]\n";
+            return 0;
+        }
+    }
+
+    const std::string metallib = find_metallib(metallib_arg);
+    if (metallib.empty()) {
+        std::cerr << "instantgs-sfm-metal: could not locate sift.metallib (pass --metallib)\n";
+        return 1;
+    }
+
+    if (!refine_qs_dir.empty()) {
+        if (out_dir.empty()) {
+            std::cerr << "instantgs-sfm-metal: --out is required\n";
+            return 1;
+        }
+        return run_refine_arquickscan(refine_qs_dir, out_dir, metallib, max_image_size, max_features, threads);
+    }
+    if (images_dir.empty() || out_dir.empty()) {
+        std::cerr << "instantgs-sfm-metal: --images and --out are required\n";
+        return 1;
+    }
+    return run_sparse_reconstruct(
+        images_dir, out_dir, metallib, name_map_path, plinth_meta_path, matcher,
+        parse_camera_model(camera_model), shared_intrinsics,
+        max_image_size, max_features, overlap, stride, min_reg_frac, threads);
+}

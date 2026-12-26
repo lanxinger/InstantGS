@@ -79,6 +79,15 @@ struct ConfigureInspectorView: View {
 
                     Divider()
 
+                    // Quick Scan pose refinement toggle when built-in Metal SfM is available
+                    if vm.probe?.kind == "PlinthQuickScan" && vm.localTools["colmap_sparse"] == true {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Toggle("Refine ARKit Poses", isOn: $vm.preprocess.refineQuickScanPoses)
+                                .font(.headline)
+                            gossamerNote("Runs Metal SIFT bundle adjustment on ARKit poses before training.")
+                        }
+                    }
+
                     // Pose Estimation (shown when video or unposed photos)
                     if isUnposedOrVideo {
                         DisclosureGroup("Pose Estimation (SfM / Neural)", isExpanded: $showPoseSection) {
@@ -214,7 +223,9 @@ struct ConfigureInspectorView: View {
             }
             .font(.caption)
 
-            if vm.preprocess.poseBackend == .auto || vm.preprocess.poseBackend == .glomap || vm.preprocess.poseBackend == .colmap {
+            if vm.preprocess.poseBackend == .auto || vm.preprocess.poseBackend == .colmapSparse ||
+                vm.preprocess.poseBackend == .colmapMetal || vm.preprocess.poseBackend == .glomap ||
+                vm.preprocess.poseBackend == .colmap {
                 Picker("Camera Model", selection: $vm.preprocess.sfmCameraModel) {
                     ForEach(SfMCameraModel.allCases) { m in
                         Text(m.title).tag(m)
@@ -251,8 +262,8 @@ struct ConfigureInspectorView: View {
             }
 
             HStack(spacing: 8) {
-                toolLabel("GLOMAP", available: vm.localTools["glomap"] == true)
-                toolLabel("COLMAP", available: vm.localTools["colmap"] == true)
+                toolLabel("Metal SfM", available: vm.localTools["colmap_sparse"] == true)
+                toolLabel("colmap-metal", available: vm.localTools["colmap_metal"] == true)
                 toolLabel("FFmpeg", available: vm.localTools["ffmpeg"] == true)
             }
         }

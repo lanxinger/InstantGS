@@ -88,6 +88,16 @@ if [[ -f "${BUILD_DIR}/instantgs-heic-extract" ]]; then
     cp "${BUILD_DIR}/instantgs-heic-extract" "${MACOS}/instantgs-heic-extract"
     chmod +x "${MACOS}/instantgs-heic-extract"
 fi
+if [[ -f "${BUILD_DIR}/instantgs-sfm-metal" ]]; then
+    cp "${BUILD_DIR}/instantgs-sfm-metal" "${MACOS}/instantgs-sfm-metal"
+    chmod +x "${MACOS}/instantgs-sfm-metal"
+fi
+if [[ -f "${BUILD_DIR}/sift.metallib" ]]; then
+    cp "${BUILD_DIR}/sift.metallib" "${RESOURCES}/sift.metallib"
+fi
+if [[ -f "${BUILD_DIR}/ColmapSparse_THIRD_PARTY_NOTICES.md" ]]; then
+    cp "${BUILD_DIR}/ColmapSparse_THIRD_PARTY_NOTICES.md" "${RESOURCES}/ColmapSparse_THIRD_PARTY_NOTICES.md"
+fi
 cp "${STUDIO_DIR}/Resources/Info.plist" "${APP}/Contents/Info.plist"
 cp "${SRC_DIR}/metal/scripts/capture_to_splat.py" "${RESOURCES}/capture_to_splat.py"
 cp "${SRC_DIR}/metal/scripts/neural_pose.py" "${RESOURCES}/neural_pose.py"

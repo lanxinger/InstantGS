@@ -826,6 +826,9 @@ final class StudioViewModel: ObservableObject {
             "--mask-erode", "\(preprocess.maskErodePx)",
         ]
         if !preprocess.maskCoremlPath.isEmpty { args += ["--mask-coreml", preprocess.maskCoremlPath] }
+        if probe?.kind == "PlinthQuickScan" && preprocess.refineQuickScanPoses {
+            args.append("--refine-arquickscan")
+        }
         let trimmedMasksDir = params.masksDir.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedMasksDir.isEmpty {
             args += ["--masks", trimmedMasksDir]
@@ -846,6 +849,20 @@ final class StudioViewModel: ObservableObject {
                     let s = String(line)
                     if s.hasPrefix("PREPARED_JSON=") {
                         preparedJsonPath = String(s.dropFirst("PREPARED_JSON=".count))
+                    } else if s.hasPrefix("SFM_PROGRESS ") {
+                        let fields = s.split(separator: " ")
+                        var stg = ""
+                        var comp = ""
+                        var tot = ""
+                        for f in fields {
+                            if f.hasPrefix("stage=") { stg = String(f.dropFirst(6)) }
+                            else if f.hasPrefix("completed=") { comp = String(f.dropFirst(10)) }
+                            else if f.hasPrefix("total=") { tot = String(f.dropFirst(6)) }
+                        }
+                        if !stg.isEmpty && !tot.isEmpty {
+                            let label = "Metal SfM \(stg) \(comp)/\(tot)…"
+                            Task { @MainActor [weak self] in self?.statusMessage = label }
+                        }
                     }
                     Task { @MainActor [weak self] in self?.log(.info, s) }
                 }
@@ -900,6 +917,9 @@ final class StudioViewModel: ObservableObject {
                             self.params.gravityReg = max(self.params.gravityReg, 0.02)
                         }
                         let kindStr = (obj["capture_kind"] as? String) ?? newProbe.kind
+                        if kindStr.contains("Refined") {
+                            self.preprocess.refineQuickScanPoses = false
+                        }
                         let reg = (obj["registered_views"] as? Int) ?? newProbe.viewCount
                         self.log(.success, "Pose estimation complete (\(kindStr), \(reg) views) -> handing off to Live Metal 4.1 training")
                         self.startLiveTraining(at: dsURL)
@@ -969,7 +989,8 @@ final class StudioViewModel: ObservableObject {
             log(.error, lastError!)
             return
         }
-        if probe?.isVideo == true || probe?.isUnposedImages == true {
+        if probe?.isVideo == true || probe?.isUnposedImages == true ||
+            (probe?.kind == "PlinthQuickScan" && preprocess.refineQuickScanPoses) {
             runPosePreparationAndTrain()
             return
         }

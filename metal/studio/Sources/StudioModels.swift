@@ -163,6 +163,8 @@ enum BiRefNetPreset: String, CaseIterable, Identifiable {
 
 enum PoseBackend: String, CaseIterable, Identifiable {
     case auto = "auto"
+    case colmapSparse = "colmap-sparse"
+    case colmapMetal = "colmap-metal"
     case glomap = "glomap"
     case colmap = "colmap"
     case da3 = "da3"
@@ -171,7 +173,9 @@ enum PoseBackend: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .auto: return "Auto (GLOMAP → COLMAP → Neural)"
+        case .auto: return "Auto (Metal SfM → colmap-metal → Neural)"
+        case .colmapSparse: return "Built-in Metal SfM (ColmapSparse)"
+        case .colmapMetal: return "COLMAP-Metal (Global SfM)"
         case .glomap: return "GLOMAP Global SfM"
         case .colmap: return "COLMAP Incremental SfM"
         case .da3: return "DA3-Pose (Apple Silicon MPS)"
@@ -229,6 +233,7 @@ struct PreprocessOptions {
     var maskDilatePx: Int = 0
     var maskErodePx: Int = 0
     var maskCoremlPath: String = ""
+    var refineQuickScanPoses: Bool = false
 }
 
 struct TrainingParams {
