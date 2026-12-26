@@ -52,7 +52,7 @@ final class StudioViewModel: ObservableObject {
     @Published var selectedURL: URL?
     @Published var probe: IGSProbeResult?
     @Published var selectedPhotoIndex: Int? = nil
-    @Published var showMaskOverlay: Bool = true
+    @Published var maskPreviewMode: MaskPreviewMode = .cutout
     @Published var trainPhotoPaths: [String] = []
     @Published var localSamples: [LocalDatasetItem] = []
     @Published var preprocess = PreprocessOptions()
@@ -60,7 +60,12 @@ final class StudioViewModel: ObservableObject {
     @Published var preprocessedDepthsDir: String = ""
     @Published var preprocessedMasksDir: String = ""
     @Published var lastMaskBackendLabel: String = ""
+    @Published var hasBiRefNetCoreML: Bool = false
+    @Published var isDownloadingBiRefNet: Bool = false
+    @Published var biRefNetDownloadProgress: Double = 0.0
+    @Published var biRefNetDownloadStatus: String = ""
     @Published var localTools: [String: Bool] = [:]
+    private var biRefNetDownloadTask: URLSessionDownloadTask?
     private var preprocessTask: Process?
     private var nativeCancelToken: NativePipelineCancelToken?
     private var inputEpoch: UInt64 = 0
@@ -186,6 +191,7 @@ final class StudioViewModel: ObservableObject {
             var tools: [String: Bool] = [:]
             for (k, v) in rawTools { tools[k] = v.boolValue }
             self.localTools = tools
+            self.refreshBiRefNetAvailability()
             self.log(.info, "Initialized Metal 4.1 engine on \(eng.deviceName)")
             self.discoverLocalDatasets()
         } catch {
@@ -785,6 +791,61 @@ final class StudioViewModel: ObservableObject {
         return proc
     }
 
+    func refreshBiRefNetAvailability() {
+        hasBiRefNetCoreML = NativeCoreMLRunner.isBiRefNetCoreMLAvailable(explicit: preprocess.maskCoremlPath)
+    }
+
+    func downloadBiRefNetCoreML() {
+        guard !isDownloadingBiRefNet else { return }
+        lastError = nil
+        isDownloadingBiRefNet = true
+        biRefNetDownloadProgress = 0.0
+        biRefNetDownloadStatus = "Connecting to Hugging Face…"
+        log(.info, "Downloading BiRefNet Lite CoreML (82 MB, MIT) from Hugging Face…")
+        biRefNetDownloadTask = NativeCoreMLRunner.downloadBiRefNetCoreML(
+            onProgress: { [weak self] frac, status in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isDownloadingBiRefNet else { return }
+                    self.biRefNetDownloadProgress = frac
+                    self.biRefNetDownloadStatus = status
+                }
+            },
+            completion: { [weak self] result in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isDownloadingBiRefNet = false
+                    self.biRefNetDownloadTask = nil
+                    switch result {
+                    case .success(let url):
+                        self.biRefNetDownloadProgress = 1.0
+                        self.biRefNetDownloadStatus = "BiRefNet CoreML ready"
+                        self.refreshBiRefNetAvailability()
+                        self.statusMessage = "BiRefNet CoreML installed"
+                        self.log(.success, "Installed BiRefNet CoreML at \(url.path)")
+                    case .failure(let error):
+                        let nsErr = error as NSError
+                        self.biRefNetDownloadProgress = 0.0
+                        self.biRefNetDownloadStatus = ""
+                        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                            self.log(.info, "BiRefNet CoreML download cancelled")
+                        } else {
+                            self.lastError = error.localizedDescription
+                            self.log(.error, "BiRefNet download failed: \(error.localizedDescription)")
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    func cancelBiRefNetDownload() {
+        biRefNetDownloadTask?.cancel()
+        biRefNetDownloadTask = nil
+        isDownloadingBiRefNet = false
+        biRefNetDownloadProgress = 0.0
+        biRefNetDownloadStatus = ""
+    }
+
     func pickCoreMLModel(forMask: Bool) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
@@ -796,6 +857,7 @@ final class StudioViewModel: ObservableObject {
         if panel.runModal() == .OK, let url = panel.url {
             if forMask {
                 preprocess.maskCoremlPath = url.path
+                refreshBiRefNetAvailability()
             } else {
                 preprocess.coremlPath = url.path
             }
@@ -1058,8 +1120,8 @@ final class StudioViewModel: ObservableObject {
                     backendLabel = "BiRefNet"
                 } else {
                     Task { @MainActor [weak self] in
-                        self?.log(.warning, "No CoreML BiRefNet .mlpackage or compatible Python BiRefNet decoder found; falling back to native Apple Vision foreground masking.")
-                        self?.statusMessage = "Falling back to Apple Vision foreground masks…"
+                        self?.log(.info, "Using built-in Apple Vision foreground masking (download BiRefNet CoreML in Configure for finer edges).")
+                        self?.statusMessage = "Generating Apple Vision foreground masks…"
                     }
                     maskURL = try NativeCoreMLRunner.generateMasks(
                         datasetURL: src,
@@ -1076,7 +1138,7 @@ final class StudioViewModel: ObservableObject {
                             Task { @MainActor [weak self] in self?.statusMessage = msg }
                         }
                     )
-                    backendLabel = "Apple Vision (fallback)"
+                    backendLabel = "Apple Vision"
                 }
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -1090,6 +1152,10 @@ final class StudioViewModel: ObservableObject {
                     self.lastMaskBackendLabel = backendLabel
                     if self.captureMode == .object {
                         self.params.masksDir = maskURL.path
+                        self.maskPreviewMode = .cutout
+                        if !thenStartTraining && !self.hasScene && self.selectedPhotoIndex == nil && !self.displayPhotoPaths.isEmpty {
+                            self.selectedPhotoIndex = 0
+                        }
                         self.statusMessage = "\(backendLabel) masks ready"
                         self.log(.success, "\(backendLabel) masks saved to \(maskURL.path)")
                         if thenStartTraining && !token.isCancelled {

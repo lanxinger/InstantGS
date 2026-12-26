@@ -45,9 +45,173 @@ enum NativeCoreMLRunner {
         return nil
     }
 
-    static func loadCompiledModel(at url: URL) throws -> MLModel {
+    static let biRefNetDownloadURL = URL(string: "https://huggingface.co/metaclass/birefnet-lite-coreml/resolve/519543b900332b0fd834ab7a40a17099b2d2e7cb/fp16compute-fp32io/r1/BiRefNetLite-1024-FP16Compute-FP32IO-iOS17-r1.mlpackage.zip")!
+    static let biRefNetExpectedSHA256 = "46e7f3306069d1385761c0db86d65913dc3f980bf5348eb0c3db429e3f8414b7"
+    static let biRefNetPackageNameInZip = "BiRefNetLite-1024-FP16Compute-FP32IO.mlpackage"
+    static let biRefNetArchiveSizeMB = 82
+
+    static var defaultModelsDirectory: URL {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport.appendingPathComponent("PlinthSplat/Models", isDirectory: true)
+    }
+
+    static var defaultBiRefNetInstallURL: URL {
+        defaultModelsDirectory.appendingPathComponent("BiRefNet.mlpackage", isDirectory: true)
+    }
+
+    static func isBiRefNetCoreMLAvailable(explicit: String = "") -> Bool {
+        findCoreMLModel(
+            explicit: explicit,
+            envKey: "PLINTH_BIREFNET_COREML",
+            defaultNames: ["BiRefNet.mlpackage", "BiRefNet.mlmodelc", "birefnet.mlpackage", "birefnet.mlmodelc"]
+        ) != nil
+    }
+
+    private final class BiRefNetDownloadDelegate: NSObject, URLSessionDownloadDelegate {
+        let onProgress: (Double, String) -> Void
+        let completion: (Result<URL, Error>) -> Void
+        private var finished = false
+
+        init(onProgress: @escaping (Double, String) -> Void, completion: @escaping (Result<URL, Error>) -> Void) {
+            self.onProgress = onProgress
+            self.completion = completion
+        }
+
+        private func finish(_ result: Result<URL, Error>) {
+            guard !finished else { return }
+            finished = true
+            completion(result)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didWriteData bytesWritten: Int64,
+            totalBytesWritten: Int64,
+            totalBytesExpectedToWrite: Int64
+        ) {
+            let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : Int64(NativeCoreMLRunner.biRefNetArchiveSizeMB) * 1_000_000
+            let frac = min(0.99, max(0.0, Double(totalBytesWritten) / Double(max(1, expected))))
+            let doneMB = Int((Double(totalBytesWritten) / 1_000_000.0).rounded())
+            let totMB = max(doneMB, Int((Double(expected) / 1_000_000.0).rounded()))
+            onProgress(frac * 0.85, "Downloading BiRefNet CoreML (\(doneMB) / \(totMB) MB)…")
+        }
+
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+            let fm = FileManager.default
+            if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                finish(.failure(NativeCoreMLError.message("BiRefNet download failed (HTTP \(http.statusCode)).")))
+                return
+            }
+            let tmpZip = fm.temporaryDirectory.appendingPathComponent("BiRefNetCoreML_\(UUID().uuidString).zip")
+            let stageDir = fm.temporaryDirectory.appendingPathComponent("BiRefNetCoreML_stage_\(UUID().uuidString)", isDirectory: true)
+            defer {
+                try? fm.removeItem(at: tmpZip)
+                try? fm.removeItem(at: stageDir)
+            }
+            do {
+                try fm.moveItem(at: location, to: tmpZip)
+                onProgress(0.87, "Verifying SHA-256 checksum…")
+                var hasher = SHA256()
+                let fh = try FileHandle(forReadingFrom: tmpZip)
+                defer { try? fh.close() }
+                while let chunk = try fh.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+                    hasher.update(data: chunk)
+                }
+                let actualSHA = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                guard actualSHA == NativeCoreMLRunner.biRefNetExpectedSHA256 else {
+                    throw NativeCoreMLError.message("BiRefNet checksum mismatch (got \(actualSHA.prefix(12))…).")
+                }
+
+                onProgress(0.90, "Extracting BiRefNet CoreML…")
+                try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+                let ditto = Process()
+                ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                ditto.arguments = ["-xk", tmpZip.path, stageDir.path]
+                let errPipe = Pipe()
+                ditto.standardError = errPipe
+                try ditto.run()
+                ditto.waitUntilExit()
+                guard ditto.terminationStatus == 0 else {
+                    let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                    throw NativeCoreMLError.message("Failed extracting BiRefNet archive: \(msg.trimmingCharacters(in: .whitespacesAndNewlines))")
+                }
+
+                var foundPkg: URL?
+                var licenseFiles: [URL] = []
+                if let en = fm.enumerator(at: stageDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+                    for case let u as URL in en {
+                        let name = u.lastPathComponent
+                        if name == NativeCoreMLRunner.biRefNetPackageNameInZip {
+                            foundPkg = u
+                            en.skipDescendants()
+                        } else if name.hasPrefix("LICENSE") || name == "NOTICE" {
+                            licenseFiles.append(u)
+                        }
+                    }
+                }
+                guard let pkgURL = foundPkg else {
+                    throw NativeCoreMLError.message("Archive did not contain \(NativeCoreMLRunner.biRefNetPackageNameInZip).")
+                }
+
+                let modelsDir = NativeCoreMLRunner.defaultModelsDirectory
+                let installURL = NativeCoreMLRunner.defaultBiRefNetInstallURL
+                try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+                for oldName in ["BiRefNet.mlpackage", "BiRefNet.mlmodelc"] {
+                    let oldURL = modelsDir.appendingPathComponent(oldName)
+                    if fm.fileExists(atPath: oldURL.path) {
+                        try fm.removeItem(at: oldURL)
+                    }
+                }
+                try fm.moveItem(at: pkgURL, to: installURL)
+
+                if !licenseFiles.isEmpty {
+                    let licDir = modelsDir.appendingPathComponent("BiRefNet-LICENSES", isDirectory: true)
+                    try? fm.removeItem(at: licDir)
+                    try fm.createDirectory(at: licDir, withIntermediateDirectories: true)
+                    for lf in licenseFiles {
+                        let dst = licDir.appendingPathComponent(lf.lastPathComponent)
+                        try? fm.copyItem(at: lf, to: dst)
+                    }
+                }
+
+                onProgress(0.95, "Compiling BiRefNet for Apple Silicon…")
+                _ = try NativeCoreMLRunner.loadCompiledModel(at: installURL, computeUnits: .cpuAndGPU)
+                onProgress(1.0, "BiRefNet CoreML ready")
+                finish(.success(installURL))
+            } catch {
+                finish(.failure(error))
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let error {
+                finish(.failure(error))
+            }
+            session.finishTasksAndInvalidate()
+        }
+    }
+
+    @discardableResult
+    static func downloadBiRefNetCoreML(
+        onProgress: @escaping (Double, String) -> Void,
+        completion: @escaping (Result<URL, Error>) -> Void
+    ) -> URLSessionDownloadTask {
+        let delegate = BiRefNetDownloadDelegate(onProgress: onProgress, completion: completion)
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForResource = 600
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let task = session.downloadTask(with: biRefNetDownloadURL)
+        onProgress(0.0, "Connecting to Hugging Face…")
+        task.resume()
+        return task
+    }
+
+    static func loadCompiledModel(at url: URL, computeUnits: MLComputeUnits = .all) throws -> MLModel {
         let config = MLModelConfiguration()
-        config.computeUnits = .all
+        config.computeUnits = computeUnits
         if url.pathExtension.lowercased() == "mlmodelc" {
             return try MLModel(contentsOf: url, configuration: config)
         }
@@ -609,13 +773,63 @@ enum NativeCoreMLRunner {
         }
 
         var loadedModel: MLModel?
+        var activeComputeUnits: MLComputeUnits = .cpuAndGPU
+        let biRefNetComputeOrder: [MLComputeUnits] = [.cpuAndGPU, .cpuOnly, .all]
         if let murl = modelURL {
             onProgress(0, images.count, "Loading CoreML BiRefNet (\(murl.lastPathComponent))…")
-            loadedModel = try loadCompiledModel(at: murl)
-        } else if backend == .birefnet {
-            onProgress(0, images.count, "No CoreML BiRefNet .mlpackage found; falling back to Apple Vision…")
+            var lastLoadErr: Error?
+            for cu in biRefNetComputeOrder {
+                do {
+                    loadedModel = try loadCompiledModel(at: murl, computeUnits: cu)
+                    activeComputeUnits = cu
+                    break
+                } catch {
+                    lastLoadErr = error
+                }
+            }
+            if loadedModel == nil {
+                throw lastLoadErr ?? NativeCoreMLError.message("Failed loading BiRefNet CoreML model")
+            }
         } else {
             onProgress(0, images.count, "Using built-in Apple Vision foreground masking…")
+        }
+
+        func runBiRefNetWithFallback(cgImage: CGImage) throws -> (data: [Float], width: Int, height: Int) {
+            guard let murl = modelURL else {
+                throw NativeCoreMLError.message("CoreML model URL unavailable")
+            }
+            let startIdx = biRefNetComputeOrder.firstIndex(of: activeComputeUnits) ?? 0
+            var lastError: Error?
+            for cu in biRefNetComputeOrder[startIdx...] {
+                do {
+                    if cu != activeComputeUnits || loadedModel == nil {
+                        let cuName = (cu == .cpuOnly) ? "CPU" : ((cu == .cpuAndGPU) ? "CPU+GPU" : "All")
+                        onProgress(0, images.count, "Retrying BiRefNet CoreML on \(cuName)…")
+                        loadedModel = try loadCompiledModel(at: murl, computeUnits: cu)
+                        activeComputeUnits = cu
+                    }
+                    guard let ml = loadedModel else { continue }
+                    let res = try runCoreMLSingleImage(model: ml, cgImage: cgImage, fallbackSize: resolution)
+                    let isFiniteAndNonDegenerate: Bool = {
+                        guard !res.data.isEmpty else { return false }
+                        var lo = Float.infinity
+                        var hi = -Float.infinity
+                        for v in res.data {
+                            if !v.isFinite { return false }
+                            if v < lo { lo = v }
+                            if v > hi { hi = v }
+                        }
+                        return (hi - lo) > 1e-4
+                    }()
+                    if isFiniteAndNonDegenerate {
+                        return res
+                    }
+                    lastError = NativeCoreMLError.message("BiRefNet CoreML produced non-finite or constant output")
+                } catch {
+                    lastError = error
+                }
+            }
+            throw lastError ?? NativeCoreMLError.message("BiRefNet CoreML inference failed on all compute units")
         }
 
         var recordedFrames: [String: [String: Any]] = [:]
@@ -647,8 +861,8 @@ enum NativeCoreMLRunner {
             let rawPlane: [Float]
             let pw: Int
             let ph: Int
-            if let ml = loadedModel {
-                let res = try runCoreMLSingleImage(model: ml, cgImage: cg, fallbackSize: resolution)
+            if loadedModel != nil {
+                let res = try runBiRefNetWithFallback(cgImage: cg)
                 pw = res.width; ph = res.height
                 if coremlOutput == "logits" {
                     rawPlane = res.data.map { v in

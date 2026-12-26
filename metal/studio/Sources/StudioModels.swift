@@ -59,6 +59,14 @@ enum ReadySidebarTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum MaskPreviewMode: String, CaseIterable, Identifiable {
+    case photo = "Photo"
+    case cutout = "Cutout"
+    case mask = "Mask"
+
+    var id: String { rawValue }
+}
+
 enum CaptureMode: String, CaseIterable, Identifiable {
     case object
     case environment
