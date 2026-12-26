@@ -229,7 +229,7 @@ try:
                     _mps_buf_tuple(g_dc),
                     _mps_buf_tuple(g_rest) if g_rest is not None else None,
                 )
-                ctx._out_keepalive = None
+                ctx.forward_gen = ctx.rast.forward_generation()
                 replay_keepalive = None
                 if dt != _torch.float32:
                     g_xyz = g_xyz.to(dtype=dt)
@@ -253,7 +253,7 @@ try:
                 ctx.rast.forward_training(
                     ctx.camera, ctx.width, ctx.height, ctx.bg, ctx.scale_modifier
                 )
-            ctx._saved_np = None
+                ctx.forward_gen = ctx.rast.forward_generation()
 
             dL_np = _to_numpy_f32(grad_output)
             grads = ctx.rast.backward(

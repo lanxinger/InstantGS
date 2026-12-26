@@ -1809,6 +1809,9 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     gs.compact_fp16 = _preferFP16;
     _rast->set_2dgs(_edit.is_2dgs);
     _rast->upload_gaussians(gs);
+    _cachedMeshValid = false;
+    _cachedMeshKey.clear();
+    _cachedMesh = igs_metal::TriangleMesh{};
 }
 
 - (BOOL)loadTrainedSceneAtPath:(NSString *)path error:(NSError * _Nullable * _Nullable)error {
@@ -3421,6 +3424,9 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         if (_live) { _live->trainer().flush_async(); _live.reset(); }
         _edit.clear();
         if (_rast) _rast->clear();
+        _cachedMeshValid = false;
+        _cachedMeshKey.clear();
+        _cachedMesh = igs_metal::TriangleMesh{};
         _cachedGTTex = nil;
         _cachedGTCamIndex = -1;
         _cachedGTW = 0;

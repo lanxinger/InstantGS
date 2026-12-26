@@ -439,6 +439,14 @@ def test_multiview_autograd_parity():
                 assert rel < 1e-4, f"H2 mismatch (staging={staging}, {name}): rel={rel}"
         print(f"  [PASS] Test 10 (H2 multiview staging={str(staging):5s})  max_rel={max_rel:.2e}")
 
+        # Retained-graph multi-backward regression (Codex review #5060633455).
+        l0 = view_loss(cam0)
+        _ = view_loss(cam90)  # overwrite rasterizer state before replaying l0 twice
+        g0_a = torch.autograd.grad(l0, params, retain_graph=True)
+        g0_b = torch.autograd.grad(l0, params, retain_graph=False)
+        for name, a, b in zip(("position", "scale", "rotation", "opacity", "DC", "rest"), g0_a, g0_b):
+            assert torch.allclose(a, b, rtol=1e-4, atol=1e-6), f"retain_graph mismatch ({staging}, {name})"
+
 
 def test_numpy_sh_upload_dtype_and_stride_parity():
     """H5: float64 and non-contiguous sh_rest uploads must keep temporary storage alive."""

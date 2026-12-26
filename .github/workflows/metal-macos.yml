@@ -35,13 +35,13 @@ jobs:
       - name: Build optional Python bindings (_instantgs_metal)
         run: |
           python3 -m venv build/ci_venv
-          build/ci_venv/bin/pip install --quiet pybind11 numpy
+          build/ci_venv/bin/pip install --quiet pybind11 numpy pillow
           PYBIND11_DIR=$(build/ci_venv/bin/python -c "import pybind11; print(pybind11.get_cmake_dir())")
           cmake -S . -B build -G Ninja \
             -DINSTANTGS_BUILD_PYTHON=ON \
             -DPython3_EXECUTABLE="$PWD/build/ci_venv/bin/python" \
             -Dpybind11_DIR="$PYBIND11_DIR"
-          cmake --build build --target _instantgs_metal
+          cmake --build build --target instantgs_python_package
 
       - name: Run Metal verification tests (when GPU is available)
         run: |

@@ -652,7 +652,11 @@ if(INSTANTGS_BUILD_PYTHON)
         COMMENT "Staging instantgs_metal/instantgs_metal.metallib"
         VERBATIM
     )
+    add_custom_target(instantgs_python_staging
+        DEPENDS "${PY_STAGED_INIT}" "${PY_STAGED_METALLIB}"
+    )
+    add_dependencies(_instantgs_metal instantgs_python_staging)
     add_custom_target(instantgs_python_package ALL
-        DEPENDS _instantgs_metal "${PY_STAGED_INIT}" "${PY_STAGED_METALLIB}"
+        DEPENDS _instantgs_metal instantgs_python_staging
     )
 endif()

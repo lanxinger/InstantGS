@@ -17,6 +17,7 @@ def render_set(views, render_state, set_dir, quiet, metrics=None):
     with ImageWriter(set_dir, len(views)) as writer:
         for start, chunk in view_batches(views, quiet=quiet):
             names += render_batch(chunk, render_state, start, render_times, writer, metrics)
+        writer.wait()
     return names, render_times
 
 
