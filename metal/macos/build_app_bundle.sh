@@ -25,9 +25,9 @@ cp "${BUILD_DIR}/instantgs-viewer" "${MACOS}/instantgs-viewer"
 chmod +x "${MACOS}/instantgs-viewer"
 cp "${BUILD_DIR}/instantgs_metal.metallib" "${MACOS}/instantgs_metal.metallib"
 if [[ -d "${BUILD_DIR}/fonts" ]]; then
-    cp -R "${BUILD_DIR}/fonts" "${MACOS}/fonts"
+    cp -R "${BUILD_DIR}/fonts" "${RESOURCES}/fonts"
 elif [[ -d "${SRC_DIR}/viewer/third_party/inter" ]]; then
-    cp -R "${SRC_DIR}/viewer/third_party/inter" "${MACOS}/fonts"
+    cp -R "${SRC_DIR}/viewer/third_party/inter" "${RESOURCES}/fonts"
 fi
 cp "${SRC_DIR}/metal/macos/Info.plist" "${APP}/Contents/Info.plist"
 
@@ -106,5 +106,15 @@ PYEOF
 fi
 rm -rf "${ICONSET}"
 
-codesign --force --deep --sign - "${APP}"
-echo "Built and signed ${APP}"
+SIGN_IDENTITY="${PLINTH_SIGN_IDENTITY:--}"
+if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+    codesign --force --deep --sign - "${APP}"
+else
+    if [[ -f "${MACOS}/instantgs_metal.metallib" ]]; then
+        codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${MACOS}/instantgs_metal.metallib"
+    fi
+    codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${MACOS}/instantgs-viewer"
+    codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${APP}"
+    codesign --verify --deep --strict --verbose=2 "${APP}"
+fi
+echo "Built and signed ${APP} (identity: ${SIGN_IDENTITY})"

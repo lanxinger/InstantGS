@@ -175,15 +175,33 @@ if [[ -f "${PLINTH_ICON}/Assets/black_smaller.png" ]]; then
     cp "${PLINTH_ICON}/Assets/black_smaller.png" "${RESOURCES}/PlinthLogo.png"
 fi
 
-# Optional local-only Plinth commercial fonts (never committed to the public repo).
-FONT_SRC="${PLINTH_FONTS_DIR:-/Users/markus/GIT/plinth/Shared/Resources/LicencedFont}"
-for font_file in \
-    "${FONT_SRC}/MintGrotesk/Mint-Grotesk-Bold-V131.otf" \
-    "${FONT_SRC}/Maison Mono Regular/MaisonMonoRegular.otf"; do
-    if [[ -f "${font_file}" ]]; then
-        cp "${font_file}" "${RESOURCES}/$(basename "${font_file}")"
-    fi
-done
+# Optional local-only Plinth commercial fonts (never committed to the public repo,
+# and excluded automatically when PLINTH_PUBLIC_RELEASE=1).
+if [[ "${PLINTH_PUBLIC_RELEASE:-0}" != "1" ]]; then
+    FONT_SRC="${PLINTH_FONTS_DIR:-/Users/markus/GIT/plinth/Shared/Resources/LicencedFont}"
+    for font_file in \
+        "${FONT_SRC}/MintGrotesk/Mint-Grotesk-Bold-V131.otf" \
+        "${FONT_SRC}/Maison Mono Regular/MaisonMonoRegular.otf"; do
+        if [[ -f "${font_file}" ]]; then
+            cp "${font_file}" "${RESOURCES}/$(basename "${font_file}")"
+        fi
+    done
+fi
 
-codesign --force --deep --sign - "${APP}"
-echo "Built and signed ${APP}"
+SIGN_IDENTITY="${PLINTH_SIGN_IDENTITY:--}"
+if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+    codesign --force --deep --sign - "${APP}"
+else
+    # Inside-out signing with hardened runtime & timestamp (Apple recommendation for Developer ID).
+    if [[ -f "${MACOS}/instantgs_metal.metallib" ]]; then
+        codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${MACOS}/instantgs_metal.metallib"
+    fi
+    for helper in instantgs-heic-extract instantgs-vision-mask instantgs-sfm-metal PlinthSplat; do
+        if [[ -f "${MACOS}/${helper}" ]]; then
+            codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${MACOS}/${helper}"
+        fi
+    done
+    codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${APP}"
+    codesign --verify --deep --strict --verbose=2 "${APP}"
+fi
+echo "Built and signed ${APP} (identity: ${SIGN_IDENTITY}, public_release: ${PLINTH_PUBLIC_RELEASE:-0})"
