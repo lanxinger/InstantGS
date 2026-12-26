@@ -102,6 +102,7 @@ final class StudioViewModel: ObservableObject {
             preprocess.autoMaskMode = .off
             preprocess.turntableMode = false
             params.visualHullCull = false
+            params.alphaMasks = false
             params.masksDir = "none"
         }
     }
