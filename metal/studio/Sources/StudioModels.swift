@@ -233,6 +233,8 @@ struct PreprocessOptions {
     var maskDilatePx: Int = 0
     var maskErodePx: Int = 0
     var maskCoremlPath: String = ""
+    var turntableMode: Bool = false
+    var minRegFrac: Double = 0.5
     var refineQuickScanPoses: Bool = false
 }
 

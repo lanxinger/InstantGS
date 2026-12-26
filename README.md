@@ -22,7 +22,7 @@ For the full CLI flag reference, architecture internals, and wave-by-wave benchm
 - **High-Throughput Training & Quality Profile**: Parallel tile-list slicing (`> 512` splats/tile) for straggler tiles, 32-bit packed tile-depth radix sort (64-bit fallback), FP16 scaled `sh_rest` Adam moments (`50%` less optimizer memory), `uint8_t` CHW targets with LRU low-VRAM streaming, separable `11×11` Gaussian D-SSIM, `compact_box_mult` tail annealing, and auto-scaled Quality defaults (`>= 2500` iters).
 - **2DGS Surfaces & Photo-Projected Textured Meshes**: Planar 2DGS disks (`--2dgs`), depth-normal consistency (`--lambda_normal`), order-invariant West/Welford depth-distortion regularization (`--lambda_distort`), GPU TSDF + Marching Tetrahedra extraction, Garland–Heckbert QEM decimation, and multi-view hardware-visibility photo-projected UV atlas baking to `.obj`, `.glb`, and `/usr/bin/usdchecker`-verified `.usdz`.
 - **Advanced Reconstruction Controls**: Mip-Splatting 2D/3D anti-aliasing (`--mip_splatting`), gradient-weighted 3DGS-MCMC (`--mcmc`), zero-atomic per-view 3D bilateral grid (`--bilagrid`), affine appearance compensation (`--appearance`), analytical SE(3) pose refinement (`--opt_poses`), standalone `(cx, cy)` principal-point refinement (`--opt_pp`, `--native_pp`), SO(3) gravity prior (`--gravity_reg`), final-quarter EMA averaging (`--ema_final`), linear-light Cauchy-IRLS `ColorMatch` (`--color_match`), binary/alpha masked training, checkpoint resume (`--resume` / `--save_resume`), and periodic held-out eval (`--eval_every`).
-- **Metal-Accelerated SfM & Monocular Priors**: Built-in zero-install `instantgs-sfm-metal` (wrapping `ColmapSparse.xcframework` from [`lanxinger/colmap-metal`](https://github.com/lanxinger/colmap-metal)) plus desktop `colmap-metal` `global_mapper` support, neural pose fallback (**Depth Anything 3** / **VGGT-1B** on PyTorch MPS), zero-LiDAR **Depth Anything V3** monocular depth (`pearson_disp`), and **BiRefNet** foreground auto-masking.
+- **Metal-Accelerated SfM, Turntable Mode & Monocular Priors**: Built-in zero-install `instantgs-sfm-metal` (wrapping `ColmapSparse.xcframework` from [`lanxinger/colmap-metal`](https://github.com/lanxinger/colmap-metal)) plus desktop `colmap-metal` `global_mapper` support, automatic SfM → neural pose fallback (**Depth Anything 3** / **VGGT-1B** on PyTorch MPS when SfM fails or registers `< 50%`, configurable via `--min-reg-frac` and `--neural-fallback-max-views`), **Turntable Mode (`--turntable`)** running BiRefNet before posing (`--ImageReader.mask_path` on `colmap-metal`, feathered masked staging + original-RGB restore on `ColmapSparse` / neural pose), zero-LiDAR **Depth Anything V3** monocular depth (`pearson_disp`), and **BiRefNet** foreground auto-masking.
 - **Interactive MetalFX Viewer & Compact Compression**: Real-time `instantgs-viewer` with **MetalFX Spatial & Temporal** upscaling, FP16 compact inference layout (`24 B/G`, `~36–40%` less VRAM, `18%` faster real-scene frame time), split-screen Ground Truth comparison, keyframe MP4 export, interactive `Edit Scene` tools (crop, brush delete, PCA auto-level, undo/redo), and Metal GPU **PlayCanvas SOG v3** k-means & Morton decimation, **Niantic SPZ v2**, `.splat`, and `.ply` export.
 
 ---
@@ -33,7 +33,7 @@ For the full CLI flag reference, architecture internals, and wave-by-wave benchm
 | --- | --- |
 | **Plinth iOS HEIC photos** | Native ImageIO/AVFoundation extractor (`instantgs-heic-extract`) reads orientation-matched images, embedded `AVDepthData`, EXIF/TIFF gravity metadata, and focal priors (plus sibling `_depth.TIF` / `_gravity.TXT` sidecars). Aligns world leveling and LiDAR metric scale after SfM and attaches `--gravity_reg`. |
 | **Plinth `ARQuickScan.json`** | Direct native loader with embedded ARKit poses and depth maps; optional `--refine-arquickscan` runs Metal SIFT known-pose bundle adjustment via `instantgs-sfm-metal`. |
-| **Unposed photo folders** | Auto-routes through built-in `ColmapSparse-Metal` (`2..256` images, `PINHOLE`/`SIMPLE_RADIAL`/`RADIAL`/`OPENCV`), desktop `colmap-metal` (`global_mapper`), `glomap`/`colmap`, or neural `DA3`/`VGGT` pose estimation. |
+| **Unposed photo folders** | Auto-routes through built-in `ColmapSparse-Metal` (`2..256` images, `PINHOLE`/`SIMPLE_RADIAL`/`RADIAL`/`OPENCV`) or desktop `colmap-metal` (`global_mapper`), with automatic fallback to neural `DA3`/`VGGT` pose estimation if SfM fails or registers `< --min-reg-frac` (default `50%`, `<= 64` views). Add `--turntable` to mask out static backgrounds before posing. |
 | **Walkthrough videos (`.mov`/`.mp4`)** | Extracts sharp frames via `ffmpeg` + Laplacian variance binning, then runs SfM / neural poses and optional DA3 mono-depth. |
 | **Polycam `keyframes/`** | Direct zero-conversion loader preferring `corrected_images`/`corrected_cameras` + LiDAR depth maps. |
 | **Record3D (`metadata` + `rgbd/`)** | Direct loader with native macOS `libcompression` LZFSE `.depth` decoding and metric point-cloud init. |
@@ -99,6 +99,9 @@ python3 metal/scripts/capture_to_splat.py /path/to/quickscan --out ./out/scan --
 
 # Walkthrough video (extracts sharp frames, runs SfM + optional DA3 mono-depth)
 python3 metal/scripts/capture_to_splat.py /path/to/walkthrough.mov --out ./out/video --video-fps 2
+
+# Turntable capture (runs BiRefNet before posing to mask static background, reuses masks for training)
+python3 metal/scripts/capture_to_splat.py /path/to/turntable_photos --out ./out/turntable --turntable
 ```
 
 ### Training CLI (`instantgs-train`)

@@ -223,6 +223,20 @@ struct ConfigureInspectorView: View {
             }
             .font(.caption)
 
+            if vm.preprocess.poseBackend == .auto {
+                gossamerNote("Tries Metal SfM first; automatically falls back to DA3-Pose / VGGT-1B if SfM fails or registers < \(Int(vm.preprocess.minRegFrac * 100))% (≤ 64 views).")
+            }
+
+            if vm.probe != nil && vm.probe!.viewCount > 0 && vm.probe!.viewCount <= 16 {
+                gossamerNote("Sparse capture (≤ 16 photos): consider DA3-Pose or VGGT-1B for glossy or low-texture objects.")
+            }
+
+            Toggle("Turntable Capture (Mask Before Posing)", isOn: $vm.preprocess.turntableMode)
+                .font(.caption.weight(.medium))
+            if vm.preprocess.turntableMode {
+                gossamerNote("Runs BiRefNet (or explicit masks) before posing to exclude static background features, then reuses those masks for training.")
+            }
+
             if vm.preprocess.poseBackend == .auto || vm.preprocess.poseBackend == .colmapSparse ||
                 vm.preprocess.poseBackend == .colmapMetal || vm.preprocess.poseBackend == .glomap ||
                 vm.preprocess.poseBackend == .colmap {
