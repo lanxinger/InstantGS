@@ -421,13 +421,14 @@ kernel void render_forward_slices(
 
     const uint32_t slice_idx = tg_id.x;
     const TileSlice sl = slices[slice_idx];
+    const uint32_t num_splats = (sl.end > sl.begin) ? (sl.end - sl.begin) : 0u;
+    if (num_splats == 0u) return;
     const uint32_t tx = sl.tile_id % u.grid_x;
     const uint32_t ty = sl.tile_id / u.grid_x;
     const uint32_t pix_x = tx * IGS_BLOCK_X + local_xy.x;
     const uint32_t pix_y = ty * IGS_BLOCK_Y + local_xy.y;
     const bool inside = (pix_x < u.width && pix_y < u.height);
     const float2 pixf = float2(float(pix_x), float(pix_y));
-    const uint32_t num_splats = (sl.end > sl.begin) ? (sl.end - sl.begin) : 0u;
 
     bool done = !inside;
     float T = 1.0f;

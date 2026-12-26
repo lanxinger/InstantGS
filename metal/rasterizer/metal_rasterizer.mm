@@ -924,7 +924,7 @@ void MetalRasterizer::ensure_slice_buffers(uint32_t num_tiles) {
     void* dev = ctx_.mtl_device();
     tile_slice_ranges_.resize(dev, static_cast<size_t>(std::max(1u, num_tiles)) * sizeof(TileRange));
     if (slice_cap_ == 0u) {
-        slice_cap_ = IGS_SLICE_CAP_DEFAULT;
+        slice_cap_ = (slice_cap_override_ > 0u) ? slice_cap_override_ : IGS_SLICE_CAP_DEFAULT;
         tile_slices_.resize(dev, static_cast<size_t>(slice_cap_) * sizeof(TileSlice));
         slice_states_.resize(dev, static_cast<size_t>(slice_cap_) * IGS_BLOCK_SIZE * sizeof(float) * 4u);
         slice_active_.resize(dev, static_cast<size_t>(slice_cap_) * sizeof(uint32_t));
@@ -963,6 +963,7 @@ void MetalRasterizer::encode_forward_training_sliced(
                         {tile_ranges_.binding(),
                          tile_slice_ranges_.binding(),
                          tile_slices_.binding(),
+                         slice_active_.binding(),
                          slice_meta_.binding(offsetof(SliceMeta, counter)),
                          slice_meta_.binding(offsetof(SliceMeta, overflow))},
                         {{&sbu, sizeof(sbu)}},

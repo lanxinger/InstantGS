@@ -201,6 +201,78 @@ void test_sliced_mixed_short_and_long(MetalContext& ctx) {
     check(max_i < 1e-4f && cos_sim > 0.9999, "Mixed short+long slice parity failed");
 }
 
+void test_slice_cap_overflow_straddle(MetalContext& ctx) {
+    std::printf("[3/3] Testing slice_cap overflow straddle (no stale/OOB dispatches)...\n");
+    const uint32_t P = 1600;
+    const uint32_t W = 64, H = 48;
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> xy(-0.55f, 0.55f);
+    std::uniform_real_distribution<float> zd(-0.8f, 0.8f);
+    std::uniform_real_distribution<float> sc(-2.2f, -1.3f);
+    std::uniform_real_distribution<float> col(-0.9f, 0.9f);
+    std::uniform_real_distribution<float> op(-2.8f, -1.6f);
+    std::vector<float> means(P * 3u), scales(P * 3u), rots(P * 4u, 0.0f), ops(P), dc(P * 3u), rest(P * 45u, 0.0f);
+    for (uint32_t i = 0; i < P; ++i) {
+        means[3u * i + 0u] = xy(rng);
+        means[3u * i + 1u] = xy(rng);
+        means[3u * i + 2u] = zd(rng);
+        scales[3u * i + 0u] = sc(rng);
+        scales[3u * i + 1u] = sc(rng);
+        scales[3u * i + 2u] = sc(rng);
+        rots[4u * i + 0u] = 1.0f;
+        ops[i] = op(rng);
+        dc[3u * i + 0u] = col(rng);
+        dc[3u * i + 1u] = col(rng);
+        dc[3u * i + 2u] = col(rng);
+    }
+    GaussianScene gs{};
+    gs.count = P; gs.sh_degree = 0; gs.compact_box_mult = 1.0f;
+    gs.means3D = means.data(); gs.scales_raw = scales.data(); gs.rotations = rots.data();
+    gs.opacities = ops.data(); gs.sh_dc = dc.data(); gs.sh_rest_f = rest.data();
+    const CameraParams cam = make_cam(2.5f, 0.6f);
+    const size_t N = size_t(W) * H * 3u;
+    MetalBuffer targ = ctx.make_buffer(N * sizeof(float));
+    std::vector<float> tv(N, 0.5f);
+    targ.upload(ctx.mtl_device(), tv.data(), N * sizeof(float));
+    const LossConfig lc{0.8f, 0.2f, 0.0f, 1e-4f, 9e-4f, false};
+
+    auto run_one = [&](bool sliced, uint32_t cap, std::vector<float>& img, std::vector<float>& g) {
+        MetalRasterizer rast(ctx);
+        rast.set_tile_slicing(sliced);
+        if (cap > 0u) rast.set_slice_cap_for_test(cap);
+        rast.upload_gaussians(gs);
+        MetalTrainer tr(ctx, rast);
+        MetalBuffer dL = ctx.make_buffer(N * sizeof(float));
+        MetalBuffer pg = ctx.make_buffer(size_t(P) * IGS_PROJ_GRAD_FIELDS * sizeof(float));
+        rast.forward_training(cam, W, H, {0,0,0}, 1.0f, tr.pred_buf());
+        tr.compute_loss(tr.pred_buf(), targ, W, H, lc, dL);
+        void* cb = ctx.begin_command_buffer();
+        void* enc = ctx.begin_compute_encoder(cb);
+        rast.encode_backward_render(enc, W, H, {0,0,0}, dL, pg, false);
+        MetalContext::end_compute_encoder(enc);
+        MetalContext::commit_and_wait(cb);
+        img.assign(tr.pred_buf().data_as<float>(), tr.pred_buf().data_as<float>() + N);
+        g.assign(pg.data_as<float>(), pg.data_as<float>() + size_t(P) * IGS_PROJ_GRAD_FIELDS);
+    };
+
+    std::vector<float> ir, gr, io, go;
+    run_one(false, 0u, ir, gr);
+    // Tiny cap (5 slices) forces straddling overflow across multiple >512-splat tiles.
+    run_one(true,  5u, io, go);
+    float max_i = 0.0f;
+    for (size_t i = 0; i < N; ++i) max_i = std::max(max_i, std::fabs(io[i] - ir[i]));
+    double dot = 0.0, n1 = 0.0, n2 = 0.0;
+    for (size_t i = 0; i < gr.size(); ++i) {
+        check(std::isfinite(go[i]), "Overflow straddle produced non-finite gradient");
+        dot += double(go[i]) * double(gr[i]);
+        n1 += double(go[i]) * double(go[i]);
+        n2 += double(gr[i]) * double(gr[i]);
+    }
+    const double cos_sim = dot / std::max(1e-24, std::sqrt(n1 * n2));
+    std::printf("  cap=5 overflow max_img_err=%.2e  grad_cos=%.6f\n", max_i, cos_sim);
+    check(max_i < 1e-4f && cos_sim > 0.9999, "Overflow straddle parity failed");
+}
+
 }  // namespace
 
 int main() {
@@ -209,6 +281,7 @@ int main() {
         std::printf("=== Wave 16 Tests (%s) ===\n", ctx.device_name().c_str());
         test_slice_fwd_bwd_parity(ctx);
         test_sliced_mixed_short_and_long(ctx);
+        test_slice_cap_overflow_straddle(ctx);
         std::printf("ALL WAVE 16 TESTS PASSED\n");
         return 0;
     } catch (const std::exception& e) {

@@ -247,9 +247,10 @@ kernel void build_tile_slices(
     device const TileRange* ranges         [[buffer(0)]],
     device TileRange* tile_slice_ranges    [[buffer(1)]],
     device TileSlice* slices               [[buffer(2)]],
-    device atomic_uint* slice_counter      [[buffer(3)]],
-    device atomic_uint* slice_overflow     [[buffer(4)]],
-    constant SliceBuildUniforms& u         [[buffer(5)]],
+    device uint32_t* slice_active          [[buffer(3)]],
+    device atomic_uint* slice_counter      [[buffer(4)]],
+    device atomic_uint* slice_overflow     [[buffer(5)]],
+    constant SliceBuildUniforms& u         [[buffer(6)]],
     uint tile_id                           [[thread_position_in_grid]])
 {
     if (tile_id >= u.num_tiles) return;
@@ -264,6 +265,13 @@ kernel void build_tile_slices(
     if (base + count > u.slice_cap) {
         atomic_store_explicit(slice_overflow, 1u, memory_order_relaxed);
         tile_slice_ranges[tile_id] = {0u, 0u};
+        // Explicitly invalidate any in-bounds slots reserved by this rejected allocation
+        // so indirect dispatch never executes stale descriptors or active flags.
+        const uint32_t cap_end = min(base + count, u.slice_cap);
+        for (uint32_t s = base; s < cap_end; ++s) {
+            slices[s] = {0u, 0u, 0u, 0u};
+            slice_active[s] = 0u;
+        }
         return;
     }
     tile_slice_ranges[tile_id] = {base, base + count};

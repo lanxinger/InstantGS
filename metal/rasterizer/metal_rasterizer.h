@@ -298,6 +298,10 @@ public:
     // Wave 16: Gossamer-inspired parallel tile-list slicing for straggler tiles (> 512 splats).
     void set_tile_slicing(bool enabled) { tile_slicing_ = enabled; }
     bool tile_slicing() const { return tile_slicing_; }
+    void set_slice_cap_for_test(uint32_t cap) {
+        slice_cap_ = 0u;
+        slice_cap_override_ = cap;
+    }
     const MetalBuffer& projected_normals_buf() const { return projected_normals_; }
     const MetalBuffer& normal_meta_buf() const { return normal_meta_; }
     const MetalBuffer& dist_meta_buf() const { return dist_meta_; }
@@ -525,6 +529,7 @@ private:
     bool last_fwd_used_slices_ = false;
     const MetalBuffer* last_fwd_out_chw_ = nullptr;
     uint32_t slice_cap_ = 0;
+    uint32_t slice_cap_override_ = 0;
     MetalBuffer tile_slice_ranges_;
     MetalBuffer tile_slices_;
     MetalBuffer slice_states_;
