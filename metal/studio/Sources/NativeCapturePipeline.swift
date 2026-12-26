@@ -1168,9 +1168,10 @@ enum NativeCapturePipeline {
         var minDistByName: [String: Double] = [:]
         var usedVisionPairs = false
         onProgress?("matching", 0, 1)
-        if matcher == "auto" && !ordered && nFrames > 32 {
+        let wantDesktopVision = (matcher == "vision-pairs" && nFrames >= 3) || (matcher == "auto" && !ordered && nFrames > 32)
+        if wantDesktopVision {
             let urls = NativeCoreMLRunner.discoverImages(in: imgDir).map { $0.url }
-            if urls.count > 32 {
+            if urls.count >= 3 && (matcher == "vision-pairs" || urls.count > 32) {
                 do {
                     onStatus("Computing Apple Vision top-24 pair retrieval…")
                     let vis = try NativeCoreMLRunner.computeVisionTopKPairs(

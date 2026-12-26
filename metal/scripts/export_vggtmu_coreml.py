@@ -257,8 +257,11 @@ def main() -> int:
     ap.add_argument("--weights", type=str, default=None)
     ap.add_argument("--precision", choices=("fp16", "fp32"), default="fp16")
     ap.add_argument("--max-views", type=int, default=100)
-    ap.add_argument("--res", type=int, default=256)
+    ap.add_argument("--res", type=int, default=256, help="Long side resolution (fixed at 256 to match 192-patch trunk)")
     args = ap.parse_args()
+
+    if args.res != 256:
+        ap.error("--res currently supports only 256 (matching the 192-patch VGGTMu_Trunk and Swift runner).")
 
     from vggtmu import VGGTMu
 
