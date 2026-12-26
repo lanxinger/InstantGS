@@ -4,6 +4,7 @@
 #include <compression.h>
 
 #include "metal/cli/colmap_loader.h"
+#include "metal/cli/heic_capture.h"
 
 #include <algorithm>
 #include <cctype>
@@ -826,14 +827,81 @@ void decode_depth_lzfse_f32(
     }
 }
 
+void decode_depth_bin_f32(
+    const std::string& path,
+    const std::string& conf_path,
+    uint32_t expected_w, uint32_t expected_h,
+    float override_scale,
+    uint32_t& out_w, uint32_t& out_h, std::vector<float>& out_f32) {
+    if (expected_w == 0u || expected_h == 0u) {
+        throw std::runtime_error("ARQuickScan .bin depth missing dimensions for: " + path);
+    }
+    const size_t n = size_t(expected_w) * expected_h;
+    const size_t expected_bytes = n * sizeof(float);
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("Failed to open .bin depth file: " + path);
+    std::vector<float> raw(n);
+    if (!f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(expected_bytes))) {
+        throw std::runtime_error("Truncated .bin depth file: " + path);
+    }
+    std::vector<uint8_t> conf;
+    bool has_conf = false;
+    if (!conf_path.empty() && fs::is_regular_file(conf_path)) {
+        std::ifstream cf(conf_path, std::ios::binary);
+        conf.resize(n);
+        if (cf && cf.read(reinterpret_cast<char*>(conf.data()), static_cast<std::streamsize>(n))) {
+            has_conf = true;
+        } else {
+            conf.clear();
+        }
+    }
+    uint8_t min_conf = 2u;
+    if (has_conf) {
+        size_t valid_any = 0, valid_hi = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::isfinite(raw[i]) && raw[i] >= 0.05f && raw[i] <= 10.0f) {
+                ++valid_any;
+                if (conf[i] >= 2u) ++valid_hi;
+            }
+        }
+        // Fallback to conf >= 1 if < 5% of valid pixels are high confidence.
+        if (valid_any > 0u && double(valid_hi) < 0.05 * double(valid_any)) {
+            min_conf = 1u;
+        }
+    }
+    out_w = expected_w;
+    out_h = expected_h;
+    out_f32.resize(n);
+    const float inv_scale = (override_scale > 0.0f) ? (1.0f / override_scale) : 1.0f;
+    for (size_t i = 0; i < n; ++i) {
+        float v = raw[i];
+        if (!std::isfinite(v) || v < 0.05f || v > 10.0f || (has_conf && conf[i] < min_conf)) {
+            out_f32[i] = 0.0f;
+        } else {
+            out_f32[i] = sanitize_depth(v * inv_scale);
+        }
+    }
+}
+
 void decode_depth_raw_f32(
     const std::string& path,
     float override_scale, float json_unit_scale, float json_depth_scale,
     uint32_t& out_w, uint32_t& out_h, std::vector<float>& out_f32,
-    uint32_t raw_depth_w = 0u, uint32_t raw_depth_h = 0u) {
+    uint32_t raw_depth_w = 0u, uint32_t raw_depth_h = 0u,
+    const std::string& depth_conf_path = "") {
     const std::string ext = to_lower(fs::path(path).extension().string());
     if (ext == ".depth") {
         decode_depth_lzfse_f32(path, raw_depth_w, raw_depth_h, override_scale, out_w, out_h, out_f32);
+    } else if (ext == ".bin") {
+        decode_depth_bin_f32(path, depth_conf_path, raw_depth_w, raw_depth_h, override_scale, out_w, out_h, out_f32);
+    } else if (ext == ".heic" || ext == ".heif") {
+        if (!extract_heic_depth_f32(path, /*apply_exif_orientation=*/false, out_w, out_h, out_f32)) {
+            throw std::runtime_error("Failed to extract embedded HEIC depth from: " + path);
+        }
+        if (override_scale > 0.0f) {
+            const float inv = 1.0f / override_scale;
+            for (float& v : out_f32) v = sanitize_depth(v * inv);
+        }
     } else if (ext == ".npy") {
         decode_depth_npy(path, override_scale, json_unit_scale, json_depth_scale, out_w, out_h, out_f32);
     } else if (ext == ".pfm") {
@@ -1013,7 +1081,8 @@ void decode_and_align_depth(
     MetalBuffer& out_depth,
     bool& out_has_depth,
     uint32_t raw_depth_w = 0u,
-    uint32_t raw_depth_h = 0u) {
+    uint32_t raw_depth_h = 0u,
+    const std::string& depth_conf_path = "") {
     if (depth_path.empty()) {
         out_depth = MetalBuffer{};
         out_has_depth = false;
@@ -1022,7 +1091,7 @@ void decode_and_align_depth(
     uint32_t dw_raw = 0u, dh_raw = 0u;
     std::vector<float> raw_d, res_d, final_d;
     decode_depth_raw_f32(depth_path, override_scale, json_unit_scale, json_depth_scale,
-                         dw_raw, dh_raw, raw_d, raw_depth_w, raw_depth_h);
+                         dw_raw, dh_raw, raw_d, raw_depth_w, raw_depth_h, depth_conf_path);
     resample_depth_f32(raw_d.data(), dw_raw, dh_raw, W, H, res_d);
     if (needs_undistort) {
         const double sx = double(W) / double(std::max(1u, raw_w));
@@ -1719,6 +1788,92 @@ fs::path resolve_depths_dir(const fs::path& root, const SceneLoadOptions& opts) 
     return fs::is_directory(auto_dir) ? auto_dir : fs::path{};
 }
 
+bool load_gravity_map(
+    const fs::path& root,
+    std::unordered_map<std::string, std::array<double, 3>>& out_by_name,
+    std::array<double, 3>& out_world_g) {
+    out_by_name.clear();
+    out_world_g = {0.0, 1.0, 0.0};
+    const fs::path gpath = root / "gravity.json";
+    if (!fs::is_regular_file(gpath)) return false;
+    @autoreleasepool {
+        NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:gpath.c_str()]];
+        if (!data) return false;
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![obj isKindOfClass:[NSDictionary class]]) return false;
+        NSDictionary* root_dict = (NSDictionary*)obj;
+        id wg = root_dict[@"world_gravity"];
+        if ([wg isKindOfClass:[NSArray class]] && [wg count] >= 3) {
+            double gx = [wg[0] doubleValue], gy = [wg[1] doubleValue], gz = [wg[2] doubleValue];
+            double n = std::sqrt(gx * gx + gy * gy + gz * gz);
+            if (std::isfinite(n) && n > 1.0e-6) {
+                out_world_g = {gx / n, gy / n, gz / n};
+            }
+        }
+        id views = root_dict[@"views"];
+        if ([views isKindOfClass:[NSDictionary class]]) {
+            for (id k in (NSDictionary*)views) {
+                if (![k isKindOfClass:[NSString class]]) continue;
+                id vec = views[k];
+                if (![vec isKindOfClass:[NSArray class]] || [vec count] < 3) continue;
+                double gx = [vec[0] doubleValue], gy = [vec[1] doubleValue], gz = [vec[2] doubleValue];
+                double n = std::sqrt(gx * gx + gy * gy + gz * gz);
+                if (!std::isfinite(n) || n < 1.0e-6) continue;
+                const std::string key = [(NSString*)k UTF8String];
+                const std::array<double, 3> g{gx / n, gy / n, gz / n};
+                out_by_name[key] = g;
+                out_by_name[to_lower(key)] = g;
+                const std::string stem = fs::path(key).stem().string();
+                if (!stem.empty()) {
+                    out_by_name.emplace(stem, g);
+                    out_by_name.emplace(to_lower(stem), g);
+                }
+            }
+        }
+        return !out_by_name.empty();
+    }
+}
+
+void populate_view_heic_and_gravity(
+    ColmapView& v,
+    ColmapScene& scene,
+    const SceneLoadOptions& opts,
+    const std::unordered_map<std::string, std::array<double, 3>>& gravity_map) {
+    const std::string img_ext = to_lower(fs::path(v.image_path).extension().string());
+    const bool is_heic = (img_ext == ".heic" || img_ext == ".heif");
+    bool probed = false;
+    HeicCaptureMeta hmeta{};
+    if (v.depth_path.empty() && opts.depths_dir != "none" && is_heic) {
+        hmeta = probe_heic_capture(v.image_path);
+        probed = true;
+        if (hmeta.has_depth) {
+            v.depth_path = v.image_path;
+            v.depth_is_metric = hmeta.depth_is_metric;
+        }
+    }
+    if (!gravity_map.empty()) {
+        auto it = gravity_map.find(v.name);
+        if (it == gravity_map.end()) it = gravity_map.find(to_lower(v.name));
+        if (it == gravity_map.end()) it = gravity_map.find(v.stem);
+        if (it == gravity_map.end()) it = gravity_map.find(to_lower(v.stem));
+        if (it != gravity_map.end()) {
+            v.has_gravity = true;
+            v.gravity_cam = it->second;
+            ++scene.gravity_view_count;
+            return;
+        }
+    }
+    if (is_heic || fs::is_regular_file(fs::path(v.image_path).parent_path() / (v.stem + "_gravity.TXT")) ||
+        fs::is_regular_file(fs::path(v.image_path).parent_path() / (v.stem + "_gravity.txt"))) {
+        if (!probed) hmeta = probe_heic_capture(v.image_path);
+        if (hmeta.has_gravity) {
+            v.has_gravity = true;
+            v.gravity_cam = hmeta.gravity_cam;
+            ++scene.gravity_view_count;
+        }
+    }
+}
+
 ColmapScene load_colmap_impl(
     MetalContext& ctx,
     const std::string& source_path,
@@ -1754,6 +1909,8 @@ ColmapScene load_colmap_impl(
 
     ColmapScene scene;
     scene.dataset_type = "COLMAP";
+    std::unordered_map<std::string, std::array<double, 3>> gravity_map;
+    load_gravity_map(root, gravity_map, scene.world_gravity);
     const fs::path p3d_bin = fs::path(sparse) / "points3D.bin";
     const fs::path p3d_txt = fs::path(sparse) / "points3D.txt";
     const fs::path p3d_ply = fs::path(sparse) / "points3D.ply";
@@ -1833,6 +1990,7 @@ ColmapScene load_colmap_impl(
                 else v.mask_path = resolve_mask_path(masks_folder, im.name);
             }
             v.depth_path = resolve_depth_path(depths_folder, im.name);
+            populate_view_heic_and_gravity(v, scene, opts, gravity_map);
             v.depth_scale = opts.depth_scale;
             v.dist_model_id = rc.model_id;
             v.needs_undistort = do_undistort;
@@ -1860,7 +2018,10 @@ ColmapScene load_colmap_impl(
                                        v.depth_f32, v.has_depth);
             }
             if (v.has_mask) ++scene.masked_view_count;
-            if (v.has_depth) ++scene.depth_view_count;
+            if (v.has_depth) {
+                ++scene.depth_view_count;
+                if (v.depth_is_metric) scene.has_metric_depth = true;
+            }
             if (v.needs_undistort) ++scene.undistorted_view_count;
 
             v.fx = raw_fx * (double(v.width) / double(rc.width));
@@ -2269,6 +2430,8 @@ ColmapScene load_transforms_impl(
         : std::unordered_map<std::string, std::string>{};
     ColmapScene scene;
     scene.dataset_type = "transforms.json";
+    std::unordered_map<std::string, std::array<double, 3>> gravity_map;
+    load_gravity_map(root, gravity_map, scene.world_gravity);
     std::string ply_file;
     std::set<std::string> seen_paths;
     std::set<std::string> used_stems;
@@ -2293,6 +2456,50 @@ ColmapScene load_transforms_impl(
     }
 
     finalize_scene_extent(scene, std::move(train_views), std::move(test_views));
+    auto attach_tf_meta = [&](ColmapView& v) {
+        if (!v.has_depth && opts.depths_dir != "none") {
+            const std::string ext = to_lower(fs::path(v.image_path).extension().string());
+            if (ext == ".heic" || ext == ".heif") {
+                const auto hmeta = probe_heic_capture(v.image_path);
+                if (hmeta.has_depth) {
+                    v.depth_path = v.image_path;
+                    v.depth_is_metric = hmeta.depth_is_metric;
+                    decode_and_align_depth(ctx, v.depth_path, v.depth_scale, v.json_depth_unit_scale, v.json_depth_scale,
+                                           v.width, v.height, v.needs_undistort, v.dist_model_id,
+                                           v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
+                                           v.has_mask ? v.mask_chw.data_as<uint8_t>() : nullptr,
+                                           v.depth_f32, v.has_depth);
+                    if (v.has_depth) {
+                        ++scene.depth_view_count;
+                        if (v.depth_is_metric) scene.has_metric_depth = true;
+                    }
+                }
+            }
+        }
+        if (!gravity_map.empty()) {
+            auto it = gravity_map.find(v.name);
+            if (it == gravity_map.end()) it = gravity_map.find(to_lower(v.name));
+            if (it == gravity_map.end()) it = gravity_map.find(v.stem);
+            if (it == gravity_map.end()) it = gravity_map.find(to_lower(v.stem));
+            if (it != gravity_map.end()) {
+                v.has_gravity = true;
+                v.gravity_cam = it->second;
+                ++scene.gravity_view_count;
+            }
+        } else {
+            const std::string ext = to_lower(fs::path(v.image_path).extension().string());
+            if (ext == ".heic" || ext == ".heif") {
+                const auto hmeta = probe_heic_capture(v.image_path);
+                if (hmeta.has_gravity) {
+                    v.has_gravity = true;
+                    v.gravity_cam = hmeta.gravity_cam;
+                    ++scene.gravity_view_count;
+                }
+            }
+        }
+    };
+    for (auto& v : scene.train_views) attach_tf_meta(v);
+    for (auto& v : scene.test_views) attach_tf_meta(v);
 
     if (!ply_file.empty() && fs::is_regular_file(ply_file)) {
         read_points3d_ply(ply_file, scene.points_xyz, scene.points_rgb);
@@ -2535,7 +2742,10 @@ ColmapScene load_polycam_keyframes_impl(
                                        v.depth_f32, v.has_depth);
             }
             if (v.has_mask) ++scene.masked_view_count;
-            if (v.has_depth) ++scene.depth_view_count;
+            if (v.has_depth) {
+                ++scene.depth_view_count;
+                if (v.depth_is_metric) scene.has_metric_depth = true;
+            }
             if (v.needs_undistort) ++scene.undistorted_view_count;
 
             v.fx = fx * (double(v.width) / double(raw_w));
@@ -2746,6 +2956,202 @@ ColmapScene load_record3d_impl(
     return scene;
 }
 
+ColmapScene load_arquickscan_impl(
+    MetalContext& ctx,
+    const fs::path& root_or_json,
+    const SceneLoadOptions& opts) {
+    const fs::path root = fs::is_directory(root_or_json) ? root_or_json : root_or_json.parent_path();
+    const fs::path manifest_path = fs::is_regular_file(root_or_json) ? root_or_json : (root / "ARQuickScan.json");
+    if (!fs::is_regular_file(manifest_path)) {
+        throw std::runtime_error("ARQuickScan.json not found at: " + manifest_path.string());
+    }
+    const fs::path masks_folder = resolve_masks_dir(root, opts);
+    const fs::path explicit_depths = (!opts.depths_dir.empty()) ? resolve_depths_dir(root, opts) : fs::path{};
+    const auto manifest_mask_map = (opts.masks_dir != "none")
+        ? load_manifest_path_map(masks_folder, ".birefnet_cache_manifest.json", "mask_map")
+        : std::unordered_map<std::string, std::string>{};
+
+    ColmapScene scene;
+    scene.dataset_type = "PlinthQuickScan";
+    // ARKit world +Y is up, so gravity is (0, -1, 0) in ARKit world coordinates.
+    scene.world_gravity = {0.0, -1.0, 0.0};
+    std::vector<ColmapView> train_views, test_views;
+
+    @autoreleasepool {
+        NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:manifest_path.c_str()]];
+        if (!data) throw std::runtime_error("Failed to read ARQuickScan.json: " + manifest_path.string());
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![obj isKindOfClass:[NSDictionary class]]) {
+            throw std::runtime_error("Invalid ARQuickScan.json: " + manifest_path.string());
+        }
+        NSDictionary* manifest = (NSDictionary*)obj;
+        id frames_obj = manifest[@"frames"];
+        if (![frames_obj isKindOfClass:[NSArray class]] || [frames_obj count] == 0) {
+            throw std::runtime_error("ARQuickScan.json missing non-empty 'frames' array");
+        }
+        NSArray* frames = (NSArray*)frames_obj;
+
+        for (NSUInteger i = 0; i < [frames count]; ++i) {
+            @autoreleasepool {
+                id f_obj = frames[i];
+                if (![f_obj isKindOfClass:[NSDictionary class]]) continue;
+                NSDictionary* fd = (NSDictionary*)f_obj;
+
+                const std::string img_name = json_str(fd, @"imageFilename");
+                if (img_name.empty()) continue;
+                const fs::path img_path = root / img_name;
+                if (!fs::is_regular_file(img_path)) continue;
+
+                const uint32_t raw_w = static_cast<uint32_t>(json_num(fd, @"imageWidth", 0.0));
+                const uint32_t raw_h = static_cast<uint32_t>(json_num(fd, @"imageHeight", 0.0));
+                const uint32_t dw = static_cast<uint32_t>(json_num(fd, @"depthWidth", 0.0));
+                const uint32_t dh = static_cast<uint32_t>(json_num(fd, @"depthHeight", 0.0));
+
+                id k_obj = fd[@"intrinsics"];
+                id t_obj = fd[@"cameraTransform"];
+                if (![k_obj isKindOfClass:[NSArray class]] || [k_obj count] < 9 ||
+                    ![t_obj isKindOfClass:[NSArray class]] || [t_obj count] < 16) {
+                    continue;
+                }
+                NSArray* k_arr = (NSArray*)k_obj;
+                NSArray* t_arr = (NSArray*)t_obj;
+                // Column-major 3x3 intrinsics.
+                const double fx = [k_arr[0] doubleValue];
+                const double fy = [k_arr[4] doubleValue];
+                const double cx = [k_arr[6] doubleValue];
+                const double cy = [k_arr[7] doubleValue];
+                if (raw_w == 0u || raw_h == 0u || !(fx > 1.0) || !(fy > 1.0)) continue;
+
+                // Column-major 4x4 ARKit camera-to-world (OpenGL convention).
+                double R_gl[3][3] = {};
+                for (int c = 0; c < 3; ++c) {
+                    for (int r = 0; r < 3; ++r) {
+                        R_gl[r][c] = [t_arr[c * 4 + r] doubleValue];
+                    }
+                }
+                const double pos[3] = {
+                    [t_arr[12] doubleValue],
+                    [t_arr[13] doubleValue],
+                    [t_arr[14] doubleValue],
+                };
+                // Negate columns 1 (up) and 2 (back) to convert OpenGL c2w -> OpenCV c2w.
+                const double R_c2w[3][3] = {
+                    {R_gl[0][0], -R_gl[0][1], -R_gl[0][2]},
+                    {R_gl[1][0], -R_gl[1][1], -R_gl[1][2]},
+                    {R_gl[2][0], -R_gl[2][1], -R_gl[2][2]},
+                };
+                double Rwc[3][3] = {};
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        Rwc[r][c] = R_c2w[c][r];
+                const double twc[3] = {
+                    -(Rwc[0][0] * pos[0] + Rwc[0][1] * pos[1] + Rwc[0][2] * pos[2]),
+                    -(Rwc[1][0] * pos[0] + Rwc[1][1] * pos[1] + Rwc[1][2] * pos[2]),
+                    -(Rwc[2][0] * pos[0] + Rwc[2][1] * pos[1] + Rwc[2][2] * pos[2]),
+                };
+
+                uint32_t req_w = raw_w, req_h = raw_h;
+                compute_target_dims(raw_w, raw_h, opts.resolution, false, req_w, req_h);
+                const bool needs_remap = !opts.native_principal_point && has_offcenter_principal_point(raw_w, raw_h, cx, cy);
+                const bool do_undistort = opts.undistort && needs_remap;
+
+                ColmapView v;
+                v.id = static_cast<int>(train_views.size() + test_views.size());
+                v.name = img_name;
+                v.stem = fs::path(img_name).stem().string();
+                v.image_path = img_path.string();
+                if (opts.masks_dir != "none") {
+                    const std::string canon_img = fs::weakly_canonical(v.image_path).string();
+                    auto mit = manifest_mask_map.find(canon_img);
+                    if (mit != manifest_mask_map.end()) v.mask_path = mit->second;
+                    else v.mask_path = resolve_mask_path(masks_folder, v.name);
+                }
+                if (opts.depths_dir != "none") {
+                    if (!explicit_depths.empty()) {
+                        v.depth_path = resolve_depth_path(explicit_depths, v.name);
+                    } else {
+                        const std::string sm_dep = json_str(fd, @"smoothedDepthFilename");
+                        const std::string sm_conf = json_str(fd, @"smoothedConfidenceFilename");
+                        const std::string raw_dep = json_str(fd, @"depthFilename");
+                        const std::string raw_conf = json_str(fd, @"confidenceFilename");
+                        if (!sm_dep.empty() && !sm_conf.empty() &&
+                            fs::is_regular_file(root / sm_dep) && fs::is_regular_file(root / sm_conf)) {
+                            v.depth_path = (root / sm_dep).string();
+                            v.depth_conf_path = (root / sm_conf).string();
+                            v.raw_depth_w = dw;
+                            v.raw_depth_h = dh;
+                            v.depth_is_metric = true;
+                        } else if (!raw_dep.empty() && fs::is_regular_file(root / raw_dep)) {
+                            v.depth_path = (root / raw_dep).string();
+                            if (!raw_conf.empty() && fs::is_regular_file(root / raw_conf)) {
+                                v.depth_conf_path = (root / raw_conf).string();
+                            }
+                            v.raw_depth_w = dw;
+                            v.raw_depth_h = dh;
+                            v.depth_is_metric = true;
+                        }
+                    }
+                }
+                v.depth_scale = opts.depth_scale;
+                v.dist_model_id = 1;
+                v.needs_undistort = do_undistort;
+                v.use_alpha_mask = opts.alpha_masks;
+                v.invert_mask = opts.invert_masks;
+                v.raw_width = raw_w;
+                v.raw_height = raw_h;
+                v.raw_fx = fx;
+                v.raw_fy = fy;
+                v.raw_cx = cx;
+                v.raw_cy = cy;
+
+                // Gravity in OpenCV camera frame: g_cam = R_w2c * (0, -1, 0).
+                v.gravity_cam = {-Rwc[0][1], -Rwc[1][1], -Rwc[2][1]};
+                v.has_gravity = true;
+                ++scene.gravity_view_count;
+
+                decode_raw_view(ctx, v.image_path, v.mask_path, req_w, req_h,
+                                false, v.use_alpha_mask, v.invert_mask,
+                                v.needs_undistort, v.dist_model_id,
+                                v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
+                                v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels);
+                if (!v.depth_path.empty()) {
+                    decode_and_align_depth(ctx, v.depth_path, v.depth_scale, v.json_depth_unit_scale, v.json_depth_scale,
+                                           v.width, v.height, v.needs_undistort, v.dist_model_id,
+                                           v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
+                                           v.has_mask ? v.mask_chw.data_as<uint8_t>() : nullptr,
+                                           v.depth_f32, v.has_depth, v.raw_depth_w, v.raw_depth_h, v.depth_conf_path);
+                }
+                if (v.has_mask) ++scene.masked_view_count;
+                if (v.has_depth) {
+                    ++scene.depth_view_count;
+                    if (v.depth_is_metric) scene.has_metric_depth = true;
+                }
+                if (v.needs_undistort) ++scene.undistorted_view_count;
+
+                v.fx = fx * (double(v.width) / double(raw_w));
+                v.fy = fy * (double(v.height) / double(raw_h));
+                write_viewmatrix_from_Rwc_t(Rwc, twc, v);
+                if (!v.needs_undistort && opts.native_principal_point && raw_w > 0u && raw_h > 0u) {
+                    v.camera.cx_offset_frac = static_cast<float>((cx - 0.5 * double(raw_w - 1u)) / double(raw_w));
+                    v.camera.cy_offset_frac = static_cast<float>((cy - 0.5 * double(raw_h - 1u)) / double(raw_h));
+                }
+
+                const bool is_test = opts.eval_split && (v.id % 8 == 0);
+                build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb);
+                if (is_test) test_views.push_back(std::move(v));
+                else train_views.push_back(std::move(v));
+            }
+        }
+    }
+
+    if (train_views.empty()) {
+        throw std::runtime_error("No usable frames found in ARQuickScan.json: " + manifest_path.string());
+    }
+    finalize_scene_extent(scene, std::move(train_views), std::move(test_views));
+    init_points_from_depth_or_random(scene);
+    return scene;
+}
+
 }  // namespace
 
 void decode_view_full_res(
@@ -2772,7 +3178,7 @@ void decode_view_full_res(
                                    w, h, v.needs_undistort, v.dist_model_id,
                                    v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
                                    has_mask ? out_mask.data_as<uint8_t>() : nullptr,
-                                   *out_depth, has_depth, v.raw_depth_w, v.raw_depth_h);
+                                   *out_depth, has_depth, v.raw_depth_w, v.raw_depth_h, v.depth_conf_path);
         } else {
             *out_depth = MetalBuffer{};
         }
@@ -2846,9 +3252,15 @@ ColmapScene load_scene(
     const SceneLoadOptions& opts) {
     const fs::path p(source_path);
     if (fs::is_regular_file(p) && to_lower(p.extension().string()) == ".json") {
+        if (to_lower(p.filename().string()) == "arquickscan.json") {
+            return load_arquickscan_impl(ctx, p, opts);
+        }
         return load_transforms_impl(ctx, p, opts);
     }
 
+    if (fs::is_regular_file(p / "ARQuickScan.json")) {
+        return load_arquickscan_impl(ctx, p, opts);
+    }
     std::string sparse_dir;
     bool is_binary = true;
     if (has_sparse_colmap(p, sparse_dir, is_binary)) {

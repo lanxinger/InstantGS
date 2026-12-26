@@ -222,6 +222,33 @@ def extract_sharp_video_frames(video_path: Path, out_dir: Path, fps: float = 2.0
     return work_dir
 
 
+def find_heic_extract_binary(explicit: Optional[str] = None) -> Optional[Path]:
+    if explicit:
+        p = Path(explicit)
+        if p.is_file():
+            return p
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    candidates = [
+        repo_root / "build" / "instantgs-heic-extract",
+        repo_root / "build" / "InstantGSStudio.app" / "Contents" / "MacOS" / "instantgs-heic-extract",
+        Path.cwd() / "build" / "instantgs-heic-extract",
+        Path(__file__).resolve().parent / "instantgs-heic-extract",
+        Path(__file__).resolve().parent.parent / "MacOS" / "instantgs-heic-extract",
+    ]
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return c
+    found = shutil.which("instantgs-heic-extract")
+    if found:
+        return Path(found)
+    return None
+
+
+def _is_plinth_sidecar_depth(name: str) -> bool:
+    low = name.lower()
+    return low.endswith("_depth.tif") or low.endswith("_depth.tiff")
+
+
 def discover_unposed_images(src: Path) -> list[Path]:
     """Lists unposed photo files in src/images (if present) or directly in src."""
     search_dir = (src / "images") if (src / "images").is_dir() else src
@@ -229,7 +256,10 @@ def discover_unposed_images(src: Path) -> list[Path]:
         return []
     out = [
         p for p in sorted(search_dir.iterdir(), key=lambda x: x.name)
-        if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in IMAGE_EXTENSIONS
+        if p.is_file()
+        and not p.name.startswith(".")
+        and not _is_plinth_sidecar_depth(p.name)
+        and p.suffix.lower() in IMAGE_EXTENSIONS
     ]
     return out
 
@@ -269,15 +299,27 @@ def prepare_unposed_images(
 
     work_dir = out_dir / "sfm_work"
     img_dir = work_dir / "images"
+    dep_dir = work_dir / "depths"
     if work_dir.exists():
         shutil.rmtree(work_dir)
     img_dir.mkdir(parents=True, exist_ok=True)
 
     # First stage/convert so sharpness scoring works even for HEIC/HEIF.
     # Enforce unique lowercased stems across all extensions so COLMAP loader and
-    # neural depth maps (<stem>.npy) never collide for mixed-format inputs (e.g. frame.jpg + frame.png).
+    # neural/Plinth depth maps (<stem>.npy) never collide for mixed-format inputs.
+    heic_extract = find_heic_extract_binary()
+    search_dir = (src / "images") if (src / "images").is_dir() else src
+    has_heic_or_sidecar = any(p.suffix.lower() in {".heic", ".heif"} for p in imgs)
+    if not has_heic_or_sidecar and search_dir.is_dir():
+        for sp in search_dir.iterdir():
+            low = sp.name.lower()
+            if _is_plinth_sidecar_depth(low) or low.endswith("_gravity.txt"):
+                has_heic_or_sidecar = True
+                break
+
     staged: list[Path] = []
     used_stems: set[str] = set()
+    batch_entries: list[dict[str, object]] = []
     for idx, p in enumerate(imgs):
         ext = p.suffix.lower()
         stem = p.stem
@@ -291,7 +333,22 @@ def prepare_unposed_images(
                 suffix_n += 1
         used_stems.add(cand_stem.lower())
         dst = img_dir / f"{cand_stem}{target_ext}"
-        if ext in {".jpg", ".jpeg", ".png"}:
+        if heic_extract and has_heic_or_sidecar:
+            dep_dir.mkdir(parents=True, exist_ok=True)
+            skip_img = ext in {".jpg", ".jpeg", ".png"}
+            if skip_img:
+                try:
+                    os.symlink(p.resolve(), dst)
+                except OSError:
+                    shutil.copy2(p, dst)
+            batch_entries.append({
+                "src": str(p.resolve()),
+                "dst_image": str(dst),
+                "dst_depth": str(dep_dir / f"{cand_stem}.npy"),
+                "stem": cand_stem,
+                "skip_image_write": skip_img,
+            })
+        elif ext in {".jpg", ".jpeg", ".png"}:
             try:
                 os.symlink(p.resolve(), dst)
             except OSError:
@@ -299,6 +356,32 @@ def prepare_unposed_images(
         else:
             _convert_image_to_jpeg(p, dst)
         staged.append(dst)
+
+    if batch_entries and heic_extract:
+        manifest_path = work_dir / "_heic_manifest.json"
+        meta_out = work_dir / "plinth_meta.json"
+        manifest_path.write_text(json.dumps(batch_entries))
+        try:
+            subprocess.check_call([
+                str(heic_extract),
+                "--batch-manifest", str(manifest_path),
+                "--out-meta", str(meta_out),
+            ])
+        finally:
+            manifest_path.unlink(missing_ok=True)
+        if dep_dir.is_dir() and not any(dep_dir.glob("*.npy")):
+            shutil.rmtree(dep_dir, ignore_errors=True)
+        if meta_out.is_file():
+            try:
+                pm = json.loads(meta_out.read_text())
+                if pm.get("has_depth") or pm.get("has_gravity"):
+                    print(
+                        f"[capture_to_splat] Extracted Plinth HEIC metadata: "
+                        f"{pm.get('depth_count', 0)} depth ({pm.get('metric_depth_count', 0)} metric), "
+                        f"{pm.get('gravity_count', 0)} gravity"
+                    )
+            except Exception:
+                pass
 
     if blur_filter and len(staged) > 4:
         scores = [frame_sharpness_laplacian(p) for p in staged]
@@ -316,6 +399,7 @@ def prepare_unposed_images(
         for p in staged:
             if p not in keep_set:
                 p.unlink(missing_ok=True)
+                (dep_dir / f"{p.stem}.npy").unlink(missing_ok=True)
                 dropped += 1
         staged = [p for p in staged if p in keep_set]
         if dropped > 0:
@@ -334,6 +418,7 @@ def prepare_unposed_images(
         for p in staged:
             if p not in keep_set:
                 p.unlink(missing_ok=True)
+                (dep_dir / f"{p.stem}.npy").unlink(missing_ok=True)
         staged = selected
 
     print(f"[capture_to_splat] Staged {len(staged)} unposed images -> {img_dir}")
@@ -472,6 +557,425 @@ def run_colmap_sfm(work_dir: Path, n_frames: int) -> Path:
     return wdir
 
 
+def _mat3_to_quat_wxyz(R: list[list[float]]) -> tuple[float, float, float, float]:
+    """Converts a 3x3 rotation matrix (row-major) to unit quaternion (qw, qx, qy, qz)."""
+    tr = R[0][0] + R[1][1] + R[2][2]
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        qw = 0.25 * s
+        qx = (R[2][1] - R[1][2]) / s
+        qy = (R[0][2] - R[2][0]) / s
+        qz = (R[1][0] - R[0][1]) / s
+    elif R[0][0] > R[1][1] and R[0][0] > R[2][2]:
+        s = math.sqrt(1.0 + R[0][0] - R[1][1] - R[2][2]) * 2.0
+        qw = (R[2][1] - R[1][2]) / s
+        qx = 0.25 * s
+        qy = (R[0][1] + R[1][0]) / s
+        qz = (R[0][2] + R[2][0]) / s
+    elif R[1][1] > R[2][2]:
+        s = math.sqrt(1.0 + R[1][1] - R[0][0] - R[2][2]) * 2.0
+        qw = (R[0][2] - R[2][0]) / s
+        qx = (R[0][1] + R[1][0]) / s
+        qy = 0.25 * s
+        qz = (R[1][2] + R[2][1]) / s
+    else:
+        s = math.sqrt(1.0 + R[2][2] - R[0][0] - R[1][1]) * 2.0
+        qw = (R[1][0] - R[0][1]) / s
+        qx = (R[0][2] + R[2][0]) / s
+        qy = (R[1][2] + R[2][1]) / s
+        qz = 0.25 * s
+    n = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+    if n < 1e-12:
+        return (1.0, 0.0, 0.0, 0.0)
+    return (qw / n, qx / n, qy / n, qz / n)
+
+
+def _quat_wxyz_to_mat3(qw: float, qx: float, qy: float, qz: float) -> list[list[float]]:
+    return quat_to_mat3(qx, qy, qz, qw)
+
+
+def _rotation_between_unit_vectors(a: list[float], b: list[float]) -> list[list[float]]:
+    """Minimal SO(3) rotation matrix R such that R @ a == b for unit vectors a, b."""
+    dot = max(-1.0, min(1.0, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))
+    if dot > 0.9999999:
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    if dot < -0.9999999:
+        # 180-degree rotation around any axis orthogonal to a.
+        ref = [1.0, 0.0, 0.0] if abs(a[0]) < 0.9 else [0.0, 0.0, 1.0]
+        vx = a[1] * ref[2] - a[2] * ref[1]
+        vy = a[2] * ref[0] - a[0] * ref[2]
+        vz = a[0] * ref[1] - a[1] * ref[0]
+        vn = math.sqrt(vx * vx + vy * vy + vz * vz)
+        vx, vy, vz = vx / vn, vy / vn, vz / vn
+        return [
+            [2 * vx * vx - 1, 2 * vx * vy,     2 * vx * vz],
+            [2 * vy * vx,     2 * vy * vy - 1, 2 * vy * vz],
+            [2 * vz * vx,     2 * vz * vy,     2 * vz * vz - 1],
+        ]
+    vx = a[1] * b[2] - a[2] * b[1]
+    vy = a[2] * b[0] - a[0] * b[2]
+    vz = a[0] * b[1] - a[1] * b[0]
+    k = 1.0 / (1.0 + dot)
+    return [
+        [1.0 + k * (-vz * vz - vy * vy), k * vx * vy - vz,              k * vx * vz + vy],
+        [k * vx * vy + vz,              1.0 + k * (-vz * vz - vx * vx), k * vy * vz - vx],
+        [k * vx * vz - vy,              k * vy * vz + vx,              1.0 + k * (-vy * vy - vx * vx)],
+    ]
+
+
+def _mat3_mul(A: list[list[float]], B: list[list[float]]) -> list[list[float]]:
+    return [
+        [sum(A[r][k] * B[k][c] for k in range(3)) for c in range(3)]
+        for r in range(3)
+    ]
+
+
+def _mat3_t(A: list[list[float]]) -> list[list[float]]:
+    return [[A[c][r] for c in range(3)] for r in range(3)]
+
+
+def _mat3_vec(A: list[list[float]], v: list[float]) -> list[float]:
+    return [
+        A[0][0] * v[0] + A[0][1] * v[1] + A[0][2] * v[2],
+        A[1][0] * v[0] + A[1][1] * v[1] + A[1][2] * v[2],
+        A[2][0] * v[0] + A[2][1] * v[1] + A[2][2] * v[2],
+    ]
+
+
+def _colmap_cam_num_params(model_id: int) -> int:
+    return {0: 3, 1: 4, 2: 4, 3: 5, 4: 8, 5: 8, 6: 12, 8: 4, 9: 5}.get(model_id, 4)
+
+
+def _colmap_cam_name_to_id(name: str) -> int:
+    return {
+        "SIMPLE_PINHOLE": 0, "PINHOLE": 1, "SIMPLE_RADIAL": 2, "RADIAL": 3,
+        "OPENCV": 4, "OPENCV_FISHEYE": 5, "FULL_OPENCV": 6,
+        "SIMPLE_RADIAL_FISHEYE": 8, "RADIAL_FISHEYE": 9,
+    }.get(name, 1)
+
+
+def _read_colmap_cameras_any(model_dir: Path) -> dict[int, tuple[int, int, int, list[float]]]:
+    import struct
+    cams: dict[int, tuple[int, int, int, list[float]]] = {}
+    cbin = model_dir / "cameras.bin"
+    if cbin.is_file():
+        with cbin.open("rb") as f:
+            count = struct.unpack("<Q", f.read(8))[0]
+            for _ in range(count):
+                cid, mid, w, h = struct.unpack("<iiQQ", f.read(24))
+                np_cnt = _colmap_cam_num_params(mid)
+                params = list(struct.unpack(f"<{np_cnt}d", f.read(8 * np_cnt)))
+                cams[cid] = (mid, w, h, params)
+        return cams
+    ctxt = model_dir / "cameras.txt"
+    if ctxt.is_file():
+        for raw in ctxt.read_text().splitlines():
+            s = raw.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = s.split()
+            cid = int(parts[0])
+            mid = _colmap_cam_name_to_id(parts[1])
+            w, h = int(parts[2]), int(parts[3])
+            params = [float(x) for x in parts[4:]]
+            cams[cid] = (mid, w, h, params)
+    return cams
+
+
+def align_colmap_with_plinth_meta(
+    work_dir: Path,
+    meta_path: Path,
+) -> tuple[bool, bool, bool]:
+    """Levels COLMAP sparse/0 using Plinth gravity and scales to meters via LiDAR depth.
+
+    Returns (has_extracted_depths, is_metric_aligned, has_gravity).
+    """
+    import struct
+    import numpy as np
+
+    if not meta_path.is_file():
+        return (False, False, False)
+    pm = json.loads(meta_path.read_text())
+    by_stem = pm.get("by_stem", {})
+    by_name = pm.get("by_name", {})
+    dep_dir = work_dir / "depths"
+    has_depths = bool(pm.get("has_depth")) and dep_dir.is_dir() and any(dep_dir.glob("*.npy"))
+    has_any_metric = bool(pm.get("has_metric_depth")) and has_depths
+    has_any_gravity = bool(pm.get("has_gravity"))
+    if not has_any_gravity and not has_depths:
+        return (False, False, False)
+
+    model_dir = work_dir / "sparse" / "0"
+    if not model_dir.is_dir():
+        return (has_depths, False, False)
+
+    cams = _read_colmap_cameras_any(model_dir)
+    is_bin = (model_dir / "images.bin").is_file()
+    is_txt = (not is_bin) and (model_dir / "images.txt").is_file()
+    if not is_bin and not is_txt:
+        return (has_depths, False, False)
+
+    # Read images (preserving raw trailing blobs/lines verbatim).
+    images = []
+    if is_bin:
+        with (model_dir / "images.bin").open("rb") as f:
+            num_imgs = struct.unpack("<Q", f.read(8))[0]
+            for _ in range(num_imgs):
+                img_id = struct.unpack("<i", f.read(4))[0]
+                qw, qx, qy, qz, tx, ty, tz = struct.unpack("<7d", f.read(56))
+                cam_id = struct.unpack("<i", f.read(4))[0]
+                name_b = bytearray()
+                while True:
+                    ch = f.read(1)
+                    if not ch or ch == b"\x00":
+                        break
+                    name_b.extend(ch)
+                name = name_b.decode("utf-8", errors="replace")
+                num_pts2d = struct.unpack("<Q", f.read(8))[0]
+                pts_blob = f.read(num_pts2d * 24)
+                images.append([img_id, qw, qx, qy, qz, tx, ty, tz, cam_id, name, pts_blob])
+    else:
+        lines = (model_dir / "images.txt").read_text().splitlines()
+        i = 0
+        while i < len(lines):
+            s = lines[i].strip()
+            if not s or s.startswith("#"):
+                i += 1
+                continue
+            parts = s.split(maxsplit=9)
+            img_id = int(parts[0])
+            qw, qx, qy, qz = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
+            tx, ty, tz = float(parts[5]), float(parts[6]), float(parts[7])
+            cam_id = int(parts[8])
+            name = parts[9]
+            pts_line = lines[i + 1] if i + 1 < len(lines) else ""
+            images.append([img_id, qw, qx, qy, qz, tx, ty, tz, cam_id, name, pts_line])
+            i += 2
+
+    def _lookup(name: str) -> Optional[dict]:
+        entry = by_name.get(name)
+        if entry is None:
+            entry = by_stem.get(Path(name).stem)
+        return entry
+
+    # 1. Gravity-aligned world leveling: rotate world so robust mean gravity -> (0, +1, 0).
+    gravity_views: dict[str, list[float]] = {}
+    gw_samples: list[tuple[str, list[float]]] = []
+    for rec in images:
+        name = rec[9]
+        entry = _lookup(name)
+        if not entry or not entry.get("has_gravity"):
+            continue
+        gc = entry.get("gravity_cam")
+        if not isinstance(gc, list) or len(gc) < 3:
+            continue
+        gn = math.sqrt(gc[0] * gc[0] + gc[1] * gc[1] + gc[2] * gc[2])
+        if gn < 1e-6:
+            continue
+        g_cam = [float(gc[0]) / gn, float(gc[1]) / gn, float(gc[2]) / gn]
+        gravity_views[name] = g_cam
+        R_wc = _quat_wxyz_to_mat3(rec[1], rec[2], rec[3], rec[4])
+        g_w = _mat3_vec(_mat3_t(R_wc), g_cam)
+        gw_samples.append((name, g_w))
+
+    leveled = False
+    R_level = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    if gw_samples:
+        def _mean_unit(vecs: list[list[float]]) -> list[float]:
+            sx = sum(v[0] for v in vecs)
+            sy = sum(v[1] for v in vecs)
+            sz = sum(v[2] for v in vecs)
+            n = math.sqrt(sx * sx + sy * sy + sz * sz)
+            return [sx / n, sy / n, sz / n] if n > 1e-9 else [0.0, 1.0, 0.0]
+
+        g_mean = _mean_unit([v for _, v in gw_samples])
+        if len(gw_samples) >= 3:
+            cos_25 = math.cos(math.radians(25.0))
+            inliers = [v for _, v in gw_samples if (v[0] * g_mean[0] + v[1] * g_mean[1] + v[2] * g_mean[2]) >= cos_25]
+            if len(inliers) >= 2:
+                g_mean = _mean_unit(inliers)
+
+        R_level = _rotation_between_unit_vectors(g_mean, [0.0, 1.0, 0.0])
+        R_level_t = _mat3_t(R_level)
+        outliers_15 = 0
+        ang_sum = 0.0
+        for name, gw in gw_samples:
+            aligned = _mat3_vec(R_level, gw)
+            ang = math.degrees(math.acos(max(-1.0, min(1.0, aligned[1]))))
+            ang_sum += ang
+            if ang > 15.0:
+                outliers_15 += 1
+        for rec in images:
+            R_wc = _quat_wxyz_to_mat3(rec[1], rec[2], rec[3], rec[4])
+            # R'_w2c = R_w2c @ R_level^T; t'_w2c = -R'_w2c @ (R_level @ c_w) = t_w2c.
+            R_new = _mat3_mul(R_wc, R_level_t)
+            rec[1], rec[2], rec[3], rec[4] = _mat3_to_quat_wxyz(R_new)
+        leveled = True
+        print(
+            f"[capture_to_splat] Gravity-leveled world using {len(gw_samples)} views "
+            f"(mean residual {ang_sum / len(gw_samples):.2f} deg"
+            f"{f', {outliers_15} views > 15 deg' if outliers_15 else ''})"
+        )
+
+    # Read points3D (.bin or .txt).
+    p3d_bin = model_dir / "points3D.bin"
+    p3d_txt = model_dir / "points3D.txt"
+    p3d_is_bin = p3d_bin.is_file()
+    p3d_is_txt = (not p3d_is_bin) and p3d_txt.is_file()
+    pts3d = []
+    if p3d_is_bin:
+        with p3d_bin.open("rb") as f:
+            num_pts = struct.unpack("<Q", f.read(8))[0]
+            for _ in range(num_pts):
+                pid = struct.unpack("<Q", f.read(8))[0]
+                x, y, z = struct.unpack("<3d", f.read(24))
+                rgb_err = f.read(11)  # 3 uint8 + 1 double
+                tlen = struct.unpack("<Q", f.read(8))[0]
+                tblob = f.read(tlen * 8)
+                pts3d.append([pid, x, y, z, rgb_err, tlen, tblob])
+    elif p3d_is_txt:
+        for raw in p3d_txt.read_text().splitlines():
+            s = raw.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = s.split(maxsplit=4)
+            pid = int(parts[0])
+            x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
+            tail = parts[4] if len(parts) > 4 else ""
+            pts3d.append([pid, x, y, z, tail])
+
+    if leveled and pts3d:
+        for pt in pts3d:
+            np_pos = _mat3_vec(R_level, [pt[1], pt[2], pt[3]])
+            pt[1], pt[2], pt[3] = np_pos[0], np_pos[1], np_pos[2]
+
+    # 2. LiDAR metric scale alignment against sparse 3D points.
+    metric_aligned = False
+    if has_any_metric and pts3d:
+        xyz_arr = np.asarray([[pt[1], pt[2], pt[3]] for pt in pts3d], dtype=np.float64)
+        metric_recs = []
+        for rec in images:
+            entry = _lookup(rec[9])
+            if entry and entry.get("has_depth") and entry.get("is_metric_depth"):
+                dname = entry.get("depth_name") or f"{Path(rec[9]).stem}.npy"
+                dpath = dep_dir / dname
+                if dpath.is_file():
+                    metric_recs.append((rec, dpath, entry))
+        if metric_recs:
+            step = max(1, len(metric_recs) // 48)
+            sampled = metric_recs[::step][:48]
+            ratios: list[float] = []
+            for rec, dpath, entry in sampled:
+                cam = cams.get(rec[8])
+                if not cam:
+                    continue
+                mid, cw, ch, cparams = cam
+                two_focal = mid in (1, 4, 5, 6)
+                fx = cparams[0]
+                fy = cparams[1] if two_focal else cparams[0]
+                cx = cparams[2] if two_focal else cparams[1]
+                cy = cparams[3] if two_focal else cparams[2]
+                depth = np.load(dpath)
+                if depth.ndim != 2:
+                    continue
+                dh, dw = depth.shape
+                sx = float(dw) / float(max(1, cw))
+                sy = float(dh) / float(max(1, ch))
+                R_wc = np.asarray(_quat_wxyz_to_mat3(rec[1], rec[2], rec[3], rec[4]), dtype=np.float64)
+                t_wc = np.asarray([rec[5], rec[6], rec[7]], dtype=np.float64)
+                pc = xyz_arr @ R_wc.T + t_wc
+                zc = pc[:, 2]
+                mask = zc > 0.05
+                if not np.any(mask):
+                    continue
+                pc_v = pc[mask]
+                zc_v = zc[mask]
+                u = np.rint((fx * (pc_v[:, 0] / zc_v) + cx) * sx).astype(np.int32)
+                v = np.rint((fy * (pc_v[:, 1] / zc_v) + cy) * sy).astype(np.int32)
+                inb = (u >= 1) & (u < dw - 1) & (v >= 1) & (v < dh - 1)
+                if not np.any(inb):
+                    continue
+                u = u[inb]
+                v = v[inb]
+                zc_v = zc_v[inb]
+                for ui, vi, zi in zip(u.tolist(), v.tolist(), zc_v.tolist()):
+                    patch = depth[vi - 1 : vi + 2, ui - 1 : ui + 2]
+                    if np.all(np.isfinite(patch)) and np.all((patch > 0.1) & (patch < 10.0)):
+                        pmin = float(patch.min())
+                        pmax = float(patch.max())
+                        if pmax <= 1.15 * pmin:
+                            ratios.append(float(depth[vi, ui]) / zi)
+            if len(ratios) >= 20:
+                rarr = np.asarray(ratios, dtype=np.float64)
+                med = float(np.median(rarr))
+                mad = float(np.median(np.abs(rarr - med)))
+                rel_mad = mad / max(med, 1e-6)
+                if med > 0.0 and rel_mad <= 0.35:
+                    for rec in images:
+                        rec[5] *= med
+                        rec[6] *= med
+                        rec[7] *= med
+                    for pt in pts3d:
+                        pt[1] *= med
+                        pt[2] *= med
+                        pt[3] *= med
+                    metric_aligned = True
+                    print(
+                        f"[capture_to_splat] Metric-aligned COLMAP scale to LiDAR meters: "
+                        f"scale={med:.4f}x ({len(ratios)} correspondences, rel_mad={rel_mad:.3f})"
+                    )
+                else:
+                    print(
+                        f"[capture_to_splat] Skipping LiDAR metric scale alignment "
+                        f"(median={med:.4f}, rel_mad={rel_mad:.3f} > 0.35)"
+                    )
+
+    # Write updated COLMAP files if leveled or metric-aligned.
+    if leveled or metric_aligned:
+        if is_bin:
+            with (model_dir / "images.bin").open("wb") as f:
+                f.write(struct.pack("<Q", len(images)))
+                for rec in images:
+                    f.write(struct.pack("<i7di", rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7], rec[8]))
+                    f.write(rec[9].encode("utf-8") + b"\x00")
+                    pts_blob = rec[10]
+                    f.write(struct.pack("<Q", len(pts_blob) // 24))
+                    f.write(pts_blob)
+        elif is_txt:
+            out_lines = ["# Image list aligned by InstantGS Wave 19 Plinth gravity/LiDAR\n"]
+            for rec in images:
+                out_lines.append(
+                    f"{rec[0]} {rec[1]:.10g} {rec[2]:.10g} {rec[3]:.10g} {rec[4]:.10g} "
+                    f"{rec[5]:.10g} {rec[6]:.10g} {rec[7]:.10g} {rec[8]} {rec[9]}\n"
+                )
+                out_lines.append(f"{rec[10]}\n")
+            (model_dir / "images.txt").write_text("".join(out_lines))
+
+        if p3d_is_bin:
+            with p3d_bin.open("wb") as f:
+                f.write(struct.pack("<Q", len(pts3d)))
+                for pt in pts3d:
+                    f.write(struct.pack("<Q3d", pt[0], pt[1], pt[2], pt[3]))
+                    f.write(pt[4])
+                    f.write(struct.pack("<Q", pt[5]))
+                    f.write(pt[6])
+        elif p3d_is_txt:
+            out_lines = ["# 3D point list aligned by InstantGS Wave 19 Plinth gravity/LiDAR\n"]
+            for pt in pts3d:
+                out_lines.append(f"{pt[0]} {pt[1]:.10g} {pt[2]:.10g} {pt[3]:.10g} {pt[4]}\n")
+            p3d_txt.write_text("".join(out_lines))
+
+    # Persist gravity.json for optional --opt_poses SO(3) gravity prior.
+    if gravity_views:
+        gjson = {
+            "world_gravity": [0.0, 1.0, 0.0],
+            "views": gravity_views,
+        }
+        (work_dir / "gravity.json").write_text(json.dumps(gjson, indent=2, sort_keys=True))
+
+    return (has_depths, metric_aligned, bool(gravity_views))
+
+
 def detect_capture(
     src: Path,
     out_dir: Path,
@@ -516,6 +1020,11 @@ def detect_capture(
             ordered_sequence=True,
         )
         return work_dir, f"Video+{used}", None, reg
+
+    if (src / "ARQuickScan.json").is_file():
+        qs = json.loads((src / "ARQuickScan.json").read_text())
+        n_frames = len(qs.get("frames", []))
+        return src, "PlinthQuickScan+Depth", None, n_frames
 
     if (src / "metadata").is_file() and (src / "rgbd").is_dir():
         meta = json.loads((src / "metadata").read_text())
@@ -585,13 +1094,22 @@ def detect_capture(
         work_dir, n_imgs = prepare_unposed_images(
             src, out_dir, max_frames=photo_max_frames, blur_filter=blur_filter
         )
+        plinth_meta = work_dir / "plinth_meta.json"
         if pose_backend in ("vggt", "da3"):
             from neural_pose import run_neural_pose_pipeline
             dep_dir, reg = run_neural_pose_pipeline(
                 work_dir, out_dir, backend=pose_backend, model_id=neural_model,
                 max_points=neural_max_points, conf_percentile=neural_conf_percentile,
             )
-            return work_dir, f"UnposedImages+{pose_backend.upper()}", dep_dir, reg
+            kind = f"UnposedImages+{pose_backend.upper()}"
+            if plinth_meta.is_file():
+                p_has_dep, p_metric, p_grav = align_colmap_with_plinth_meta(work_dir, plinth_meta)
+                if p_has_dep:
+                    dep_dir = work_dir / "depths"
+                    kind += "+Depth" if p_metric else "+RelDepth"
+                if p_grav:
+                    kind += "+Gravity"
+            return work_dir, kind, dep_dir, reg
         if pose_backend == "auto" and not _find_tool("colmap"):
             from neural_pose import try_auto_neural_pose_pipeline
             auto_res = try_auto_neural_pose_pipeline(
@@ -600,7 +1118,15 @@ def detect_capture(
             )
             if auto_res is not None:
                 dep_dir, reg, used = auto_res
-                return work_dir, f"UnposedImages+{used}", dep_dir, reg
+                kind = f"UnposedImages+{used}"
+                if plinth_meta.is_file():
+                    p_has_dep, p_metric, p_grav = align_colmap_with_plinth_meta(work_dir, plinth_meta)
+                    if p_has_dep:
+                        dep_dir = work_dir / "depths"
+                        kind += "+Depth" if p_metric else "+RelDepth"
+                    if p_grav:
+                        kind += "+Gravity"
+                return work_dir, kind, dep_dir, reg
         _, reg, used = run_sfm(
             work_dir, n_imgs,
             sfm_backend=pose_backend if pose_backend in ("auto", "glomap", "colmap") else "auto",
@@ -609,7 +1135,16 @@ def detect_capture(
             matcher=matcher,
             ordered_sequence=False,
         )
-        return work_dir, f"UnposedImages+{used}", None, reg
+        dep_dir = None
+        kind = f"UnposedImages+{used}"
+        if plinth_meta.is_file():
+            p_has_dep, p_metric, p_grav = align_colmap_with_plinth_meta(work_dir, plinth_meta)
+            if p_has_dep:
+                dep_dir = work_dir / "depths"
+                kind += "+Depth" if p_metric else "+RelDepth"
+            if p_grav:
+                kind += "+Gravity"
+        return work_dir, kind, dep_dir, reg
 
     raise RuntimeError(
         f"Unrecognized capture layout at {src} (expected transforms.json, sparse/, Record3D metadata+rgbd/, video, or >=2 unposed images)"
@@ -721,6 +1256,16 @@ def _discover_dataset_images(dataset_dir: Path) -> list[tuple[str, Path]]:
                     results.append((p.stem, p))
             if results:
                 return results
+    # Plinth ARQuickScan.json
+    qs_path = dataset_dir / "ARQuickScan.json"
+    if qs_path.is_file():
+        qs = json.loads(qs_path.read_text())
+        for f in qs.get("frames", []):
+            fn = f.get("imageFilename", "")
+            if fn and (dataset_dir / fn).is_file():
+                results.append((Path(fn).stem, dataset_dir / fn))
+        if results:
+            return results
     # Native raw Record3D rgbd/
     rgbd_dir = dataset_dir / "rgbd"
     if (dataset_dir / "metadata").is_file() and rgbd_dir.is_dir():
@@ -1037,6 +1582,7 @@ def main() -> int:
     ap.add_argument("--pose-lr", type=float, default=1e-4, help="Initial SE(3) camera pose learning rate")
     ap.add_argument("--pose-from-iter", type=int, default=100, help="Iteration to start SE(3) pose optimization")
     ap.add_argument("--pose-reg", type=float, default=1e-4, help="L2 prior weight toward initial camera poses")
+    ap.add_argument("--gravity-reg", type=float, default=None, help="SO(3) gravity prior weight when gravity.json is present")
     ap.add_argument("--prepare-only", action="store_true",
                     help="Run capture prep / SfM / neural pose / mono depth, write _prepared_dataset.json, and skip CLI training")
     ap.add_argument("--no-sog", action="store_true", help="Skip PlayCanvas SOG v3 export")
@@ -1065,8 +1611,18 @@ def main() -> int:
     print(f"[capture_to_splat] Detected {kind} ({n_imgs} views) at {dataset_dir}")
 
     is_neural_pose = ("VGGT" in kind) or ("DA3" in kind)
+    has_gravity_meta = ("Gravity" in kind) or ("PlinthQuickScan" in kind) or (dataset_dir / "gravity.json").is_file()
     resolved_depth_dir: Optional[Path] = dep_dir
-    resolved_depth_mode: Optional[str] = "pearson_disp" if (is_neural_pose and dep_dir is not None) else ("metric" if dep_dir is not None else None)
+    if "+RelDepth" in kind and dep_dir is not None:
+        resolved_depth_mode: Optional[str] = "pearson_disp"
+    elif "+Depth" in kind and dep_dir is not None:
+        resolved_depth_mode = "metric"
+    elif is_neural_pose and dep_dir is not None:
+        resolved_depth_mode = "pearson_disp"
+    elif dep_dir is not None:
+        resolved_depth_mode = "metric"
+    else:
+        resolved_depth_mode = None
     if not args.no_depths and resolved_depth_dir is None and "Depth" not in kind and args.mono_depth != "off":
         mono_dir = generate_monocular_depths(
             dataset_dir, out_dir,
@@ -1143,6 +1699,7 @@ def main() -> int:
             "image_count": int(n_imgs),
             "registered_views": int(n_imgs),
             "recommend_opt_poses": bool(is_neural_pose),
+            "has_gravity": bool(has_gravity_meta),
         }
         prep_path = out_dir / "_prepared_dataset.json"
         _write_cache_manifest(prep_path, prep_meta)
@@ -1214,6 +1771,10 @@ def main() -> int:
             "--pose_from_iter", str(args.pose_from_iter),
             "--pose_reg", str(args.pose_reg),
         ])
+        if args.gravity_reg is not None:
+            cmd.extend(["--gravity_reg", str(args.gravity_reg)])
+        elif has_gravity_meta:
+            cmd.extend(["--gravity_reg", "0.02"])
     if args.mcmc:
         cmd.append("--mcmc")
     if args.decimate > 0:

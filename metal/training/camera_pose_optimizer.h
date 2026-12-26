@@ -193,7 +193,9 @@ public:
         ColmapView& view,
         CameraParams& cam_copy,
         const std::array<float, 2>* pp_grad_in = nullptr,
-        float lr_pp_px = 0.0f) {
+        float lr_pp_px = 0.0f,
+        float gravity_reg = 0.0f,
+        const std::array<double, 3>* world_gravity = nullptr) {
         if (view_idx >= states_.size()) return;
         const bool do_pose = (lr_rot > 0.0f || lr_trans > 0.0f);
         const bool do_pp = (pp_grad_in != nullptr && lr_pp_px > 0.0f && view.width > 0u && view.height > 0u);
@@ -246,6 +248,25 @@ public:
                 g[3] += r_d * dt0;
                 g[4] += r_d * dt1;
                 g[5] += r_d * dt2;
+            }
+
+            // Wave 19: Analytical SO(3) gravity prior for L_g = 0.5 * lambda_g * ||R_w2c * g_w - g_c||^2.
+            // Under left-multiplicative R' = exp([w]_x) * R, dL_g/dw = lambda_g * (g_c x g_hat).
+            if (gravity_reg > 0.0f && view.has_gravity && world_gravity != nullptr) {
+                const auto& V = view.camera.viewmatrix;
+                const double gw0 = (*world_gravity)[0];
+                const double gw1 = (*world_gravity)[1];
+                const double gw2 = (*world_gravity)[2];
+                const double gh0 = double(V[0]) * gw0 + double(V[4]) * gw1 + double(V[8])  * gw2;
+                const double gh1 = double(V[1]) * gw0 + double(V[5]) * gw1 + double(V[9])  * gw2;
+                const double gh2 = double(V[2]) * gw0 + double(V[6]) * gw1 + double(V[10]) * gw2;
+                const double gc0 = view.gravity_cam[0];
+                const double gc1 = view.gravity_cam[1];
+                const double gc2 = view.gravity_cam[2];
+                const double lg = static_cast<double>(gravity_reg);
+                g[0] += lg * (gc1 * gh2 - gc2 * gh1);
+                g[1] += lg * (gc2 * gh0 - gc0 * gh2);
+                g[2] += lg * (gc0 * gh1 - gc1 * gh0);
             }
 
             std::array<double, 6> delta{};

@@ -45,10 +45,14 @@ struct ColmapView {
     uint32_t valid_pixels_quarter = 0;
     bool has_mask = false;
     bool has_depth = false;
+    bool depth_is_metric = false;
     std::string depth_path;
+    std::string depth_conf_path;        // optional Plinth ARQuickScan UInt8 confidence map (.bin)
     float depth_scale = 0.0f;           // explicit override (0 = auto)
     float json_depth_unit_scale = 0.0f; // Nerfstudio depth_unit_scale_factor (e.g. 0.001)
     float json_depth_scale = 0.0f;      // divisor convention (e.g. 1000.0)
+    bool has_gravity = false;
+    std::array<double, 3> gravity_cam{0.0, 1.0, 0.0};  // unit gravity vector in OpenCV camera frame
 
     // Decode & undistortion metadata (allows on-demand re-decoding in low-VRAM mode).
     int dist_model_id = 1;              // 0=SIMPLE_PINHOLE, 1=PINHOLE, 2=SIMPLE_RADIAL, 3=RADIAL, 4=OPENCV, 5=OPENCV_FISHEYE, 6=FULL_OPENCV, 8=SIMPLE_RADIAL_FISHEYE, 9=RADIAL_FISHEYE
@@ -91,6 +95,9 @@ struct ColmapScene {
     size_t masked_view_count = 0;
     size_t depth_view_count = 0;
     size_t undistorted_view_count = 0;
+    size_t gravity_view_count = 0;
+    std::array<double, 3> world_gravity{0.0, 1.0, 0.0};  // unit gravity vector in scene world frame
+    bool has_metric_depth = false;
 };
 
 // Re-decodes (and undistorts/masks) a view's full-resolution image, optional mask, and optional depth.

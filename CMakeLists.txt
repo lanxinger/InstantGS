@@ -69,6 +69,7 @@ add_library(instantgs_metal STATIC
     metal/training/metal_densification.mm
     metal/training/live_train_session.mm
     metal/cli/colmap_loader.mm
+    metal/cli/heic_capture.mm
     metal/common/exporters.cpp
     metal/common/sog_io.mm
     metal/common/mesh_export.mm
@@ -89,6 +90,8 @@ target_link_libraries(instantgs_metal PUBLIC
     "-framework CoreGraphics"
     "-framework UniformTypeIdentifiers"
     "-framework Accelerate"
+    "-framework AVFoundation"
+    "-framework CoreVideo"
     z
     compression
 )
@@ -245,6 +248,17 @@ if(INSTANTGS_BUILD_TESTS)
     )
     target_compile_options(instantgs-metal-wave17-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(instantgs-metal-wave17-test PRIVATE instantgs_metal)
+
+    # Wave 19 verification executable (Plinth HEIC depth + gravity, ARQuickScan loader, SO(3) gravity prior).
+    add_executable(instantgs-metal-wave19-test
+        metal/tests/test_wave19.mm
+    )
+    target_compile_options(instantgs-metal-wave19-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(instantgs-metal-wave19-test PRIVATE
+        instantgs_metal
+        "-framework AVFoundation"
+        "-framework CoreVideo"
+    )
 endif()
 
 if(INSTANTGS_BUILD_CLI)
@@ -257,6 +271,21 @@ if(INSTANTGS_BUILD_CLI)
     target_compile_options(instantgs-train PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(instantgs-train PRIVATE
         instantgs_metal
+        "-framework ImageIO"
+        "-framework CoreGraphics"
+        "-framework UniformTypeIdentifiers"
+    )
+
+    # Native macOS HEIC auxiliary depth & Plinth gravity extraction CLI.
+    add_executable(instantgs-heic-extract
+        metal/cli/heic_extract_main.mm
+    )
+    target_include_directories(instantgs-heic-extract PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_options(instantgs-heic-extract PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(instantgs-heic-extract PRIVATE
+        instantgs_metal
+        "-framework AVFoundation"
+        "-framework CoreVideo"
         "-framework ImageIO"
         "-framework CoreGraphics"
         "-framework UniformTypeIdentifiers"
@@ -373,6 +402,7 @@ if(INSTANTGS_BUILD_STUDIO)
             "${STUDIO_WEBP_LIB}"
             "${STUDIO_SHARPYUV_LIB}"
         DEPENDS instantgs_studio_bridge instantgs_metallib
+            $<$<TARGET_EXISTS:instantgs-heic-extract>:instantgs-heic-extract>
             ${STUDIO_SWIFT_SOURCES}
             "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/Bridge/IGSStudioEngine.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/Bridge/InstantGSStudio-Bridging-Header.h"

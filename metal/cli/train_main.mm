@@ -45,7 +45,7 @@ constexpr const char* kUsage =
     "[--bilagrid] [--bilagrid_lr F] [--bilagrid_tv F] "
     "[--2dgs] [--lambda_normal F] [--normal_from_iter N] [--lambda_distort F] [--distort_from_iter N] "
     "[--mcmc] [--mcmc_cap N] [--mcmc_noise_lr F] [--mcmc_grad_weight F] "
-    "[--opt_poses] [--pose_lr F] [--pose_lr_final F] [--pose_from_iter N] [--pose_reg F] "
+    "[--opt_poses] [--pose_lr F] [--pose_lr_final F] [--pose_from_iter N] [--pose_reg F] [--gravity_reg F] "
     "[--opt_pp] [--pp_lr F] [--ema_final] [--color_match] "
     "[--low_vram] [--image_cache_mb N] "
     "[--export_splat PATH] [--export_spz PATH] [--export_sog PATH] [--sog_palette N] [--decimate N] "
@@ -125,6 +125,7 @@ int main(int argc, char** argv) {
         bool tile_slicing = true;
         bool lambda_depth_explicit = false;
         bool depths_flag_explicit = false;
+        bool gravity_reg_explicit = false;
         igs_metal::TrainConfig cfg;
 
         for (int i = 1; i < argc; ++i) {
@@ -296,6 +297,9 @@ int main(int argc, char** argv) {
                 cfg.pose_from_iter = static_cast<uint32_t>(std::max(0, std::stoi(next())));
             } else if (a == "--pose_reg") {
                 cfg.pose_reg = std::max(0.0f, std::stof(next()));
+            } else if (a == "--gravity_reg" || a == "--gravity-reg") {
+                cfg.gravity_reg = std::max(0.0f, std::stof(next()));
+                gravity_reg_explicit = true;
             } else if (a == "--opt_pp") {
                 cfg.opt_pp = true;
             } else if (a == "--pp_lr") {
@@ -362,6 +366,9 @@ int main(int argc, char** argv) {
 
         std::printf("InstantGS Metal Trainer on %s\n", ctx.device_name().c_str());
         auto scene = igs_metal::load_scene(ctx, source_path, load_opts);
+        if (cfg.opt_poses && scene.gravity_view_count > 0 && !gravity_reg_explicit) {
+            cfg.gravity_reg = 0.02f;
+        }
         if (cfg.color_match) {
             if (load_opts.image_cache_mb > 0u) {
                 std::cerr << "Warning: --color_match adjusts in-memory images; with --low_vram / --image_cache_mb > 0, "
@@ -380,14 +387,14 @@ int main(int argc, char** argv) {
         const uint32_t init_P = static_cast<uint32_t>(scene.points_xyz.size() / 3u);
         std::printf("Loaded %s scene: %zu train, %zu test, %u pts, extent=%.3f "
                     "(preset=%s, ssim=%s, cbm=%.2f->%.2f, bg_noise=%.2f, densify_until=%u, "
-                    "masked=%zu, depths=%zu, undistorted=%zu, progressive=%s, fp16_sh=%s, "
+                    "masked=%zu, depths=%zu, gravity=%zu, undistorted=%zu, progressive=%s, fp16_sh=%s, "
                     "app=%s, bilagrid=%s, 2dgs=%s, ln=%.3f, mip=%s, f2d=%.2f, async=%s, cache=%zuMB)\n",
                     scene.dataset_type.c_str(),
                     scene.train_views.size(), scene.test_views.size(), init_P, scene.cameras_extent,
                     igs_metal::effective_quality_mode(cfg) ? "quality" : "fast",
                     cfg.use_ssim_11x11 ? "11x11" : "3x3",
                     cfg.compact_box_mult, cfg.compact_box_mult_final, cfg.bg_noise, cfg.densify_until_iter,
-                    scene.masked_view_count, scene.depth_view_count, scene.undistorted_view_count,
+                    scene.masked_view_count, scene.depth_view_count, scene.gravity_view_count, scene.undistorted_view_count,
                     progressive ? "on" : "off", fp16_sh ? "on" : "off",
                     cfg.use_appearance ? "on" : "off",
                     cfg.use_bilagrid ? "on" : "off",
@@ -756,7 +763,8 @@ int main(int argc, char** argv) {
                     }
                     pose_opt.step_view(vi, cfg.opt_poses ? pose_grads[b] : zero_pg,
                                        pose_lr, lr_trans, cfg.pose_reg,
-                                       tv, all_train_cams[vi], pp_ptr, pp_lr);
+                                       tv, all_train_cams[vi], pp_ptr, pp_lr,
+                                       cfg.gravity_reg, &scene.world_gravity);
                 }
             }
 
