@@ -1708,9 +1708,22 @@ final class StudioViewModel: ObservableObject {
     }
 
     func addBatchItems(urls: [URL]) {
+        var used = Set(batchItems.map { $0.outputDir.lowercased() })
         for u in urls {
-            let out = u.deletingPathExtension().path + "_plinth_splat"
-            batchItems.append(BatchQueueItem(url: u, name: u.lastPathComponent, outputDir: out))
+            let base = u.deletingPathExtension().path + "_plinth_splat"
+            var candidate = base
+            if used.contains(candidate.lowercased()) {
+                let withExt = u.path + "_plinth_splat"
+                candidate = withExt
+            }
+            var suffix = 2
+            let stem = candidate
+            while used.contains(candidate.lowercased()) {
+                candidate = "\(stem)_\(suffix)"
+                suffix += 1
+            }
+            used.insert(candidate.lowercased())
+            batchItems.append(BatchQueueItem(url: u, name: u.lastPathComponent, outputDir: candidate))
         }
     }
 
@@ -1816,6 +1829,7 @@ final class StudioViewModel: ObservableObject {
                     cfg.useMipSplatting = tp.useMipSplatting
                     cfg.useBilaGrid = tp.useBilaGrid
                     cfg.use2DGS = tp.use2DGS
+                    cfg.lambdaOpacityReg = Float(tp.lambdaOpacityReg)
                     cfg.lambdaNormal = Float(tp.lambdaNormal)
                     cfg.lambdaDistort = Float(tp.lambdaDistort)
                     cfg.useMCMC = tp.useMCMC
@@ -1836,7 +1850,7 @@ final class StudioViewModel: ObservableObject {
                     let total = UInt32(tp.iterations)
                     var cur: UInt32 = 0
                     while cur < total && !token.isCancelled {
-                        let snap = batchEngine.stepTraining(25)
+                        let snap = try batchEngine.stepTrainingChecked(25)
                         let stepIter = snap.iteration
                         let stepPSNR = snap.psnr
                         cur = stepIter

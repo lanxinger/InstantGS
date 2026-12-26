@@ -149,10 +149,14 @@ static bool test_exif_exposure_compensation() {
     const uint8_t s_mid = lin_to_srgb_u8(0.25f);
     const uint8_t s_dark = lin_to_srgb_u8(0.125f);  // 1 stop faster shutter (1/200)
     const uint8_t s_bright = lin_to_srgb_u8(0.50f); // 1 stop slower shutter (1/50)
-    const fs::path p0 = dir / "v0.jpg", p1 = dir / "v1.jpg", p2 = dir / "v2.jpg";
+    const fs::path p0 = dir / "v0.jpg", p1 = dir / "v1.jpg", p2 = dir / "v2.jpg", pt = dir / "vt.jpg";
+    const fs::path pn_lo = dir / "pn_lo.jpg", pn_hi = dir / "pn_hi.jpg";
     if (!write_jpeg_with_exif(p0, s_mid, 1.0 / 100.0, 2.0, 100.0) ||
         !write_jpeg_with_exif(p1, s_dark, 1.0 / 200.0, 2.0, 100.0) ||
-        !write_jpeg_with_exif(p2, s_bright, 1.0 / 50.0, 2.0, 100.0)) return false;
+        !write_jpeg_with_exif(p2, s_bright, 1.0 / 50.0, 2.0, 100.0) ||
+        !write_jpeg_with_exif(pt, s_dark, 1.0 / 200.0, 2.0, 100.0) ||
+        !write_jpeg_with_exif(pn_lo, 250, 1.0 / 99.9, 2.0, 100.0) ||
+        !write_jpeg_with_exif(pn_hi, 250, 1.0 / 100.1, 2.0, 100.0)) return false;
 
     const auto m0 = igs_metal::probe_heic_capture(p0.string());
     const auto m1 = igs_metal::probe_heic_capture(p1.string());
@@ -179,25 +183,61 @@ static bool test_exif_exposure_compensation() {
         std::memset(cv.image_chw.data(), vals[i], 3 * 64);
         scene.train_views.push_back(std::move(cv));
     }
+    // Held-out test view at +1 EV (should normalize to match train reference),
+    // plus near-unit gain views checking highlight continuity on both sides of 1.0 at u8=250.
+    {
+        igs_metal::ColmapView tv{};
+        tv.image_path = pt.string();
+        tv.width = 8; tv.height = 8;
+        tv.image_chw = ctx.make_buffer(3 * 64);
+        std::memset(tv.image_chw.data(), s_dark, 3 * 64);
+        scene.test_views.push_back(std::move(tv));
+    }
+    {
+        igs_metal::ColmapView tv{};
+        tv.image_path = pn_lo.string();
+        tv.width = 8; tv.height = 8;
+        tv.image_chw = ctx.make_buffer(3 * 64);
+        std::memset(tv.image_chw.data(), 250, 3 * 64);
+        scene.test_views.push_back(std::move(tv));
+    }
+    {
+        igs_metal::ColmapView tv{};
+        tv.image_path = pn_hi.string();
+        tv.width = 8; tv.height = 8;
+        tv.image_chw = ctx.make_buffer(3 * 64);
+        std::memset(tv.image_chw.data(), 250, 3 * 64);
+        scene.test_views.push_back(std::move(tv));
+    }
 
     const auto ex = igs_metal::apply_exif_exposure_normalization(scene);
-    if (!ex.applied || ex.views_with_ev != 3) {
+    if (!ex.applied || ex.views_with_ev != 6) {
         std::cerr << "  EXIF norm not applied: applied=" << ex.applied << " views=" << ex.views_with_ev << "\n";
         return false;
     }
     const int o0 = scene.train_views[0].image_chw.data_as<uint8_t>()[0];
     const int o1 = scene.train_views[1].image_chw.data_as<uint8_t>()[0];
     const int o2 = scene.train_views[2].image_chw.data_as<uint8_t>()[0];
-    if (std::abs(o1 - o0) > 3 || std::abs(o2 - o0) > 3) {
-        std::cerr << "  Normalized intensities diverged: " << o0 << ", " << o1 << ", " << o2 << "\n";
+    const int ot = scene.test_views[0].image_chw.data_as<uint8_t>()[0];
+    const int olo = scene.test_views[1].image_chw.data_as<uint8_t>()[0];
+    const int ohi = scene.test_views[2].image_chw.data_as<uint8_t>()[0];
+    if (std::abs(o1 - o0) > 3 || std::abs(o2 - o0) > 3 || std::abs(ot - o0) > 3) {
+        std::cerr << "  Normalized intensities diverged: " << o0 << ", " << o1 << ", " << o2 << ", test=" << ot << "\n";
+        return false;
+    }
+    if (std::abs(olo - 250) > 1 || std::abs(ohi - 250) > 1) {
+        std::cerr << "  Highlight discontinuity near unit gain: lo=" << olo
+                  << " (gain=" << scene.test_views[1].exif_exposure_gain << ") hi=" << ohi
+                  << " (gain=" << scene.test_views[2].exif_exposure_gain << ")\n";
         return false;
     }
     fs::remove_all(dir, ec);
-    std::printf("  PASS: EXIF EV100 gains=(%.2f, %.2f, %.2f) -> matched u8=(%d, %d, %d)\n",
+    std::printf("  PASS: EXIF EV100 gains=(%.2f, %.2f, %.2f, test=%.2f) -> matched u8=(%d, %d, %d, %d), near-unit 250->(%d, %d)\n",
                 scene.train_views[0].exif_exposure_gain,
                 scene.train_views[1].exif_exposure_gain,
                 scene.train_views[2].exif_exposure_gain,
-                o0, o1, o2);
+                scene.test_views[0].exif_exposure_gain,
+                o0, o1, o2, ot, olo, ohi);
     return true;
 }
 

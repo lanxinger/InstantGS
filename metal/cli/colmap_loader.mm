@@ -3278,11 +3278,16 @@ static void build_exposure_lut(float gain, uint8_t lut[256]) {
     for (int i = 0; i < 256; ++i) {
         const float s = float(i) / 255.0f;
         const float lin = (s <= 0.04045f) ? (s / 12.92f) : std::pow((s + 0.055f) / 1.055f, 2.4f);
-        float out_lin = lin * gain;
-        // Highlight-preserving soft shoulder above 0.8 linear (matches ColorMatch philosophy).
-        if (out_lin > 0.8f) {
-            const float x = out_lin - 0.8f;
-            out_lin = 0.8f + 0.2f * (x / (x + 0.2f));
+        const float raw = lin * gain;
+        float out_lin = raw;
+        // Continuous highlight-preserving soft shoulder when boosting (gain > 1.0),
+        // blending smoothly from identity-clipped at gain=1.0 to full shoulder at gain>=1.25.
+        if (gain > 1.0f && raw > 0.8f) {
+            const float x = raw - 0.8f;
+            const float sh = 0.8f + 0.2f * (x / (x + 0.2f));
+            const float clamped = std::min(raw, 1.0f);
+            const float w = std::clamp((gain - 1.0f) / 0.25f, 0.0f, 1.0f);
+            out_lin = clamped + w * (sh - clamped);
         }
         out_lin = std::clamp(out_lin, 0.0f, 1.0f);
         const float out_s = (out_lin <= 0.0031308f)
@@ -3482,11 +3487,9 @@ ExifExposureResult apply_exif_exposure_normalization(ColmapScene& scene) {
     if (spread < 0.05) return res;
 
     float min_g = 1e9f, max_g = 0.0f;
-    for (size_t i = 0; i < scene.train_views.size(); ++i) {
-        if (!has_ev[i]) continue;
+    auto apply_view = [&](ColmapView& v, double ev) {
         // Higher EV100 means darker capture (shorter exposure / smaller aperture / lower ISO) -> boost by 2^(EV - EV_ref).
-        const float g = std::clamp(static_cast<float>(std::exp2(evs[i] - ev_ref)), 0.35f, 2.85f);
-        auto& v = scene.train_views[i];
+        const float g = std::clamp(static_cast<float>(std::exp2(ev - ev_ref)), 0.35f, 2.85f);
         v.exif_exposure_gain = g;
         min_g = std::min(min_g, g);
         max_g = std::max(max_g, g);
@@ -3495,6 +3498,18 @@ ExifExposureResult apply_exif_exposure_normalization(ColmapScene& scene) {
         apply_lut_to_buffer(v.image_chw, lut);
         apply_lut_to_buffer(v.image_chw_half, lut);
         apply_lut_to_buffer(v.image_chw_quarter, lut);
+    };
+    for (size_t i = 0; i < scene.train_views.size(); ++i) {
+        if (!has_ev[i]) continue;
+        apply_view(scene.train_views[i], evs[i]);
+    }
+    // Apply the exact same training-set reference EV to held-out test views so eval PSNR/SSIM stays aligned.
+    for (auto& tv : scene.test_views) {
+        double ev = 0.0;
+        if (read_ev(tv, ev)) {
+            apply_view(tv, ev);
+            ++res.views_with_ev;
+        }
     }
     res.applied = true;
     res.min_gain = min_g;
