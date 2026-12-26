@@ -66,6 +66,7 @@ final class StudioViewModel: ObservableObject {
     @Published var biRefNetDownloadStatus: String = ""
     @Published var localTools: [String: Bool] = [:]
     private var biRefNetDownloadTask: URLSessionDownloadTask?
+    private var biRefNetDownloadEpoch: UInt64 = 0
     private var preprocessTask: Process?
     private var nativeCancelToken: NativePipelineCancelToken?
     private var inputEpoch: UInt64 = 0
@@ -797,6 +798,8 @@ final class StudioViewModel: ObservableObject {
 
     func downloadBiRefNetCoreML() {
         guard !isDownloadingBiRefNet else { return }
+        biRefNetDownloadEpoch &+= 1
+        let attemptEpoch = biRefNetDownloadEpoch
         lastError = nil
         isDownloadingBiRefNet = true
         biRefNetDownloadProgress = 0.0
@@ -805,14 +808,14 @@ final class StudioViewModel: ObservableObject {
         biRefNetDownloadTask = NativeCoreMLRunner.downloadBiRefNetCoreML(
             onProgress: { [weak self] frac, status in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isDownloadingBiRefNet else { return }
+                    guard let self, attemptEpoch == self.biRefNetDownloadEpoch, self.isDownloadingBiRefNet else { return }
                     self.biRefNetDownloadProgress = frac
                     self.biRefNetDownloadStatus = status
                 }
             },
             completion: { [weak self] result in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, attemptEpoch == self.biRefNetDownloadEpoch else { return }
                     self.isDownloadingBiRefNet = false
                     self.biRefNetDownloadTask = nil
                     switch result {
@@ -839,11 +842,14 @@ final class StudioViewModel: ObservableObject {
     }
 
     func cancelBiRefNetDownload() {
+        guard isDownloadingBiRefNet || biRefNetDownloadTask != nil else { return }
+        biRefNetDownloadEpoch &+= 1
         biRefNetDownloadTask?.cancel()
         biRefNetDownloadTask = nil
         isDownloadingBiRefNet = false
         biRefNetDownloadProgress = 0.0
         biRefNetDownloadStatus = ""
+        log(.info, "BiRefNet CoreML download cancelled")
     }
 
     func pickCoreMLModel(forMask: Bool) {
