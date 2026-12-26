@@ -163,10 +163,16 @@ struct ConfigureInspectorView: View {
                             .font(.caption)
                         Toggle("Bilateral Grid Exposure Correction", isOn: $vm.params.useBilaGrid)
                             .font(.caption)
+                        Toggle("Linear-Light ColorMatch Pre-Pass", isOn: $vm.params.colorMatch)
+                            .font(.caption)
+                        Toggle("Final-Quarter Scale/Opacity EMA", isOn: $vm.params.emaFinal)
+                            .font(.caption)
                         Toggle("Per-View Affine Appearance", isOn: $vm.params.useAppearance)
                             .font(.caption)
                         Toggle("Joint Camera Pose Refinement (SE3)", isOn: $vm.params.optPoses)
                             .font(.caption.weight(.medium))
+                        Toggle("Per-View Principal Point (cx, cy)", isOn: $vm.params.optPP)
+                            .font(.caption)
                         if vm.params.optPoses {
                             HStack {
                                 Text("Pose LR")

@@ -29,6 +29,36 @@ kernel void adam_step_fp32(
     param[i] = p_new;
 }
 
+// Wave 17: EMA moving average over log-scales (xyz) and opacity logit (w) during final quarter.
+kernel void ema_update_scales_opacity(
+    device const float* scales_raw  [[buffer(0)]],
+    device const float* opacities   [[buffer(1)]],
+    device float4* ema_buf          [[buffer(2)]],
+    constant EmaUniforms& u         [[buffer(3)]],
+    uint idx                        [[thread_position_in_grid]])
+{
+    if (idx >= u.count) return;
+    const uint64_t i3 = uint64_t(idx) * 3u;
+    const float4 cur = float4(scales_raw[i3], scales_raw[i3 + 1u], scales_raw[i3 + 2u], opacities[idx]);
+    ema_buf[idx] = (u.init_mode != 0u) ? cur : mix(cur, ema_buf[idx], u.decay);
+}
+
+kernel void ema_apply_scales_opacity(
+    device float* scales_raw        [[buffer(0)]],
+    device float* opacities         [[buffer(1)]],
+    device const float4* ema_buf    [[buffer(2)]],
+    constant uint32_t& count        [[buffer(3)]],
+    uint idx                        [[thread_position_in_grid]])
+{
+    if (idx >= count) return;
+    const float4 avg = ema_buf[idx];
+    const uint64_t i3 = uint64_t(idx) * 3u;
+    scales_raw[i3 + 0u] = avg.x;
+    scales_raw[i3 + 1u] = avg.y;
+    scales_raw[i3 + 2u] = avg.z;
+    opacities[idx] = avg.w;
+}
+
 // Phase 4: Fused Geometry + DC Adam update (1 thread per Gaussian updates 5 groups in 1 dispatch).
 inline void adam_update_elem(
     device float& param,

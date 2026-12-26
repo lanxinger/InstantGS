@@ -1093,9 +1093,9 @@ void MetalRasterizer::encode_backward_preprocess_indirect(
     const bool has_dg = (grad_depth_proj != nullptr && grad_depth_proj->valid());
     const bool opt_pose = (grad_cam_pose != nullptr);
     if (opt_pose) {
-        grad_cam_pose->resize(dev, 6u * sizeof(float));
-    } else if (!dummy_pose_grad_.valid()) {
-        dummy_pose_grad_.resize(dev, 6u * sizeof(float));
+        grad_cam_pose->resize(dev, 8u * sizeof(float));
+    } else if (!dummy_pose_grad_.valid() || dummy_pose_grad_.size_bytes() < 8u * sizeof(float)) {
+        dummy_pose_grad_.resize(dev, 8u * sizeof(float));
     }
     BackwardPreprocessUniforms bpu{};
     std::memcpy(bpu.viewmatrix, cam.viewmatrix, sizeof(bpu.viewmatrix));
@@ -2164,9 +2164,9 @@ void MetalRasterizer::encode_backward_add_normal_grad(
     void* dev = ctx_.mtl_device();
     const bool opt_pose = (grad_cam_pose != nullptr);
     if (opt_pose) {
-        grad_cam_pose->resize(dev, 6u * sizeof(float));
-    } else if (!dummy_pose_grad_.valid()) {
-        dummy_pose_grad_.resize(dev, 6u * sizeof(float));
+        grad_cam_pose->resize(dev, 8u * sizeof(float));
+    } else if (!dummy_pose_grad_.valid() || dummy_pose_grad_.size_bytes() < 8u * sizeof(float)) {
+        dummy_pose_grad_.resize(dev, 8u * sizeof(float));
     }
     BackwardPreprocessUniforms bpu{};
     std::memcpy(bpu.viewmatrix, cam.viewmatrix, sizeof(bpu.viewmatrix));
@@ -2528,9 +2528,9 @@ void MetalRasterizer::encode_backward_preprocess(
     const bool has_dg = (grad_depth_proj != nullptr && grad_depth_proj->valid());
     const bool opt_pose = (grad_cam_pose != nullptr);
     if (opt_pose) {
-        grad_cam_pose->resize(dev, 6u * sizeof(float));
-    } else if (!dummy_pose_grad_.valid()) {
-        dummy_pose_grad_.resize(dev, 6u * sizeof(float));
+        grad_cam_pose->resize(dev, 8u * sizeof(float));
+    } else if (!dummy_pose_grad_.valid() || dummy_pose_grad_.size_bytes() < 8u * sizeof(float)) {
+        dummy_pose_grad_.resize(dev, 8u * sizeof(float));
     }
     BackwardPreprocessUniforms bpu{};
     std::memcpy(bpu.viewmatrix, cam.viewmatrix, sizeof(bpu.viewmatrix));
@@ -2600,8 +2600,8 @@ double MetalRasterizer::backward_preprocess(
     void* cb = external_cmd_buf ? external_cmd_buf : ctx_.begin_command_buffer();
     void* enc = ctx_.begin_compute_encoder(cb);
     if (grad_cam_pose) {
-        grad_cam_pose->resize(ctx_.mtl_device(), 6u * sizeof(float));
-        ctx_.encode_fill_buffer(enc, grad_cam_pose->binding(), 6u * sizeof(float), 0u, false);
+        grad_cam_pose->resize(ctx_.mtl_device(), 8u * sizeof(float));
+        ctx_.encode_fill_buffer(enc, grad_cam_pose->binding(), 8u * sizeof(float), 0u, false);
     }
     encode_backward_preprocess(enc, cam, width, height, scale_modifier, projected_grads_buf,
                                grad_means3D, grad_scales_raw, grad_rotations, grad_opacities,

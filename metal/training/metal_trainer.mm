@@ -143,6 +143,7 @@ uint32_t MetalTrainer::replay_indirect_b1_sync(const PendingIndirectStep& st, do
         apply_adam_on_encoder(enc, st.adam_cfg, &rast_.indirect_state_buf(), true);
         if (st.use_bilagrid) encode_bilagrid_adam(enc, st.view_id, st.adam_cfg, &rast_.indirect_state_buf(), false);
         else if (st.use_app) encode_appearance_adam(enc, st.view_id, st.adam_cfg, &rast_.indirect_state_buf(), false);
+        if (st.update_ema) encode_ema_update(enc, st.ema_decay, true);
         MetalContext::end_compute_encoder(enc);
 
         out_ms = MetalContext::commit_and_wait(cb);
@@ -539,6 +540,7 @@ void MetalTrainer::apply_appearance_backward(
 
 void MetalTrainer::reset_optimizer() {
     flush_async();
+    reset_ema();
     step_ = 0;
     const uint32_t P = rast_.gaussian_count();
     if (P == 0u) return;
@@ -953,8 +955,62 @@ TrainStepResult MetalTrainer::train_step(
     return res;
 }
 
+void MetalTrainer::reset_ema() {
+    ema_initialized_ = false;
+    ema_count_ = 0;
+    ema_scales_opacity_ = MetalBuffer{};
+}
+
+void MetalTrainer::encode_ema_update(void* encoder, float decay, bool barrier_before) {
+    const uint32_t P = rast_.gaussian_count();
+    if (P == 0u) return;
+    const bool need_init = (!ema_initialized_ || ema_count_ != P || !ema_scales_opacity_.valid() ||
+                            ema_scales_opacity_.size_bytes() < size_t(P) * 4u * sizeof(float));
+    if (need_init) {
+        ema_scales_opacity_.resize(ctx_.mtl_device(), size_t(P) * 4u * sizeof(float));
+    }
+    EmaUniforms u{};
+    u.count = P;
+    u.init_mode = need_init ? 1u : 0u;
+    u.decay = std::clamp(decay, 0.0f, 1.0f);
+    ctx_.encode_compute(encoder, "ema_update_scales_opacity",
+                        {rast_.scales_raw_buf().binding(),
+                         rast_.opacities_buf().binding(),
+                         ema_scales_opacity_.binding()},
+                        {{&u, sizeof(u)}}, P, 1, 1, 256, 1, 1, barrier_before);
+    ema_initialized_ = true;
+    ema_count_ = P;
+}
+
+void MetalTrainer::update_ema_scales_opacity(float decay) {
+    flush_async();
+    const uint32_t P = rast_.gaussian_count();
+    if (P == 0u) return;
+    void* cb = ctx_.begin_command_buffer();
+    void* enc = ctx_.begin_compute_encoder(cb);
+    encode_ema_update(enc, decay, false);
+    MetalContext::end_compute_encoder(enc);
+    MetalContext::commit_and_wait(cb);
+}
+
+void MetalTrainer::apply_ema_scales_opacity() {
+    flush_async();
+    const uint32_t P = rast_.gaussian_count();
+    if (!ema_initialized_ || ema_count_ != P || P == 0u || !ema_scales_opacity_.valid()) return;
+    void* cb = ctx_.begin_command_buffer();
+    void* enc = ctx_.begin_compute_encoder(cb);
+    ctx_.encode_compute(enc, "ema_apply_scales_opacity",
+                        {rast_.scales_raw_buf().binding(),
+                         rast_.opacities_buf().binding(),
+                         ema_scales_opacity_.binding()},
+                        {{&P, sizeof(P)}}, P, 1, 1, 256, 1, 1, false);
+    MetalContext::end_compute_encoder(enc);
+    MetalContext::commit_and_wait(cb);
+}
+
 void MetalTrainer::resize_grad_buffers(uint32_t count) {
     flush_async();
+    if (count != ema_count_) reset_ema();
     if (count == 0u) return;
     void* dev = ctx_.mtl_device();
     const size_t P = static_cast<size_t>(count);
@@ -983,10 +1039,11 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
 
     const bool use_bg = bilagrid_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
     const bool use_app = !use_bg && appearance_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
-    const bool use_pose = opts.compute_pose_grads && opts.out_pose_grads != nullptr;
+    const bool use_pose = opts.compute_pose_grads && (opts.out_pose_grads != nullptr || opts.out_pp_grads != nullptr);
     if (use_pose) {
-        grad_cam_pose_.resize(ctx_.mtl_device(), 6u * sizeof(float));
-        opts.out_pose_grads->assign(B, std::array<float, 6>{0, 0, 0, 0, 0, 0});
+        grad_cam_pose_.resize(ctx_.mtl_device(), 8u * sizeof(float));
+        if (opts.out_pose_grads) opts.out_pose_grads->assign(B, std::array<float, 6>{0, 0, 0, 0, 0, 0});
+        if (opts.out_pp_grads) opts.out_pp_grads->assign(B, std::array<float, 2>{0, 0});
     }
 
     if (B == 1u) {
@@ -1006,7 +1063,8 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         const float distort_w = use_distort ? (opts.lambda_distort / float(std::max(1u, denom_px))) : 0.0f;
         const uint32_t view_id = (use_bg || use_app) ? (*opts.view_ids)[0] : 0u;
         const bool can_fuse_all = opts.fuse_single_view && !opts.post_view_stats;
-        const bool use_async = opts.async_pipeline && can_fuse_all && !use_pose;
+        const bool ema_needs_sync_init = opts.update_ema && (!ema_initialized_ || ema_count_ != P);
+        const bool use_async = opts.async_pipeline && can_fuse_all && !use_pose && !ema_needs_sync_init;
 
         const uint32_t grid_x = (vw + IGS_BLOCK_X - 1u) / IGS_BLOCK_X;
         const uint32_t grid_y = (vh + IGS_BLOCK_Y - 1u) / IGS_BLOCK_Y;
@@ -1055,7 +1113,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                         }
                     }
                     if (use_pose) {
-                        ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 6u * sizeof(float), 0u, false);
+                        ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 8u * sizeof(float), 0u, false);
                     }
                     rast_.encode_backward_render_depth_normal(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
                                                               pred_depth_, dL_dnormal_, projected_grads_,
@@ -1073,7 +1131,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     }
                 } else if (use_depth) {
                     if (use_pose) {
-                        ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 6u * sizeof(float), 0u, false);
+                        ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 8u * sizeof(float), 0u, false);
                     }
                     rast_.encode_backward_render_depth(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
                                                        pred_depth_, projected_grads_, grad_depth_proj_, true);
@@ -1084,7 +1142,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                                                               use_pose ? &grad_cam_pose_ : nullptr);
                 } else {
                     if (use_pose) {
-                        ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 6u * sizeof(float), 0u, false);
+                        ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 8u * sizeof(float), 0u, false);
                     }
                     rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_, true);
                     rast_.encode_backward_preprocess_indirect(enc, cams[0], vw, vh, opts.scale_modifier,
@@ -1098,9 +1156,12 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     opts.encode_step_stats(enc, 0u, vw, vh);
                     active_indirect_state_ = nullptr;
                 }
+                const bool ema_was_init = ema_initialized_;
+                const uint32_t ema_prev_count = ema_count_;
                 apply_adam_on_encoder(enc, adam_cfg, &rast_.indirect_state_buf(), true);
                 if (use_bg) encode_bilagrid_adam(enc, view_id, adam_cfg, &rast_.indirect_state_buf(), false);
                 else if (use_app) encode_appearance_adam(enc, view_id, adam_cfg, &rast_.indirect_state_buf(), false);
+                if (opts.update_ema) encode_ema_update(enc, opts.ema_decay, true);
                 MetalContext::end_compute_encoder(enc);
 
                 if (use_async) {
@@ -1131,6 +1192,8 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     pending_retry_.lambda_normal = opts.lambda_normal;
                     pending_retry_.lambda_distort = opts.lambda_distort;
                     pending_retry_.view_id = view_id;
+                    pending_retry_.update_ema = opts.update_ema;
+                    pending_retry_.ema_decay = opts.ema_decay;
                     pending_retry_.encode_step_stats = opts.encode_step_stats;
                     pending_handles_ = std::move(const_cast<BatchOptions&>(opts).pinned_handles);
                     res.loss = last_completed_loss_;
@@ -1150,6 +1213,10 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     if (step_ > 0u) --step_;
                     if (use_app && view_id < app_steps_.size() && app_steps_[view_id] > 0u) --app_steps_[view_id];
                     if (use_bg && view_id < bilagrid_steps_.size() && bilagrid_steps_[view_id] > 0u) --bilagrid_steps_[view_id];
+                    if (opts.update_ema) {
+                        ema_initialized_ = ema_was_init;
+                        ema_count_ = ema_prev_count;
+                    }
                     rast_.ensure_indirect_pair_capacity(
                         std::max(total_pairs * 3u / 2u, rast_.indirect_pair_capacity() * 2u));
                     continue;
@@ -1160,7 +1227,13 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                 last_completed_cb2_ms_ = cb_ms;
                 if (use_pose) {
                     const float* gp = grad_cam_pose_.data_as<float>();
-                    for (int k = 0; k < 6; ++k) (*opts.out_pose_grads)[0][k] = gp[k];
+                    if (opts.out_pose_grads) {
+                        for (int k = 0; k < 6; ++k) (*opts.out_pose_grads)[0][k] = gp[k];
+                    }
+                    if (opts.out_pp_grads) {
+                        (*opts.out_pp_grads)[0][0] = gp[6];
+                        (*opts.out_pp_grads)[0][1] = gp[7];
+                    }
                 }
                 res.loss = last_completed_loss_;
                 res.psnr = last_completed_psnr_;
@@ -1223,7 +1296,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                 }
             }
             if (use_pose) {
-                ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 6u * sizeof(float), 0u, false);
+                ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 8u * sizeof(float), 0u, false);
             }
             rast_.encode_backward_render_depth_normal(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
                                                       pred_depth_, dL_dnormal_, projected_grads_,
@@ -1240,7 +1313,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
             }
         } else if (use_depth) {
             if (use_pose) {
-                ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 6u * sizeof(float), 0u, false);
+                ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 8u * sizeof(float), 0u, false);
             }
             rast_.encode_backward_render_depth(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
                                                pred_depth_, projected_grads_, grad_depth_proj_);
@@ -1250,7 +1323,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                                              use_pose ? &grad_cam_pose_ : nullptr);
         } else {
             if (use_pose) {
-                ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 6u * sizeof(float), 0u, false);
+                ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 8u * sizeof(float), 0u, false);
             }
             rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_);
             rast_.encode_backward_preprocess(enc, cams[0], vw, vh, opts.scale_modifier, projected_grads_,
@@ -1263,6 +1336,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
             apply_adam_on_encoder(enc, adam_cfg);
             if (use_bg) encode_bilagrid_adam(enc, view_id, adam_cfg);
             else if (use_app) encode_appearance_adam(enc, view_id, adam_cfg);
+            if (opts.update_ema) encode_ema_update(enc, opts.ema_decay, true);
         }
         MetalContext::end_compute_encoder(enc);
 
@@ -1284,7 +1358,13 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         last_completed_cb2_ms_ = fused_ms;
         if (use_pose) {
             const float* gp = grad_cam_pose_.data_as<float>();
-            for (int k = 0; k < 6; ++k) (*opts.out_pose_grads)[0][k] = gp[k];
+            if (opts.out_pose_grads) {
+                for (int k = 0; k < 6; ++k) (*opts.out_pose_grads)[0][k] = gp[k];
+            }
+            if (opts.out_pp_grads) {
+                (*opts.out_pp_grads)[0][0] = gp[6];
+                (*opts.out_pp_grads)[0][1] = gp[7];
+            }
         }
         res.loss = last_completed_loss_;
         res.psnr = last_completed_psnr_;
@@ -1297,6 +1377,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
             apply_adam_on_encoder(enc_a, adam_cfg);
             if (use_bg) encode_bilagrid_adam(enc_a, view_id, adam_cfg);
             else if (use_app) encode_appearance_adam(enc_a, view_id, adam_cfg);
+            if (opts.update_ema) encode_ema_update(enc_a, opts.ema_decay, true);
             MetalContext::end_compute_encoder(enc_a);
             res.adam_ms = MetalContext::commit_and_wait(cb_a);
         }
@@ -1387,7 +1468,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         }
         const MetalBuffer* dg_ptr = (use_depth || use_dn) ? &grad_depth_proj_ : nullptr;
         if (use_pose) {
-            ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 6u * sizeof(float), 0u, false);
+            ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 8u * sizeof(float), 0u, false);
         }
         if (v == 0u) {
             rast_.encode_backward_preprocess(enc, cams[v], vw, vh, opts.scale_modifier, projected_grads_,
@@ -1427,7 +1508,13 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         res.backward_render_ms += ft.preprocess_ms + MetalContext::commit_and_wait(cb);
         if (use_pose) {
             const float* gp = grad_cam_pose_.data_as<float>();
-            for (int k = 0; k < 6; ++k) (*opts.out_pose_grads)[v][k] = gp[k];
+            if (opts.out_pose_grads) {
+                for (int k = 0; k < 6; ++k) (*opts.out_pose_grads)[v][k] = gp[k];
+            }
+            if (opts.out_pp_grads) {
+                (*opts.out_pp_grads)[v][0] = gp[6];
+                (*opts.out_pp_grads)[v][1] = gp[7];
+            }
         }
         loss_sum += static_cast<double>(loss_accum_.data_as<float>()[0]);
         mse_sum += static_cast<double>(loss_accum_.data_as<float>()[1]);
@@ -1453,6 +1540,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
     std::swap(grad_sh_rest_, acc_rest_);
 
     apply_adam_on_encoder(enc_step, adam_cfg);
+    if (opts.update_ema) encode_ema_update(enc_step, opts.ema_decay, true);
     MetalContext::end_compute_encoder(enc_step);
     res.adam_ms = MetalContext::commit_and_wait(cb_step);
 
@@ -1588,10 +1676,24 @@ struct SavedPoseRecord {
     float pad2;
 };
 
+struct SavedPoseRecordV2 {
+    int32_t id;
+    int32_t pad;
+    double position[3];
+    double rotation[9];
+    float viewmatrix[16];
+    float campos[3];
+    float pad2;
+    float cx_offset_frac;
+    float cy_offset_frac;
+};
+static_assert(sizeof(SavedPoseRecordV2) == 192, "SavedPoseRecordV2 size");
+
 constexpr uint32_t kTagBilaGrid = 0x42534749u;  // "IGSB"
 constexpr uint32_t kTagAppear   = 0x41534749u;  // "IGSA"
 constexpr uint32_t kTagRawGeom  = 0x52534749u;  // "IGSR"
 constexpr uint32_t kTagPoses    = 0x50534749u;  // "IGSP"
+constexpr uint32_t kTagPosesV2  = 0x51534749u;  // "IGSQ"
 }  // namespace
 
 void MetalTrainer::save_optimizer_state(
@@ -1661,18 +1763,20 @@ void MetalTrainer::save_optimizer_state(
         write_buf(rast_.opacities_buf(), p1);
     }
 
-    // Optional refined train-view poses (when trained with --opt_poses).
+    // Optional refined train-view poses & principal points (when trained with --opt_poses / --opt_pp).
     if (opt_poses_views && !opt_poses_views->empty()) {
         const uint32_t nv = static_cast<uint32_t>(opt_poses_views->size());
-        const uint32_t tag_hdr[2] = {kTagPoses, nv};
+        const uint32_t tag_hdr[2] = {kTagPosesV2, nv};
         f.write(reinterpret_cast<const char*>(tag_hdr), sizeof(tag_hdr));
         for (const auto& v : *opt_poses_views) {
-            SavedPoseRecord rec{};
+            SavedPoseRecordV2 rec{};
             rec.id = static_cast<int32_t>(v.id);
             for (int k = 0; k < 3; ++k) rec.position[k] = v.position[k];
             for (int k = 0; k < 9; ++k) rec.rotation[k] = v.rotation[k];
             for (int k = 0; k < 16; ++k) rec.viewmatrix[k] = v.camera.viewmatrix[k];
             for (int k = 0; k < 3; ++k) rec.campos[k] = v.camera.campos[k];
+            rec.cx_offset_frac = v.camera.cx_offset_frac;
+            rec.cy_offset_frac = v.camera.cy_offset_frac;
             f.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
         }
     }
@@ -1804,6 +1908,34 @@ bool MetalTrainer::load_optimizer_state(
                     for (int k = 0; k < 9; ++k) dst->rotation[k] = rec.rotation[k];
                     for (int k = 0; k < 16; ++k) dst->camera.viewmatrix[k] = rec.viewmatrix[k];
                     for (int k = 0; k < 3; ++k) dst->camera.campos[k] = rec.campos[k];
+                }
+            } else {
+                if (!skip_bytes(static_cast<size_t>(payload))) break;
+            }
+        } else if (tag == kTagPosesV2) {
+            const uint64_t payload = static_cast<uint64_t>(count) * sizeof(SavedPoseRecordV2);
+            if (rem < payload) break;
+            if (out_opt_poses_views && !out_opt_poses_views->empty()) {
+                std::vector<SavedPoseRecordV2> recs(count);
+                f.read(reinterpret_cast<char*>(recs.data()), static_cast<std::streamsize>(payload));
+                if (!f) break;
+                for (size_t i = 0; i < recs.size(); ++i) {
+                    const auto& rec = recs[i];
+                    ColmapView* dst = nullptr;
+                    if (i < out_opt_poses_views->size() && (*out_opt_poses_views)[i].id == rec.id) {
+                        dst = &(*out_opt_poses_views)[i];
+                    } else {
+                        for (auto& v : *out_opt_poses_views) {
+                            if (v.id == rec.id) { dst = &v; break; }
+                        }
+                    }
+                    if (!dst) continue;
+                    for (int k = 0; k < 3; ++k) dst->position[k] = rec.position[k];
+                    for (int k = 0; k < 9; ++k) dst->rotation[k] = rec.rotation[k];
+                    for (int k = 0; k < 16; ++k) dst->camera.viewmatrix[k] = rec.viewmatrix[k];
+                    for (int k = 0; k < 3; ++k) dst->camera.campos[k] = rec.campos[k];
+                    if (std::isfinite(rec.cx_offset_frac)) dst->camera.cx_offset_frac = rec.cx_offset_frac;
+                    if (std::isfinite(rec.cy_offset_frac)) dst->camera.cy_offset_frac = rec.cy_offset_frac;
                 }
             } else {
                 if (!skip_bytes(static_cast<size_t>(payload))) break;

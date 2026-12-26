@@ -1,4 +1,5 @@
 #include "metal/cli/colmap_loader.h"
+#include "metal/cli/color_match.h"
 #include "metal/common/exporters.h"
 #include "metal/common/mesh_export.h"
 #include "metal/rasterizer/metal_rasterizer.h"
@@ -45,6 +46,7 @@ constexpr const char* kUsage =
     "[--2dgs] [--lambda_normal F] [--normal_from_iter N] [--lambda_distort F] [--distort_from_iter N] "
     "[--mcmc] [--mcmc_cap N] [--mcmc_noise_lr F] [--mcmc_grad_weight F] "
     "[--opt_poses] [--pose_lr F] [--pose_lr_final F] [--pose_from_iter N] [--pose_reg F] "
+    "[--opt_pp] [--pp_lr F] [--ema_final] [--color_match] "
     "[--low_vram] [--image_cache_mb N] "
     "[--export_splat PATH] [--export_spz PATH] [--export_sog PATH] [--sog_palette N] [--decimate N] "
     "[--export_mesh PATH] [--export_usdz PATH] [--mesh_res N] [--mesh_views N] "
@@ -294,6 +296,14 @@ int main(int argc, char** argv) {
                 cfg.pose_from_iter = static_cast<uint32_t>(std::max(0, std::stoi(next())));
             } else if (a == "--pose_reg") {
                 cfg.pose_reg = std::max(0.0f, std::stof(next()));
+            } else if (a == "--opt_pp") {
+                cfg.opt_pp = true;
+            } else if (a == "--pp_lr") {
+                cfg.pp_lr_init = std::max(0.0f, std::stof(next()));
+            } else if (a == "--ema_final") {
+                cfg.ema_final = true;
+            } else if (a == "--color_match") {
+                cfg.color_match = true;
             } else if (a == "--export_mesh") {
                 export_mesh_path = next();
             } else if (a == "--export_usdz") {
@@ -352,6 +362,20 @@ int main(int argc, char** argv) {
 
         std::printf("InstantGS Metal Trainer on %s\n", ctx.device_name().c_str());
         auto scene = igs_metal::load_scene(ctx, source_path, load_opts);
+        if (cfg.color_match) {
+            if (load_opts.image_cache_mb > 0u) {
+                std::cerr << "Warning: --color_match adjusts in-memory images; with --low_vram / --image_cache_mb > 0, "
+                          << "re-decoded full-res images will not receive the color-match LUT.\n";
+            }
+            const auto cm = igs_metal::apply_linear_color_match(scene);
+            if (cm.applied) {
+                std::printf("  ColorMatch: matched %zu tracks (gain range %.3fx..%.3fx)\n",
+                            cm.tracks_used, cm.min_gain, cm.max_gain);
+            } else {
+                std::printf("  ColorMatch: skipped (tracks=%zu, already balanced or insufficient views)\n",
+                            cm.tracks_used);
+            }
+        }
         const auto t_loaded = std::chrono::steady_clock::now();
         const uint32_t init_P = static_cast<uint32_t>(scene.points_xyz.size() / 3u);
         std::printf("Loaded %s scene: %zu train, %zu test, %u pts, extent=%.3f "
@@ -494,7 +518,7 @@ int main(int argc, char** argv) {
 
         igs_metal::DensityManager density(ctx, rast, trainer);
         igs_metal::CameraPoseOptimizer pose_opt;
-        if (cfg.opt_poses) {
+        if (cfg.opt_poses || cfg.opt_pp) {
             pose_opt.init(scene.train_views);
         }
         const std::array<float, 3> bg = cfg.white_background ? std::array<float, 3>{1, 1, 1}
@@ -674,10 +698,15 @@ int main(int argc, char** argv) {
             opts.view_ids = (cfg.use_bilagrid || cfg.use_appearance) ? &view_ids_u32 : nullptr;
             opts.lambda_normal = (cfg.lambda_normal > 0.0f && iter >= cfg.normal_from_iter) ? cfg.lambda_normal : 0.0f;
             opts.lambda_distort = (cfg.lambda_distort > 0.0f && iter >= cfg.distort_from_iter) ? cfg.lambda_distort : 0.0f;
-            const bool use_pose_iter = cfg.opt_poses && pose_opt.initialized() && iter >= cfg.pose_from_iter;
+            const bool use_pose_iter = (cfg.opt_poses || cfg.opt_pp) && pose_opt.initialized() && iter >= cfg.pose_from_iter;
             std::vector<std::array<float, 6>> pose_grads;
+            std::vector<std::array<float, 2>> pp_grads;
             opts.compute_pose_grads = use_pose_iter;
-            opts.out_pose_grads = use_pose_iter ? &pose_grads : nullptr;
+            opts.out_pose_grads = (use_pose_iter && cfg.opt_poses) ? &pose_grads : nullptr;
+            opts.out_pp_grads = (use_pose_iter && cfg.opt_pp) ? &pp_grads : nullptr;
+            const uint32_t ema_start_iter = static_cast<uint32_t>(std::ceil(double(cfg.iterations) * double(cfg.ema_start_fraction)));
+            opts.update_ema = cfg.ema_final && iter > cfg.densify_until_iter && iter >= ema_start_iter;
+            opts.ema_decay = cfg.ema_decay;
             opts.fuse_single_view = !record_freq;
             opts.async_pipeline = cfg.async_pipeline && !record_freq && !use_pose_iter;
             if (opts.async_pipeline) opts.pinned_handles = std::move(batch_handles);
@@ -703,16 +732,31 @@ int main(int argc, char** argv) {
             const auto res = trainer.train_batch_step_ex(
                 batch_cams, batch_targets, batch_w, batch_h, bg_iter, loss_cfg, ac, opts);
 
-            if (use_pose_iter && pose_grads.size() == batch_ids.size()) {
-                const float pose_lr = igs_metal::exp_lr_decay(
+            if (use_pose_iter && ((cfg.opt_poses && pose_grads.size() == batch_ids.size()) ||
+                                  (cfg.opt_pp && pp_grads.size() == batch_ids.size()))) {
+                const float pose_lr = cfg.opt_poses ? igs_metal::exp_lr_decay(
                     iter - cfg.pose_from_iter + 1u,
                     std::max(1u, cfg.iterations - cfg.pose_from_iter + 1u),
-                    cfg.pose_lr_init, cfg.pose_lr_final);
+                    cfg.pose_lr_init, cfg.pose_lr_final) : 0.0f;
                 const float lr_trans = pose_lr * static_cast<float>(scene.cameras_extent);
+                const float pp_lr = cfg.opt_pp ? igs_metal::exp_lr_decay(
+                    iter - cfg.pose_from_iter + 1u,
+                    std::max(1u, cfg.iterations - cfg.pose_from_iter + 1u),
+                    cfg.pp_lr_init, cfg.pp_lr_final) : 0.0f;
+                const std::array<float, 6> zero_pg{};
                 for (size_t b = 0; b < batch_ids.size(); ++b) {
                     const uint32_t vi = static_cast<uint32_t>(batch_ids[b]);
-                    pose_opt.step_view(vi, pose_grads[b], pose_lr, lr_trans, cfg.pose_reg,
-                                       scene.train_views[vi], all_train_cams[vi]);
+                    auto& tv = scene.train_views[vi];
+                    std::array<float, 2> scaled_pp{};
+                    const std::array<float, 2>* pp_ptr = nullptr;
+                    if (cfg.opt_pp && b < pp_grads.size() && tv.width > 0u && tv.height > 0u) {
+                        scaled_pp[0] = pp_grads[b][0] * (float(batch_w[b]) / float(tv.width));
+                        scaled_pp[1] = pp_grads[b][1] * (float(batch_h[b]) / float(tv.height));
+                        pp_ptr = &scaled_pp;
+                    }
+                    pose_opt.step_view(vi, cfg.opt_poses ? pose_grads[b] : zero_pg,
+                                       pose_lr, lr_trans, cfg.pose_reg,
+                                       tv, all_train_cams[vi], pp_ptr, pp_lr);
                 }
             }
 
@@ -782,6 +826,9 @@ int main(int argc, char** argv) {
         }
 
         trainer.flush_async();
+        if (cfg.ema_final && trainer.ema_initialized()) {
+            trainer.apply_ema_scales_opacity();
+        }
         const auto t_trained = std::chrono::steady_clock::now();
         const EvalMetrics train_m = eval_views_metrics(ctx, rast, trainer, img_cache, scene.train_views, bg);
         const EvalMetrics test_m = eval_views_metrics(ctx, rast, trainer, img_cache, scene.test_views, bg);
@@ -820,7 +867,7 @@ int main(int argc, char** argv) {
         std::printf("Saved checkpoint to %s (%.2f MB)\n", ply_out.c_str(), ply_mb);
         if (save_resume) {
             const std::string opt_out = iter_dir + "/optimizer.bin";
-            trainer.save_optimizer_state(opt_out, cfg.opt_poses ? &scene.train_views : nullptr);
+            trainer.save_optimizer_state(opt_out, (cfg.opt_poses || cfg.opt_pp) ? &scene.train_views : nullptr);
             const double opt_mb = double(std::filesystem::file_size(opt_out)) / (1024.0 * 1024.0);
             std::printf("Saved optimizer state to %s (%.2f MB)\n", opt_out.c_str(), opt_mb);
         }

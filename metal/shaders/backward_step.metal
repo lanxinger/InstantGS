@@ -102,6 +102,7 @@ kernel void backward_preprocess(
     const bool opt_pose = ((u.flags & 4u) != 0u);
     float3 pose_gw = float3(0.0f);
     float3 pose_gv = float3(0.0f);
+    float2 pose_gpp = float2(0.0f);
 
     if (idx < u.num_gaussians) {
         const uint64_t i3 = uint64_t(idx) * 3u;
@@ -357,6 +358,7 @@ kernel void backward_preprocess(
         const float3 g_v_sh = float3(dot(Rv_r0, dL_dmean_sh), dot(Rv_r1, dL_dmean_sh), dot(Rv_r2, dL_dmean_sh));
         pose_gw = cross(p_cam, dL_dp_cam) + g_w_cov;
         pose_gv = dL_dp_cam + g_v_sh;
+        pose_gpp = float2(dL_dmx, dL_dmy);
     }
         }
     }
@@ -368,6 +370,8 @@ kernel void backward_preprocess(
         const float svx = simd_sum(pose_gv.x);
         const float svy = simd_sum(pose_gv.y);
         const float svz = simd_sum(pose_gv.z);
+        const float scx = simd_sum(pose_gpp.x);
+        const float scy = simd_sum(pose_gpp.y);
         if (lane == 0u) {
             if (swx != 0.0f) atomic_fetch_add_explicit(&grad_cam_pose[0], swx, memory_order_relaxed);
             if (swy != 0.0f) atomic_fetch_add_explicit(&grad_cam_pose[1], swy, memory_order_relaxed);
@@ -375,6 +379,8 @@ kernel void backward_preprocess(
             if (svx != 0.0f) atomic_fetch_add_explicit(&grad_cam_pose[3], svx, memory_order_relaxed);
             if (svy != 0.0f) atomic_fetch_add_explicit(&grad_cam_pose[4], svy, memory_order_relaxed);
             if (svz != 0.0f) atomic_fetch_add_explicit(&grad_cam_pose[5], svz, memory_order_relaxed);
+            if (scx != 0.0f) atomic_fetch_add_explicit(&grad_cam_pose[6], scx, memory_order_relaxed);
+            if (scy != 0.0f) atomic_fetch_add_explicit(&grad_cam_pose[7], scy, memory_order_relaxed);
         }
     }
 }

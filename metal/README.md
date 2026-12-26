@@ -107,6 +107,8 @@ Built targets under `build/`:
 - `instantgs-metal-wave9-test` — Wave 9 zero-atomic BilaGrid FD + 1080p timing, AMX SOG v3 SH3 round-trip, 3DGS-MCMC relocation/noise/cap, over-unity `A=1.5` opaque-core + `decimate_gaussians`, and QEM + UV atlas + textured GLB/USDZ (`usdchecker`)
 - `instantgs-metal-wave10-test` — Wave 10 FP16 compact inference parity/VRAM/training guard + 1M bench, GPU SOG v3 k-means parity & 1M timing, GPU Morton decimation parity & `1M→250k` bench, and FP16→FP32 textured TSDF `.usdz`/`.glb` (`usdchecker`) + headless `--fp16`/`--no-fp16` viewer checks
 - `instantgs-metal-wave11-test` — Wave 11 multi-view photo-projected UV baking & occlusion test (`usdchecker`), 2DGS depth-distortion FD + mask zero-leakage + 2-layer collapse, gradient-weighted 3DGS-MCMC sampling bias/fallback, and `capture_to_splat.py` DA3 disparity `.npy` loader check
+- `instantgs-metal-wave16-test` — Wave 16 parallel tile-list slicing parity & overflow straddle checks
+- `instantgs-metal-wave17-test` — Wave 17 principal point `(cx, cy)` FD + recovery + `IGSQ` round-trip, GPU EMA exact math, and linear-light `ColorMatch` tests
 - `instantgs-app` — builds and ad-hoc signs `build/InstantGS.app` (`cmake --build build --target instantgs-app`)
 - `instantgs-studio` — builds and ad-hoc signs the native SwiftUI **InstantGS Studio** app (`build/InstantGSStudio.app`, `cmake --build build --target instantgs-studio`)
 - `instantgs-studio-test` — end-to-end verification of `IGSStudioEngine` (probe, live 2DGS+distort training, RGB/Depth/GT Metal texture rendering, Train/Test eval, Live→Edit handoff, crop/undo/redo/GPU decimate, `.sog`/`.spz`/`.splat`/`.ply`/`.usdz`/`.glb` export + `usdchecker` + `.sog` reload)
@@ -157,6 +159,10 @@ Example:
 | `--depth_scale` | `0` (auto) | Divisor converting raw depth values to scene units (e.g. `1000` for mm→m; `0` uses JSON `depth_unit_scale_factor` or defaults) |
 | `--async_pipeline` / `--no_async_pipeline` | on | Double-buffer `B=1` GPU training steps in flight (`--no_async_pipeline` forces sync) |
 | `--no_tile_slicing` | off (`ON`) | Disable parallel tile-list slicing (`> 512` splats/tile) for straggler tiles |
+| `--opt_pp` | off | Refine per-camera principal point `(cx, cy)` (`±1% max(W,H)` clamp, saved via `IGSQ` tag; works standalone or with `--opt_poses`) |
+| `--pp_lr F` | `0.25` | Initial principal-point learning rate in px/step (decays exponentially to `0.01`) |
+| `--ema_final` | off | Average log-scales & opacity logits via EMA (`decay=0.98`) over the final 25% of iterations (after densification) |
+| `--color_match` | off | Linear-light Cauchy-IRLS exposure & white-balance pre-pass across training views (requires resident full-res images; warn w/ `--low_vram`) |
 | `--low_vram` / `--image_cache_mb N` | off (`0`) | Stream full-res images via bounded LRU cache (`--low_vram` = `384 MB`) |
 | `--densify_until_iter` | auto | Stop densification after iteration `N` (Quality mode scales to `min(iters*0.6, 15000)`) |
 | `--quality` / `--fast_preset` | auto (`>= 2500`) | Force Quality (Brush-inspired calmer Adam, `11×11` D-SSIM, scaled schedule, `cbm→1.0`) or Fast (legacy 1k) profile |
@@ -472,6 +478,28 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (`7,000` iters Quality `-r 1
   - `truck 7k Quality -r 1`: **`91.13s → 90.30s` (`77.5 it/s`, `-0.9%`, `24.31 / 0.8718` self-eval)**
   - `playroom 7k Quality -r 1`: `71.89s → 72.28s` (`96.9 it/s`, `30.13 / 0.9028` self-eval; 0 tiles `> 512` at full res)
 
+### Wave 17: Gossamer-Inspired Principal Point Refinement, Final-Quarter EMA & Linear `ColorMatch`
+All three features are **opt-in** (also exposed in `InstantGSStudio.app` `ConfigureView`) and verified under `MTL_SHADER_VALIDATION=1` (`instantgs-metal-wave17-test`):
+- **Per-camera principal point optimization (`--opt_pp`, `--pp_lr F`)**: Sums exact analytical `dL/dcx = sum(dL_dmx)`, `dL/dcy = sum(dL_dmy)` in `backward_preprocess` via `simd_sum` into `grad_cam_pose[6..7]` (with `vw/W, vh/H` mip scaling during progressive training, clamped to `±1%` of `max(W, H)` drift, standalone safe without touching locked SE(3) poses, persisted in `optimizer.bin` via `IGSQ` tag while keeping `IGSP` backward-compatible). Verified `cos = 0.999999` vs FD (`cbm = 1.0`), recovering `(+2.50, -2.00) px` → `(0.037, 0.038) px` (`32.26 → 58.55 dB`, `locked_vm_diff = 0`).
+- **Final-quarter EMA averaging (`--ema_final`)**: Tracks `float4(log_scale_xyz, opacity_logit)` EMA (`decay = 0.98`) over `iter >= 0.75 * iterations` after densification stops, encoded directly on the training command buffer (zero async stall on steady-state steps; `max_err = 1.50e-07` vs FP64 reference) and applied before final eval/export.
+- **Linear-light `ColorMatch` pre-pass (`--color_match`, `metal/cli/color_match.h`)**: Projects shared sparse 3D points into unclipped `20..225` pixels, solves 6-round Cauchy IRLS per RGB channel in log-linear space with highlight-preserving shoulder rolloff above `0.8` linear, and applies LUTs in place across `image_chw`, `image_chw_half`, and `image_chw_quarter` (prints warning when `--low_vram` / `--image_cache_mb > 0`). Synthetic test recovers `0.698..1.405×` gains (true `0.70..1.40×`), cutting inter-view log-variance **`-97.1%`** (`0.04810 → 0.00141`) while preserving clipped white (`255`).
+
+Measured on **Apple M4 Pro (24 GB unified memory)** (`7,000` iters Quality `-r 1 --eval`, compared vs Wave 16 baseline):
+
+| Scene / Flags | Train (s) / it/s | Final P | Peak RSS | Train PSNR / SSIM | Test PSNR / SSIM (raw holdout) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `playroom` (W16 base) | 72.28 / 96.9 | 874,564 | 1,733.9 MB | 34.32 / 0.9354 | 30.13 / 0.9028 |
+| `playroom --ema_final` | 72.50 / 96.5 | 874,775 | 1,748.1 MB | **34.37 / 0.9355** | 30.09 / 0.9025 |
+| `truck` (W16 base) | 90.30 / 77.5 | 993,186 | 1,727.9 MB | 25.84 / 0.8909 | 24.31 / 0.8718 |
+| `truck --ema_final` | 90.46 / 77.4 | 994,864 | 1,735.1 MB | **25.90 / 0.8916** | **24.33 / 0.8724** |
+| `truck --opt_poses --opt_pp` | **90.26 / 77.6** | 998,100 | 1,731.2 MB | **26.04 / 0.8959** | 24.05 / 0.8652* |
+| `train` (W16 base) | 114.70 / 61.0 | 1,284,510 | 2,163.6 MB | 23.53 / 0.8484 | 20.64 / 0.8033 |
+| `train --color_match` (`0.361..4.953×`) | **113.75 / 61.5** | 1,268,246 | 2,296.2 MB | **24.17 / 0.8526** | 19.20 / 0.7833* |
+| `drjohnson` (W16 base) | 98.45 / 71.1 | 1,348,448 | 2,534.6 MB | 33.57 / 0.9330 | 29.28 / 0.9021 |
+| `drjohnson --color_match` (`0.578..1.676×`) | 99.70 / 70.2 | 1,357,074 | 2,804.6 MB | 32.77 / 0.9309 | 27.41 / 0.8973* |
+
+*\*Holdout test views remain uncalibrated (unadjusted exposure and raw COLMAP poses/principal points), so uncalibrated test PSNR drops even when training consistency jumps (`+0.20 dB` on `truck --opt_poses --opt_pp`, `+0.64 dB` on `train --color_match`). All three flags stay opt-in for real-world uncalibrated / multi-lens / variable-exposure captures.*
+
 ### Releases & Continuous Integration
 - Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.9.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.9.0-metal) (`instantgs-metal-v0.9.0-macos-arm64.tar.gz`, `InstantGSStudio-v0.9.0-macos-arm64.app.zip`, `InstantGS-v0.9.0-macos-arm64.app.zip`, `instantgs_metal-0.9.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
@@ -493,6 +521,7 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (`7,000` iters Quality `-r 1
 ./build/instantgs-metal-wave13-test
 ./build/instantgs-metal-wave14-test
 ./build/instantgs-metal-wave16-test
+./build/instantgs-metal-wave17-test
 ./build/instantgs-studio-test
 ```
 

@@ -250,6 +250,9 @@ struct TrainingParams {
     var alphaMasks: Bool = false
     var invertMasks: Bool = false
     var optPoses: Bool = false
+    var optPP: Bool = false
+    var emaFinal: Bool = false
+    var colorMatch: Bool = false
     var poseLR: Double = 1.0e-4
     var poseFromIter: Int = 100
     var poseReg: Double = 1.0e-4
