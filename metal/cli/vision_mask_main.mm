@@ -26,10 +26,28 @@ void print_usage(const char* argv0) {
     std::fprintf(stderr, "Usage: %s --input-list <paths.txt> --out-dir <dir>\n", argv0);
 }
 
-CGImageRef load_oriented_cgimage(NSString* path) {
+struct LoadedImage {
+    CGImageRef image = nullptr;
+    uint32_t exifOrientation = 1;
+};
+
+LoadedImage load_oriented_cgimage(NSString* path) {
+    LoadedImage res;
     NSURL* url = [NSURL fileURLWithPath:path];
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
-    if (!src) return nullptr;
+    if (!src) return res;
+
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr);
+    if (props) {
+        CFNumberRef orientNum = static_cast<CFNumberRef>(CFDictionaryGetValue(props, kCGImagePropertyOrientation));
+        if (orientNum) {
+            int o = 1;
+            if (CFNumberGetValue(orientNum, kCFNumberIntType, &o) && o >= 1 && o <= 8) {
+                res.exifOrientation = static_cast<uint32_t>(o);
+            }
+        }
+        CFRelease(props);
+    }
 
     NSDictionary* opts = @{
         (__bridge NSString*)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
@@ -40,9 +58,46 @@ CGImageRef load_oriented_cgimage(NSString* path) {
     CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
     if (!cg) {
         cg = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+        res.exifOrientation = 1;  // Raw fallback was not orientation-transformed.
     }
     CFRelease(src);
-    return cg;
+    res.image = cg;
+    return res;
+}
+
+// Inverse-transforms an upright EXIF-oriented matte back into raw raster coordinates
+// so it matches consumers that decode without applying EXIF orientation (e.g. Image.open, colmap_loader.mm).
+void inverse_exif_orient_matte(
+    const std::vector<float>& upright, uint32_t upW, uint32_t upH,
+    uint32_t exifOrientation,
+    std::vector<float>& rawOut, uint32_t& rawW, uint32_t& rawH
+) {
+    if (exifOrientation <= 1 || exifOrientation > 8) {
+        rawW = upW;
+        rawH = upH;
+        rawOut = upright;
+        return;
+    }
+    const bool swapped = (exifOrientation >= 5 && exifOrientation <= 8);
+    rawW = swapped ? upH : upW;
+    rawH = swapped ? upW : upH;
+    rawOut.assign(static_cast<size_t>(rawW) * static_cast<size_t>(rawH), 0.0f);
+    for (uint32_t ry = 0; ry < rawH; ++ry) {
+        for (uint32_t rx = 0; rx < rawW; ++rx) {
+            uint32_t ux = 0, uy = 0;
+            switch (exifOrientation) {
+                case 2: ux = upW - 1 - rx; uy = ry; break;
+                case 3: ux = upW - 1 - rx; uy = upH - 1 - ry; break;
+                case 4: ux = rx;           uy = upH - 1 - ry; break;
+                case 5: ux = ry;           uy = rx; break;
+                case 6: ux = upW - 1 - ry; uy = rx; break;
+                case 7: ux = upW - 1 - ry; uy = upH - 1 - rx; break;
+                case 8: ux = ry;           uy = upH - 1 - rx; break;
+                default: ux = rx;          uy = ry; break;
+            }
+            rawOut[static_cast<size_t>(ry) * rawW + rx] = upright[static_cast<size_t>(uy) * upW + ux];
+        }
+    }
 }
 
 bool write_f32_matte(const std::string& out_path, uint32_t width, uint32_t height, const std::vector<float>& data) {
@@ -120,7 +175,8 @@ int main(int argc, const char* argv[]) {
                     std::string dst = out_dir + "/" + fname;
 
                     NSString* imgPath = [NSString stringWithUTF8String:paths[i].c_str()];
-                    CGImageRef cg = load_oriented_cgimage(imgPath);
+                    LoadedImage loaded = load_oriented_cgimage(imgPath);
+                    CGImageRef cg = loaded.image;
                     if (!cg) {
                         std::fprintf(stderr, "[vision_mask] Failed to decode image: %s\n", paths[i].c_str());
                         return 1;
@@ -190,7 +246,11 @@ int main(int argc, const char* argv[]) {
                     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
                     CVPixelBufferRelease(pb);
 
-                    if (!write_f32_matte(dst, w, h, data)) return 1;
+                    std::vector<float> rawData;
+                    uint32_t rawW = w, rawH = h;
+                    inverse_exif_orient_matte(data, w, h, loaded.exifOrientation, rawData, rawW, rawH);
+
+                    if (!write_f32_matte(dst, rawW, rawH, rawData)) return 1;
                 }
             }
             return 0;

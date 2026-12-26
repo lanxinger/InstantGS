@@ -639,10 +639,18 @@ final class StudioViewModel: ObservableObject {
 
     // MARK: - Preprocessing (Video / Depth Anything V3 via capture_to_splat.py)
 
-    nonisolated private static func pythonHasBiRefNet(pythonPath: String) -> Bool {
+    nonisolated private static func pythonHasBiRefNet(pythonPath: String, requiredExts: Set<String>) -> Bool {
+        let heifExts = requiredExts.intersection(["heic", "heif"]).sorted()
+        let script: String
+        if heifExts.isEmpty {
+            script = "import torch, transformers"
+        } else {
+            let extList = heifExts.map { "'.\($0)'" }.joined(separator: ", ")
+            script = "import torch, transformers; from PIL import Image; exts = {k.lower() for k in Image.registered_extensions()}; assert all(e in exts for e in [\(extList)])"
+        }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: pythonPath)
-        proc.arguments = ["-c", "import torch, transformers"]
+        proc.arguments = ["-c", script]
         proc.standardOutput = Pipe()
         proc.standardError = Pipe()
         do {
@@ -969,7 +977,10 @@ final class StudioViewModel: ObservableObject {
                     )
                     backendLabel = "BiRefNet CoreML"
                 } else if let py = pyBin, let script = maskScript,
-                          Self.pythonHasBiRefNet(pythonPath: py) {
+                          Self.pythonHasBiRefNet(
+                              pythonPath: py,
+                              requiredExts: Set(NativeCoreMLRunner.discoverDatasetImages(at: src).map { $0.url.pathExtension.lowercased() })
+                          ) {
                     Task { @MainActor [weak self] in
                         self?.statusMessage = "Generating BiRefNet masks (PyTorch MPS)…"
                     }
@@ -1007,7 +1018,7 @@ final class StudioViewModel: ObservableObject {
                     backendLabel = "BiRefNet"
                 } else {
                     Task { @MainActor [weak self] in
-                        self?.log(.warning, "No CoreML BiRefNet .mlpackage or PyTorch BiRefNet environment found; falling back to Apple Vision foreground masking.")
+                        self?.log(.warning, "No CoreML BiRefNet .mlpackage or compatible Python BiRefNet decoder found; falling back to native Apple Vision foreground masking.")
                         self?.statusMessage = "Falling back to Apple Vision foreground masks…"
                     }
                     maskURL = try NativeCoreMLRunner.generateMasks(
