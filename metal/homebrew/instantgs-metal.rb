@@ -33,6 +33,6 @@ class InstantgsMetal < Formula
     assert_match "instantgs-train", shell_output("#{bin}/instantgs-train --help")
     assert_match "instantgs-viewer", shell_output("#{bin}/instantgs-viewer --help")
     assert_match "instantgs-heic-extract", shell_output("#{bin}/instantgs-heic-extract --help")
-    assert_match "instantgs-vision-mask", shell_output("#{bin}/instantgs-vision-mask --help")
+    assert_match "instantgs-vision-mask", shell_output("#{bin}/instantgs-vision-mask --help 2>&1")
   end
 end
