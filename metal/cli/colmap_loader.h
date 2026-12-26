@@ -61,6 +61,7 @@ struct ColmapView {
     bool use_alpha_mask = false;
     bool invert_mask = false;
     bool keep_native_size = false;
+    bool gpu_image_prep = true;
     uint32_t raw_width = 0;
     uint32_t raw_height = 0;
     uint32_t raw_depth_w = 0;           // explicit depth dims for headerless LZFSE .depth (Record3D)
@@ -84,6 +85,7 @@ struct SceneLoadOptions {
     bool alpha_masks = false;
     bool invert_masks = false;
     bool exif_exposure = false;         // Wave 23: normalize exposure drift using EXIF EV100 tags
+    bool gpu_image_prep = true;         // Wave 25: Metal 4.1 GPU RGBA->CHW, undistortion & 2x mip gen
     size_t image_cache_mb = 0;          // 0 = keep full-res in RAM; >0 = release full-res after mips and stream via ViewImageCache
 };
 

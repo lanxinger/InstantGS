@@ -5,6 +5,7 @@
 
 #include "metal/cli/colmap_loader.h"
 #include "metal/cli/heic_capture.h"
+#include "metal/shaders/shader_types.h"
 
 #include <algorithm>
 #include <cctype>
@@ -1068,6 +1069,211 @@ void downsample_2x_depth(
     }
 }
 
+struct GpuImagePrepScratch {
+    MetalBuffer dummy;
+    MetalBuffer rgba;
+    MetalBuffer ext_mask;
+    MetalBuffer tmp_chw;
+    MetalBuffer tmp_mask;
+    MetalBuffer tmp_depth;
+    MetalBuffer counters;  // 4 x uint32
+
+    void ensure_base(void* dev) {
+        if (!dummy.valid()) dummy.resize(dev, 16u);
+        if (!counters.valid()) counters.resize(dev, 16u);
+    }
+};
+
+static inline void reset_counters(MetalBuffer& counters) {
+    std::memset(counters.data(), 0, 16u);
+}
+
+static inline void fill_undistort_uniforms(
+    ImageUndistortUniforms& u,
+    uint32_t W, uint32_t H,
+    int model_id, uint32_t flags,
+    double fx, double fy, double cx, double cy,
+    const std::array<double, 8>& dist_params) {
+    std::memset(&u, 0, sizeof(u));
+    u.width = W;
+    u.height = H;
+    u.model_id = model_id;
+    u.flags = flags;
+    u.fx = static_cast<float>(fx);
+    u.fy = static_cast<float>(fy);
+    u.cx = static_cast<float>(cx);
+    u.cy = static_cast<float>(cy);
+    u.out_cx = static_cast<float>(0.5 * double(W - 1u));
+    u.out_cy = static_cast<float>(0.5 * double(H - 1u));
+    for (int i = 0; i < 8; ++i) u.d[i] = static_cast<float>(dist_params[i]);
+}
+
+static bool gpu_image_prep_available(MetalContext& ctx, bool use_gpu) {
+    return use_gpu && ctx.mtl_library() != nullptr && ctx.mtl_device() != nullptr;
+}
+
+static void gpu_undistort_depth_f32(
+    MetalContext& ctx,
+    const float* src, uint32_t W, uint32_t H,
+    int model_id, double fx, double fy, double cx, double cy,
+    const std::array<double, 8>& dist_params,
+    const uint8_t* final_mask_u8,
+    MetalBuffer& out_depth) {
+    GpuImagePrepScratch sc;
+    void* dev = ctx.mtl_device();
+    sc.ensure_base(dev);
+    const size_t plane = size_t(W) * H;
+    sc.tmp_depth.upload(dev, src, plane * sizeof(float));
+    uint32_t flags = 0u;
+    BufferBinding mask_bind = sc.dummy.binding();
+    if (final_mask_u8 != nullptr) {
+        sc.ext_mask.upload(dev, final_mask_u8, plane);
+        mask_bind = sc.ext_mask.binding();
+        flags |= 2u;
+    }
+    out_depth.resize(dev, plane * sizeof(float));
+    ImageUndistortUniforms u{};
+    fill_undistort_uniforms(u, W, H, model_id, flags, fx, fy, cx, cy, dist_params);
+    void* cb = ctx.begin_command_buffer();
+    void* enc = ctx.begin_compute_encoder(cb);
+    ctx.encode_compute(
+        enc, "image_prep_undistort_depth",
+        {sc.tmp_depth.binding(), mask_bind, out_depth.binding()},
+        {{&u, sizeof(u)}},
+        W, H, 1u, 16u, 16u, 1u);
+    ctx.end_compute_encoder(enc);
+    ctx.commit_and_wait(cb);
+}
+
+static void gpu_downsample_2x_depth(
+    MetalContext& ctx,
+    const MetalBuffer& src_buf, uint32_t sw, uint32_t sh,
+    MetalBuffer& dst_buf, uint32_t dw, uint32_t dh) {
+    GpuImagePrepScratch sc;
+    void* dev = ctx.mtl_device();
+    sc.ensure_base(dev);
+    dst_buf.resize(dev, size_t(dw) * dh * sizeof(float));
+    reset_counters(sc.counters);
+    ImageDownsampleUniforms u{};
+    u.sw = sw; u.sh = sh; u.dw = dw; u.dh = dh; u.flags = 0u;
+    void* cb = ctx.begin_command_buffer();
+    void* enc = ctx.begin_compute_encoder(cb);
+    ctx.encode_compute(
+        enc, "image_prep_downsample_2x_depth",
+        {src_buf.binding(), dst_buf.binding(), sc.counters.binding()},
+        {{&u, sizeof(u)}},
+        dw, dh, 1u, 16u, 16u, 1u);
+    ctx.end_compute_encoder(enc);
+    ctx.commit_and_wait(cb);
+    const uint32_t* cnt = sc.counters.data_as<uint32_t>();
+    if (cnt[0] == 0u && cnt[1] > 0u) {
+        u.flags = 2u;
+        void* cb2 = ctx.begin_command_buffer();
+        void* enc2 = ctx.begin_compute_encoder(cb2);
+        ctx.encode_compute(
+            enc2, "image_prep_downsample_2x_depth",
+            {src_buf.binding(), dst_buf.binding(), sc.counters.binding()},
+            {{&u, sizeof(u)}},
+            dw, dh, 1u, 16u, 16u, 1u);
+        ctx.end_compute_encoder(enc2);
+        ctx.commit_and_wait(cb2);
+    }
+}
+
+static void gpu_downsample_2x_rgb_mask(
+    MetalContext& ctx,
+    const MetalBuffer& src_chw, const MetalBuffer* src_mask,
+    uint32_t sw, uint32_t sh, uint32_t src_valid,
+    MetalBuffer& dst_chw, uint32_t& dw, uint32_t& dh,
+    MetalBuffer* dst_mask, uint32_t* out_valid) {
+    GpuImagePrepScratch sc;
+    void* dev = ctx.mtl_device();
+    sc.ensure_base(dev);
+    dw = std::max(1u, sw / 2u);
+    dh = std::max(1u, sh / 2u);
+    const size_t d_plane = size_t(dw) * dh;
+    dst_chw.resize(dev, d_plane * 3u);
+    const bool has_mask = (src_mask != nullptr && dst_mask != nullptr);
+    if (has_mask) dst_mask->resize(dev, d_plane);
+    reset_counters(sc.counters);
+    ImageDownsampleUniforms u{};
+    u.sw = sw; u.sh = sh; u.dw = dw; u.dh = dh; u.flags = has_mask ? 1u : 0u;
+    void* cb = ctx.begin_command_buffer();
+    void* enc = ctx.begin_compute_encoder(cb);
+    ctx.encode_compute(
+        enc, "image_prep_downsample_2x_rgb_mask",
+        {src_chw.binding(), has_mask ? src_mask->binding() : sc.dummy.binding(),
+         dst_chw.binding(), has_mask ? dst_mask->binding() : sc.dummy.binding(),
+         sc.counters.binding()},
+        {{&u, sizeof(u)}},
+        dw, dh, 1u, 16u, 16u, 1u);
+    ctx.end_compute_encoder(enc);
+    ctx.commit_and_wait(cb);
+    uint32_t valid = sc.counters.data_as<uint32_t>()[0];
+    if (has_mask && valid == 0u && src_valid > 0u) {
+        reset_counters(sc.counters);
+        u.flags = 3u;
+        void* cb2 = ctx.begin_command_buffer();
+        void* enc2 = ctx.begin_compute_encoder(cb2);
+        ctx.encode_compute(
+            enc2, "image_prep_downsample_2x_rgb_mask",
+            {src_chw.binding(), src_mask->binding(),
+             dst_chw.binding(), dst_mask->binding(),
+             sc.counters.binding()},
+            {{&u, sizeof(u)}},
+            dw, dh, 1u, 16u, 16u, 1u);
+        ctx.end_compute_encoder(enc2);
+        ctx.commit_and_wait(cb2);
+        valid = sc.counters.data_as<uint32_t>()[0];
+    }
+    if (out_valid) *out_valid = has_mask ? valid : static_cast<uint32_t>(d_plane);
+}
+
+static void gpu_undistort_image_and_mask(
+    MetalContext& ctx,
+    const MetalBuffer& src_chw,
+    const MetalBuffer* src_mask,
+    uint32_t W, uint32_t H,
+    int model_id,
+    double fx, double fy, double cx, double cy,
+    const std::array<double, 8>& dist_params,
+    MetalBuffer& out_img,
+    MetalBuffer& out_mask,
+    bool& out_has_mask,
+    uint32_t& out_valid_pixels) {
+    GpuImagePrepScratch sc;
+    void* dev = ctx.mtl_device();
+    sc.ensure_base(dev);
+    const size_t plane = size_t(W) * H;
+    out_img.resize(dev, plane * 3u);
+    out_mask.resize(dev, plane);
+    reset_counters(sc.counters);
+    const bool has_src_mask = (src_mask != nullptr && src_mask->valid());
+    ImageUndistortUniforms u{};
+    fill_undistort_uniforms(u, W, H, model_id, has_src_mask ? 1u : 0u, fx, fy, cx, cy, dist_params);
+    void* cb = ctx.begin_command_buffer();
+    void* enc = ctx.begin_compute_encoder(cb);
+    ctx.encode_compute(
+        enc, "image_prep_undistort_rgb_mask",
+        {src_chw.binding(), has_src_mask ? src_mask->binding() : sc.dummy.binding(),
+         out_img.binding(), out_mask.binding(), sc.counters.binding()},
+        {{&u, sizeof(u)}},
+        W, H, 1u, 16u, 16u, 1u);
+    ctx.end_compute_encoder(enc);
+    ctx.commit_and_wait(cb);
+    const uint32_t* cnt = sc.counters.data_as<uint32_t>();
+    const uint32_t valid = cnt[0];
+    const uint32_t oob = cnt[1];
+    if (has_src_mask || oob > 0u) {
+        out_has_mask = true;
+        out_valid_pixels = valid;
+    } else {
+        out_mask = MetalBuffer{};
+        out_has_mask = false;
+        out_valid_pixels = static_cast<uint32_t>(plane);
+    }
+}
+
 void decode_and_align_depth(
     MetalContext& ctx,
     const std::string& depth_path,
@@ -1082,7 +1288,8 @@ void decode_and_align_depth(
     bool& out_has_depth,
     uint32_t raw_depth_w = 0u,
     uint32_t raw_depth_h = 0u,
-    const std::string& depth_conf_path = "") {
+    const std::string& depth_conf_path = "",
+    bool use_gpu = true) {
     if (depth_path.empty()) {
         out_depth = MetalBuffer{};
         out_has_depth = false;
@@ -1096,6 +1303,13 @@ void decode_and_align_depth(
     if (needs_undistort) {
         const double sx = double(W) / double(std::max(1u, raw_w));
         const double sy = double(H) / double(std::max(1u, raw_h));
+        if (gpu_image_prep_available(ctx, use_gpu) && W > 0u && H > 0u) {
+            gpu_undistort_depth_f32(ctx, res_d.data(), W, H, model_id,
+                                    raw_fx * sx, raw_fy * sy, raw_cx * sx, raw_cy * sy,
+                                    dist_params, final_mask_u8, out_depth);
+            out_has_depth = true;
+            return;
+        }
         undistort_depth_f32(res_d.data(), W, H, model_id,
                             raw_fx * sx, raw_fy * sy, raw_cx * sx, raw_cy * sy,
                             dist_params, final_d);
@@ -1524,32 +1738,61 @@ void build_view_mips_and_maybe_release(
     MetalContext& ctx,
     ColmapView& tv,
     bool build_mips,
-    size_t image_cache_mb) {
+    size_t image_cache_mb,
+    bool use_gpu = true) {
     if (build_mips) {
-        if (tv.has_mask) {
-            downsample_2x_box_chw_masked(tv.image_chw.data_as<uint8_t>(), tv.mask_chw.data_as<uint8_t>(),
-                                         tv.width, tv.height,
-                                         ctx, tv.image_chw_half, tv.width_half, tv.height_half);
-            downsample_2x_mask(tv.mask_chw.data_as<uint8_t>(), tv.width, tv.height, tv.valid_pixels,
-                               ctx, tv.mask_chw_half, tv.width_half, tv.height_half, tv.valid_pixels_half);
-            downsample_2x_box_chw_masked(tv.image_chw_half.data_as<uint8_t>(), tv.mask_chw_half.data_as<uint8_t>(),
-                                         tv.width_half, tv.height_half,
-                                         ctx, tv.image_chw_quarter, tv.width_quarter, tv.height_quarter);
-            downsample_2x_mask(tv.mask_chw_half.data_as<uint8_t>(), tv.width_half, tv.height_half, tv.valid_pixels_half,
-                               ctx, tv.mask_chw_quarter, tv.width_quarter, tv.height_quarter, tv.valid_pixels_quarter);
+        if (gpu_image_prep_available(ctx, use_gpu) && tv.width > 0u && tv.height > 0u) {
+            if (tv.has_mask) {
+                gpu_downsample_2x_rgb_mask(ctx, tv.image_chw, &tv.mask_chw,
+                                           tv.width, tv.height, tv.valid_pixels,
+                                           tv.image_chw_half, tv.width_half, tv.height_half,
+                                           &tv.mask_chw_half, &tv.valid_pixels_half);
+                gpu_downsample_2x_rgb_mask(ctx, tv.image_chw_half, &tv.mask_chw_half,
+                                           tv.width_half, tv.height_half, tv.valid_pixels_half,
+                                           tv.image_chw_quarter, tv.width_quarter, tv.height_quarter,
+                                           &tv.mask_chw_quarter, &tv.valid_pixels_quarter);
+            } else {
+                gpu_downsample_2x_rgb_mask(ctx, tv.image_chw, nullptr,
+                                           tv.width, tv.height, tv.width * tv.height,
+                                           tv.image_chw_half, tv.width_half, tv.height_half,
+                                           nullptr, &tv.valid_pixels_half);
+                gpu_downsample_2x_rgb_mask(ctx, tv.image_chw_half, nullptr,
+                                           tv.width_half, tv.height_half, tv.valid_pixels_half,
+                                           tv.image_chw_quarter, tv.width_quarter, tv.height_quarter,
+                                           nullptr, &tv.valid_pixels_quarter);
+            }
+            if (tv.has_depth) {
+                gpu_downsample_2x_depth(ctx, tv.depth_f32, tv.width, tv.height,
+                                        tv.depth_f32_half, tv.width_half, tv.height_half);
+                gpu_downsample_2x_depth(ctx, tv.depth_f32_half, tv.width_half, tv.height_half,
+                                        tv.depth_f32_quarter, tv.width_quarter, tv.height_quarter);
+            }
         } else {
-            downsample_2x_box_chw(tv.image_chw.data_as<uint8_t>(), tv.width, tv.height,
-                                  ctx, tv.image_chw_half, tv.width_half, tv.height_half);
-            downsample_2x_box_chw(tv.image_chw_half.data_as<uint8_t>(), tv.width_half, tv.height_half,
-                                  ctx, tv.image_chw_quarter, tv.width_quarter, tv.height_quarter);
-            tv.valid_pixels_half = tv.width_half * tv.height_half;
-            tv.valid_pixels_quarter = tv.width_quarter * tv.height_quarter;
-        }
-        if (tv.has_depth) {
-            downsample_2x_depth(tv.depth_f32.data_as<float>(), tv.width, tv.height,
-                                ctx, tv.depth_f32_half, tv.width_half, tv.height_half);
-            downsample_2x_depth(tv.depth_f32_half.data_as<float>(), tv.width_half, tv.height_half,
-                                ctx, tv.depth_f32_quarter, tv.width_quarter, tv.height_quarter);
+            if (tv.has_mask) {
+                downsample_2x_box_chw_masked(tv.image_chw.data_as<uint8_t>(), tv.mask_chw.data_as<uint8_t>(),
+                                             tv.width, tv.height,
+                                             ctx, tv.image_chw_half, tv.width_half, tv.height_half);
+                downsample_2x_mask(tv.mask_chw.data_as<uint8_t>(), tv.width, tv.height, tv.valid_pixels,
+                                   ctx, tv.mask_chw_half, tv.width_half, tv.height_half, tv.valid_pixels_half);
+                downsample_2x_box_chw_masked(tv.image_chw_half.data_as<uint8_t>(), tv.mask_chw_half.data_as<uint8_t>(),
+                                             tv.width_half, tv.height_half,
+                                             ctx, tv.image_chw_quarter, tv.width_quarter, tv.height_quarter);
+                downsample_2x_mask(tv.mask_chw_half.data_as<uint8_t>(), tv.width_half, tv.height_half, tv.valid_pixels_half,
+                                   ctx, tv.mask_chw_quarter, tv.width_quarter, tv.height_quarter, tv.valid_pixels_quarter);
+            } else {
+                downsample_2x_box_chw(tv.image_chw.data_as<uint8_t>(), tv.width, tv.height,
+                                      ctx, tv.image_chw_half, tv.width_half, tv.height_half);
+                downsample_2x_box_chw(tv.image_chw_half.data_as<uint8_t>(), tv.width_half, tv.height_half,
+                                      ctx, tv.image_chw_quarter, tv.width_quarter, tv.height_quarter);
+                tv.valid_pixels_half = tv.width_half * tv.height_half;
+                tv.valid_pixels_quarter = tv.width_quarter * tv.height_quarter;
+            }
+            if (tv.has_depth) {
+                downsample_2x_depth(tv.depth_f32.data_as<float>(), tv.width, tv.height,
+                                    ctx, tv.depth_f32_half, tv.width_half, tv.height_half);
+                downsample_2x_depth(tv.depth_f32_half.data_as<float>(), tv.width_half, tv.height_half,
+                                    ctx, tv.depth_f32_quarter, tv.width_quarter, tv.height_quarter);
+            }
         }
     }
     if (image_cache_mb > 0) {
@@ -1600,7 +1843,8 @@ void decode_raw_view(
     MetalBuffer& out_img,
     MetalBuffer& out_mask,
     bool& out_has_mask,
-    uint32_t& out_valid_pixels) {
+    uint32_t& out_valid_pixels,
+    bool use_gpu = true) {
     @autoreleasepool {
         NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:image_path.c_str()]];
         CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
@@ -1652,12 +1896,98 @@ void decode_raw_view(
         CGImageRelease(img);
 
         const size_t dec_plane = static_cast<size_t>(dec_w) * dec_h;
+        const bool has_input_mask = (use_alpha_mask || !mask_path.empty());
+        const bool can_gpu = gpu_image_prep_available(ctx, use_gpu) && W > 0u && H > 0u;
+
+        // Fast Metal 4.1 path when no arbitrary CPU area-resample is needed before undistortion.
+        if (can_gpu && !mask_before_resize) {
+            GpuImagePrepScratch sc;
+            void* dev = ctx.mtl_device();
+            sc.ensure_base(dev);
+            sc.rgba.upload(dev, rgba.data(), dec_plane * 4u);
+            uint32_t flags = 0u;
+            if (use_alpha_mask) flags |= 1u;
+            if (!mask_path.empty()) {
+                std::vector<uint8_t> ext_gray;
+                decode_external_mask_u8(mask_path, dec_w, dec_h, ext_gray);
+                sc.ext_mask.upload(dev, ext_gray.data(), dec_plane);
+                flags |= 2u;
+            }
+            if (has_input_mask && invert_mask) flags |= 4u;
+            if (has_input_mask) flags |= 8u;
+
+            MetalBuffer& target_chw = needs_undistort ? sc.tmp_chw : out_img;
+            MetalBuffer& target_mask = needs_undistort ? sc.tmp_mask : out_mask;
+            target_chw.resize(dev, dec_plane * 3u);
+            if (has_input_mask) target_mask.resize(dev, dec_plane);
+            reset_counters(sc.counters);
+
+            ImagePrepRGBAUniforms pu{};
+            pu.width = W; pu.height = H; pu.flags = flags;
+
+            void* cb = ctx.begin_command_buffer();
+            void* enc = ctx.begin_compute_encoder(cb);
+            ctx.encode_compute(
+                enc, "image_prep_rgba_to_chw_mask",
+                {sc.rgba.binding(),
+                 (!mask_path.empty()) ? sc.ext_mask.binding() : sc.dummy.binding(),
+                 target_chw.binding(),
+                 has_input_mask ? target_mask.binding() : sc.dummy.binding(),
+                 sc.counters.binding()},
+                {{&pu, sizeof(pu)}},
+                W, H, 1u, 16u, 16u, 1u);
+            if (!needs_undistort) {
+                ctx.end_compute_encoder(enc);
+                ctx.commit_and_wait(cb);
+                if (has_input_mask) {
+                    out_has_mask = true;
+                    out_valid_pixels = sc.counters.data_as<uint32_t>()[0];
+                } else {
+                    out_mask = MetalBuffer{};
+                    out_has_mask = false;
+                    out_valid_pixels = static_cast<uint32_t>(dec_plane);
+                }
+                return;
+            }
+            const double sx = double(W) / double(std::max(1u, raw_w));
+            const double sy = double(H) / double(std::max(1u, raw_h));
+            out_img.resize(dev, dec_plane * 3u);
+            out_mask.resize(dev, dec_plane);
+            std::memset(sc.counters.data(), 0, 16u);
+            ImageUndistortUniforms uu{};
+            fill_undistort_uniforms(uu, W, H, dist_model_id, has_input_mask ? 1u : 0u,
+                                    raw_fx * sx, raw_fy * sy, raw_cx * sx, raw_cy * sy, dist_params);
+            // Reset counters on GPU before undistort via inline blit or wait; simpler: commit pass 1, reset, pass 2.
+            ctx.end_compute_encoder(enc);
+            ctx.commit_and_wait(cb);
+            reset_counters(sc.counters);
+            void* cb2 = ctx.begin_command_buffer();
+            void* enc2 = ctx.begin_compute_encoder(cb2);
+            ctx.encode_compute(
+                enc2, "image_prep_undistort_rgb_mask",
+                {target_chw.binding(),
+                 has_input_mask ? target_mask.binding() : sc.dummy.binding(),
+                 out_img.binding(), out_mask.binding(), sc.counters.binding()},
+                {{&uu, sizeof(uu)}},
+                W, H, 1u, 16u, 16u, 1u);
+            ctx.end_compute_encoder(enc2);
+            ctx.commit_and_wait(cb2);
+            const uint32_t* cnt = sc.counters.data_as<uint32_t>();
+            if (has_input_mask || cnt[1] > 0u) {
+                out_has_mask = true;
+                out_valid_pixels = cnt[0];
+            } else {
+                out_mask = MetalBuffer{};
+                out_has_mask = false;
+                out_valid_pixels = static_cast<uint32_t>(dec_plane);
+            }
+            return;
+        }
+
         std::vector<uint8_t> dec_rgb_chw(dec_plane * 3u, 0u);
         std::vector<uint8_t> dec_mask_u8;
-        bool has_input_mask = false;
-        if (use_alpha_mask || !mask_path.empty()) {
+        if (has_input_mask) {
             dec_mask_u8.assign(dec_plane, 255u);
-            has_input_mask = true;
         }
 
         if (use_alpha_mask) {
@@ -1713,6 +2043,17 @@ void decode_raw_view(
         if (needs_undistort) {
             const double sx = double(W) / double(std::max(1u, raw_w));
             const double sy = double(H) / double(std::max(1u, raw_h));
+            if (can_gpu) {
+                MetalBuffer src_c, src_m;
+                src_c.upload(ctx.mtl_device(), rgb_chw.data(), plane * 3u);
+                if (has_input_mask) src_m.upload(ctx.mtl_device(), mask_u8.data(), plane);
+                gpu_undistort_image_and_mask(
+                    ctx, src_c, has_input_mask ? &src_m : nullptr,
+                    W, H, dist_model_id,
+                    raw_fx * sx, raw_fy * sy, raw_cx * sx, raw_cy * sy,
+                    dist_params, out_img, out_mask, out_has_mask, out_valid_pixels);
+                return;
+            }
             undistort_image_and_mask(
                 rgb_chw.data(),
                 has_input_mask ? mask_u8.data() : nullptr,
@@ -2061,6 +2402,7 @@ ColmapScene load_colmap_impl(
             v.use_alpha_mask = opts.alpha_masks;
             v.invert_mask = opts.invert_masks;
             v.keep_native_size = using_pre_downscaled;
+            v.gpu_image_prep = opts.gpu_image_prep;
             v.raw_width = rc.width;
             v.raw_height = rc.height;
             v.raw_fx = raw_fx;
@@ -2073,13 +2415,14 @@ ColmapScene load_colmap_impl(
                             v.keep_native_size, v.use_alpha_mask, v.invert_mask,
                             v.needs_undistort, v.dist_model_id,
                             v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
-                            v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels);
+                            v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels,
+                            v.gpu_image_prep);
             if (!v.depth_path.empty()) {
                 decode_and_align_depth(ctx, v.depth_path, v.depth_scale, v.json_depth_unit_scale, v.json_depth_scale,
                                        v.width, v.height, v.needs_undistort, v.dist_model_id,
                                        v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
                                        v.has_mask ? v.mask_chw.data_as<uint8_t>() : nullptr,
-                                       v.depth_f32, v.has_depth);
+                                       v.depth_f32, v.has_depth, 0u, 0u, "", v.gpu_image_prep);
             }
             if (v.has_mask) ++scene.masked_view_count;
             if (v.has_depth) {
@@ -2097,7 +2440,7 @@ ColmapScene load_colmap_impl(
             }
 
             const bool is_test = opts.eval_split && (i % 8u == 0u);
-            build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb);
+            build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb, v.gpu_image_prep);
             if (is_test) test_views.push_back(std::move(v));
             else train_views.push_back(std::move(v));
         }
@@ -2441,6 +2784,7 @@ void append_views_from_transforms_json(
                 v.use_alpha_mask = opts.alpha_masks;
                 v.invert_mask = opts.invert_masks;
                 v.keep_native_size = false;
+                v.gpu_image_prep = opts.gpu_image_prep;
                 v.raw_width = raw_w;
                 v.raw_height = raw_h;
                 v.raw_fx = fx;
@@ -2453,13 +2797,14 @@ void append_views_from_transforms_json(
                                 v.keep_native_size, v.use_alpha_mask, v.invert_mask,
                                 v.needs_undistort, v.dist_model_id,
                                 v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
-                                v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels);
+                                v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels,
+                                v.gpu_image_prep);
                 if (!v.depth_path.empty()) {
                     decode_and_align_depth(ctx, v.depth_path, v.depth_scale, v.json_depth_unit_scale, v.json_depth_scale,
                                            v.width, v.height, v.needs_undistort, v.dist_model_id,
                                            v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
                                            v.has_mask ? v.mask_chw.data_as<uint8_t>() : nullptr,
-                                           v.depth_f32, v.has_depth);
+                                           v.depth_f32, v.has_depth, 0u, 0u, "", v.gpu_image_prep);
                 }
                 if (v.has_mask) ++masked_count;
                 if (v.has_depth) {
@@ -2478,7 +2823,7 @@ void append_views_from_transforms_json(
 
                 const bool is_test = (split_mode == ViewSplitMode::AllTest) ||
                                      (split_mode == ViewSplitMode::EvalEvery8 && (frame_idx % 8u == 0u));
-                build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb);
+                build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb, v.gpu_image_prep);
                 if (is_test) out_test_views.push_back(std::move(v));
                 else out_train_views.push_back(std::move(v));
             }
@@ -2795,6 +3140,7 @@ ColmapScene load_polycam_keyframes_impl(
             v.needs_undistort = do_undistort;
             v.use_alpha_mask = opts.alpha_masks;
             v.invert_mask = opts.invert_masks;
+            v.gpu_image_prep = opts.gpu_image_prep;
             v.raw_width = raw_w;
             v.raw_height = raw_h;
             v.raw_fx = fx;
@@ -2806,13 +3152,14 @@ ColmapScene load_polycam_keyframes_impl(
                             false, v.use_alpha_mask, v.invert_mask,
                             v.needs_undistort, v.dist_model_id,
                             v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
-                            v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels);
+                            v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels,
+                            v.gpu_image_prep);
             if (!v.depth_path.empty()) {
                 decode_and_align_depth(ctx, v.depth_path, v.depth_scale, v.json_depth_unit_scale, v.json_depth_scale,
                                        v.width, v.height, v.needs_undistort, v.dist_model_id,
                                        v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
                                        v.has_mask ? v.mask_chw.data_as<uint8_t>() : nullptr,
-                                       v.depth_f32, v.has_depth);
+                                       v.depth_f32, v.has_depth, 0u, 0u, "", v.gpu_image_prep);
             }
             if (v.has_mask) ++scene.masked_view_count;
             if (v.has_depth) {
@@ -2830,7 +3177,7 @@ ColmapScene load_polycam_keyframes_impl(
             }
 
             const bool is_test = opts.eval_split && (v.id % 8 == 0);
-            build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb);
+            build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb, v.gpu_image_prep);
             if (is_test) test_views.push_back(std::move(v));
             else train_views.push_back(std::move(v));
         }
@@ -2982,6 +3329,7 @@ ColmapScene load_record3d_impl(
                 v.needs_undistort = do_undistort;
                 v.use_alpha_mask = opts.alpha_masks;
                 v.invert_mask = opts.invert_masks;
+                v.gpu_image_prep = opts.gpu_image_prep;
                 v.raw_width = raw_w;
                 v.raw_height = raw_h;
                 v.raw_fx = fx;
@@ -2993,13 +3341,14 @@ ColmapScene load_record3d_impl(
                                 false, v.use_alpha_mask, v.invert_mask,
                                 v.needs_undistort, v.dist_model_id,
                                 v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
-                                v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels);
+                                v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels,
+                                v.gpu_image_prep);
                 if (!v.depth_path.empty()) {
                     decode_and_align_depth(ctx, v.depth_path, v.depth_scale, v.json_depth_unit_scale, v.json_depth_scale,
                                            v.width, v.height, v.needs_undistort, v.dist_model_id,
                                            v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
                                            v.has_mask ? v.mask_chw.data_as<uint8_t>() : nullptr,
-                                           v.depth_f32, v.has_depth, v.raw_depth_w, v.raw_depth_h);
+                                           v.depth_f32, v.has_depth, v.raw_depth_w, v.raw_depth_h, "", v.gpu_image_prep);
                 }
                 if (v.has_mask) ++scene.masked_view_count;
                 if (v.has_depth) ++scene.depth_view_count;
@@ -3014,7 +3363,7 @@ ColmapScene load_record3d_impl(
                 }
 
                 const bool is_test = opts.eval_split && (v.id % 8 == 0);
-                build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb);
+                build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb, v.gpu_image_prep);
                 if (is_test) test_views.push_back(std::move(v));
                 else train_views.push_back(std::move(v));
             }
@@ -3170,6 +3519,7 @@ ColmapScene load_arquickscan_impl(
                 v.needs_undistort = do_undistort;
                 v.use_alpha_mask = opts.alpha_masks;
                 v.invert_mask = opts.invert_masks;
+                v.gpu_image_prep = opts.gpu_image_prep;
                 v.raw_width = raw_w;
                 v.raw_height = raw_h;
                 v.raw_fx = fx;
@@ -3186,13 +3536,15 @@ ColmapScene load_arquickscan_impl(
                                 false, v.use_alpha_mask, v.invert_mask,
                                 v.needs_undistort, v.dist_model_id,
                                 v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
-                                v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels);
+                                v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels,
+                                v.gpu_image_prep);
                 if (!v.depth_path.empty()) {
                     decode_and_align_depth(ctx, v.depth_path, v.depth_scale, v.json_depth_unit_scale, v.json_depth_scale,
                                            v.width, v.height, v.needs_undistort, v.dist_model_id,
                                            v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
                                            v.has_mask ? v.mask_chw.data_as<uint8_t>() : nullptr,
-                                           v.depth_f32, v.has_depth, v.raw_depth_w, v.raw_depth_h, v.depth_conf_path);
+                                           v.depth_f32, v.has_depth, v.raw_depth_w, v.raw_depth_h, v.depth_conf_path,
+                                           v.gpu_image_prep);
                 }
                 if (v.has_mask) ++scene.masked_view_count;
                 if (v.has_depth) {
@@ -3210,7 +3562,7 @@ ColmapScene load_arquickscan_impl(
                 }
 
                 const bool is_test = opts.eval_split && (v.id % 8 == 0);
-                build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb);
+                build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb, v.gpu_image_prep);
                 if (is_test) test_views.push_back(std::move(v));
                 else train_views.push_back(std::move(v));
             }
@@ -3242,7 +3594,7 @@ void decode_view_full_res(
                     v.keep_native_size, v.use_alpha_mask, v.invert_mask,
                     v.needs_undistort, v.dist_model_id,
                     v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
-                    w, h, out_img, out_mask, has_mask, out_valid_pixels);
+                    w, h, out_img, out_mask, has_mask, out_valid_pixels, v.gpu_image_prep);
     if (out_has_mask) *out_has_mask = has_mask;
     if (out_depth) {
         bool has_depth = false;
@@ -3251,7 +3603,8 @@ void decode_view_full_res(
                                    w, h, v.needs_undistort, v.dist_model_id,
                                    v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
                                    has_mask ? out_mask.data_as<uint8_t>() : nullptr,
-                                   *out_depth, has_depth, v.raw_depth_w, v.raw_depth_h, v.depth_conf_path);
+                                   *out_depth, has_depth, v.raw_depth_w, v.raw_depth_h, v.depth_conf_path,
+                                   v.gpu_image_prep);
         } else {
             *out_depth = MetalBuffer{};
         }

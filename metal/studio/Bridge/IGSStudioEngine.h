@@ -160,6 +160,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL isLiveTraining;
 @property (nonatomic, readonly) BOOL isEditing;
 @property (nonatomic, readonly) BOOL isSparsePreviewOnly;
+@property (nonatomic, readonly) NSInteger sparsePointCount;
 @property (nonatomic, readonly) BOOL compactFP16;
 
 - (nullable instancetype)initWithMetallibPath:(nullable NSString *)metallibPath
@@ -170,6 +171,15 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSDictionary<NSString *, id> *)alignColmapAtPath:(NSString *)workDir
                                              plinthMetaPath:(NSString *)metaPath
                                                       error:(NSError * _Nullable * _Nullable)error;
++ (nullable NSDictionary<NSString *, id> *)refineColmapSparseAtPath:(NSString *)workDir
+                                               refinePrincipalPoint:(BOOL)refinePP
+                                                          poseRetry:(BOOL)poseRetry
+                                                              error:(NSError * _Nullable * _Nullable)error;
++ (nullable NSDictionary<NSString *, id> *)refineColmapSparseAtPath:(NSString *)workDir
+                                               refinePrincipalPoint:(BOOL)refinePP
+                                                          poseRetry:(BOOL)poseRetry
+                                                       shouldCancel:(BOOL (^ _Nullable)(void))shouldCancel
+                                                              error:(NSError * _Nullable * _Nullable)error;
 + (BOOL)writeNpyFloat32:(NSData *)floatData
                   width:(uint32_t)width
                  height:(uint32_t)height
@@ -182,6 +192,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 // Scene & Training lifecycle
 - (BOOL)loadSparsePreviewAtColmapDir:(NSString *)dir error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)updateSparsePreviewAtSparseDir:(NSString *)sparseDir
+                             imagesDir:(nullable NSString *)imagesDir
+                           resetCamera:(BOOL)resetCamera
+                                 error:(NSError * _Nullable * _Nullable)error;
 - (NSArray<IGSPhotoDiagnostic *> *)currentViewDiagnostics;
 - (BOOL)loadTrainedSceneAtPath:(NSString *)path error:(NSError * _Nullable * _Nullable)error;
 - (BOOL)startTrainingWithConfig:(IGSTrainConfig *)config error:(NSError * _Nullable * _Nullable)error;

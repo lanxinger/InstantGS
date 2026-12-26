@@ -736,3 +736,42 @@ struct EmaUniforms {
     float pad;
 };
 IGS_STATIC_ASSERT(sizeof(EmaUniforms) == 16, "EmaUniforms size");
+
+// --- Wave 25: Metal 4.1 GPU Image Prep & Lens Undistortion ---
+
+struct ImagePrepRGBAUniforms {
+    uint32_t width;
+    uint32_t height;
+    uint32_t flags;  // bit 0 = use_alpha_mask, bit 1 = has_ext_mask, bit 2 = invert_mask, bit 3 = write_mask
+    uint32_t pad;
+};
+IGS_STATIC_ASSERT(sizeof(ImagePrepRGBAUniforms) == 16, "ImagePrepRGBAUniforms size");
+
+struct ImageUndistortUniforms {
+    uint32_t width;
+    uint32_t height;
+    int32_t model_id;
+    uint32_t flags;  // bit 0 = has_src_mask, bit 1 = apply_final_mask (depth)
+    float fx;
+    float fy;
+    float cx;
+    float cy;
+    float out_cx;
+    float out_cy;
+    float pad0;
+    float pad1;
+    float d[8];
+};
+IGS_STATIC_ASSERT(sizeof(ImageUndistortUniforms) == 80, "ImageUndistortUniforms size");
+
+struct ImageDownsampleUniforms {
+    uint32_t sw;
+    uint32_t sh;
+    uint32_t dw;
+    uint32_t dh;
+    uint32_t flags;  // bit 0 = has_mask, bit 1 = fallback_any (mask dilation / depth any-valid)
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+IGS_STATIC_ASSERT(sizeof(ImageDownsampleUniforms) == 32, "ImageDownsampleUniforms size");

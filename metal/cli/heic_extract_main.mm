@@ -43,6 +43,12 @@ NSDictionary* meta_to_dict(const igs_metal::HeicCaptureMeta& m, NSString* stem, 
         d[@"gravity_cam"] = @[@(m.gravity_cam[0]), @(m.gravity_cam[1]), @(m.gravity_cam[2])];
     }
     if (m.focal_px > 0.0) d[@"focal_px"] = @(m.focal_px);
+    if (!m.camera_make.empty()) d[@"camera_make"] = [NSString stringWithUTF8String:m.camera_make.c_str()];
+    if (!m.camera_model.empty()) d[@"camera_model"] = [NSString stringWithUTF8String:m.camera_model.c_str()];
+    if (!m.lens_model.empty()) d[@"lens_model"] = [NSString stringWithUTF8String:m.lens_model.c_str()];
+    if (m.focal_length_mm > 0.0) d[@"focal_length_mm"] = @(m.focal_length_mm);
+    if (m.focal_length_35mm > 0.0) d[@"focal_length_35mm"] = @(m.focal_length_35mm);
+    if (!m.lens_group_key.empty()) d[@"lens_group_key"] = [NSString stringWithUTF8String:m.lens_group_key.c_str()];
     if (m.has_exposure) {
         d[@"has_exposure"] = @YES;
         d[@"exposure_time"] = @(m.exposure_time);

@@ -29,6 +29,7 @@
 #include "metal/cli/colmap_loader.h"
 #include "metal/cli/heic_capture.h"
 #include "metal/cli/plinth_align.h"
+#include "metal/cli/sfm_refine.h"
 #include "metal/common/exporters.h"
 #include "metal/common/mesh_export.h"
 #include "metal/rasterizer/metal_rasterizer.h"
@@ -1411,6 +1412,11 @@ static void load_plinth_exposure_map_studio(const fs::path& dataset_dir,
     return _isSparsePreviewAtomic.load(std::memory_order_relaxed);
 }
 
+- (NSInteger)sparsePointCount {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    return static_cast<NSInteger>(_sparsePoints.size());
+}
+
 - (BOOL)compactFP16 {
     return _compactFP16Atomic.load(std::memory_order_relaxed);
 }
@@ -1498,6 +1504,66 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         };
     } catch (const std::exception& e) {
         set_error(error, 31, e.what());
+        return nil;
+    }
+}
+
++ (nullable NSDictionary<NSString *, id> *)refineColmapSparseAtPath:(NSString *)workDir
+                                               refinePrincipalPoint:(BOOL)refinePP
+                                                          poseRetry:(BOOL)poseRetry
+                                                              error:(NSError * _Nullable * _Nullable)error {
+    return [self refineColmapSparseAtPath:workDir
+                     refinePrincipalPoint:refinePP
+                                poseRetry:poseRetry
+                             shouldCancel:nil
+                                    error:error];
+}
+
++ (nullable NSDictionary<NSString *, id> *)refineColmapSparseAtPath:(NSString *)workDir
+                                               refinePrincipalPoint:(BOOL)refinePP
+                                                          poseRetry:(BOOL)poseRetry
+                                                       shouldCancel:(BOOL (^ _Nullable)(void))shouldCancel
+                                                              error:(NSError * _Nullable * _Nullable)error {
+    try {
+        if (!workDir || workDir.length == 0) {
+            set_error(error, 32, "Empty work directory for SfM refinement.");
+            return nil;
+        }
+        const fs::path root([workDir UTF8String]);
+        fs::path sparseDir;
+        bool isBin = true;
+        if (!find_sparse_dir_studio(root, sparseDir, isBin)) {
+            if (fs::is_regular_file(root / "cameras.bin") || fs::is_regular_file(root / "cameras.txt")) {
+                sparseDir = root;
+            } else {
+                set_error(error, 33, "No COLMAP sparse model found for refinement.");
+                return nil;
+            }
+        }
+        igs_metal::SfmRefineOptions ropts;
+        ropts.refine_principal_point = (refinePP == YES);
+        ropts.pose_retry = (poseRetry == YES);
+        if (shouldCancel) {
+            BOOL (^cancelBlock)(void) = [shouldCancel copy];
+            ropts.should_cancel = [cancelBlock]() { return cancelBlock() == YES; };
+        }
+        const auto rr = igs_metal::refine_colmap_sparse_model(sparseDir.string(), ropts);
+        if (!rr.ok) {
+            set_error(error, 34, rr.message.empty() ? "COLMAP sparse refinement failed." : rr.message);
+            return nil;
+        }
+        return @{
+            @"modified": @(rr.modified),
+            @"retried_cameras": @(rr.retried_cameras),
+            @"recovered_cameras": @(rr.recovered_cameras),
+            @"pruned_observations": @(rr.pruned_observations),
+            @"retriangulated_points": @(rr.retriangulated_points),
+            @"mean_reproj_before": @(rr.mean_reproj_before),
+            @"mean_reproj_after": @(rr.mean_reproj_after),
+            @"max_pp_shift_px": @(rr.max_pp_shift_px),
+        };
+    } catch (const std::exception& e) {
+        set_error(error, 35, e.what());
         return nil;
     }
 }
@@ -3245,16 +3311,14 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     return out;
 }
 
-- (BOOL)loadSparsePreviewAtColmapDir:(NSString *)dir error:(NSError * _Nullable * _Nullable)error {
+- (BOOL)_loadSparsePreviewFromSparseDir:(const fs::path &)sparseDir
+                                  isBin:(bool)isBin
+                              imagesDir:(const fs::path &)imagesDir
+                              sceneRoot:(const fs::path &)sceneRoot
+                            resetCamera:(BOOL)resetCamera
+                                  error:(NSError * _Nullable * _Nullable)error {
     std::lock_guard<std::recursive_mutex> lk(_mu);
     try {
-        const fs::path root([dir UTF8String]);
-        fs::path sparseDir;
-        bool isBin = true;
-        if (!find_sparse_dir_studio(root, sparseDir, isBin)) {
-            set_error(error, 50, "No COLMAP sparse reconstruction found at path.");
-            return NO;
-        }
         std::unordered_map<uint32_t, SparseCamSpec> cams;
         if (!read_colmap_cameras_studio(sparseDir, isBin, cams)) {
             set_error(error, 51, "Failed reading COLMAP cameras file.");
@@ -3269,11 +3333,13 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         read_colmap_points3d_studio(sparseDir, isBin, pts, 150000);
 
         igs::ModelFolder mf;
-        mf.model_path = root.string();
+        mf.model_path = sceneRoot.string();
         double meanPos[3] = {0, 0, 0};
-        _cachedSupportByName.clear();
-        _trainImagePaths.clear();
-        _trainPPs.clear();
+        std::unordered_map<std::string, NSInteger> newSupport;
+        std::vector<std::string> newImgPaths;
+        std::vector<std::array<float, 2>> newPPs;
+        newImgPaths.reserve(imgs.size());
+        newPPs.reserve(imgs.size());
         for (size_t i = 0; i < imgs.size(); ++i) {
             const auto& m = imgs[i];
             const auto cit = cams.find(m.camera_id);
@@ -3304,9 +3370,9 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
             mf.train_cameras.push_back(std::move(e));
 
             const fs::path fnPath = fs::path(m.name);
-            _cachedSupportByName[fnPath.filename().string()] = m.support_points;
-            _trainImagePaths.push_back((root / "images" / m.name).string());
-            _trainPPs.push_back({0.0f, 0.0f});
+            newSupport[fnPath.filename().string()] = m.support_points;
+            newImgPaths.push_back((imagesDir / m.name).string());
+            newPPs.push_back({0.0f, 0.0f});
         }
         meanPos[0] /= double(imgs.size());
         meanPos[1] /= double(imgs.size());
@@ -3320,6 +3386,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         }
         mf.cameras_extent = maxDist * 1.1;
 
+        const bool preserveCamera = (!resetCamera && _hasSparsePreview && !_live);
         if (_live) { _live->trainer().flush_async(); _live.reset(); }
         _edit.clear();
         _cachedGTTex = nil;
@@ -3327,6 +3394,9 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         _cachedGTW = 0;
         _cachedGTH = 0;
 
+        _cachedSupportByName = std::move(newSupport);
+        _trainImagePaths = std::move(newImgPaths);
+        _trainPPs = std::move(newPPs);
         _model = std::move(mf);
         _sparsePoints = std::move(pts);
         _sparseDirty = true;
@@ -3334,21 +3404,25 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         _useActiveTrainPP = false;
         _hasScene = true;
         _hasSparsePreview = true;
-        _sceneName = root.filename().string();
-        _camIndex = 0;
-        _cam.reset(_model.train_cameras[0], _model.cameras_extent);
-        _cam.level_up(_model.train_cameras);
-        _orbitTarget = {meanPos[0], meanPos[1], meanPos[2]};
-        // Pull camera back along its view axis (-forward) from the centroid so all frustums & sparse points are framed.
-        const double fwd[3] = {_cam.pose.rotation[2], _cam.pose.rotation[5], _cam.pose.rotation[8]};
-        const double flen = std::sqrt(fwd[0]*fwd[0] + fwd[1]*fwd[1] + fwd[2]*fwd[2]);
-        const double back = std::max(1.0, _model.cameras_extent * 2.2);
-        if (flen > 1e-4) {
-            _cam.pose.position = {
-                _orbitTarget[0] - (fwd[0] / flen) * back,
-                _orbitTarget[1] - (fwd[1] / flen) * back,
-                _orbitTarget[2] - (fwd[2] / flen) * back,
-            };
+        _sceneName = sceneRoot.filename().string();
+        if (preserveCamera) {
+            _camIndex = std::clamp<NSInteger>(_camIndex, 0, static_cast<NSInteger>(_model.train_cameras.size()) - 1);
+        } else {
+            _camIndex = 0;
+            _cam.reset(_model.train_cameras[0], _model.cameras_extent);
+            _cam.level_up(_model.train_cameras);
+            _orbitTarget = {meanPos[0], meanPos[1], meanPos[2]};
+            // Pull camera back along its view axis (-forward) from the centroid so all frustums & sparse points are framed.
+            const double fwd[3] = {_cam.pose.rotation[2], _cam.pose.rotation[5], _cam.pose.rotation[8]};
+            const double flen = std::sqrt(fwd[0]*fwd[0] + fwd[1]*fwd[1] + fwd[2]*fwd[2]);
+            const double back = std::max(1.0, _model.cameras_extent * 2.2);
+            if (flen > 1e-4) {
+                _cam.pose.position = {
+                    _orbitTarget[0] - (fwd[0] / flen) * back,
+                    _orbitTarget[1] - (fwd[1] / flen) * back,
+                    _orbitTarget[2] - (fwd[2] / flen) * back,
+                };
+            }
         }
         [self _syncAtomics];
         return YES;
@@ -3356,6 +3430,58 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         set_error(error, 53, e.what());
         return NO;
     }
+}
+
+- (BOOL)loadSparsePreviewAtColmapDir:(NSString *)dir error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!dir || dir.length == 0) {
+        set_error(error, 50, "Empty COLMAP directory.");
+        return NO;
+    }
+    const fs::path root([dir UTF8String]);
+    fs::path sparseDir;
+    bool isBin = true;
+    if (!find_sparse_dir_studio(root, sparseDir, isBin)) {
+        set_error(error, 50, "No COLMAP sparse reconstruction found at path.");
+        return NO;
+    }
+    return [self _loadSparsePreviewFromSparseDir:sparseDir isBin:isBin
+                                       imagesDir:(root / "images")
+                                       sceneRoot:root
+                                     resetCamera:YES
+                                           error:error];
+}
+
+- (BOOL)updateSparsePreviewAtSparseDir:(NSString *)sparseDir
+                             imagesDir:(nullable NSString *)imagesDir
+                           resetCamera:(BOOL)resetCamera
+                                 error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    if (!sparseDir || sparseDir.length == 0) {
+        set_error(error, 50, "Empty sparse directory.");
+        return NO;
+    }
+    const fs::path sd([sparseDir UTF8String]);
+    bool isBin = false;
+    if (fs::is_regular_file(sd / "cameras.bin") && fs::is_regular_file(sd / "images.bin")) {
+        isBin = true;
+    } else if (fs::is_regular_file(sd / "cameras.txt") && fs::is_regular_file(sd / "images.txt")) {
+        isBin = false;
+    } else {
+        set_error(error, 50, "Sparse snapshot directory is incomplete.");
+        return NO;
+    }
+    const fs::path imgDir = (imagesDir && imagesDir.length > 0)
+        ? fs::path([imagesDir UTF8String])
+        : (sd.parent_path().parent_path() / "images");
+    const fs::path root = (sd.filename() == "0" && sd.parent_path().filename() == "sparse")
+        ? sd.parent_path().parent_path()
+        : sd.parent_path();
+    return [self _loadSparsePreviewFromSparseDir:sd isBin:isBin
+                                       imagesDir:imgDir
+                                       sceneRoot:root
+                                     resetCamera:resetCamera
+                                           error:error];
 }
 
 - (BOOL)_ensureOverlayPipelines {

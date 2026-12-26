@@ -59,11 +59,16 @@ struct MetalViewportView: View {
         }
         .background(Color.black)
         .overlay(alignment: .topLeading) {
-            if vm.isLoadingScene || vm.isProcessingEdit {
+            if vm.isLoadingScene || vm.isProcessingEdit || (vm.isPreprocessing && vm.isSparsePreviewOnly) {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text(vm.statusMessage)
-                        .font(.callout)
+                    if vm.isPreprocessing && vm.isSparsePreviewOnly {
+                        Text("\(vm.statusMessage) · \(vm.liveSfmCameras) cams · \(formatCount(vm.liveSfmPoints)) pts")
+                            .font(.callout)
+                    } else {
+                        Text(vm.statusMessage)
+                            .font(.callout)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)

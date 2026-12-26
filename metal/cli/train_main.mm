@@ -35,7 +35,7 @@ constexpr const char* kUsage =
     "[--lambda_dssim D] [--lambda_opacity_reg F] [--lambda_scale_reg F] "
     "[--max_gaussians K] [--prune_max_scale F] [--densify_until_iter N] "
     "[--batch_size B] [--progressive | --no_progressive] [--fp32_sh_moments] [--sh_degree D] "
-    "[--masks DIR|none] [--alpha_masks] [--invert_masks] [--no_undistort] [--native_pp] "
+    "[--masks DIR|none] [--alpha_masks] [--invert_masks] [--no_undistort] [--no_gpu_image_prep] [--native_pp] "
     "[--eval_every N] [--resume DIR|PLY] [--save_resume] "
     "[--appearance] [--appearance_lr F] [--appearance_reg F] "
     "[--mip_splatting | --no_mip_splatting] [--mip_3d_filter_size F] [--filter_2d_var F] "
@@ -154,6 +154,8 @@ int main(int argc, char** argv) {
                 load_opts.invert_masks = true;
             } else if (a == "--no_undistort") {
                 load_opts.undistort = false;
+            } else if (a == "--no_gpu_image_prep") {
+                load_opts.gpu_image_prep = false;
             } else if (a == "--native_pp") {
                 load_opts.native_principal_point = true;
             } else if (a == "--eval_every") {

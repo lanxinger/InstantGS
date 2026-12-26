@@ -110,6 +110,10 @@ final class StudioViewModel: ObservableObject {
     @Published var frameMs: Double = 0.0
     @Published var viewportRevision: UInt64 = 0
     @Published var isSparsePreviewOnly: Bool = false
+    @Published var sfmStage: String = ""
+    @Published var sfmProgress: Double? = nil
+    @Published var liveSfmCameras: Int = 0
+    @Published var liveSfmPoints: Int = 0
     @Published var photoDiagnostics: [PhotoDiagnosticItem] = []
     @Published var showNeedsAttentionOnly: Bool = false
 
@@ -303,6 +307,10 @@ final class StudioViewModel: ObservableObject {
         photoDiagnostics = []
         showNeedsAttentionOnly = false
         isSparsePreviewOnly = false
+        sfmStage = ""
+        sfmProgress = nil
+        liveSfmCameras = 0
+        liveSfmPoints = 0
         selectedPhotoIndex = nil
         splitGT = false
         hasFinishedTraining = false
@@ -533,6 +541,10 @@ final class StudioViewModel: ObservableObject {
         photoDiagnostics = []
         showNeedsAttentionOnly = false
         isSparsePreviewOnly = false
+        sfmStage = ""
+        sfmProgress = nil
+        liveSfmCameras = 0
+        liveSfmPoints = 0
         selectedPhotoIndex = nil
         hasFinishedTraining = false
         evalResult = nil
@@ -943,8 +955,14 @@ final class StudioViewModel: ObservableObject {
         if opts.poseBackend != .da3 && opts.poseBackend != .vggt {
             let token = NativePipelineCancelToken()
             nativeCancelToken = token
+            let prepEpoch = bumpSessionEpoch()
+            let eng = engine
             lastError = nil
             isPreprocessing = true
+            sfmStage = ""
+            sfmProgress = nil
+            liveSfmCameras = 0
+            liveSfmPoints = 0
             showLogDrawer = true
             stage = .train
             statusMessage = opts.turntableMode
@@ -955,6 +973,7 @@ final class StudioViewModel: ObservableObject {
             log(.info, "Starting native zero-Python pipeline (\(opts.poseBackend.rawValue))…")
 
             workerQueue.async { [weak self] in
+                guard let self else { return }
                 do {
                     let prep = try NativeCapturePipeline.runNativePreparation(
                         src: src,
@@ -965,11 +984,46 @@ final class StudioViewModel: ObservableObject {
                         explicitMasksDir: explicitMasks,
                         invertMasks: invMasks,
                         cancelToken: token,
-                        onStatus: { msg in
+                        onStatus: { [weak self] msg in
                             Task { @MainActor [weak self] in self?.statusMessage = msg }
                         },
-                        onLog: { line in
+                        onLog: { [weak self] line in
                             Task { @MainActor [weak self] in self?.log(.info, line) }
+                        },
+                        onProgress: { [weak self] stg, completed, total in
+                            let frac: Double? = total > 0 ? min(1.0, max(0.0, Double(completed) / Double(total))) : nil
+                            Task { @MainActor [weak self] in
+                                guard let self, prepEpoch == self.trainingSessionEpoch else { return }
+                                self.sfmStage = stg
+                                self.sfmProgress = frac
+                            }
+                        },
+                        onSparseSnapshot: { [weak self] snapURL, imgURL, forceReset in
+                            guard let self else { return }
+                            guard prepEpoch == self.currentLatestSessionEpoch() else { return }
+                            let shouldReset = forceReset || !eng.isSparsePreviewOnly
+                            var ok = false
+                            do {
+                                try eng.updateSparsePreview(
+                                    atSparseDir: snapURL.path,
+                                    imagesDir: imgURL?.path,
+                                    resetCamera: shouldReset
+                                )
+                                ok = true
+                            } catch {
+                                ok = false
+                            }
+                            guard ok, prepEpoch == self.currentLatestSessionEpoch() else { return }
+                            let snap = eng.currentSnapshot()
+                            let pts = eng.sparsePointCount
+                            Task { @MainActor [weak self] in
+                                guard let self, self.isPreprocessing, prepEpoch == self.trainingSessionEpoch else { return }
+                                self.snapshot = snap
+                                self.isSparsePreviewOnly = true
+                                self.liveSfmCameras = Int(snap.cameraCount)
+                                self.liveSfmPoints = Int(pts)
+                                self.bumpViewport()
+                            }
                         }
                     )
                     Task { @MainActor [weak self] in
@@ -1341,6 +1395,10 @@ final class StudioViewModel: ObservableObject {
                 self.isLoadingScene = false
                 if startErr == nil {
                     self.isSparsePreviewOnly = false
+                    self.sfmStage = ""
+                    self.sfmProgress = nil
+                    self.liveSfmCameras = 0
+                    self.liveSfmPoints = 0
                     self.snapshot = snap
                     self.compactFP16 = snap.compactFP16
                     self.trainPhotoPaths = photoPaths

@@ -34,6 +34,7 @@ set(METAL_SHADER_SOURCES
     "${METAL_SHADER_DIR}/bilagrid.metal"
     "${METAL_SHADER_DIR}/tsdf.metal"
     "${METAL_SHADER_DIR}/sog_gpu.metal"
+    "${METAL_SHADER_DIR}/image_prep.metal"
 )
 
 set(METAL_AIR_FILES "")
@@ -73,6 +74,7 @@ add_library(instantgs_metal STATIC
     metal/cli/colmap_loader.mm
     metal/cli/heic_capture.mm
     metal/cli/plinth_align.mm
+    metal/cli/sfm_refine.mm
     metal/common/exporters.cpp
     metal/common/sog_io.mm
     metal/common/mesh_export.mm
@@ -537,6 +539,18 @@ if(INSTANTGS_BUILD_STUDIO)
             "-framework CoreMedia"
             "-framework CoreVideo"
             "-framework Vision"
+        )
+
+        add_executable(instantgs-metal-wave25-test
+            metal/tests/test_wave25.mm
+        )
+        target_compile_options(instantgs-metal-wave25-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+        target_link_libraries(instantgs-metal-wave25-test PRIVATE
+            instantgs_studio_bridge
+            "-framework ImageIO"
+            "-framework CoreGraphics"
+            "-framework UniformTypeIdentifiers"
+            "-framework Accelerate"
         )
     endif()
 endif()
