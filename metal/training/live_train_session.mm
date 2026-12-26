@@ -399,7 +399,8 @@ bool LiveTrainSession::step(uint32_t num_steps) {
                 }
                 pose_opt_.step_view(vi, cfg_.opt_poses ? pose_grads[b] : zero_pg,
                                     pose_lr, lr_trans, cfg_.pose_reg,
-                                    tv, all_train_cams_[vi], pp_ptr, pp_lr);
+                                    tv, all_train_cams_[vi], pp_ptr, pp_lr,
+                                    cfg_.gravity_reg, &scene_.world_gravity);
             }
         }
 

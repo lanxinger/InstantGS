@@ -99,6 +99,7 @@ struct TrainConfig {
     float pose_lr_final = 1.0e-6f;
     uint32_t pose_from_iter = 100;
     float pose_reg = 1.0e-4f;
+    float gravity_reg = 0.0f;        // Wave 19: SO(3) gravity prior weight when gravity is present
 
     // Wave 17: Gossamer-inspired quality & calibration upgrades.
     bool opt_pp = false;             // Per-camera principal point (cx, cy) refinement

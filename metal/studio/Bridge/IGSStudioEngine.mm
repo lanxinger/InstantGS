@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "metal/cli/colmap_loader.h"
+#include "metal/cli/heic_capture.h"
 #include "metal/common/exporters.h"
 #include "metal/common/mesh_export.h"
 #include "metal/rasterizer/metal_rasterizer.h"
@@ -88,6 +89,7 @@ namespace fs = std::filesystem;
         _poseLR = 1.0e-4f;
         _poseFromIter = 100;
         _poseReg = 1.0e-4f;
+        _gravityReg = 0.0f;
         _depthScale = 0.0f;
         _lambdaOpacityReg = 0.0f;
         _batchSize = 0;
@@ -547,6 +549,7 @@ void collect_preview_images(const fs::path& dir, std::vector<std::string>& out, 
         if (!e.is_regular_file()) continue;
         const std::string fname = e.path().filename().string();
         if (!fname.empty() && fname[0] == '.') continue;
+        if (igs_metal::is_plinth_sidecar_depth_file(fname)) continue;
         const std::string ext = to_lower(e.path().extension().string());
         if (is_image_ext(ext)) {
             imgs.push_back(e.path());
@@ -568,6 +571,7 @@ size_t count_images_in(const fs::path& dir) {
         if (!e.is_regular_file()) continue;
         const std::string fname = e.path().filename().string();
         if (!fname.empty() && fname[0] == '.') continue;
+        if (igs_metal::is_plinth_sidecar_depth_file(fname)) continue;
         const std::string ext = to_lower(e.path().extension().string());
         if (is_image_ext(ext)) {
             ++n;
@@ -873,6 +877,82 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
     return ex;
 }
 
+void populate_arquickscan_probe(
+    const fs::path& manifest_path,
+    const fs::path& base_dir,
+    IGSProbeResult* res,
+    std::vector<std::string>& previews) {
+    res.kind = @"PlinthQuickScan";
+    res.hasSensorDepth = YES;
+    res.hasMetricDepth = YES;
+    res.hasGravity = YES;
+    res.hasMasks = fs::is_directory(base_dir / "masks");
+    res.hasSparsePoints = NO;
+    NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:manifest_path.c_str()]];
+    if (data) {
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([obj isKindOfClass:[NSDictionary class]]) {
+            id frames = ((NSDictionary*)obj)[@"frames"];
+            if ([frames isKindOfClass:[NSArray class]]) {
+                NSArray* arr = (NSArray*)frames;
+                res.viewCount = static_cast<NSInteger>(arr.count);
+                const size_t want = std::min<size_t>(arr.count, 512);
+                for (size_t i = 0; i < want; ++i) {
+                    const size_t idx = (want == 1) ? 0 : (i * (arr.count - 1)) / (want - 1);
+                    id f = arr[idx];
+                    if (![f isKindOfClass:[NSDictionary class]]) continue;
+                    id fn = ((NSDictionary*)f)[@"imageFilename"];
+                    if (![fn isKindOfClass:[NSString class]]) continue;
+                    fs::path ip = base_dir / [(NSString*)fn UTF8String];
+                    if (fs::is_regular_file(ip)) previews.push_back(ip.string());
+                }
+            }
+        }
+    }
+    res.detailSummary = [NSString stringWithFormat:@"Plinth AR Quick Scan · %ld views + LiDAR depth + gravity", (long)res.viewCount];
+}
+
+void enrich_probe_with_heic_meta(
+    const fs::path& root_dir,
+    const std::vector<std::string>& previews,
+    IGSProbeResult* res) {
+    if (fs::is_regular_file(root_dir / "gravity.json")) {
+        res.hasGravity = YES;
+    }
+    bool saw_heic = false;
+    bool saw_depth = false;
+    bool saw_metric = false;
+    bool saw_gravity = res.hasGravity;
+    const size_t n_check = std::min<size_t>(previews.size(), 4);
+    for (size_t i = 0; i < n_check; ++i) {
+        const std::string ext = to_lower(fs::path(previews[i]).extension().string());
+        if (ext == ".heic" || ext == ".heif") saw_heic = true;
+        const auto m = igs_metal::probe_heic_capture(previews[i]);
+        if (m.has_depth) {
+            saw_depth = true;
+            if (m.depth_is_metric) saw_metric = true;
+        }
+        if (m.has_gravity) saw_gravity = true;
+    }
+    if (saw_depth) {
+        res.hasSensorDepth = YES;
+        if (saw_metric) res.hasMetricDepth = YES;
+    }
+    if (saw_gravity) res.hasGravity = YES;
+    if (saw_heic && (saw_depth || saw_gravity)) {
+        NSMutableArray<NSString*>* tags = [NSMutableArray array];
+        if (saw_depth) [tags addObject:(saw_metric ? @"LiDAR depth" : @"depth")];
+        if (saw_gravity) [tags addObject:@"gravity"];
+        res.detailSummary = [NSString stringWithFormat:@"Plinth HEIC capture · %ld photos + %@",
+                             (long)res.viewCount,
+                             [tags componentsJoinedByString:@" + "]];
+    } else if (res.hasGravity && !res.detailSummary.length) {
+        res.detailSummary = [NSString stringWithFormat:@"%@ · %ld views + gravity", res.kind, (long)res.viewCount];
+    } else if (res.hasGravity && ![res.detailSummary containsString:@"gravity"]) {
+        res.detailSummary = [res.detailSummary stringByAppendingString:@" + gravity"];
+    }
+}
+
 void populate_transforms_probe(
     const fs::path& tf_path,
     const fs::path& base_dir,
@@ -1056,16 +1136,22 @@ void populate_transforms_probe(
             res.kind = @"PLY";
             res.isTrainedScene = YES;
             res.detailSummary = @"Gaussian Splatting PLY point cloud";
+        } else if (fname == "arquickscan.json") {
+            populate_arquickscan_probe(p, p.parent_path(), res, previews);
+            NSMutableArray<NSString*>* nsPrev = [NSMutableArray arrayWithCapacity:previews.size()];
+            for (const auto& s : previews) [nsPrev addObject:[NSString stringWithUTF8String:s.c_str()]];
+            res.previewImagePaths = nsPrev;
         } else if (fname == "transforms.json" || fname == "transforms_train.json" || ext == ".json") {
             NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:p.c_str()]];
             id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
             if ([obj isKindOfClass:[NSDictionary class]] && [((NSDictionary*)obj)[@"frames"] isKindOfClass:[NSArray class]]) {
                 populate_transforms_probe(p, p.parent_path(), res, previews);
+                enrich_probe_with_heic_meta(p.parent_path(), previews, res);
                 NSMutableArray<NSString*>* nsPrev = [NSMutableArray arrayWithCapacity:previews.size()];
                 for (const auto& s : previews) [nsPrev addObject:[NSString stringWithUTF8String:s.c_str()]];
                 res.previewImagePaths = nsPrev;
             } else {
-                res.detailSummary = @"Unsupported JSON file (expected transforms.json with frames array)";
+                res.detailSummary = @"Unsupported JSON file (expected transforms.json or ARQuickScan.json)";
             }
         } else {
             res.detailSummary = @"Unsupported file format";
@@ -1086,7 +1172,9 @@ void populate_transforms_probe(
         res.detailSummary = @"Trained InstantGS model folder";
         return res;
     }
-    if (fs::is_directory(p / "sparse" / "0") || fs::is_regular_file(p / "cameras.bin") || fs::is_regular_file(p / "cameras.txt")) {
+    if (fs::is_regular_file(p / "ARQuickScan.json")) {
+        populate_arquickscan_probe(p / "ARQuickScan.json", p, res, previews);
+    } else if (fs::is_directory(p / "sparse" / "0") || fs::is_regular_file(p / "cameras.bin") || fs::is_regular_file(p / "cameras.txt")) {
         res.kind = @"COLMAP";
         const fs::path imgDir = fs::is_directory(p / "images") ? (p / "images") : (p / "images_2");
         res.viewCount = static_cast<NSInteger>(count_images_in(imgDir));
@@ -1098,6 +1186,7 @@ void populate_transforms_probe(
         res.hasMasks = fs::is_directory(p / "masks");
         res.hasSensorDepth = fs::is_directory(p / "depths") || fs::is_directory(p / "depth");
         res.detailSummary = [NSString stringWithFormat:@"COLMAP dataset · %ld images", (long)res.viewCount];
+        enrich_probe_with_heic_meta(p, previews, res);
     } else if ((fs::is_directory(p / "keyframes" / "corrected_images") && fs::is_directory(p / "keyframes" / "corrected_cameras")) ||
                (fs::is_directory(p / "keyframes" / "images") && fs::is_directory(p / "keyframes" / "cameras"))) {
         const bool corrected = fs::is_directory(p / "keyframes" / "corrected_images") &&
@@ -1107,6 +1196,7 @@ void populate_transforms_probe(
         res.viewCount = static_cast<NSInteger>(count_images_in(imgDir));
         collect_preview_images(imgDir, previews);
         res.hasSensorDepth = fs::is_directory(p / "keyframes" / "depth");
+        res.hasMetricDepth = res.hasSensorDepth;
         res.hasSparsePoints = fs::is_regular_file(p / "points3D.ply");
         res.detailSummary = [NSString stringWithFormat:@"Polycam %@keyframes · %ld views%@",
                              corrected ? @"corrected " : @"",
@@ -1124,12 +1214,14 @@ void populate_transforms_probe(
             }
         }
         res.hasSensorDepth = hasLzfse;
+        res.hasMetricDepth = hasLzfse;
         res.detailSummary = [NSString stringWithFormat:@"Record3D RGB-D capture · %ld views%@",
                              (long)res.viewCount,
                              hasLzfse ? @" + LZFSE LiDAR depth" : @""];
     } else if (fs::is_regular_file(p / "transforms.json") || fs::is_regular_file(p / "transforms_train.json")) {
         const fs::path tf = fs::is_regular_file(p / "transforms.json") ? (p / "transforms.json") : (p / "transforms_train.json");
         populate_transforms_probe(tf, p, res, previews);
+        enrich_probe_with_heic_meta(p, previews, res);
     } else if (fs::is_directory(p / "images")) {
         const size_t n = count_images_in(p / "images");
         res.viewCount = static_cast<NSInteger>(n);
@@ -1138,6 +1230,7 @@ void populate_transforms_probe(
             res.kind = @"UnposedImages";
             res.isUnposedImages = YES;
             res.detailSummary = [NSString stringWithFormat:@"Unposed photo folder · %ld images (auto SfM / neural pose ready)", (long)res.viewCount];
+            enrich_probe_with_heic_meta(p, previews, res);
         } else {
             res.detailSummary = [NSString stringWithFormat:@"Image folder (%ld image — need at least 2 images for pose estimation)", (long)res.viewCount];
         }
@@ -1149,6 +1242,7 @@ void populate_transforms_probe(
             res.viewCount = static_cast<NSInteger>(direct);
             collect_preview_images(p, previews);
             res.detailSummary = [NSString stringWithFormat:@"Unposed photo folder · %ld images (auto SfM / neural pose ready)", (long)res.viewCount];
+            enrich_probe_with_heic_meta(p, previews, res);
         } else if (direct == 1) {
             res.viewCount = 1;
             collect_preview_images(p, previews);
@@ -1371,6 +1465,7 @@ void populate_transforms_probe(
         tc.pose_lr_final = tc.pose_lr_init * 0.01f;
         tc.pose_from_iter = config.poseFromIter;
         tc.pose_reg = std::max(0.0f, config.poseReg);
+        tc.gravity_reg = std::max(0.0f, config.gravityReg);
         tc.lambda_opacity_reg = std::max(0.0f, config.lambdaOpacityReg);
         tc.quality_preset = static_cast<igs_metal::QualityPreset>(std::min<uint32_t>(2u, config.qualityPreset));
         tc.use_ssim_11x11 = config.useSSIM11x11;

@@ -109,6 +109,8 @@ Built targets under `build/`:
 - `instantgs-metal-wave11-test` — Wave 11 multi-view photo-projected UV baking & occlusion test (`usdchecker`), 2DGS depth-distortion FD + mask zero-leakage + 2-layer collapse, gradient-weighted 3DGS-MCMC sampling bias/fallback, and `capture_to_splat.py` DA3 disparity `.npy` loader check
 - `instantgs-metal-wave16-test` — Wave 16 parallel tile-list slicing parity & overflow straddle checks
 - `instantgs-metal-wave17-test` — Wave 17 principal point `(cx, cy)` FD + recovery + `IGSQ` round-trip, GPU EMA exact math, and linear-light `ColorMatch` tests
+- `instantgs-metal-wave19-test` — Wave 19 Plinth iOS HEIC auxiliary `AVDepthData` + EXIF/TIFF gravity round-trips (`1, 6, 3, 8`), sidecar `_depth.TIF`/`_gravity.TXT`, native `ARQuickScan.json` loader + training, SO(3) gravity prior FD/convergence, and `instantgs-heic-extract` CLI probe
+- `instantgs-heic-extract` — native macOS ImageIO/AVFoundation CLI tool for probing and batch-extracting oriented JPEGs, float32 `.npy` depth maps, and Plinth gravity vectors
 - `instantgs-app` — builds and ad-hoc signs `build/InstantGS.app` (`cmake --build build --target instantgs-app`)
 - `instantgs-studio` — builds and ad-hoc signs the native SwiftUI **InstantGS Studio** app (`build/InstantGSStudio.app`, `cmake --build build --target instantgs-studio`)
 - `instantgs-studio-test` — end-to-end verification of `IGSStudioEngine` (probe, live 2DGS+distort training, RGB/Depth/GT Metal texture rendering, Train/Test eval, Live→Edit handoff, crop/undo/redo/GPU decimate, `.sog`/`.spz`/`.splat`/`.ply`/`.usdz`/`.glb` export + `usdchecker` + `.sog` reload)
@@ -500,6 +502,14 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (`7,000` iters Quality `-r 1
 
 *\*Holdout test views remain uncalibrated (unadjusted exposure and raw COLMAP poses/principal points), so uncalibrated test PSNR drops even when training consistency jumps (`+0.20 dB` on `truck --opt_poses --opt_pp`, `+0.64 dB` on `train --color_match`). All three flags stay opt-in for real-world uncalibrated / multi-lens / variable-exposure captures.*
 
+### Wave 19: Plinth iOS HEIC Embedded Depth, Gravity Metadata & `ARQuickScan.json`
+Native macOS capture support for **Plinth iOS** captures (`metal/cli/heic_capture.{h,mm}`, `instantgs-heic-extract`, `colmap_loader.mm`, `capture_to_splat.py`, `InstantGSStudio.app`):
+- **Embedded HEIC `AVDepthData` & Plinth gravity (`instantgs-heic-extract`)**: Reads Apple auxiliary `kCGImageAuxiliaryDataTypeDepth`/`Disparity` directly via `AVDepthData` (detecting `AVDepthDataAccuracyAbsolute` metric LiDAR vs relative disparity, preserving `AVCameraCalibrationData` focal length) and Plinth EXIF/TIFF gravity (`MakerNote`, `UserComment "GRAVITY:...;PlinthFocus:..."`, `TIFF ImageDescription "PlinthGravity:..."`, plus `<stem>_gravity.TXT` and `<stem>_depth.TIF` sidecars). Transforms `CMDeviceMotion.gravity` into the EXIF-oriented OpenCV camera frame (`0.0000°` error across orientations `1, 6, 3, 8`), bakes EXIF orientation into exported JPEG + float32 `.npy` depth maps, and filters `*_depth.tif`/`*_depth.tiff` sidecars out of RGB photo discovery. Also supports direct in-process `.heic` depth/gravity loading in `colmap_loader.mm`.
+- **Gravity-aligned world leveling & LiDAR metric scale alignment (`capture_to_splat.py`)**: After COLMAP/GLOMAP or neural pose estimation on Plinth HEIC folders, `align_colmap_with_plinth_meta()` rotates `sparse/0` so robust mean gravity aligns to OpenCV `(0, +1, 0)` (rejecting `> 25°` outliers in pass 2, flagging `> 15°` views), scales camera translations & sparse 3D points to **true meters** via median LiDAR/SfM depth ratio (`rel_mad <= 0.35`, verified `2.5000×` exact recovery), writes `gravity.json`, and skips DA3 mono-depth when real Plinth depth is present.
+- **Native `ARQuickScan.json` loader (`colmap_loader.mm`, Studio)**: Auto-detects `ARQuickScan.json` (ARKit column-major poses + intrinsics + raw/smoothed Float32 `.bin` depth + UInt8 `.bin` confidence masking + ARKit `(0, -1, 0)` gravity vector per view) and seeds Gaussians directly from reliable LiDAR depth.
+- **Analytical SO(3) gravity prior (`--gravity_reg F`)**: When `--opt_poses` is enabled and per-view gravity is available (default `0.02`, configurable in CLI & Studio `ConfigureView`), `CameraPoseOptimizer::step_view` adds the exact left-multiplicative tangent gradient $\lambda_g (\mathbf{g}_c \times \mathbf{R}_{w2c}\mathbf{g}_w)$ (`cos = 0.99999996` vs FD, `17.91° → 0.0000°` tilt convergence) to suppress roll/pitch drift while leaving yaw free.
+- **Studio app integration**: `IGSStudioEngine::probeInputAtPath:` detects Plinth HEIC depth/gravity and `ARQuickScan.json` (`LiDAR` / `Depth` / `Gravity` badges in `PhotoArea`), bundles `instantgs-heic-extract` inside `InstantGSStudio.app/Contents/MacOS/`, and exposes `Gravity Prior` in `ConfigureView`.
+
 ### Releases & Continuous Integration
 - Latest Apple Silicon binaries & Python wheel (Metal 4.1, macOS 27+): [v0.9.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.9.0-metal) (`instantgs-metal-v0.9.0-macos-arm64.tar.gz`, `InstantGSStudio-v0.9.0-macos-arm64.app.zip`, `InstantGS-v0.9.0-macos-arm64.app.zip`, `instantgs_metal-0.9.0-cp313-cp313-macosx_27_0_arm64.whl`, and self-contained source tarball). Final Metal 3.1 release (macOS 14–26): [v0.4.0-metal Release](https://github.com/lanxinger/InstantGS/releases/tag/v0.4.0-metal).
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
@@ -522,6 +532,7 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (`7,000` iters Quality `-r 1
 ./build/instantgs-metal-wave14-test
 ./build/instantgs-metal-wave16-test
 ./build/instantgs-metal-wave17-test
+./build/instantgs-metal-wave19-test
 ./build/instantgs-studio-test
 ```
 

@@ -433,12 +433,13 @@ final class StudioViewModel: ObservableObject {
 
         if pr.hasSensorDepth {
             params.useDepthSupervision = true
-            params.depthMode = 1
+            params.depthMode = pr.hasMetricDepth ? 1 : 3
             params.lambdaDepth = 0.1
         } else {
             params.useDepthSupervision = false
             params.depthMode = 3
         }
+        params.gravityReg = pr.hasGravity ? 0.02 : 0.0
         log(.info, "Loaded input '\(url.lastPathComponent)' — \(pr.kind): \(pr.detailSummary)")
         statusMessage = "\(pr.kind) · \(pr.detailSummary)"
 
@@ -879,7 +880,12 @@ final class StudioViewModel: ObservableObject {
                             self.params.depthsDir = depPath
                             self.params.useDepthSupervision = true
                             let dm = (obj["depth_mode"] as? String) ?? "pearson_disp"
-                            self.params.depthMode = (dm == "metric") ? 1 : 3
+                            switch dm {
+                            case "inv": self.params.depthMode = 0
+                            case "metric": self.params.depthMode = 1
+                            case "pearson": self.params.depthMode = 2
+                            default: self.params.depthMode = 3
+                            }
                         }
                         if let maskPath = obj["masks_dir"] as? String, !maskPath.isEmpty {
                             if maskPath.hasSuffix("_birefnet_masks") {
@@ -889,6 +895,9 @@ final class StudioViewModel: ObservableObject {
                         }
                         if let recOpt = obj["recommend_opt_poses"] as? Bool, recOpt {
                             self.params.optPoses = true
+                        }
+                        if let hasGrav = obj["has_gravity"] as? Bool, hasGrav {
+                            self.params.gravityReg = max(self.params.gravityReg, 0.02)
                         }
                         let kindStr = (obj["capture_kind"] as? String) ?? newProbe.kind
                         let reg = (obj["registered_views"] as? Int) ?? newProbe.viewCount
@@ -1016,6 +1025,7 @@ final class StudioViewModel: ObservableObject {
         cfg.poseLR = Float(params.poseLR)
         cfg.poseFromIter = UInt32(max(0, params.poseFromIter))
         cfg.poseReg = Float(max(0.0, params.poseReg))
+        cfg.gravityReg = Float(max(0.0, params.gravityReg))
         cfg.depthScale = Float(max(0.0, params.depthScale))
         cfg.lambdaOpacityReg = Float(max(0.0, params.lambdaOpacityReg))
         cfg.batchSize = UInt32(max(0, params.batchSize))

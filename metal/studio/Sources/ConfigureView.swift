@@ -440,6 +440,16 @@ struct ConfigureInspectorView: View {
                         .font(.caption.monospacedDigit())
                 }
                 Slider(value: $vm.params.poseReg, in: 0.0...1e-2, step: 1e-4)
+                if vm.probe?.hasGravity == true {
+                    HStack {
+                        Text("Gravity Prior")
+                            .font(.caption)
+                        Spacer()
+                        Text(String(format: "%.3f", vm.params.gravityReg))
+                            .font(.caption.monospacedDigit())
+                    }
+                    Slider(value: $vm.params.gravityReg, in: 0.0...0.2, step: 0.005)
+                }
             }
 
             Divider()

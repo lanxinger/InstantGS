@@ -14,7 +14,7 @@ struct EmptyScreen: View {
             Text("Drop photos, a capture folder, video, or splat")
                 .font(.title2.weight(.semibold))
 
-            Text("Use COLMAP, Polycam, Record3D, Nerfstudio, unposed photos, a walkthrough movie, or an existing .sog / .spz / .splat / .ply scene.")
+            Text("Use COLMAP, Polycam, Record3D, Plinth HEIC / Quick Scan, Nerfstudio, unposed photos, a walkthrough movie, or an existing .sog / .spz / .splat / .ply scene.")
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 440)
@@ -88,7 +88,10 @@ struct PhotoArea: View {
                     .foregroundStyle(.primary)
 
                 if pr?.hasSensorDepth == true {
-                    metaLabel("LiDAR", systemImage: "waveform.path.ecg")
+                    metaLabel(pr?.hasMetricDepth == true ? "LiDAR" : "Depth", systemImage: "waveform.path.ecg")
+                }
+                if pr?.hasGravity == true {
+                    metaLabel("Gravity", systemImage: "level")
                 }
                 if hasMasks {
                     metaLabel("Masks", systemImage: "theatermasks")

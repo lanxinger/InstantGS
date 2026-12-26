@@ -8,6 +8,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *kind;  // Video, UnposedImages, COLMAP, Polycam, Record3D, ARKit, Nerfstudio, SOG, SPZ, Splat, PLY, ModelFolder, Unknown
 @property (nonatomic, assign) NSInteger viewCount;
 @property (nonatomic, assign) BOOL hasSensorDepth;
+@property (nonatomic, assign) BOOL hasMetricDepth;
+@property (nonatomic, assign) BOOL hasGravity;
 @property (nonatomic, assign) BOOL hasMasks;
 @property (nonatomic, assign) BOOL hasSparsePoints;
 @property (nonatomic, assign) BOOL isTrainedScene;
@@ -48,6 +50,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) float poseLR;
 @property (nonatomic, assign) uint32_t poseFromIter;
 @property (nonatomic, assign) float poseReg;
+@property (nonatomic, assign) float gravityReg;
 @property (nonatomic, assign) float depthScale;
 @property (nonatomic, assign) float lambdaOpacityReg;
 @property (nonatomic, assign) uint32_t batchSize;        // 0 = auto/progressive

@@ -43,6 +43,8 @@ LINK_ARGS=(
     -framework ImageIO
     -framework CoreGraphics
     -framework Accelerate
+    -framework AVFoundation
+    -framework CoreVideo
     -framework IOKit
     -framework QuickLookUI
 )
@@ -82,6 +84,10 @@ xcrun -sdk macosx swiftc \
 
 chmod +x "${MACOS}/InstantGSStudio"
 cp "${METALLIB}" "${MACOS}/instantgs_metal.metallib"
+if [[ -f "${BUILD_DIR}/instantgs-heic-extract" ]]; then
+    cp "${BUILD_DIR}/instantgs-heic-extract" "${MACOS}/instantgs-heic-extract"
+    chmod +x "${MACOS}/instantgs-heic-extract"
+fi
 cp "${STUDIO_DIR}/Resources/Info.plist" "${APP}/Contents/Info.plist"
 cp "${SRC_DIR}/metal/scripts/capture_to_splat.py" "${RESOURCES}/capture_to_splat.py"
 cp "${SRC_DIR}/metal/scripts/neural_pose.py" "${RESOURCES}/neural_pose.py"

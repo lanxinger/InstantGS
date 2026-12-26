@@ -264,6 +264,7 @@ struct TrainingParams {
     var poseLR: Double = 1.0e-4
     var poseFromIter: Int = 100
     var poseReg: Double = 1.0e-4
+    var gravityReg: Double = 0.0
     var depthScale: Double = 0.0
     var lambdaOpacityReg: Double = 0.0
     var batchSize: Int = 0
