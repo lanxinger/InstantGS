@@ -2,413 +2,587 @@ import SwiftUI
 
 struct ConfigureInspectorView: View {
     @ObservedObject var vm: StudioViewModel
+    @State private var showPoseSection = false
+    @State private var showPreprocessSection = false
+    @State private var showTrainingSection = false
+    @State private var showDepthMaskSection = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    // Presets
-                    inspectorCard("Preset", icon: "wand.and.stars") {
-                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                            ForEach(TrainingPreset.allCases) { p in
-                                Button {
-                                    vm.params.apply(p)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack {
-                                            Image(systemName: p.symbol)
-                                                .font(.caption)
-                                                .foregroundStyle(vm.params.preset == p ? Color.igsAccent : .secondary)
-                                            Spacer()
-                                        }
-                                        Text(p.title)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        Text(p.badge)
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .padding(9)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(
-                                        vm.params.preset == p ? Color.igsAccent.opacity(0.16) : Color.white.opacity(0.03),
-                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .stroke(vm.params.preset == p ? Color.igsAccent : Color.igsCardBorder, lineWidth: 1)
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        Text(vm.params.preset.summary)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
+        let isUnposedOrVideo = (vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true)
 
-                    // Unposed / Video Pose Estimation (GLOMAP / COLMAP / Neural MPS)
-                    if vm.probe?.isUnposedImages == true || vm.probe?.isVideo == true {
-                        inspectorCard("Pose Estimation (SfM / Neural)", icon: "camera.metering.matrix") {
-                            Picker("Backend", selection: $vm.preprocess.poseBackend) {
-                                ForEach(PoseBackend.allCases) { b in
-                                    Text(b.title).tag(b)
-                                }
-                            }
-                            .font(.caption)
-
-                            if vm.preprocess.poseBackend == .auto || vm.preprocess.poseBackend == .glomap || vm.preprocess.poseBackend == .colmap {
-                                Picker("Camera Model", selection: $vm.preprocess.sfmCameraModel) {
-                                    ForEach(SfMCameraModel.allCases) { m in
-                                        Text(m.title).tag(m)
-                                    }
-                                }
-                                .font(.caption2)
-
-                                Picker("Matcher", selection: $vm.preprocess.sfmMatcher) {
-                                    ForEach(SfMMatcher.allCases) { m in
-                                        Text(m.title).tag(m)
-                                    }
-                                }
-                                .font(.caption2)
-
-                                Toggle("Shared Camera Intrinsics", isOn: $vm.preprocess.sfmSharedIntrinsics)
-                                    .font(.caption)
-                            }
-
-                            if vm.preprocess.poseBackend == .da3 || vm.preprocess.poseBackend == .vggt {
-                                TextField("Model override (optional)", text: $vm.preprocess.neuralModel)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.caption2.monospaced())
-                                Stepper("Init Points: \(formatCount(vm.preprocess.neuralMaxPoints))",
-                                        value: $vm.preprocess.neuralMaxPoints, in: 20_000...500_000, step: 20_000)
-                                    .font(.caption2)
-                            }
-
-                            if vm.probe?.isUnposedImages == true {
-                                Toggle("Drop Blurry Outlier Photos", isOn: $vm.preprocess.sfmBlurFilter)
-                                    .font(.caption)
-                                Stepper("Photo Limit: \(vm.preprocess.photoMaxFrames == 0 ? "All" : "\(vm.preprocess.photoMaxFrames)")",
-                                        value: $vm.preprocess.photoMaxFrames, in: 0...400, step: 25)
-                                    .font(.caption2)
-                            }
-
-                            HStack(spacing: 6) {
-                                toolBadge("GLOMAP", available: vm.localTools["glomap"] == true)
-                                toolBadge("COLMAP", available: vm.localTools["colmap"] == true)
-                                toolBadge("FFmpeg", available: vm.localTools["ffmpeg"] == true)
-                            }
-                        }
-                    }
-
-                    // Core schedule
-                    inspectorCard("Training Schedule", icon: "timer") {
-                        HStack {
-                            Text("Iterations")
-                                .font(.caption)
-                            Spacer()
-                            Text("\(vm.params.iterations)")
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                        }
-                        Slider(
-                            value: Binding(
-                                get: { Double(vm.params.iterations) },
-                                set: { vm.params.iterations = Int($0) }
-                            ),
-                            in: 500...15000,
-                            step: 500
-                        )
-
-                        Picker("Quality Profile", selection: $vm.params.qualityPreset) {
-                            Text("Auto").tag(0)
-                            Text("Fast").tag(1)
-                            Text("Quality").tag(2)
-                        }
-                        .pickerStyle(.segmented)
-                        .font(.caption)
-
-                        Picker("Resolution", selection: $vm.params.resolution) {
-                            Text("Auto").tag(-1)
-                            Text("Full (-r 1)").tag(1)
-                            Text("Half (-r 2)").tag(2)
-                            Text("Quarter (-r 4)").tag(4)
-                        }
-                        .font(.caption)
-
-                        Picker("Max SH Degree", selection: $vm.params.maxSHDegree) {
-                            Text("0 (DC)").tag(0)
-                            Text("1").tag(1)
-                            Text("2").tag(2)
-                            Text("3 (Full)").tag(3)
-                        }
-                        .pickerStyle(.segmented)
-                        .font(.caption)
-
-                        Toggle("Eval Holdout Split (every 8th view)", isOn: $vm.params.evalSplit)
-                            .font(.caption)
-                        Toggle("Progressive Coarse-to-Fine Mips", isOn: $vm.params.progressive)
-                            .font(.caption)
-                        Toggle("White Background", isOn: $vm.params.whiteBackground)
-                            .font(.caption)
-                    }
-
-                    // Quality & Geometry
-                    inspectorCard("Quality & Geometry", icon: "cube.transparent") {
-                        Toggle("Mip-Splatting Anti-Aliasing", isOn: $vm.params.useMipSplatting)
-                            .font(.caption)
-                        Toggle("11×11 Gaussian D-SSIM Loss", isOn: $vm.params.useSSIM11x11)
-                            .font(.caption)
-                        Toggle("Standard-3DGS Tail Annealing (cbm → 1.0)", isOn: $vm.params.annealCompactBox)
-                            .font(.caption)
-                        Toggle("Bilateral Grid Exposure Correction", isOn: $vm.params.useBilaGrid)
-                            .font(.caption)
-                        Toggle("Linear-Light ColorMatch Pre-Pass", isOn: $vm.params.colorMatch)
-                            .font(.caption)
-                        Toggle("Final-Quarter Scale/Opacity EMA", isOn: $vm.params.emaFinal)
-                            .font(.caption)
-                        Toggle("Per-View Affine Appearance", isOn: $vm.params.useAppearance)
-                            .font(.caption)
-                        Toggle("Joint Camera Pose Refinement (SE3)", isOn: $vm.params.optPoses)
-                            .font(.caption.weight(.medium))
-                        Toggle("Per-View Principal Point (cx, cy)", isOn: $vm.params.optPP)
-                            .font(.caption)
-                        if vm.params.optPoses {
-                            HStack {
-                                Text("Pose LR")
-                                    .font(.caption2)
-                                Spacer()
-                                Text(String(format: "%.1e", vm.params.poseLR))
-                                    .font(.caption2.monospacedDigit())
-                            }
-                            Slider(value: $vm.params.poseLR, in: 1e-5...1e-3, step: 1e-5)
-                            Stepper("Start Iter: \(vm.params.poseFromIter)",
-                                    value: $vm.params.poseFromIter, in: 0...1000, step: 50)
-                                .font(.caption2)
-                            HStack {
-                                Text("Pose Prior Reg")
-                                    .font(.caption2)
-                                Spacer()
-                                Text(String(format: "%.1e", vm.params.poseReg))
-                                    .font(.caption2.monospacedDigit())
-                            }
-                            Slider(value: $vm.params.poseReg, in: 0.0...1e-2, step: 1e-4)
-                        }
-
-                        Divider()
-
-                        Toggle("2DGS Planar Surface Disks", isOn: $vm.params.use2DGS)
-                            .font(.caption.weight(.medium))
-                        if vm.params.use2DGS {
-                            HStack {
-                                Text("Normal Weight (λ_n)")
-                                    .font(.caption2)
-                                Spacer()
-                                Text(String(format: "%.3f", vm.params.lambdaNormal))
-                                    .font(.caption2.monospacedDigit())
-                            }
-                            Slider(value: $vm.params.lambdaNormal, in: 0.0...0.2, step: 0.005)
-                            HStack {
-                                Text("Depth Distortion (L2)")
-                                    .font(.caption2)
-                                Spacer()
-                                Text(String(format: "%.1f", vm.params.lambdaDistort))
-                                    .font(.caption2.monospacedDigit())
-                            }
-                            Slider(value: $vm.params.lambdaDistort, in: 0.0...10.0, step: 0.5)
-                        }
-
-                        Divider()
-
-                        Toggle("Gradient-Weighted 3DGS-MCMC", isOn: $vm.params.useMCMC)
-                            .font(.caption.weight(.medium))
-                        if vm.params.useMCMC {
-                            Stepper("Splat Cap: \(formatCount(vm.params.mcmcCap))", value: $vm.params.mcmcCap, in: 25_000...1_000_000, step: 25_000)
-                                .font(.caption2)
-                            HStack {
-                                Text("Gradient Weight")
-                                    .font(.caption2)
-                                Spacer()
-                                Text(String(format: "%.2f", vm.params.mcmcGradWeight))
-                                    .font(.caption2.monospacedDigit())
-                            }
-                            Slider(value: $vm.params.mcmcGradWeight, in: 0.0...2.0, step: 0.1)
-                        }
-                    }
-
-                    // Depth & Masks
-                    inspectorCard("Depth & Masks", icon: "waveform.path.ecg") {
-                        Toggle("Depth Supervision", isOn: $vm.params.useDepthSupervision)
-                            .font(.caption)
-                        if vm.params.useDepthSupervision {
-                            Picker("Depth Mode", selection: $vm.params.depthMode) {
-                                Text("Inverse Depth").tag(0)
-                                Text("Metric (m)").tag(1)
-                                Text("Pearson Depth").tag(2)
-                                Text("Pearson Disp (DA3)").tag(3)
-                            }
-                            .font(.caption2)
-                            HStack {
-                                Text("Weight (λ_depth)")
-                                    .font(.caption2)
-                                Spacer()
-                                Text(String(format: "%.2f", vm.params.lambdaDepth))
-                                    .font(.caption2.monospacedDigit())
-                            }
-                            Slider(value: $vm.params.lambdaDepth, in: 0.01...1.0, step: 0.01)
-                            TextField("Depths dir (blank = auto)", text: $vm.params.depthsDir)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.caption2.monospaced())
-                            HStack {
-                                Text("Depth Scale (0 = auto)")
-                                    .font(.caption2)
-                                Spacer()
-                                TextField("0", value: $vm.params.depthScale, format: .number)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 72)
-                                    .font(.caption2.monospacedDigit())
-                            }
-                        }
-                        Toggle("Lens Undistortion", isOn: $vm.params.undistort)
-                            .font(.caption)
-                        Toggle("Native Principal Point (cx, cy)", isOn: $vm.params.nativePrincipalPoint)
-                            .font(.caption)
-                        TextField("Masks dir (blank = auto, 'none' = off)", text: $vm.params.masksDir)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption2.monospaced())
-                        Toggle("Use Alpha Channel Masks", isOn: $vm.params.alphaMasks)
-                            .font(.caption)
-                        Toggle("Invert Masks", isOn: $vm.params.invertMasks)
-                            .font(.caption)
-                        if !vm.preprocessedMasksDir.isEmpty {
-                            Label("BiRefNet masks ready", systemImage: "checkmark.circle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(Color.igsAccent)
-                        }
-                        if vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true {
-                            Picker("Auto-Mask (BiRefNet)", selection: $vm.preprocess.autoMaskMode) {
-                                ForEach(AutoMaskMode.allCases) { m in
-                                    Text(m.title).tag(m)
-                                }
-                            }
-                            .font(.caption2)
-                        } else if vm.probe != nil && vm.probe?.isTrainedScene == false {
-                            DisclosureGroup("Auto-Mask with BiRefNet") {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    Picker("Preset", selection: $vm.preprocess.maskPreset) {
-                                        ForEach(BiRefNetPreset.allCases) { p in
-                                            Text(p.title).tag(p)
-                                        }
-                                    }
-                                    .font(.caption2)
-                                    .onChange(of: vm.preprocess.maskPreset) { _, newPreset in
-                                        vm.preprocess.maskModel = newPreset.rawValue
-                                        vm.preprocess.maskRes = newPreset.recommendedRes
-                                    }
-                                    HStack {
-                                        Text("Threshold")
-                                            .font(.caption2)
-                                        Spacer()
-                                        Text(String(format: "%.2f", vm.preprocess.maskThreshold))
-                                            .font(.caption2.monospacedDigit())
-                                    }
-                                    Slider(value: $vm.preprocess.maskThreshold, in: 0.05...0.95, step: 0.05)
-                                    Stepper("Dilate: \(vm.preprocess.maskDilatePx) px", value: $vm.preprocess.maskDilatePx, in: 0...16)
-                                        .font(.caption2)
-                                    Stepper("Erode: \(vm.preprocess.maskErodePx) px", value: $vm.preprocess.maskErodePx, in: 0...16)
-                                        .font(.caption2)
-                                    Button {
-                                        vm.runBiRefNetAutoMaskOnly()
-                                    } label: {
-                                        let label = vm.isPreprocessing
-                                            ? "Running BiRefNet…"
-                                            : (vm.preprocessedMasksDir.isEmpty ? "Generate BiRefNet Masks" : "Regenerate BiRefNet Masks")
-                                        Label(label, systemImage: "sparkles")
-                                            .frame(maxWidth: .infinity)
-                                    }
-                                    .disabled(vm.isPreprocessing || vm.snapshot.isLiveTraining || vm.isRunningTraining || vm.isLoadingScene)
-                                    .controlSize(.small)
-                                }
-                                .padding(.top, 4)
-                            }
-                            .font(.caption2.weight(.medium))
-                        }
-                        Stepper("LRU Cache: \(vm.params.lowVramMB == 0 ? "Off" : "\(vm.params.lowVramMB) MB")",
-                                value: $vm.params.lowVramMB, in: 0...4096, step: 256)
-                            .font(.caption2)
-
-                        DisclosureGroup("Advanced Regularization & Batching") {
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Text("Opacity Reg (λ_op)")
-                                        .font(.caption2)
-                                    Spacer()
-                                    Text(String(format: "%.4f", vm.params.lambdaOpacityReg))
-                                        .font(.caption2.monospacedDigit())
-                                }
-                                Slider(value: $vm.params.lambdaOpacityReg, in: 0.0...0.05, step: 0.0005)
-                                Stepper("Batch Size: \(vm.params.batchSize == 0 ? "Auto" : "\(vm.params.batchSize)")",
-                                        value: $vm.params.batchSize, in: 0...8, step: 1)
-                                    .font(.caption2)
-                                Stepper("Test Eval Interval: \(vm.params.evalEvery == 0 ? "Off" : "every \(vm.params.evalEvery)")",
-                                        value: $vm.params.evalEvery, in: 0...5000, step: 250)
-                                    .font(.caption2)
-                                Toggle("Save Optimizer State for Resume", isOn: $vm.params.saveResume)
-                                    .font(.caption2)
-                                HStack(spacing: 6) {
-                                    TextField("Resume checkpoint dir/PLY (optional)", text: $vm.params.resumePath)
-                                        .textFieldStyle(.roundedBorder)
-                                        .font(.caption2.monospaced())
-                                    Button("Browse…") {
-                                        vm.chooseResumeCheckpoint()
-                                    }
-                                    .controlSize(.mini)
-                                }
-                            }
-                            .padding(.top, 4)
-                        }
-                        .font(.caption2.weight(.medium))
-                    }
+        VStack(alignment: .leading, spacing: 14) {
+            // Header
+            VStack(alignment: .leading, spacing: 4) {
+                Text(headerTitle)
+                    .font(.title2.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let pr = vm.probe {
+                    Text(pr.detailSummary)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(14)
             }
 
-            Divider()
+            // Scrollable settings
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    // Preset selector
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Preset")
+                            .font(.headline)
+                        Picker("Preset", selection: Binding(
+                            get: { vm.params.preset },
+                            set: { vm.params.apply($0) }
+                        )) {
+                            ForEach(TrainingPreset.allCases) { p in
+                                Text(p.title).tag(p)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        gossamerNote(vm.params.preset.summary)
+                    }
+
+                    // Image Size (segmented like Gossamer)
+                    gossamerChoice(
+                        "Image Size",
+                        $vm.params.resolution,
+                        [4, 2, 1, -1],
+                        imageSizeNote
+                    ) { r in
+                        switch r {
+                        case 4: return "Quarter"
+                        case 2: return "Half"
+                        case 1: return "Full"
+                        default: return "Auto"
+                        }
+                    }
+
+                    // Key Gossamer-inspired quick toggles
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Match Color", isOn: $vm.params.colorMatch)
+                            .font(.headline)
+                        gossamerNote("Evens out exposure and white balance between photos.")
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Refine Principal Point", isOn: $vm.params.optPP)
+                            .font(.headline)
+                        gossamerNote("Refines per-camera optical center (cx, cy) within ±1%.")
+                    }
+
+                    if vm.probe != nil && vm.probe!.viewCount > 0 && vm.probe!.viewCount < 50 {
+                        gossamerNote("With fewer than 50 photos, parts of the scene may be missing or blurry.")
+                    }
+
+                    Divider()
+
+                    // Pose Estimation (shown when video or unposed photos)
+                    if isUnposedOrVideo {
+                        DisclosureGroup("Pose Estimation (SfM / Neural)", isExpanded: $showPoseSection) {
+                            poseEstimationControls
+                                .padding(.top, 6)
+                        }
+                        .font(.subheadline.weight(.medium))
+                    }
+
+                    // Preprocessing (DA3 Depth & BiRefNet Auto-Mask)
+                    if vm.probe != nil && vm.probe?.isTrainedScene == false {
+                        DisclosureGroup("DA3 Depth & BiRefNet Masks", isExpanded: $showPreprocessSection) {
+                            preprocessControls
+                                .padding(.top, 6)
+                        }
+                        .font(.subheadline.weight(.medium))
+                    }
+
+                    // Training & Geometry
+                    DisclosureGroup("Training & Geometry", isExpanded: $showTrainingSection) {
+                        trainingControls
+                            .padding(.top, 6)
+                    }
+                    .font(.subheadline.weight(.medium))
+
+                    // Depth, Masks, Resume & Output
+                    DisclosureGroup("Depth, Masks, Resume & Output", isExpanded: $showDepthMaskSection) {
+                        depthMaskResumeControls
+                            .padding(.top, 6)
+                    }
+                    .font(.subheadline.weight(.medium))
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, 2)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+
+            // Pinned bottom actions
             VStack(spacing: 8) {
                 if let err = vm.lastError {
                     Text(err)
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(.red)
                         .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+
                 Button {
                     vm.startTraining()
                 } label: {
-                    let btnTitle: String = {
-                        if vm.probe?.isVideo == true { return "Extract, Pose & Live Train" }
-                        if vm.probe?.isUnposedImages == true { return "Estimate Poses & Live Train" }
-                        return "Start Live Training"
-                    }()
-                    Label(btnTitle, systemImage: "play.fill")
+                    Text(primaryButtonTitle)
                         .frame(maxWidth: .infinity)
-                        .fontWeight(.semibold)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Color.igsAccent)
-                .foregroundStyle(.black)
-                .controlSize(.large)
+                .tint(.blue)
+                .keyboardShortcut(.defaultAction)
                 .disabled(vm.selectedURL == nil || vm.isLoadingScene || vm.isPreprocessing)
+
+                Button {
+                    vm.openPanelForInput()
+                } label: {
+                    Text("Choose Different Input…")
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(vm.isPreprocessing)
+
+                Button {
+                    vm.startOver()
+                } label: {
+                    Text("Remove All")
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(vm.isPreprocessing)
             }
-            .padding(14)
+            .controlSize(.large)
+        }
+        .padding(18)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .onAppear {
+            if isUnposedOrVideo {
+                showPoseSection = true
+            }
+        }
+        .onChange(of: vm.probe?.path) { _, _ in
+            showPoseSection = (vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true)
         }
     }
 
-    private func toolBadge(_ name: String, available: Bool) -> some View {
+    private var headerTitle: String {
+        guard let pr = vm.probe else { return "Configure" }
+        if pr.viewCount > 0 && !pr.isVideo {
+            return "\(pr.viewCount.formatted()) \(pr.viewCount == 1 ? "photo" : "photos")"
+        }
+        return URL(fileURLWithPath: pr.path).lastPathComponent
+    }
+
+    private var imageSizeNote: String {
+        switch vm.params.resolution {
+        case 4: return "Fastest preview at quarter resolution."
+        case 2: return "Balanced speed and detail at half resolution."
+        case 1: return "Full native resolution for sharpest results."
+        default: return "Caps longest side at 1600 px automatically."
+        }
+    }
+
+    private var primaryButtonTitle: String {
+        if vm.probe?.isVideo == true { return "Extract & Make Splat" }
+        if vm.probe?.isUnposedImages == true { return "Pose & Make Splat" }
+        return "Make Splat"
+    }
+
+    @ViewBuilder
+    private var poseEstimationControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if vm.probe?.isVideo == true {
+                HStack {
+                    Text("Sample FPS")
+                        .font(.caption)
+                    Spacer()
+                    Text(String(format: "%.1f", vm.preprocess.videoFPS))
+                        .font(.caption.monospacedDigit())
+                }
+                Slider(value: $vm.preprocess.videoFPS, in: 0.5...6.0, step: 0.5)
+                Stepper("Max frames: \(vm.preprocess.maxFrames)", value: $vm.preprocess.maxFrames, in: 20...400, step: 10)
+                    .font(.caption)
+                Divider()
+            }
+
+            Picker("Backend", selection: $vm.preprocess.poseBackend) {
+                ForEach(PoseBackend.allCases) { b in
+                    Text(b.title).tag(b)
+                }
+            }
+            .font(.caption)
+
+            if vm.preprocess.poseBackend == .auto || vm.preprocess.poseBackend == .glomap || vm.preprocess.poseBackend == .colmap {
+                Picker("Camera Model", selection: $vm.preprocess.sfmCameraModel) {
+                    ForEach(SfMCameraModel.allCases) { m in
+                        Text(m.title).tag(m)
+                    }
+                }
+                .font(.caption)
+
+                Picker("Matcher", selection: $vm.preprocess.sfmMatcher) {
+                    ForEach(SfMMatcher.allCases) { m in
+                        Text(m.title).tag(m)
+                    }
+                }
+                .font(.caption)
+
+                Toggle("Shared Camera Intrinsics", isOn: $vm.preprocess.sfmSharedIntrinsics)
+                    .font(.caption)
+            }
+
+            if vm.preprocess.poseBackend == .da3 || vm.preprocess.poseBackend == .vggt {
+                TextField("Model override (optional)", text: $vm.preprocess.neuralModel)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption.monospaced())
+                Stepper("Init Points: \(formatCount(vm.preprocess.neuralMaxPoints))",
+                        value: $vm.preprocess.neuralMaxPoints, in: 20_000...500_000, step: 20_000)
+                    .font(.caption)
+            }
+
+            if vm.probe?.isUnposedImages == true {
+                Toggle("Drop Blurry Outlier Photos", isOn: $vm.preprocess.sfmBlurFilter)
+                    .font(.caption)
+                Stepper("Photo Limit: \(vm.preprocess.photoMaxFrames == 0 ? "All" : "\(vm.preprocess.photoMaxFrames)")",
+                        value: $vm.preprocess.photoMaxFrames, in: 0...400, step: 25)
+                    .font(.caption)
+            }
+
+            HStack(spacing: 8) {
+                toolLabel("GLOMAP", available: vm.localTools["glomap"] == true)
+                toolLabel("COLMAP", available: vm.localTools["colmap"] == true)
+                toolLabel("FFmpeg", available: vm.localTools["ffmpeg"] == true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var preprocessControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Zero-LiDAR Depth (DA3)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Picker("Mode", selection: $vm.preprocess.monoDepthMode) {
+                ForEach(MonoDepthMode.allCases) { m in
+                    Text(m.title).tag(m)
+                }
+            }
+            .font(.caption)
+            TextField("Model ID", text: $vm.preprocess.depthModel)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption.monospaced())
+            if !vm.preprocessedDepthsDir.isEmpty {
+                Label("Depth maps ready", systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            } else if vm.probe?.isVideo == false && vm.probe?.isUnposedImages == false {
+                Button {
+                    vm.runDA3MonoDepthOnly()
+                } label: {
+                    Label(vm.isPreprocessing ? "Running DA3…" : "Generate DA3 Depths", systemImage: "sparkles")
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+                .disabled(vm.isPreprocessing || vm.snapshot.isLiveTraining || vm.isRunningTraining || vm.isLoadingScene)
+            }
+
+            Divider()
+
+            Text("Auto-Masking (BiRefNet)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            if vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true {
+                Picker("Auto-Mask", selection: $vm.preprocess.autoMaskMode) {
+                    ForEach(AutoMaskMode.allCases) { m in
+                        Text(m.title).tag(m)
+                    }
+                }
+                .font(.caption)
+            }
+            Picker("Preset", selection: $vm.preprocess.maskPreset) {
+                ForEach(BiRefNetPreset.allCases) { p in
+                    Text(p.title).tag(p)
+                }
+            }
+            .font(.caption)
+            .onChange(of: vm.preprocess.maskPreset) { _, newPreset in
+                vm.preprocess.maskModel = newPreset.rawValue
+                vm.preprocess.maskRes = newPreset.recommendedRes
+            }
+            TextField("Model ID", text: $vm.preprocess.maskModel)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption.monospaced())
+            Picker("Resolution", selection: $vm.preprocess.maskRes) {
+                Text("512").tag(512)
+                Text("1024").tag(1024)
+                Text("2048").tag(2048)
+            }
+            .pickerStyle(.segmented)
+            .font(.caption)
+            HStack {
+                Text("Threshold")
+                    .font(.caption)
+                Spacer()
+                Text(String(format: "%.2f", vm.preprocess.maskThreshold))
+                    .font(.caption.monospacedDigit())
+            }
+            Slider(value: $vm.preprocess.maskThreshold, in: 0.05...0.95, step: 0.05)
+            Stepper("Dilate: \(vm.preprocess.maskDilatePx) px", value: $vm.preprocess.maskDilatePx, in: 0...16)
+                .font(.caption)
+            Stepper("Erode: \(vm.preprocess.maskErodePx) px", value: $vm.preprocess.maskErodePx, in: 0...16)
+                .font(.caption)
+            if !vm.preprocessedMasksDir.isEmpty {
+                Label("BiRefNet masks ready", systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            }
+            if vm.probe?.isVideo == false && vm.probe?.isUnposedImages == false {
+                Button {
+                    vm.runBiRefNetAutoMaskOnly()
+                } label: {
+                    let label = vm.isPreprocessing
+                        ? "Running BiRefNet…"
+                        : (vm.preprocessedMasksDir.isEmpty ? "Generate BiRefNet Masks" : "Regenerate BiRefNet Masks")
+                    Label(label, systemImage: "sparkles")
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+                .disabled(vm.isPreprocessing || vm.snapshot.isLiveTraining || vm.isRunningTraining || vm.isLoadingScene)
+            }
+            if vm.isPreprocessing {
+                Button("Cancel", role: .destructive) {
+                    vm.cancelPreprocess()
+                }
+                .controlSize(.small)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var trainingControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Iterations")
+                    .font(.caption)
+                Spacer()
+                Text("\(vm.params.iterations)")
+                    .font(.caption.monospacedDigit().weight(.medium))
+            }
+            Slider(
+                value: Binding(
+                    get: { Double(vm.params.iterations) },
+                    set: { vm.params.iterations = Int($0) }
+                ),
+                in: 500...15000,
+                step: 500
+            )
+
+            Picker("Quality Profile", selection: $vm.params.qualityPreset) {
+                Text("Auto").tag(0)
+                Text("Fast").tag(1)
+                Text("Quality").tag(2)
+            }
+            .pickerStyle(.segmented)
+            .font(.caption)
+
+            Picker("Max SH Degree", selection: $vm.params.maxSHDegree) {
+                Text("0").tag(0)
+                Text("1").tag(1)
+                Text("2").tag(2)
+                Text("3").tag(3)
+            }
+            .pickerStyle(.segmented)
+            .font(.caption)
+
+            Toggle("Eval Holdout Split (every 8th)", isOn: $vm.params.evalSplit)
+                .font(.caption)
+            Toggle("Progressive Mips", isOn: $vm.params.progressive)
+                .font(.caption)
+            Toggle("White Background", isOn: $vm.params.whiteBackground)
+                .font(.caption)
+
+            Divider()
+
+            Toggle("Mip-Splatting Anti-Aliasing", isOn: $vm.params.useMipSplatting)
+                .font(.caption)
+            Toggle("11×11 Gaussian D-SSIM", isOn: $vm.params.useSSIM11x11)
+                .font(.caption)
+            Toggle("Tail Annealing (cbm → 1.0)", isOn: $vm.params.annealCompactBox)
+                .font(.caption)
+            Toggle("Bilateral Grid Exposure", isOn: $vm.params.useBilaGrid)
+                .font(.caption)
+            Toggle("Per-View Affine Appearance", isOn: $vm.params.useAppearance)
+                .font(.caption)
+            Toggle("Final-Quarter Scale/Opacity EMA", isOn: $vm.params.emaFinal)
+                .font(.caption)
+
+            Toggle("Joint Camera Pose (SE3)", isOn: $vm.params.optPoses)
+                .font(.caption.weight(.medium))
+            if vm.params.optPoses {
+                HStack {
+                    Text("Pose LR")
+                        .font(.caption)
+                    Spacer()
+                    Text(String(format: "%.1e", vm.params.poseLR))
+                        .font(.caption.monospacedDigit())
+                }
+                Slider(value: $vm.params.poseLR, in: 1e-5...1e-3, step: 1e-5)
+                Stepper("Start Iter: \(vm.params.poseFromIter)",
+                        value: $vm.params.poseFromIter, in: 0...1000, step: 50)
+                    .font(.caption)
+                HStack {
+                    Text("Pose Prior Reg")
+                        .font(.caption)
+                    Spacer()
+                    Text(String(format: "%.1e", vm.params.poseReg))
+                        .font(.caption.monospacedDigit())
+                }
+                Slider(value: $vm.params.poseReg, in: 0.0...1e-2, step: 1e-4)
+            }
+
+            Divider()
+
+            Toggle("2DGS Planar Surface Disks", isOn: $vm.params.use2DGS)
+                .font(.caption.weight(.medium))
+            if vm.params.use2DGS {
+                HStack {
+                    Text("Normal Weight (λ_n)")
+                        .font(.caption)
+                    Spacer()
+                    Text(String(format: "%.3f", vm.params.lambdaNormal))
+                        .font(.caption.monospacedDigit())
+                }
+                Slider(value: $vm.params.lambdaNormal, in: 0.0...0.2, step: 0.005)
+                HStack {
+                    Text("Depth Distortion (L2)")
+                        .font(.caption)
+                    Spacer()
+                    Text(String(format: "%.1f", vm.params.lambdaDistort))
+                        .font(.caption.monospacedDigit())
+                }
+                Slider(value: $vm.params.lambdaDistort, in: 0.0...10.0, step: 0.5)
+            }
+
+            Toggle("Gradient-Weighted 3DGS-MCMC", isOn: $vm.params.useMCMC)
+                .font(.caption.weight(.medium))
+            if vm.params.useMCMC {
+                Stepper("Splat Cap: \(formatCount(vm.params.mcmcCap))", value: $vm.params.mcmcCap, in: 25_000...1_000_000, step: 25_000)
+                    .font(.caption)
+                HStack {
+                    Text("Gradient Weight")
+                        .font(.caption)
+                    Spacer()
+                    Text(String(format: "%.2f", vm.params.mcmcGradWeight))
+                        .font(.caption.monospacedDigit())
+                }
+                Slider(value: $vm.params.mcmcGradWeight, in: 0.0...2.0, step: 0.1)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var depthMaskResumeControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("Depth Supervision", isOn: $vm.params.useDepthSupervision)
+                .font(.caption)
+            if vm.params.useDepthSupervision {
+                Picker("Depth Mode", selection: $vm.params.depthMode) {
+                    Text("Inverse").tag(0)
+                    Text("Metric (m)").tag(1)
+                    Text("Pearson").tag(2)
+                    Text("Pearson Disp").tag(3)
+                }
+                .font(.caption)
+                HStack {
+                    Text("Weight (λ_depth)")
+                        .font(.caption)
+                    Spacer()
+                    Text(String(format: "%.2f", vm.params.lambdaDepth))
+                        .font(.caption.monospacedDigit())
+                }
+                Slider(value: $vm.params.lambdaDepth, in: 0.01...1.0, step: 0.01)
+                TextField("Depths dir (blank = auto)", text: $vm.params.depthsDir)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption.monospaced())
+                HStack {
+                    Text("Depth Scale (0 = auto)")
+                        .font(.caption)
+                    Spacer()
+                    TextField("0", value: $vm.params.depthScale, format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 72)
+                        .font(.caption.monospacedDigit())
+                }
+            }
+
+            Divider()
+
+            Toggle("Lens Undistortion", isOn: $vm.params.undistort)
+                .font(.caption)
+            Toggle("Native Principal Point (cx, cy)", isOn: $vm.params.nativePrincipalPoint)
+                .font(.caption)
+            TextField("Masks dir (blank = auto, 'none' = off)", text: $vm.params.masksDir)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption.monospaced())
+            Toggle("Alpha Channel Masks", isOn: $vm.params.alphaMasks)
+                .font(.caption)
+            Toggle("Invert Masks", isOn: $vm.params.invertMasks)
+                .font(.caption)
+
+            Divider()
+
+            Stepper("LRU Cache: \(vm.params.lowVramMB == 0 ? "Off" : "\(vm.params.lowVramMB) MB")",
+                    value: $vm.params.lowVramMB, in: 0...4096, step: 256)
+                .font(.caption)
+            HStack {
+                Text("Opacity Reg (λ_op)")
+                    .font(.caption)
+                Spacer()
+                Text(String(format: "%.4f", vm.params.lambdaOpacityReg))
+                    .font(.caption.monospacedDigit())
+            }
+            Slider(value: $vm.params.lambdaOpacityReg, in: 0.0...0.05, step: 0.0005)
+            Stepper("Batch Size: \(vm.params.batchSize == 0 ? "Auto" : "\(vm.params.batchSize)")",
+                    value: $vm.params.batchSize, in: 0...8, step: 1)
+                .font(.caption)
+            Stepper("Test Eval: \(vm.params.evalEvery == 0 ? "Off" : "every \(vm.params.evalEvery)")",
+                    value: $vm.params.evalEvery, in: 0...5000, step: 250)
+                .font(.caption)
+
+            Divider()
+
+            Toggle("Save Optimizer State for Resume", isOn: $vm.params.saveResume)
+                .font(.caption)
+            HStack(spacing: 6) {
+                TextField("Resume dir / PLY", text: $vm.params.resumePath)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption.monospaced())
+                Button("Browse…") {
+                    vm.chooseResumeCheckpoint()
+                }
+                .controlSize(.small)
+            }
+
+            Divider()
+
+            Text("Output Directory")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            TextField("Output path", text: $vm.params.outputDir)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption.monospaced())
+            Button("Choose Folder…") {
+                vm.chooseOutputFolder(forExport: false)
+            }
+            .controlSize(.small)
+        }
+    }
+
+    private func toolLabel(_ name: String, available: Bool) -> some View {
         Label(name, systemImage: available ? "checkmark.circle.fill" : "minus.circle")
-            .font(.caption2.weight(.medium))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background((available ? Color.igsAccent : Color.secondary).opacity(0.14), in: Capsule())
-            .foregroundStyle(available ? Color.igsAccent : .secondary)
+            .font(.caption)
+            .foregroundStyle(available ? Color.green : Color.secondary)
     }
 }

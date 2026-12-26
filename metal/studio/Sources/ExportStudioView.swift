@@ -2,29 +2,36 @@ import SwiftUI
 
 struct ExportStudioInspectorView: View {
     @ObservedObject var vm: StudioViewModel
+    @State private var showMeshOptions = true
 
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 12) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     // Destination
-                    inspectorCard("Destination", icon: "folder") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Destination")
+                            .font(.headline)
                         TextField("File base name", text: $vm.exportSelection.baseName)
                             .textFieldStyle(.roundedBorder)
-                            .font(.caption.monospaced())
+                            .font(.callout.monospaced())
                         TextField("Output folder", text: $vm.exportSelection.outputDir)
                             .textFieldStyle(.roundedBorder)
-                            .font(.caption2.monospaced())
+                            .font(.caption.monospaced())
                         Button("Choose Folder…") {
                             vm.chooseOutputFolder(forExport: true)
                         }
                         .controlSize(.small)
                     }
 
-                    // Gaussian Splat formats
-                    inspectorCard("Gaussian Splat Formats", icon: "sparkles") {
+                    Divider()
+
+                    // Splat formats
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Splat Formats")
+                            .font(.headline)
                         Toggle("PlayCanvas SOG v3 (.sog)", isOn: $vm.exportSelection.exportSOG)
-                            .font(.caption.weight(.medium))
+                            .font(.callout)
                         if vm.exportSelection.exportSOG {
                             Picker("SOG SH Palette", selection: $vm.exportSelection.sogPaletteSize) {
                                 Text("Auto").tag(0)
@@ -34,23 +41,22 @@ struct ExportStudioInspectorView: View {
                                 Text("64k").tag(65536)
                             }
                             .pickerStyle(.segmented)
-                            .font(.caption2)
+                            .font(.caption)
                         }
                         Toggle("Scaniverse SPZ v2 (.spz)", isOn: $vm.exportSelection.exportSPZ)
-                            .font(.caption.weight(.medium))
+                            .font(.callout)
                         Toggle("Web-Viewer Splat (.splat)", isOn: $vm.exportSelection.exportSplat)
-                            .font(.caption.weight(.medium))
-                        Toggle(vm.snapshot.isLiveTraining ? "Full Checkpoint (PLY + cameras)" : "Standard 3DGS PLY (.ply)",
+                            .font(.callout)
+                        Toggle(vm.snapshot.isLiveTraining ? "Checkpoint (PLY + cameras)" : "Standard 3DGS (.ply)",
                                isOn: $vm.exportSelection.exportPLY)
-                            .font(.caption.weight(.medium))
+                            .font(.callout)
 
-                        Divider()
                         HStack {
                             Text("Optional Decimate")
-                                .font(.caption2)
+                                .font(.caption)
                             Spacer()
                             Text(vm.exportSelection.decimateTarget == 0 ? "Off" : formatCount(vm.exportSelection.decimateTarget))
-                                .font(.caption2.monospacedDigit())
+                                .font(.caption.monospacedDigit())
                         }
                         Slider(
                             value: Binding(
@@ -62,51 +68,58 @@ struct ExportStudioInspectorView: View {
                         )
                     }
 
+                    Divider()
+
                     // Textured Mesh formats
-                    inspectorCard("TSDF Textured Mesh", icon: "cube.fill") {
-                        Toggle("Apple Quick Look (.usdz)", isOn: $vm.exportSelection.exportUSDZ)
-                            .font(.caption.weight(.medium))
-                        Toggle("glTF Binary (.glb)", isOn: $vm.exportSelection.exportGLB)
-                            .font(.caption.weight(.medium))
-                        Toggle("Wavefront OBJ (.obj)", isOn: $vm.exportSelection.exportOBJ)
-                            .font(.caption.weight(.medium))
+                    DisclosureGroup("TSDF Textured Mesh", isExpanded: $showMeshOptions) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Toggle("Apple Quick Look (.usdz)", isOn: $vm.exportSelection.exportUSDZ)
+                                .font(.callout)
+                            Toggle("glTF Binary (.glb)", isOn: $vm.exportSelection.exportGLB)
+                                .font(.callout)
+                            Toggle("Wavefront OBJ (.obj)", isOn: $vm.exportSelection.exportOBJ)
+                                .font(.callout)
 
-                        Divider()
-                        Toggle("Photo-Projected UV Atlas (Wave 11)", isOn: $vm.exportSelection.meshPhotoProject)
+                            Toggle("Photo-Projected UV Atlas", isOn: $vm.exportSelection.meshPhotoProject)
+                                .font(.caption)
+                            Toggle("Bake Texture Atlas", isOn: $vm.exportSelection.meshBakeTexture)
+                                .font(.caption)
+                            Stepper("TSDF Res: \(vm.exportSelection.meshResolution)",
+                                    value: $vm.exportSelection.meshResolution, in: 128...384, step: 64)
+                                .font(.caption)
+                            Stepper("Target Faces: \(formatCount(vm.exportSelection.meshTargetFaces))",
+                                    value: $vm.exportSelection.meshTargetFaces, in: 5_000...150_000, step: 5_000)
+                                .font(.caption)
+                            Picker("Atlas Size", selection: $vm.exportSelection.meshAtlasRes) {
+                                Text("1024").tag(1024)
+                                Text("2048").tag(2048)
+                                Text("4096").tag(4096)
+                            }
+                            .pickerStyle(.segmented)
                             .font(.caption)
-                        Toggle("Bake Texture Atlas", isOn: $vm.exportSelection.meshBakeTexture)
-                            .font(.caption)
-                        Stepper("TSDF Res: \(vm.exportSelection.meshResolution)",
-                                value: $vm.exportSelection.meshResolution, in: 128...384, step: 64)
-                            .font(.caption2)
-                        Stepper("Target Faces: \(formatCount(vm.exportSelection.meshTargetFaces))",
-                                value: $vm.exportSelection.meshTargetFaces, in: 5_000...150_000, step: 5_000)
-                            .font(.caption2)
-                        Picker("Atlas Size", selection: $vm.exportSelection.meshAtlasRes) {
-                            Text("1024").tag(1024)
-                            Text("2048").tag(2048)
-                            Text("4096").tag(4096)
                         }
-                        .pickerStyle(.segmented)
-                        .font(.caption2)
+                        .padding(.top, 6)
                     }
+                    .font(.subheadline.weight(.medium))
 
-                    // Exported artifacts
+                    // Recent outputs
                     if !vm.artifacts.isEmpty {
-                        inspectorCard("Recent Outputs", icon: "shippingbox.fill") {
+                        Divider()
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Recent Outputs")
+                                .font(.headline)
                             ForEach(vm.artifacts) { art in
-                                VStack(alignment: .leading, spacing: 5) {
+                                VStack(alignment: .leading, spacing: 4) {
                                     HStack {
                                         Text(art.format)
                                             .font(.caption.weight(.semibold))
-                                            .foregroundStyle(Color.igsAccent)
                                         Spacer()
                                         Text(formatBytes(art.sizeBytes))
-                                            .font(.caption2.monospacedDigit())
+                                            .font(.caption.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                     }
                                     Text(art.summary)
-                                        .font(.caption2)
+                                        .font(.caption)
                                         .foregroundStyle(.secondary)
                                     HStack(spacing: 6) {
                                         Button("Quick Look") { vm.previewArtifact(art.url) }
@@ -120,21 +133,22 @@ struct ExportStudioInspectorView: View {
                                     .controlSize(.mini)
                                 }
                                 .padding(8)
-                                .background(Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .background(Color.igsCard, in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.igsCardBorder, lineWidth: 1))
                             }
                         }
                     }
                 }
-                .padding(14)
+                .padding(.trailing, 2)
             }
+            .scrollBounceBehavior(.basedOnSize)
 
-            Divider()
             VStack(spacing: 8) {
                 if !vm.exportStatusText.isEmpty {
                     HStack(spacing: 6) {
                         if vm.isExporting { ProgressView().controlSize(.small) }
                         Text(vm.exportStatusText)
-                            .font(.caption2)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
                     }
@@ -142,18 +156,14 @@ struct ExportStudioInspectorView: View {
                 Button {
                     vm.runSelectedExports()
                 } label: {
-                    Label(vm.isExporting ? "Exporting…" : "Export Selected Formats",
-                          systemImage: "square.and.arrow.up.fill")
+                    Text(vm.isExporting ? "Exporting…" : "Export Selected Formats")
                         .frame(maxWidth: .infinity)
-                        .fontWeight(.semibold)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Color.igsAccent)
-                .foregroundStyle(.black)
+                .tint(.blue)
                 .controlSize(.large)
                 .disabled(!vm.hasScene || vm.isExporting)
             }
-            .padding(14)
         }
     }
 }
