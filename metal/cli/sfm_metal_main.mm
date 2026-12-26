@@ -6,6 +6,7 @@
 
 #include "ColmapSparse.h"
 #include "metal/cli/heic_capture.h"
+#include "metal/cli/sfm_refine.h"
 
 #include <algorithm>
 #include <atomic>
@@ -170,6 +171,9 @@ bool transcode_capped_jpeg(const fs::path& src_path, const fs::path& dst_path,
             if (id exif = src_props[(__bridge NSString*)kCGImagePropertyExifDictionary]) {
                 dst_props[(__bridge NSString*)kCGImagePropertyExifDictionary] = exif;
             }
+            if (id tiff = src_props[(__bridge NSString*)kCGImagePropertyTIFFDictionary]) {
+                dst_props[(__bridge NSString*)kCGImagePropertyTIFFDictionary] = tiff;
+            }
         }
         dst_props[(__bridge NSString*)kCGImageDestinationLossyCompressionQuality] = @(0.95);
         NSURL* durl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:dst_path.c_str()]];
@@ -208,9 +212,34 @@ size_t count_make_pairs(size_t n, uint32_t overlap, uint32_t stride) {
     return count;
 }
 
-std::unordered_map<std::string, double> load_plinth_focal_map(const std::string& path) {
-    std::unordered_map<std::string, double> out;
+struct PlinthPhotoMeta {
+    double focal_px = 0.0;
+    std::string camera_model;
+    std::string lens_model;
+    double focal_length_mm = 0.0;
+    double focal_length_35mm = 0.0;
+    std::string lens_group_key;
+};
+
+std::unordered_map<std::string, PlinthPhotoMeta> load_plinth_photo_meta_map(const std::string& path) {
+    std::unordered_map<std::string, PlinthPhotoMeta> out;
     if (path.empty() || !fs::is_regular_file(path)) return out;
+    auto parse_entry = [](NSDictionary* e) -> PlinthPhotoMeta {
+        PlinthPhotoMeta m;
+        NSNumber* f = e[@"focal_px"];
+        if ([f isKindOfClass:[NSNumber class]] && [f doubleValue] > 1.0) m.focal_px = [f doubleValue];
+        NSString* cm = e[@"camera_model"];
+        if ([cm isKindOfClass:[NSString class]]) m.camera_model = [cm UTF8String];
+        NSString* lm = e[@"lens_model"];
+        if ([lm isKindOfClass:[NSString class]]) m.lens_model = [lm UTF8String];
+        NSNumber* fl = e[@"focal_length_mm"];
+        if ([fl isKindOfClass:[NSNumber class]] && [fl doubleValue] > 0.0) m.focal_length_mm = [fl doubleValue];
+        NSNumber* f35 = e[@"focal_length_35mm"];
+        if ([f35 isKindOfClass:[NSNumber class]] && [f35 doubleValue] > 0.0) m.focal_length_35mm = [f35 doubleValue];
+        NSString* gk = e[@"lens_group_key"];
+        if ([gk isKindOfClass:[NSString class]]) m.lens_group_key = [gk UTF8String];
+        return m;
+    };
     @autoreleasepool {
         NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path.c_str()]];
         if (!data) return out;
@@ -221,10 +250,7 @@ std::unordered_map<std::string, double> load_plinth_focal_map(const std::string&
             for (NSString* k in by_name) {
                 NSDictionary* e = by_name[k];
                 if (![e isKindOfClass:[NSDictionary class]]) continue;
-                NSNumber* f = e[@"focal_px"];
-                if ([f isKindOfClass:[NSNumber class]] && [f doubleValue] > 1.0) {
-                    out[[k UTF8String]] = [f doubleValue];
-                }
+                out[[k UTF8String]] = parse_entry(e);
             }
         }
         NSDictionary* by_stem = ((NSDictionary*)obj)[@"by_stem"];
@@ -232,10 +258,7 @@ std::unordered_map<std::string, double> load_plinth_focal_map(const std::string&
             for (NSString* k in by_stem) {
                 NSDictionary* e = by_stem[k];
                 if (![e isKindOfClass:[NSDictionary class]]) continue;
-                NSNumber* f = e[@"focal_px"];
-                if ([f isKindOfClass:[NSNumber class]] && [f doubleValue] > 1.0) {
-                    out.emplace([k UTF8String], [f doubleValue]);
-                }
+                out.emplace([k UTF8String], parse_entry(e));
             }
         }
     }
@@ -306,6 +329,10 @@ int run_sparse_reconstruct(
     const std::string& matcher,
     cm_sparse_camera_model model,
     bool shared_intrinsics,
+    bool multi_lens,
+    bool refine_pp,
+    bool refine_pp_per_image,
+    bool pose_retry,
     uint32_t max_image_size,
     uint32_t max_features,
     uint32_t req_overlap,
@@ -346,7 +373,7 @@ int run_sparse_reconstruct(
 
     TempDirGuard stage_guard;
     const fs::path stage_dir = out_p.parent_path() / (".igs_sfm_stage_" + std::to_string(getpid()));
-    const auto focal_map = load_plinth_focal_map(plinth_meta_path);
+    const auto meta_map = load_plinth_photo_meta_map(plinth_meta_path);
 
     struct PrepItem {
         fs::path orig_path;
@@ -355,6 +382,7 @@ int run_sparse_reconstruct(
         uint32_t w = 0;
         uint32_t h = 0;
         double f = 0.0;
+        std::string lens_group_key;
     };
     std::vector<PrepItem> items;
     items.reserve(inputs.size());
@@ -365,6 +393,21 @@ int run_sparse_reconstruct(
             std::cerr << "instantgs-sfm-metal: failed probing image dims: " << p << "\n";
             return 1;
         }
+        auto mit = meta_map.find(p.filename().string());
+        if (mit == meta_map.end()) mit = meta_map.find(p.stem().string());
+        PlinthPhotoMeta pm;
+        if (mit != meta_map.end()) {
+            pm = mit->second;
+        } else {
+            const auto hm = igs_metal::probe_heic_capture(p.string());
+            pm.focal_px = hm.focal_px;
+            pm.camera_model = hm.camera_model;
+            pm.lens_model = hm.lens_model;
+            pm.focal_length_mm = hm.focal_length_mm;
+            pm.focal_length_35mm = hm.focal_length_35mm;
+            pm.lens_group_key = hm.lens_group_key;
+        }
+
         const std::string ext = to_lower(p.extension().string());
         const bool need_transcode = !is_colmap_sparse_native_ext(ext) ||
                                     (uint64_t(w) * uint64_t(h) > 16000000ull) ||
@@ -388,51 +431,50 @@ int run_sparse_reconstruct(
             }
             const double sx = double(nw) / double(std::max(1u, w));
             it.used_path = dst;
-            it.f = 0.0;
-            auto fit = focal_map.find(p.filename().string());
-            if (fit == focal_map.end()) fit = focal_map.find(p.stem().string());
-            if (fit != focal_map.end()) it.f = fit->second * sx;
+            if (pm.focal_px > 1.0) it.f = pm.focal_px * sx;
             w = nw;
             h = nh;
         } else {
-            auto fit = focal_map.find(p.filename().string());
-            if (fit == focal_map.end()) fit = focal_map.find(p.stem().string());
-            if (fit != focal_map.end()) it.f = fit->second;
-            else {
-                const auto hm = igs_metal::probe_heic_capture(p.string());
-                if (hm.focal_px > 1.0) it.f = hm.focal_px;
-            }
+            if (pm.focal_px > 1.0) it.f = pm.focal_px;
         }
         if (!(it.f > 1.0)) {
             it.f = 1.2 * double(std::max(w, h));
         }
         it.w = w;
         it.h = h;
+        it.lens_group_key = igs_metal::make_exif_lens_group_key(
+            it.w, it.h, pm.camera_model, pm.lens_model,
+            pm.focal_length_mm, pm.focal_length_35mm, pm.focal_px > 1.0 ? it.f : 0.0);
         char pbuf[32];
         std::snprintf(pbuf, sizeof(pbuf), "%06zu%s", i + 1, out_ext.c_str());
         it.pub_name = pbuf;
         items.push_back(std::move(it));
     }
 
-    // Assign calibration_id: shared per (width, height) using median focal length when requested.
+    // Assign calibration_id: shared per EXIF lens group (when multi_lens=1) or per (width, height).
     std::vector<cm_sparse_image> c_imgs(items.size());
     std::vector<std::string> path_strs(items.size());
     if (shared_intrinsics) {
-        std::map<std::pair<uint32_t, uint32_t>, std::vector<double>> f_groups;
-        for (const auto& it : items) f_groups[{it.w, it.h}].push_back(it.f);
-        std::map<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, double>> group_cal;
+        std::map<std::string, std::vector<double>> f_groups;
+        auto group_key_of = [&](const PrepItem& it) -> std::string {
+            return multi_lens ? it.lens_group_key : (std::to_string(it.w) + "x" + std::to_string(it.h));
+        };
+        for (const auto& it : items) f_groups[group_key_of(it)].push_back(it.f);
+        std::map<std::string, std::pair<uint32_t, double>> group_cal;
         uint32_t next_id = 1u;
-        for (auto& [wh, fs_vec] : f_groups) {
+        for (auto& [gk, fs_vec] : f_groups) {
             std::sort(fs_vec.begin(), fs_vec.end());
-            group_cal[wh] = {next_id++, fs_vec[fs_vec.size() / 2u]};
+            group_cal[gk] = {next_id++, fs_vec[fs_vec.size() / 2u]};
         }
         for (size_t i = 0; i < items.size(); ++i) {
-            const auto& [cid, med_f] = group_cal.at({items[i].w, items[i].h});
+            const auto& [cid, med_f] = group_cal.at(group_key_of(items[i]));
             path_strs[i] = items[i].used_path.string();
             c_imgs[i].path = path_strs[i].c_str();
             c_imgs[i].camera = make_camera(cid, model, items[i].w, items[i].h, med_f,
                                            0.5 * double(items[i].w), 0.5 * double(items[i].h));
         }
+        std::printf("SFM_LENS_GROUPS count=%zu\n", group_cal.size());
+        std::fflush(stdout);
     } else {
         for (size_t i = 0; i < items.size(); ++i) {
             path_strs[i] = items[i].used_path.string();
@@ -440,6 +482,8 @@ int run_sparse_reconstruct(
             c_imgs[i].camera = make_camera(static_cast<uint32_t>(i + 1u), model, items[i].w, items[i].h,
                                            items[i].f, 0.5 * double(items[i].w), 0.5 * double(items[i].h));
         }
+        std::printf("SFM_LENS_GROUPS count=%zu\n", items.size());
+        std::fflush(stdout);
     }
 
     const size_t N = items.size();
@@ -474,26 +518,114 @@ int run_sparse_reconstruct(
     opts.minimum_registered_fraction = std::clamp(min_reg_frac, 0.1, 1.0);
     opts.refine_intrinsics = 1u;
 
-    char err_buf[1024] = {};
-    cm_sparse_job* job = nullptr;
-    cm_sparse_status st = cm_sparse_job_create(
-        c_imgs.data(), c_imgs.size(), &opts, out_p.c_str(), metallib_path.c_str(),
-        &job, err_buf, sizeof(err_buf));
-    if (st != CM_SPARSE_SUCCESS || !job) {
-        std::cerr << "instantgs-sfm-metal: job_create failed (" << int(st) << "): " << err_buf << "\n";
-        return 1;
+    auto run_once = [&](const fs::path& dst_dir, const cm_sparse_options& run_opts,
+                        cm_sparse_result& out_res, std::string& out_err) -> cm_sparse_status {
+        char err_buf[1024] = {};
+        cm_sparse_job* job = nullptr;
+        cm_sparse_status jst = cm_sparse_job_create(
+            c_imgs.data(), c_imgs.size(), &run_opts, dst_dir.c_str(), metallib_path.c_str(),
+            &job, err_buf, sizeof(err_buf));
+        if (jst != CM_SPARSE_SUCCESS || !job) {
+            out_err = err_buf;
+            return jst == CM_SPARSE_SUCCESS ? CM_SPARSE_INTERNAL_ERROR : jst;
+        }
+        g_active_job.store(job, std::memory_order_relaxed);
+        jst = cm_sparse_job_run(job, on_progress, nullptr, &out_res);
+        out_err = cm_sparse_job_error(job) ? cm_sparse_job_error(job) : "";
+        g_active_job.store(nullptr, std::memory_order_relaxed);
+        cm_sparse_job_destroy(job);
+        return jst;
+    };
+
+    cm_sparse_result res{};
+    std::string run_err;
+    cm_sparse_status st = run_once(out_p, opts, res, run_err);
+    if (st == CM_SPARSE_CANCELLED) {
+        std::cerr << "instantgs-sfm-metal: reconstruction cancelled\n";
+        return 130;
     }
 
-    g_active_job.store(job, std::memory_order_relaxed);
-    cm_sparse_result res{};
-    st = cm_sparse_job_run(job, on_progress, nullptr, &res);
-    const std::string run_err = cm_sparse_job_error(job) ? cm_sparse_job_error(job) : "";
-    g_active_job.store(nullptr, std::memory_order_relaxed);
-    cm_sparse_job_destroy(job);
+    // Automatic single retry with boosted overlap & features if registration failed or < 90%.
+    const bool need_retry = pose_retry && N >= 4u &&
+                            (st != CM_SPARSE_SUCCESS ||
+                             (res.registered_images < res.input_images &&
+                              double(res.registered_images) < 0.90 * double(res.input_images)));
+    if (need_retry && !g_cancel_requested.load(std::memory_order_relaxed)) {
+        cm_sparse_options retry_opts = opts;
+        retry_opts.max_num_features = 8192u;
+        retry_opts.sequential_overlap = std::min<uint32_t>(24u, static_cast<uint32_t>(N - 1u));
+        retry_opts.keyframe_stride = (opts.keyframe_stride > 0u) ? std::max<uint32_t>(2u, opts.keyframe_stride / 2u) : 2u;
+        while (count_make_pairs(N, retry_opts.sequential_overlap, retry_opts.keyframe_stride) > 8192u &&
+               retry_opts.keyframe_stride < 256u) {
+            ++retry_opts.keyframe_stride;
+        }
+        while (count_make_pairs(N, retry_opts.sequential_overlap, retry_opts.keyframe_stride) > 8192u &&
+               retry_opts.sequential_overlap > 1u) {
+            --retry_opts.sequential_overlap;
+        }
+        const fs::path retry_dir = out_p.parent_path() / (".igs_sfm_retry_" + std::to_string(getpid()));
+        TempDirGuard retry_guard{retry_dir};
+        std::printf("SFM_RETRY overlap=%u stride=%u features=%u\n",
+                    retry_opts.sequential_overlap, retry_opts.keyframe_stride, retry_opts.max_num_features);
+        std::fflush(stdout);
+        cm_sparse_result rres{};
+        std::string rerr;
+        const cm_sparse_status rst = run_once(retry_dir, retry_opts, rres, rerr);
+        if (rst == CM_SPARSE_CANCELLED) {
+            std::cerr << "instantgs-sfm-metal: reconstruction cancelled\n";
+            return 130;
+        }
+        const bool retry_better = (rst == CM_SPARSE_SUCCESS) &&
+            (st != CM_SPARSE_SUCCESS ||
+             rres.registered_images > res.registered_images ||
+             (rres.registered_images == res.registered_images &&
+              rres.mean_reprojection_error < res.mean_reprojection_error));
+        if (retry_better) {
+            std::error_code ec;
+            fs::remove_all(out_p, ec);
+            ec.clear();
+            fs::rename(retry_dir, out_p, ec);
+            if (!ec) {
+                retry_guard.path.clear();
+                res = rres;
+                st = rst;
+                run_err.clear();
+            }
+        }
+    }
 
     if (st != CM_SPARSE_SUCCESS) {
         std::cerr << "instantgs-sfm-metal: reconstruction failed (" << int(st) << "): " << run_err << "\n";
         return (st == CM_SPARSE_CANCELLED) ? 130 : 1;
+    }
+
+    // Emit initial sparse snapshot before refinement.
+    const fs::path sparse0 = out_p / "sparse" / "0";
+    const fs::path out_imgs = out_p / "images";
+    std::printf("SFM_SNAPSHOT dir=%s images=%s\n", sparse0.c_str(), out_imgs.c_str());
+    std::fflush(stdout);
+
+    // Optional in-SfM (cx, cy) optimization + outlier pose retry loop.
+    if (refine_pp || pose_retry) {
+        std::printf("SFM_PROGRESS stage=refining completed=0 total=1\n");
+        std::fflush(stdout);
+        igs_metal::SfmRefineOptions ropts;
+        ropts.refine_principal_point = refine_pp;
+        ropts.per_image_principal_point = refine_pp_per_image;
+        ropts.pose_retry = pose_retry;
+        const auto rr = igs_metal::refine_colmap_sparse_model(sparse0.string(), ropts);
+        std::printf("SFM_REFINE retried=%zu recovered=%zu pruned_obs=%zu retriangulated=%zu reproj_before=%.4f reproj_after=%.4f max_pp_shift=%.3f\n",
+                    rr.retried_cameras, rr.recovered_cameras, rr.pruned_observations,
+                    rr.retriangulated_points, rr.mean_reproj_before, rr.mean_reproj_after,
+                    rr.max_pp_shift_px);
+        std::printf("SFM_PROGRESS stage=refining completed=1 total=1\n");
+        std::fflush(stdout);
+        if (rr.ok && rr.modified) {
+            res.mean_reprojection_error = rr.mean_reproj_after;
+            res.points = rr.num_points;
+            std::printf("SFM_SNAPSHOT dir=%s images=%s\n", sparse0.c_str(), out_imgs.c_str());
+            std::fflush(stdout);
+        }
     }
 
     if (!name_map_path.empty()) {
@@ -713,6 +845,10 @@ int main(int argc, char** argv) {
     std::string camera_model = "SIMPLE_RADIAL";
     std::string matcher = "auto";
     bool shared_intrinsics = true;
+    bool multi_lens = true;
+    bool refine_pp = true;
+    bool refine_pp_per_image = false;
+    bool pose_retry = true;
     uint32_t max_image_size = 1600u;
     uint32_t max_features = 8192u;
     uint32_t overlap = 12u;
@@ -737,6 +873,10 @@ int main(int argc, char** argv) {
         else if (a == "--camera-model") camera_model = next();
         else if (a == "--matcher") matcher = next();
         else if (a == "--shared-intrinsics") shared_intrinsics = (std::stoi(next()) != 0);
+        else if (a == "--multi-lens") multi_lens = (std::stoi(next()) != 0);
+        else if (a == "--refine-pp") refine_pp = (std::stoi(next()) != 0);
+        else if (a == "--refine-pp-per-image") refine_pp_per_image = (std::stoi(next()) != 0);
+        else if (a == "--pose-retry") pose_retry = (std::stoi(next()) != 0);
         else if (a == "--max-image-size") max_image_size = static_cast<uint32_t>(std::max(128, std::stoi(next())));
         else if (a == "--max-features") max_features = static_cast<uint32_t>(std::max(128, std::stoi(next())));
         else if (a == "--overlap") overlap = static_cast<uint32_t>(std::max(1, std::stoi(next())));
@@ -771,6 +911,7 @@ int main(int argc, char** argv) {
     }
     return run_sparse_reconstruct(
         images_dir, out_dir, metallib, name_map_path, plinth_meta_path, matcher,
-        parse_camera_model(camera_model), shared_intrinsics,
+        parse_camera_model(camera_model), shared_intrinsics, multi_lens,
+        refine_pp, refine_pp_per_image, pose_retry,
         max_image_size, max_features, overlap, stride, min_reg_frac, threads);
 }

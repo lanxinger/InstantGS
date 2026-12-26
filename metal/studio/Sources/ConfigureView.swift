@@ -268,6 +268,17 @@ struct ConfigureInspectorView: View {
 
                 Toggle("Shared Camera Intrinsics", isOn: $vm.preprocess.sfmSharedIntrinsics)
                     .font(.caption)
+
+                if vm.preprocess.sfmSharedIntrinsics {
+                    Toggle("Multi-Lens EXIF Grouping", isOn: $vm.preprocess.sfmMultiLensGrouping)
+                        .font(.caption)
+                }
+
+                Toggle("In-SfM Principal Point (cx, cy)", isOn: $vm.preprocess.sfmRefinePrincipalPoint)
+                    .font(.caption)
+
+                Toggle("Outlier Pose Retry", isOn: $vm.preprocess.sfmPoseRetry)
+                    .font(.caption)
             }
 
             if vm.preprocess.poseBackend == .da3 || vm.preprocess.poseBackend == .vggt {

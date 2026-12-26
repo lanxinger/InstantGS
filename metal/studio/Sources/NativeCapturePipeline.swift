@@ -914,12 +914,17 @@ enum NativeCapturePipeline {
         workDir: URL,
         cameraModel: String,
         sharedIntrinsics: Bool,
+        multiLensGrouping: Bool,
+        refinePP: Bool,
+        poseRetry: Bool,
         matcher: String,
         minRegFrac: Double,
         sfmImagesDir: URL?,
         cancelToken: NativePipelineCancelToken,
         onStatus: @escaping (String) -> Void,
-        onLog: @escaping (String) -> Void
+        onLog: @escaping (String) -> Void,
+        onProgress: ((String, Int, Int) -> Void)? = nil,
+        onSparseSnapshot: ((URL, URL?) -> Void)? = nil
     ) throws -> (reg: Int, tag: String) {
         guard let sfmBin = findBundledBinary("instantgs-sfm-metal") else {
             throw NativePipelineError.message("instantgs-sfm-metal not found")
@@ -940,6 +945,9 @@ enum NativeCapturePipeline {
             "--name-map", nameMap.path,
             "--camera-model", cameraModel,
             "--shared-intrinsics", sharedIntrinsics ? "1" : "0",
+            "--multi-lens", multiLensGrouping ? "1" : "0",
+            "--refine-pp", refinePP ? "1" : "0",
+            "--pose-retry", poseRetry ? "1" : "0",
             "--matcher", matcher,
             "--min-reg-frac", String(format: "%.3f", minRegFrac),
         ]
@@ -954,7 +962,19 @@ enum NativeCapturePipeline {
                     else if f.hasPrefix("completed=") { comp = String(f.dropFirst(10)) }
                     else if f.hasPrefix("total=") { tot = String(f.dropFirst(6)) }
                 }
-                if !stg.isEmpty && !tot.isEmpty { onStatus("Metal SfM \(stg) \(comp)/\(tot)…") }
+                if !stg.isEmpty && !tot.isEmpty {
+                    onStatus("Metal SfM \(stg) \(comp)/\(tot)…")
+                    onProgress?(stg, Int(comp) ?? 0, Int(tot) ?? 0)
+                }
+            } else if line.hasPrefix("SFM_SNAPSHOT ") {
+                var dirStr = "", imgsStr = ""
+                for f in line.split(separator: " ") {
+                    if f.hasPrefix("dir=") { dirStr = String(f.dropFirst(4)) }
+                    else if f.hasPrefix("images=") { imgsStr = String(f.dropFirst(7)) }
+                }
+                if !dirStr.isEmpty {
+                    onSparseSnapshot?(URL(fileURLWithPath: dirStr), imgsStr.isEmpty ? nil : URL(fileURLWithPath: imgsStr))
+                }
             }
             onLog(line)
         }
@@ -980,7 +1000,24 @@ enum NativeCapturePipeline {
 
         let reg = countRegisteredImages(sparse0: sparseDir.appendingPathComponent("0"))
         guard reg >= 2 else { throw NativePipelineError.message("ColmapSparse registered < 2 views (\(reg))") }
+        onSparseSnapshot?(sparseDir.appendingPathComponent("0"), imgDir)
         return (reg, "ColmapSparse-Metal")
+    }
+
+    private static func countDistinctLensGroups(workDir: URL) -> Int {
+        let metaURL = workDir.appendingPathComponent("plinth_meta.json")
+        guard let data = try? Data(contentsOf: metaURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let byName = obj["by_name"] as? [String: [String: Any]] else {
+            return 0
+        }
+        var keys = Set<String>()
+        for (_, e) in byName {
+            if let k = e["lens_group_key"] as? String, !k.isEmpty {
+                keys.insert(k)
+            }
+        }
+        return keys.count
     }
 
     private static func runDesktopColmap(
@@ -990,12 +1027,17 @@ enum NativeCapturePipeline {
         backend: String,
         cameraModel: String,
         sharedIntrinsics: Bool,
+        multiLensGrouping: Bool,
+        refinePP: Bool,
+        poseRetry: Bool,
         matcher: String,
         ordered: Bool,
         maskPath: URL?,
         cancelToken: NativePipelineCancelToken,
         onStatus: @escaping (String) -> Void,
-        onLog: @escaping (String) -> Void
+        onLog: @escaping (String) -> Void,
+        onProgress: ((String, Int, Int) -> Void)? = nil,
+        onSparseSnapshot: ((URL, URL?) -> Void)? = nil
     ) throws -> (reg: Int, tag: String, minDistByName: [String: Double]) {
         let fm = FileManager.default
         let caps = probeColmapCapabilities(colmap: colmapBin)
@@ -1007,21 +1049,33 @@ enum NativeCapturePipeline {
         try? fm.removeItem(at: sparseDir)
         try fm.createDirectory(at: sparseDir, withIntermediateDirectories: true)
 
+        var useSingleCamera = sharedIntrinsics
+        if sharedIntrinsics && multiLensGrouping {
+            let kLenses = countDistinctLensGroups(workDir: workDir)
+            if kLenses > 1 {
+                useSingleCamera = false
+                onLog("[native] Detected \(kLenses) distinct EXIF lenses; using per-image cameras for desktop COLMAP")
+            }
+        }
+
         onStatus("Extracting SIFT features (\(caps.isMetal ? "Metal" : "CPU"))…")
+        onProgress?("extracting", 0, 1)
         var feArgs = [
             "feature_extractor",
             "--database_path", dbURL.path,
             "--image_path", imgDir.path,
             "--ImageReader.camera_model", cameraModel,
-            "--ImageReader.single_camera", sharedIntrinsics ? "1" : "0",
+            "--ImageReader.single_camera", useSingleCamera ? "1" : "0",
         ]
         if caps.isMetal { feArgs += ["--FeatureExtraction.use_gpu", "1"] }
         if let mp = maskPath { feArgs += ["--ImageReader.mask_path", mp.path] }
         let feRC = try runSubprocess(executable: colmapBin, arguments: feArgs, cancelToken: cancelToken, onLine: onLog)
         guard feRC == 0 else { throw NativePipelineError.message("COLMAP feature_extractor failed (\(feRC))") }
+        onProgress?("extracting", 1, 1)
 
         var minDistByName: [String: Double] = [:]
         var usedVisionPairs = false
+        onProgress?("matching", 0, 1)
         if matcher == "auto" && !ordered && nFrames > 32 {
             let urls = NativeCoreMLRunner.discoverImages(in: imgDir).map { $0.url }
             if urls.count > 32 {
@@ -1068,11 +1122,13 @@ enum NativeCapturePipeline {
             let mRC = try runSubprocess(executable: colmapBin, arguments: mArgs, cancelToken: cancelToken, onLine: onLog)
             guard mRC == 0 else { throw NativePipelineError.message("COLMAP \(mCmd) failed (\(mRC))") }
         }
+        onProgress?("matching", 1, 1)
 
         let useGlobal = (backend == "colmap-metal" && caps.hasGlobal) || (backend == "auto" && caps.hasGlobal && glomap == nil)
         let useGlomap = !useGlobal && (backend == "glomap" || (backend == "auto" && glomap != nil))
         let tag: String
         let mapRC: Int32
+        onProgress?("mapping", 0, nFrames)
         if useGlobal {
             tag = caps.isMetal ? "COLMAP-Metal-Global" : "COLMAP-Global"
             onStatus("Mapping poses (\(tag))…")
@@ -1092,15 +1148,68 @@ enum NativeCapturePipeline {
         } else {
             tag = caps.isMetal ? "COLMAP-Metal" : "COLMAP"
             onStatus("Mapping poses (\(tag))…")
+            let snapDir = workDir.appendingPathComponent("_sfm_snapshots", isDirectory: true)
+            try? fm.removeItem(at: snapDir)
+            try? fm.createDirectory(at: snapDir, withIntermediateDirectories: true)
+            var lastSeenSnap = ""
+            let pollQueue = DispatchQueue(label: "com.plinth.sfm.snapshot.poll")
+            let timer = DispatchSource.makeTimerSource(queue: pollQueue)
+            timer.schedule(deadline: .now() + .milliseconds(400), repeating: .milliseconds(400))
+            timer.setEventHandler {
+                guard let subs = try? fm.contentsOfDirectory(at: snapDir, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
+                let ready = subs.filter { u in
+                    fm.fileExists(atPath: u.appendingPathComponent("cameras.bin").path) &&
+                    fm.fileExists(atPath: u.appendingPathComponent("images.bin").path) &&
+                    fm.fileExists(atPath: u.appendingPathComponent("points3D.bin").path)
+                }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+                if let newest = ready.last, newest.lastPathComponent != lastSeenSnap {
+                    lastSeenSnap = newest.lastPathComponent
+                    let c = countRegisteredImages(sparse0: newest)
+                    if c > 0 { onProgress?("mapping", c, nFrames) }
+                    onSparseSnapshot?(newest, imgDir)
+                }
+            }
+            timer.resume()
+            defer {
+                timer.cancel()
+                try? fm.removeItem(at: snapDir)
+            }
             mapRC = try runSubprocess(
                 executable: colmapBin,
-                arguments: ["mapper", "--database_path", dbURL.path, "--image_path", imgDir.path, "--output_path", sparseDir.path],
+                arguments: [
+                    "mapper",
+                    "--database_path", dbURL.path,
+                    "--image_path", imgDir.path,
+                    "--output_path", sparseDir.path,
+                    "--Mapper.snapshot_path", snapDir.path,
+                    "--Mapper.snapshot_images_freq", "4",
+                ],
                 cancelToken: cancelToken, onLine: onLog
             )
         }
         guard mapRC == 0 else { throw NativePipelineError.message("\(tag) failed (\(mapRC))") }
         let reg = selectLargestSparseComponent(sparseDir: sparseDir)
         guard reg >= 2 else { throw NativePipelineError.message("\(tag) registered < 2 views (\(reg))") }
+        onProgress?("mapping", reg, nFrames)
+        let sparse0 = sparseDir.appendingPathComponent("0")
+        onSparseSnapshot?(sparse0, imgDir)
+
+        if refinePP || poseRetry {
+            onStatus("Refining (cx, cy) & outlier poses…")
+            onProgress?("refining", 0, 1)
+            if let rr = try? IGSStudioEngine.refineColmapSparse(atPath: workDir.path, refinePrincipalPoint: refinePP, poseRetry: poseRetry) {
+                onLog(String(format: "[native] SfM refine: retried=%@ recovered=%@ pruned=%@ reproj=%.3f->%.3f max_pp=%.2fpx",
+                             "\(rr["retried_cameras"] ?? 0)", "\(rr["recovered_cameras"] ?? 0)",
+                             "\(rr["pruned_observations"] ?? 0)",
+                             (rr["mean_reproj_before"] as? Double) ?? 0.0,
+                             (rr["mean_reproj_after"] as? Double) ?? 0.0,
+                             (rr["max_pp_shift_px"] as? Double) ?? 0.0))
+                if (rr["modified"] as? Bool) == true {
+                    onSparseSnapshot?(sparse0, imgDir)
+                }
+            }
+            onProgress?("refining", 1, 1)
+        }
         return (reg, usedVisionPairs ? (tag + "+VisionPairs") : tag, minDistByName)
     }
 
@@ -1114,7 +1223,9 @@ enum NativeCapturePipeline {
         invertMasks: Bool,
         cancelToken: NativePipelineCancelToken,
         onStatus: @escaping (String) -> Void,
-        onLog: @escaping (String) -> Void
+        onLog: @escaping (String) -> Void,
+        onProgress: ((String, Int, Int) -> Void)? = nil,
+        onSparseSnapshot: ((URL, URL?) -> Void)? = nil
     ) throws -> NativePrepResult {
         let fm = FileManager.default
         try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
@@ -1287,10 +1398,14 @@ enum NativeCapturePipeline {
                     let res = try runColmapSparse(
                         workDir: workDir, cameraModel: camModel,
                         sharedIntrinsics: preprocess.sfmSharedIntrinsics,
+                        multiLensGrouping: preprocess.sfmMultiLensGrouping,
+                        refinePP: preprocess.sfmRefinePrincipalPoint,
+                        poseRetry: preprocess.sfmPoseRetry,
                         matcher: preprocess.sfmMatcher.rawValue,
                         minRegFrac: preprocess.minRegFrac,
                         sfmImagesDir: sfmDir,
-                        cancelToken: cancelToken, onStatus: onStatus, onLog: onLog
+                        cancelToken: cancelToken, onStatus: onStatus, onLog: onLog,
+                        onProgress: onProgress, onSparseSnapshot: onSparseSnapshot
                     )
                     let remapped = prePoseMasks.map { remapMasksAfterColmapSparse(workDir: workDir, srcMaskDir: $0) }
                     if res.reg >= minRequired || preprocess.poseBackend == .colmapSparse {
@@ -1312,9 +1427,13 @@ enum NativeCapturePipeline {
                         backend: preprocess.poseBackend.rawValue,
                         cameraModel: camModel,
                         sharedIntrinsics: preprocess.sfmSharedIntrinsics,
+                        multiLensGrouping: preprocess.sfmMultiLensGrouping,
+                        refinePP: preprocess.sfmRefinePrincipalPoint,
+                        poseRetry: preprocess.sfmPoseRetry,
                         matcher: preprocess.sfmMatcher.rawValue,
                         ordered: ordered, maskPath: mPath,
-                        cancelToken: cancelToken, onStatus: onStatus, onLog: onLog
+                        cancelToken: cancelToken, onStatus: onStatus, onLog: onLog,
+                        onProgress: onProgress, onSparseSnapshot: onSparseSnapshot
                     )
                     if !res.minDistByName.isEmpty { minFeatureDistByName = res.minDistByName }
                     if res.reg >= minRequired || preprocess.poseBackend != .auto {
@@ -1371,6 +1490,7 @@ enum NativeCapturePipeline {
                 if let sc = aligned["scale"] as? Double, (aligned["metric_aligned"] as? Bool) == true {
                     onLog(String(format: "[native] Plinth metric scale aligned (scale=%.4f)", sc))
                 }
+                onSparseSnapshot?(workDir.appendingPathComponent("sparse/0"), workDir.appendingPathComponent("images"))
             }
         }
 

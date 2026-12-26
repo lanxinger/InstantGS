@@ -193,10 +193,10 @@ All Apple Silicon / Metal 4.1 code lives under `metal/` (plus `CMakeLists.txt` a
 | Path | Contents |
 | --- | --- |
 | `metal/runtime/` | Metal 4.1 `MetalContext`, residency sets, uniform arenas, unified compute+blit encoder, `MTLSharedEvent` sync |
-| `metal/shaders/` | Metal 4.1 kernels (`-std=metal4.1`): indirect dispatch, scan, radix sort, tile slicing, forward/backward, `11×11` D-SSIM, 2DGS, BilaGrid, TSDF, GPU SOG v3 k-means & decimation |
+| `metal/shaders/` | Metal 4.1 kernels (`-std=metal4.1`): indirect dispatch, scan, radix sort, tile slicing, forward/backward, `11×11` D-SSIM, 2DGS, BilaGrid, TSDF, GPU image prep/undistortion, GPU SOG v3 k-means & decimation |
 | `metal/rasterizer/` | `MetalRasterizer` inference & training pipelines |
 | `metal/training/` | `MetalTrainer`, `DensityManager`, `LiveTrainSession`, MCMC, GPU KNN, structure tensor, SSIM evaluator |
-| `metal/cli/` | `instantgs-train`, `instantgs-heic-extract`, `instantgs-sfm-metal`, COLMAP/transforms/Polycam/Record3D/ARQuickScan loaders, `ColorMatch` |
+| `metal/cli/` | `instantgs-train`, `instantgs-heic-extract`, `instantgs-sfm-metal`, `sfm_refine` (in-SfM `(cx, cy)` BA & P3P retry), COLMAP/transforms/Polycam/Record3D/ARQuickScan loaders, `ColorMatch` |
 | `metal/viewer/` | Native `instantgs-viewer` with MetalFX Spatial/Temporal upscaling, live training, and `Edit Scene` |
 | `metal/studio/` | Native SwiftUI + Metal 4.1 **Plinth Splat** macOS app (`PlinthSplat.app`, `it.plinth.splat`) and Obj-C++ bridge |
 | `metal/common/` | `.sog` v3, `.spz` v2, `.splat`, quantized SH, QEM mesh decimation, photo-projected UV atlas, `.obj`/`.glb`/`.usdz` export |
@@ -214,6 +214,7 @@ MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave20-test
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave22-test
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave23-test
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave24-test
+MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave25-test
 MTL_SHADER_VALIDATION=1 ./build/instantgs-studio-test
 ```
 

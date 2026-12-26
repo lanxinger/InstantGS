@@ -22,6 +22,12 @@ struct HeicCaptureMeta {
     std::array<double, 3> gravity_dev{0.0, 0.0, 0.0};  // iOS CMDeviceMotion.gravity (normalized)
     std::array<double, 3> gravity_cam{0.0, 1.0, 0.0};  // EXIF-oriented OpenCV camera frame (normalized)
     double focal_px = 0.0;          // optional from AVCameraCalibrationData or EXIF FocalLengthIn35mmFilm
+    std::string camera_make;        // Wave 25: EXIF/TIFF Make
+    std::string camera_model;       // Wave 25: EXIF/TIFF Model
+    std::string lens_model;         // Wave 25: EXIF LensModel
+    double focal_length_mm = 0.0;   // Wave 25: physical focal length (mm)
+    double focal_length_35mm = 0.0; // Wave 25: 35mm equivalent focal length (mm)
+    std::string lens_group_key;     // Wave 25: normalized multi-lens grouping key
     bool has_exposure = false;      // Wave 23: EXIF exposure normalization metadata
     double exposure_time = 0.0;     // seconds
     double f_number = 0.0;          // aperture N
@@ -46,6 +52,16 @@ bool parse_plinth_gravity_string(const std::string& raw, std::array<double, 3>& 
 
 // Writes a contiguous little-endian float32 2D numpy .npy file (v1.0, '<f4', shape (H, W)).
 bool write_npy_f32(const std::string& path, const float* data, uint32_t w, uint32_t h);
+
+// Builds a normalized EXIF multi-lens calibration grouping key.
+std::string make_exif_lens_group_key(
+    uint32_t width,
+    uint32_t height,
+    const std::string& camera_model,
+    const std::string& lens_model,
+    double focal_length_mm,
+    double focal_length_35mm,
+    double focal_px);
 
 // Fast metadata-only probe of a HEIC/JPEG/TIFF/PNG image (and Plinth sidecars in the same directory).
 HeicCaptureMeta probe_heic_capture(const std::string& image_path);

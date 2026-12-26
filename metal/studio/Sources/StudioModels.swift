@@ -217,6 +217,9 @@ struct PreprocessOptions {
     var poseBackend: PoseBackend = .auto
     var sfmCameraModel: SfMCameraModel = .opencv
     var sfmSharedIntrinsics: Bool = true
+    var sfmMultiLensGrouping: Bool = true
+    var sfmRefinePrincipalPoint: Bool = true
+    var sfmPoseRetry: Bool = true
     var sfmMatcher: SfMMatcher = .auto
     var sfmBlurFilter: Bool = false
     var neuralModel: String = ""

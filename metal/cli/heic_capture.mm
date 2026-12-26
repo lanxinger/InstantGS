@@ -276,6 +276,37 @@ double read_focal_px_from_exif(NSDictionary* props, uint32_t raw_w, uint32_t raw
     return 0.0;
 }
 
+std::string normalize_lens_token(std::string s) {
+    s = trim(to_lower(std::move(s)));
+    for (char& ch : s) {
+        if (ch == '|') ch = '_';
+    }
+    return s;
+}
+
+void read_lens_meta_from_properties(NSDictionary* props, HeicCaptureMeta& meta) {
+    if (!props) return;
+    NSDictionary* tiff = props[(__bridge NSString*)kCGImagePropertyTIFFDictionary];
+    if ([tiff isKindOfClass:[NSDictionary class]]) {
+        meta.camera_make = trim(ns_obj_to_string(tiff[(__bridge NSString*)kCGImagePropertyTIFFMake]));
+        meta.camera_model = trim(ns_obj_to_string(tiff[(__bridge NSString*)kCGImagePropertyTIFFModel]));
+    }
+    NSDictionary* exif = props[(__bridge NSString*)kCGImagePropertyExifDictionary];
+    if ([exif isKindOfClass:[NSDictionary class]]) {
+        meta.lens_model = trim(ns_obj_to_string(exif[(__bridge NSString*)kCGImagePropertyExifLensModel]));
+        NSNumber* fl = exif[(__bridge NSString*)kCGImagePropertyExifFocalLength];
+        if ([fl isKindOfClass:[NSNumber class]]) {
+            const double v = [fl doubleValue];
+            if (std::isfinite(v) && v > 0.0) meta.focal_length_mm = v;
+        }
+        NSNumber* f35 = exif[(__bridge NSString*)kCGImagePropertyExifFocalLenIn35mmFilm];
+        if ([f35 isKindOfClass:[NSNumber class]]) {
+            const double v = [f35 doubleValue];
+            if (std::isfinite(v) && v > 0.0) meta.focal_length_35mm = v;
+        }
+    }
+}
+
 AVDepthData* load_auxiliary_depth_data(CGImageSourceRef src, bool& out_was_disparity_aux) {
     out_was_disparity_aux = false;
     if (!src) return nil;
@@ -496,6 +527,31 @@ bool parse_plinth_gravity_string(const std::string& raw, std::array<double, 3>& 
     return true;
 }
 
+std::string make_exif_lens_group_key(
+    uint32_t width,
+    uint32_t height,
+    const std::string& camera_model,
+    const std::string& lens_model,
+    double focal_length_mm,
+    double focal_length_35mm,
+    double focal_px) {
+    const std::string norm_cam = normalize_lens_token(camera_model);
+    const std::string norm_lens = normalize_lens_token(lens_model);
+    std::string focal_bucket;
+    if (std::isfinite(focal_length_35mm) && focal_length_35mm > 1.0) {
+        focal_bucket = "f35_" + std::to_string(static_cast<int>(std::lround(focal_length_35mm)));
+    } else if (std::isfinite(focal_length_mm) && focal_length_mm > 0.5) {
+        focal_bucket = "fmm_" + std::to_string(static_cast<int>(std::lround(focal_length_mm * 2.0)));
+    } else if (std::isfinite(focal_px) && focal_px > 1.0 && std::max(width, height) > 0u) {
+        const double rel = focal_px / double(std::max(width, height));
+        focal_bucket = "fpx_" + std::to_string(static_cast<int>(std::lround(rel * 50.0)));
+    } else {
+        focal_bucket = "default";
+    }
+    return std::to_string(width) + "x" + std::to_string(height) + "|" +
+           norm_cam + "|" + norm_lens + "|" + focal_bucket;
+}
+
 bool write_npy_f32(const std::string& path, const float* data, uint32_t w, uint32_t h) {
     if (!data || w == 0u || h == 0u) return false;
     const fs::path p(path);
@@ -555,7 +611,12 @@ HeicCaptureMeta probe_heic_capture(const std::string& image_path) {
                 meta.gravity_cam = device_gravity_to_opencv_camera(g_dev, meta.exif_orientation);
             }
             meta.focal_px = read_focal_px_from_exif(props, meta.raw_width, meta.raw_height);
+            read_lens_meta_from_properties(props, meta);
             read_exposure_from_exif(props, meta);
+            meta.lens_group_key = make_exif_lens_group_key(
+                meta.oriented_width, meta.oriented_height,
+                meta.camera_model, meta.lens_model,
+                meta.focal_length_mm, meta.focal_length_35mm, meta.focal_px);
         }
 
         // Fallback sidecar gravity: <stem>_gravity.TXT / .txt
@@ -590,7 +651,13 @@ HeicCaptureMeta probe_heic_capture(const std::string& image_path) {
                 meta.depth_height = (swap_wh && matches_raw) ? dw : dh;
             }
             const double cal_f = read_focal_px_from_calibration(dd, meta.raw_width, meta.raw_height);
-            if (cal_f > 0.0) meta.focal_px = cal_f;
+            if (cal_f > 0.0) {
+                meta.focal_px = cal_f;
+                meta.lens_group_key = make_exif_lens_group_key(
+                    meta.oriented_width, meta.oriented_height,
+                    meta.camera_model, meta.lens_model,
+                    meta.focal_length_mm, meta.focal_length_35mm, meta.focal_px);
+            }
         } else {
             const std::string d_sidecar = find_sidecar_file(
                 p, {"_depth.TIF", "_depth.tif", "_depth.TIFF", "_depth.tiff"});

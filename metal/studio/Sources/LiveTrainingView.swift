@@ -21,7 +21,7 @@ struct WorkingSidebarView: View {
                     title: "Preparing photos & poses",
                     stepIndex: 0,
                     activeStep: activeStep,
-                    fraction: nil
+                    fraction: activeStep == 0 ? vm.sfmProgress : nil
                 )
                 stepRow(
                     title: "Loading on Metal 4.1",
@@ -68,10 +68,17 @@ struct WorkingSidebarView: View {
                 }
                 .font(.callout)
             } else {
-                Text(vm.statusMessage)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(vm.statusMessage)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if activeStep == 0 && vm.liveSfmCameras > 0 {
+                        Text("\(vm.liveSfmCameras) cameras · \(formatCount(vm.liveSfmPoints)) sparse points")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
+                }
             }
 
             HStack(spacing: 8) {
