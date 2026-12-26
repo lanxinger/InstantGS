@@ -40,13 +40,13 @@ struct MetalViewportView: View {
 
                     HStack {
                         Text("Ground Truth")
-                            .font(.caption.weight(.medium))
+                            .font(PlinthDesign.bodyMediumFont(10.5))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(.regularMaterial, in: Capsule())
                         Spacer()
                         Text("Render")
-                            .font(.caption.weight(.medium))
+                            .font(PlinthDesign.bodyMediumFont(10.5))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(.regularMaterial, in: Capsule())
@@ -57,79 +57,93 @@ struct MetalViewportView: View {
                 }
             }
         }
-        .background(Color.black)
+        .background(PlinthDesign.viewportBackground)
         .overlay(alignment: .topLeading) {
             if vm.isLoadingScene || vm.isProcessingEdit || (vm.isPreprocessing && vm.isSparsePreviewOnly) {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
                     if vm.isPreprocessing && vm.isSparsePreviewOnly {
                         Text("\(vm.statusMessage) · \(vm.liveSfmCameras) cams · \(formatCount(vm.liveSfmPoints)) pts")
-                            .font(.callout)
+                            .font(PlinthDesign.bodyFont(11.5))
                     } else {
                         Text(vm.statusMessage)
-                            .font(.callout)
+                            .font(PlinthDesign.bodyFont(11.5))
                     }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous).strokeBorder(PlinthDesign.separator.opacity(0.5), lineWidth: 0.75))
                 .padding(10)
             }
         }
         .overlay(alignment: .topTrailing) {
             if vm.hasScene {
                 HStack(spacing: 6) {
-                    Picker("View", selection: $vm.renderMode) {
-                        Text("RGB").tag(0)
-                        Text("Depth").tag(1)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(width: 104)
+                    PlinthSegmentedPicker(
+                        selection: $vm.renderMode,
+                        items: [0, 1],
+                        label: { $0 == 0 ? "RGB" : "Depth" },
+                        compact: true
+                    )
+                    .frame(width: 108)
                     .onChange(of: vm.renderMode) { _, _ in vm.bumpViewport() }
 
                     if vm.snapshot.splitGTAvailable {
-                        Toggle("Split GT", isOn: $vm.splitGT)
-                            .toggleStyle(.button)
-                            .help("Compare against Ground Truth (⌘G)")
-                            .onChange(of: vm.splitGT) { _, _ in vm.bumpViewport() }
+                        Button("Split GT") {
+                            vm.splitGT.toggle()
+                            vm.bumpViewport()
+                        }
+                        .buttonStyle(PlinthToolbarButtonStyle(isActive: vm.splitGT))
+                        .help("Compare against Ground Truth (⌘G)")
                     }
 
                     if vm.snapshot.cameraCount > 0 {
-                        Toggle("Cameras", systemImage: "camera.viewfinder", isOn: $vm.showCameras)
-                            .toggleStyle(.button)
-                            .labelStyle(.iconOnly)
-                            .help("Show or hide 3D camera frustums (⌘K)")
-                            .onChange(of: vm.showCameras) { _, _ in vm.bumpViewport() }
+                        Button {
+                            vm.showCameras.toggle()
+                            vm.bumpViewport()
+                        } label: {
+                            Image(systemName: "camera.viewfinder")
+                        }
+                        .buttonStyle(PlinthToolbarButtonStyle(isActive: vm.showCameras))
+                        .help("Show or hide 3D camera frustums (⌘K)")
                     }
 
                     if !vm.snapshot.isLiveTraining {
                         Button(vm.compactFP16 ? "FP16" : "FP32") {
                             vm.toggleFP16()
                         }
+                        .buttonStyle(PlinthToolbarButtonStyle(isActive: vm.compactFP16))
                         .help("Toggle compact 24B FP16 inference layout")
                     }
 
-                    Toggle("Turntable", systemImage: "arrow.trianglehead.2.clockwise.rotate.90", isOn: $vm.turntable)
-                        .toggleStyle(.button)
-                        .labelStyle(.iconOnly)
-                        .help("Turntable orbit")
-
-                    Button("Show Everything", systemImage: "arrow.up.left.and.arrow.down.right") {
-                        vm.resetCameraOverview()
+                    Button {
+                        vm.turntable.toggle()
+                    } label: {
+                        Image(systemName: "arrow.trianglehead.2.clockwise.rotate.90")
                     }
-                    .labelStyle(.iconOnly)
+                    .buttonStyle(PlinthToolbarButtonStyle(isActive: vm.turntable))
+                    .help("Turntable orbit")
+
+                    Button {
+                        vm.resetCameraOverview()
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    }
+                    .buttonStyle(PlinthToolbarButtonStyle())
                     .help("Reset camera view (⌘0)")
 
-                    Button("Snapshot", systemImage: "camera") {
+                    Button {
                         vm.saveSnapshotPNG()
+                    } label: {
+                        Image(systemName: "camera")
                     }
-                    .labelStyle(.iconOnly)
+                    .buttonStyle(PlinthToolbarButtonStyle())
                     .help("Save 1080p PNG snapshot (⇧⌘S)")
                 }
-                .controlSize(.small)
                 .padding(6)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous).strokeBorder(PlinthDesign.separator.opacity(0.5), lineWidth: 0.75))
                 .padding(10)
             }
         }
@@ -147,7 +161,7 @@ struct MetalViewportRepresentable: NSViewRepresentable {
         view.isPaused = false
         view.enableSetNeedsDisplay = false
         view.preferredFramesPerSecond = 60
-        view.clearColor = MTLClearColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
+        view.clearColor = MTLClearColor(red: 14.0 / 255.0, green: 19.0 / 255.0, blue: 20.0 / 255.0, alpha: 1.0)
         view.delegate = context.coordinator
         return view
     }

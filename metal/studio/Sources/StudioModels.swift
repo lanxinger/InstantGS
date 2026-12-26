@@ -467,10 +467,10 @@ enum PhotoDiagnosticStatus: Int {
 
     var color: Color {
         switch self {
-        case .waiting: return .secondary
-        case .used: return .green
-        case .doubtful: return .orange
-        case .leftOut: return .red
+        case .waiting: return PlinthDesign.secondaryText
+        case .used: return PlinthDesign.success
+        case .doubtful: return PlinthDesign.warning
+        case .leftOut: return PlinthDesign.coral
         }
     }
 }
@@ -527,11 +527,11 @@ struct PhotoDiagnosticItem: Identifiable {
 }
 
 extension Color {
-    static let igsAccent = Color.accentColor
-    static let igsAccentBlue = Color.blue
-    static let igsSurface = Color(nsColor: .controlBackgroundColor)
-    static let igsCard = Color(nsColor: .controlBackgroundColor)
-    static let igsCardBorder = Color(nsColor: .separatorColor).opacity(0.6)
+    static let igsAccent = PlinthDesign.purple
+    static let igsAccentBlue = PlinthDesign.accentText
+    static let igsSurface = PlinthDesign.background
+    static let igsCard = PlinthDesign.card
+    static let igsCardBorder = PlinthDesign.cardBorder
 }
 
 func formatBytes(_ bytes: UInt64) -> String {

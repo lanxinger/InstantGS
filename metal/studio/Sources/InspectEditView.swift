@@ -9,27 +9,31 @@ struct ReadySidebarView: View {
 
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(isOpenedScene ? (s.sceneName.isEmpty ? "Scene Ready" : s.sceneName) : "Your splat is ready")
-                    .font(.title2.weight(.semibold))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                HStack(spacing: 8) {
+                    PlinthLogoView(size: 22, style: .badge)
+                    Text(isOpenedScene ? (s.sceneName.isEmpty ? "Scene Ready" : s.sceneName) : "Your splat is ready")
+                        .font(PlinthDesign.titleFont(18))
+                        .foregroundStyle(PlinthDesign.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
                 let camCount = max(Int(s.cameraCount), vm.displayPhotoPaths.count)
                 if camCount > 0 && !isOpenedScene {
                     Text("\(Int(s.aliveCount).formatted()) splats from \(camCount.formatted()) photos")
-                        .foregroundStyle(.secondary)
+                        .font(PlinthDesign.bodyFont(11.5))
+                        .foregroundStyle(PlinthDesign.secondaryText)
                 } else {
                     Text("\(Int(s.aliveCount).formatted()) splats")
-                        .foregroundStyle(.secondary)
+                        .font(PlinthDesign.bodyFont(11.5))
+                        .foregroundStyle(PlinthDesign.secondaryText)
                 }
             }
 
-            Picker("Panel", selection: $vm.readyTab) {
-                ForEach(ReadySidebarTab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            PlinthSegmentedPicker(
+                selection: $vm.readyTab,
+                items: Array(ReadySidebarTab.allCases),
+                label: { $0.rawValue }
+            )
 
             switch vm.readyTab {
             case .summary:
@@ -82,7 +86,7 @@ struct ReadySidebarView: View {
                 }
                 .frame(maxWidth: .infinity)
             }
-            .controlSize(.small)
+            .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
             .disabled(vm.isEvaluating)
         }
 
@@ -108,8 +112,7 @@ struct ReadySidebarView: View {
                 Text("Export…")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.blue)
+            .buttonStyle(PlinthPrimaryButtonStyle())
             .keyboardShortcut(.defaultAction)
 
             Button {
@@ -122,6 +125,7 @@ struct ReadySidebarView: View {
                 Text("Edit Scene")
                     .frame(maxWidth: .infinity)
             }
+            .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
             .disabled(vm.isProcessingEdit)
 
             if !isOpenedScene {
@@ -131,6 +135,7 @@ struct ReadySidebarView: View {
                     Text("Change Settings and Redo")
                         .frame(maxWidth: .infinity)
                 }
+                .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
             }
 
             Button {
@@ -139,8 +144,8 @@ struct ReadySidebarView: View {
                 Text("New Splat")
                     .frame(maxWidth: .infinity)
             }
+            .buttonStyle(PlinthTextButtonStyle())
         }
-        .controlSize(.large)
     }
 }
 
@@ -164,8 +169,7 @@ struct InspectEditInspectorView: View {
                                 Text("Hand Off to Edit Scene")
                                     .frame(maxWidth: .infinity)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.blue)
+                            .buttonStyle(PlinthPrimaryButtonStyle())
                             .disabled(vm.isProcessingEdit)
                         }
                         Divider()
@@ -212,19 +216,19 @@ struct InspectEditInspectorView: View {
                     // Transform & Level
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Transform")
-                            .font(.headline)
+                            .font(PlinthDesign.titleFont(13))
                         HStack(spacing: 8) {
                             Button("Auto-Level") { vm.autoLevel() }.frame(maxWidth: .infinity)
                             Button("Recenter") { vm.recenter() }.frame(maxWidth: .infinity)
                         }
-                        .controlSize(.small)
+                        .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                         .disabled(!isEditing)
 
                         HStack(spacing: 8) {
                             Button("Scale 0.5×") { vm.scaleScene(0.5) }.frame(maxWidth: .infinity)
                             Button("Scale 2×") { vm.scaleScene(2.0) }.frame(maxWidth: .infinity)
                         }
-                        .controlSize(.small)
+                        .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                         .disabled(!isEditing)
 
                         HStack(spacing: 6) {
@@ -232,7 +236,7 @@ struct InspectEditInspectorView: View {
                             Button("Ry +90°") { vm.rotateScene(axis: 1, degrees: 90) }.frame(maxWidth: .infinity)
                             Button("Rz +90°") { vm.rotateScene(axis: 2, degrees: 90) }.frame(maxWidth: .infinity)
                         }
-                        .controlSize(.small)
+                        .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                         .disabled(!isEditing)
                     }
 
@@ -247,14 +251,15 @@ struct InspectEditInspectorView: View {
                             axisSlider("Y max", value: $vm.cropMaxY, range: vm.bounds.minY...(vm.bounds.maxY + pad))
                             axisSlider("Z min", value: $vm.cropMinZ, range: (vm.bounds.minZ - pad)...vm.bounds.maxZ)
                             axisSlider("Z max", value: $vm.cropMaxZ, range: vm.bounds.minZ...(vm.bounds.maxZ + pad))
-                            Picker("", selection: $vm.keepInsideBox) {
-                                Text("Keep Inside").tag(true)
-                                Text("Delete Inside").tag(false)
-                            }
-                            .pickerStyle(.segmented)
+                            PlinthSegmentedPicker(
+                                selection: $vm.keepInsideBox,
+                                items: [true, false],
+                                label: { $0 ? "Keep Inside" : "Delete Inside" },
+                                compact: true
+                            )
                             Button("Apply Box Crop") { vm.applyBoxCrop() }
                                 .frame(maxWidth: .infinity)
-                                .controlSize(.small)
+                                .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                                 .disabled(!isEditing)
                         }
                         .padding(.top, 6)
@@ -264,14 +269,15 @@ struct InspectEditInspectorView: View {
                     DisclosureGroup("Sphere Crop", isExpanded: $showSphereCrop) {
                         VStack(alignment: .leading, spacing: 6) {
                             axisSlider("Radius", value: $vm.sphereRadius, range: 0.05...max(0.5, vm.bounds.extent * 1.2))
-                            Picker("", selection: $vm.keepInsideSphere) {
-                                Text("Keep Inside").tag(true)
-                                Text("Delete Inside").tag(false)
-                            }
-                            .pickerStyle(.segmented)
+                            PlinthSegmentedPicker(
+                                selection: $vm.keepInsideSphere,
+                                items: [true, false],
+                                label: { $0 ? "Keep Inside" : "Delete Inside" },
+                                compact: true
+                            )
                             Button("Apply Sphere Crop") { vm.applySphereCrop() }
                                 .frame(maxWidth: .infinity)
-                                .controlSize(.small)
+                                .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                                 .disabled(!isEditing)
                         }
                         .padding(.top, 6)
@@ -302,7 +308,7 @@ struct InspectEditInspectorView: View {
                         )
                         Button("Decimate Scene (GPU)") { vm.decimateInPlace() }
                             .frame(maxWidth: .infinity)
-                            .controlSize(.small)
+                            .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                             .disabled(!isEditing || vm.isProcessingEdit || vm.decimateEditTarget >= vm.snapshot.aliveCount)
                     }
 
@@ -315,7 +321,7 @@ struct InspectEditInspectorView: View {
                             .frame(maxWidth: .infinity)
                             .disabled(!vm.snapshot.canRedo)
                     }
-                    .controlSize(.small)
+                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                 }
                 .padding(.trailing, 2)
             }
@@ -327,9 +333,7 @@ struct InspectEditInspectorView: View {
                 Text("Continue to Export…")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.blue)
-            .controlSize(.large)
+            .buttonStyle(PlinthPrimaryButtonStyle())
         }
     }
 

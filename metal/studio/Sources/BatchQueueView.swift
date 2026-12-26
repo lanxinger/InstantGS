@@ -13,16 +13,19 @@ struct BatchQueueView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
+            HStack(spacing: 10) {
+                PlinthLogoView(size: 28, style: .badge)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Batch Queue")
-                        .font(.title3.weight(.semibold))
+                        .font(PlinthDesign.titleFont(18))
+                        .foregroundStyle(PlinthDesign.text)
                     Text("Process multiple Plinth captures, videos, or photo folders sequentially.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(PlinthDesign.bodyFont(11))
+                        .foregroundStyle(PlinthDesign.secondaryText)
                 }
                 Spacer()
                 Button("Done") { vm.showBatchQueue = false }
+                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                     .keyboardShortcut(.cancelAction)
                     .disabled(vm.isRunningBatch)
             }
@@ -77,13 +80,13 @@ struct BatchQueueView: View {
                                 Button("Finder") {
                                     vm.revealInFinder(URL(fileURLWithPath: item.outputDir))
                                 }
-                                .controlSize(.small)
+                                .buttonStyle(PlinthToolbarButtonStyle())
                             } else if !vm.isRunningBatch {
                                 Button {
                                     vm.removeBatchItem(id: item.id)
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(PlinthDesign.secondaryText)
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -95,9 +98,12 @@ struct BatchQueueView: View {
             .frame(minHeight: 220)
             .overlay {
                 if dropTargeted {
-                    RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(Color.accentColor, lineWidth: 2)
-                        .background(Color.accentColor.opacity(0.06))
+                    RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous)
+                        .strokeBorder(PlinthDesign.purple, lineWidth: 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous)
+                                .fill(PlinthDesign.purple.opacity(0.08))
+                        )
                 }
             }
             .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
@@ -127,10 +133,12 @@ struct BatchQueueView: View {
                 Button("Add Captures…") {
                     vm.pickBatchCaptures()
                 }
+                .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                 .disabled(vm.isRunningBatch)
 
                 if !vm.batchItems.isEmpty && !vm.isRunningBatch {
                     Button("Clear") { vm.batchItems.removeAll() }
+                        .buttonStyle(PlinthTextButtonStyle())
                 }
 
                 Spacer()
@@ -139,6 +147,7 @@ struct BatchQueueView: View {
                     Button("Stop Queue", role: .destructive) {
                         vm.cancelBatchQueue()
                     }
+                    .buttonStyle(PlinthDestructiveButtonStyle(compact: true))
                 } else {
                     Button("Run Queue") {
                         vm.runBatchQueue(
@@ -149,8 +158,7 @@ struct BatchQueueView: View {
                             exportMP4: batchExportMP4
                         )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.blue)
+                    .buttonStyle(PlinthPrimaryButtonStyle(compact: true))
                     .disabled(vm.batchItems.isEmpty)
                 }
             }
@@ -163,15 +171,15 @@ struct BatchQueueView: View {
     private func statusIcon(_ st: BatchQueueItem.Status) -> some View {
         switch st {
         case .pending:
-            Image(systemName: "clock").foregroundStyle(.secondary)
+            Image(systemName: "clock").foregroundStyle(PlinthDesign.secondaryText)
         case .running:
-            ProgressView().controlSize(.small)
+            ProgressView().controlSize(.small).tint(PlinthDesign.purple)
         case .done:
-            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(PlinthDesign.success)
         case .failed:
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(PlinthDesign.coral)
         case .cancelled:
-            Image(systemName: "slash.circle").foregroundStyle(.orange)
+            Image(systemName: "slash.circle").foregroundStyle(PlinthDesign.warning)
         }
     }
 }

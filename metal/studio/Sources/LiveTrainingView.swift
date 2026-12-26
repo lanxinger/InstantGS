@@ -12,8 +12,12 @@ struct WorkingSidebarView: View {
         let activeStep = vm.isPreprocessing ? 0 : (vm.isLoadingScene ? 1 : 2)
 
         VStack(alignment: .leading, spacing: 18) {
-            Text("Making your splat")
-                .font(.title2.weight(.semibold))
+            HStack(spacing: 8) {
+                PlinthLogoView(size: 22, style: .badge)
+                Text("Making your splat")
+                    .font(PlinthDesign.titleFont(18))
+                    .foregroundStyle(PlinthDesign.text)
+            }
 
             // Gossamer-style step checklist
             VStack(alignment: .leading, spacing: 14) {
@@ -105,6 +109,7 @@ struct WorkingSidebarView: View {
                         Text(vm.isRunningTraining ? "Pause" : "Resume")
                             .frame(maxWidth: .infinity)
                     }
+                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                     .disabled(vm.isEvaluating || vm.isLoadingScene)
 
                     Button {
@@ -113,6 +118,7 @@ struct WorkingSidebarView: View {
                         Text(vm.isEvaluating ? "Evaluating…" : "Evaluate Train / Test")
                             .frame(maxWidth: .infinity)
                     }
+                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                     .disabled(vm.isEvaluating)
 
                     Button {
@@ -121,6 +127,7 @@ struct WorkingSidebarView: View {
                         Text("Export Checkpoint…")
                             .frame(maxWidth: .infinity)
                     }
+                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                     .disabled(!vm.hasScene || vm.isExporting)
                 }
 
@@ -130,9 +137,9 @@ struct WorkingSidebarView: View {
                     Text("Cancel")
                         .frame(maxWidth: .infinity)
                 }
+                .buttonStyle(PlinthDestructiveButtonStyle(compact: true))
                 .keyboardShortcut(.cancelAction)
             }
-            .controlSize(.large)
         }
         .padding(18)
         .frame(maxHeight: .infinity, alignment: .top)
@@ -143,19 +150,23 @@ struct WorkingSidebarView: View {
         let isDone = stepIndex < activeStep
         let isCurrent = stepIndex == activeStep
         VStack(alignment: .leading, spacing: 5) {
-            Label(
-                title,
-                systemImage: isDone ? "checkmark.circle.fill" : (isCurrent ? "circle.dotted" : "circle")
-            )
-            .fontWeight(isCurrent ? .semibold : .regular)
-            .foregroundStyle(isCurrent || isDone ? .primary : .secondary)
+            Label {
+                Text(title)
+                    .font(isCurrent ? PlinthDesign.bodyMediumFont(12) : PlinthDesign.bodyFont(12))
+            } icon: {
+                Image(systemName: isDone ? "checkmark.circle.fill" : (isCurrent ? "circle.dotted" : "circle"))
+                    .foregroundStyle(isDone ? PlinthDesign.success : (isCurrent ? PlinthDesign.accentText : PlinthDesign.secondaryText))
+            }
+            .foregroundStyle(isCurrent || isDone ? PlinthDesign.text : PlinthDesign.secondaryText)
 
             if isCurrent {
                 if let fraction {
                     ProgressView(value: min(max(fraction, 0), 1))
+                        .tint(PlinthDesign.purple)
                         .accessibilityLabel(title)
                 } else {
                     ProgressView()
+                        .tint(PlinthDesign.purple)
                         .controlSize(.small)
                 }
             }
@@ -180,7 +191,7 @@ struct LiveChartsStripView: View {
             chartCard("Loss") {
                 Chart(vm.metricsHistory) { s in
                     LineMark(x: .value("Iter", s.iteration), y: .value("Loss", s.loss))
-                        .foregroundStyle(Color.orange)
+                        .foregroundStyle(PlinthDesign.warning)
                         .interpolationMethod(.catmullRom)
                 }
             }
@@ -188,15 +199,15 @@ struct LiveChartsStripView: View {
                 Chart {
                     ForEach(vm.metricsHistory) { s in
                         LineMark(x: .value("Iter", s.iteration), y: .value("PSNR", s.psnr))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(PlinthDesign.purple)
                             .interpolationMethod(.catmullRom)
                     }
                     ForEach(vm.evalCurveHistory) { e in
                         LineMark(x: .value("Iter", e.iteration), y: .value("Test PSNR", e.testPSNR))
-                            .foregroundStyle(Color.green)
+                            .foregroundStyle(PlinthDesign.success)
                             .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 2]))
                         PointMark(x: .value("Iter", e.iteration), y: .value("Test PSNR", e.testPSNR))
-                            .foregroundStyle(Color.green)
+                            .foregroundStyle(PlinthDesign.success)
                             .symbolSize(18)
                     }
                 }
@@ -204,34 +215,34 @@ struct LiveChartsStripView: View {
             chartCard("Gaussians") {
                 Chart(vm.metricsHistory) { s in
                     AreaMark(x: .value("Iter", s.iteration), y: .value("Count", s.gaussians))
-                        .foregroundStyle(Color.blue.opacity(0.22))
+                        .foregroundStyle(PlinthDesign.cyan.opacity(0.20))
                     LineMark(x: .value("Iter", s.iteration), y: .value("Count", s.gaussians))
-                        .foregroundStyle(Color.blue)
+                        .foregroundStyle(PlinthDesign.cyan)
                 }
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .frame(height: 118)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(PlinthDesign.background)
     }
 
     private func chartCard<C: View>(_ title: String, @ViewBuilder chart: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
+                .font(PlinthDesign.bodyMediumFont(10.5))
+                .foregroundStyle(PlinthDesign.secondaryText)
             chart()
                 .chartXAxis(.hidden)
                 .chartYAxis {
                     AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) {
-                        AxisValueLabel().font(.system(size: 9))
+                        AxisValueLabel().font(.system(size: 9, design: .monospaced))
                     }
                 }
         }
         .padding(8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.igsCard, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.igsCardBorder, lineWidth: 1))
+        .background(PlinthDesign.card, in: RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous).strokeBorder(PlinthDesign.cardBorder, lineWidth: 1))
     }
 }

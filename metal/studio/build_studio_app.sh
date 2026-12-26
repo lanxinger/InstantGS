@@ -59,6 +59,7 @@ if [[ -n "${SHARPYUV_LIB}" && -f "${SHARPYUV_LIB}" ]]; then
 fi
 
 SWIFT_FILES=(
+    "${STUDIO_DIR}/Sources/PlinthDesign.swift"
     "${STUDIO_DIR}/Sources/StudioModels.swift"
     "${STUDIO_DIR}/Sources/QuickLookHelper.swift"
     "${STUDIO_DIR}/Sources/NativeCoreMLRunner.swift"
@@ -109,9 +110,24 @@ cp "${SRC_DIR}/metal/scripts/neural_pose.py" "${RESOURCES}/neural_pose.py"
 cp "${SRC_DIR}/metal/scripts/auto_mask.py" "${RESOURCES}/auto_mask.py"
 chmod +x "${RESOURCES}/capture_to_splat.py" "${RESOURCES}/neural_pose.py" "${RESOURCES}/auto_mask.py"
 
-if [[ -f "${BUILD_DIR}/InstantGS.app/Contents/Resources/AppIcon.icns" ]]; then
-    cp "${BUILD_DIR}/InstantGS.app/Contents/Resources/AppIcon.icns" "${RESOURCES}/AppIcon.icns"
-else
+rm -f "${RESOURCES}/AppIcon.icns" "${RESOURCES}/Plinth.icns" "${RESOURCES}/Assets.car"
+PLINTH_ICON="${STUDIO_DIR}/Resources/Plinth.icon"
+if [[ -d "${PLINTH_ICON}" ]] && xcrun --find actool >/dev/null 2>&1; then
+    TMP_ICON_PLIST="$(mktemp -t plinth_icon_plist)"
+    xcrun actool "${PLINTH_ICON}" \
+        --compile "${RESOURCES}" \
+        --output-format human-readable-text \
+        --notices --warnings --errors \
+        --output-partial-info-plist "${TMP_ICON_PLIST}" \
+        --app-icon Plinth \
+        --include-all-app-icons \
+        --enable-on-demand-resources NO \
+        --development-region en \
+        --target-device mac \
+        --minimum-deployment-target 15.0 \
+        --platform macosx >/dev/null
+    rm -f "${TMP_ICON_PLIST}"
+elif [[ -f "${PLINTH_ICON}/Assets/black_smaller.png" ]]; then
     PY_BIN=""
     for cand in "${BUILD_DIR}/venv/bin/python" "$(command -v python3 || true)"; do
         if [[ -n "${cand}" && -x "${cand}" ]] && "${cand}" -c "import PIL" >/dev/null 2>&1; then
@@ -124,43 +140,19 @@ else
         BASE_PNG="${BUILD_DIR}/_plinth_icon_1024.png"
         rm -rf "${ICONSET}"
         mkdir -p "${ICONSET}"
-        "${PY_BIN}" - "${BASE_PNG}" <<'PYEOF'
+        "${PY_BIN}" - "${PLINTH_ICON}/Assets/black_smaller.png" "${BASE_PNG}" <<'PYEOF'
 import sys
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw
 
-out = sys.argv[1]
+logo_path, out = sys.argv[1], sys.argv[2]
 N = 1024
 img = Image.new("RGBA", (N, N), (0, 0, 0, 0))
 mask = Image.new("L", (N, N), 0)
-ImageDraw.Draw(mask).rounded_rectangle((64, 64, N - 64, N - 64), radius=210, fill=255)
-base = Image.new("RGBA", (N, N), (14, 19, 26, 255))
-grad = Image.new("RGBA", (N, N), (0, 0, 0, 0))
-gd = ImageDraw.Draw(grad)
-for y in range(64, N - 64):
-    t = (y - 64) / float(N - 128)
-    gd.line([(64, y), (N - 64, y)], fill=(int(20*(1-t)+11*t), int(28*(1-t)+15*t), int(38*(1-t)+22*t), 255))
-base.alpha_composite(grad)
-img.paste(base, (0, 0), mask)
-glow = Image.new("RGBA", (N, N), (0, 0, 0, 0))
-for cx, cy, rx, ry, ang, col in [
-    (430, 470, 210, 125, -26, (72, 224, 190, 210)),
-    (595, 535, 220, 130, 28, (56, 178, 255, 195)),
-    (515, 420, 150, 95, 10, (160, 255, 225, 220)),
-    (505, 595, 170, 100, -14, (123, 233, 205, 170)),
-]:
-    layer = Image.new("RGBA", (N, N), (0, 0, 0, 0))
-    ImageDraw.Draw(layer).ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=col)
-    layer = layer.rotate(ang, center=(cx, cy), resample=Image.BICUBIC)
-    layer = layer.filter(ImageFilter.GaussianBlur(radius=42))
-    glow.alpha_composite(layer)
-core = Image.new("RGBA", (N, N), (0, 0, 0, 0))
-ImageDraw.Draw(core).ellipse((450, 450, 574, 574), fill=(235, 255, 248, 230))
-core = core.filter(ImageFilter.GaussianBlur(radius=18))
-glow.alpha_composite(core)
-img.paste(glow, (0, 0), Image.composite(glow.split()[3], Image.new("L", (N, N), 0), mask))
-rim = Image.new("RGBA", (N, N), (0, 0, 0, 0))
-ImageDraw.Draw(rim).rounded_rectangle((66, 66, N - 66, N - 66), radius=208, outline=(123, 233, 205, 95), width=6)
-img.alpha_composite(rim)
+ImageDraw.Draw(mask).rounded_rectangle((100, 100, N - 100, N - 100), radius=190, fill=255)
+bg = Image.new("RGBA", (N, N), (96, 47, 228, 255))
+img.paste(bg, (0, 0), mask)
+logo = Image.open(logo_path).convert("RGBA").resize((N - 200, N - 200), Image.LANCZOS)
+img.paste(logo, (100, 100), Image.composite(logo.split()[3], Image.new("L", logo.size, 0), mask.crop((100, 100, N - 100, N - 100))))
 img.save(out)
 PYEOF
         for sz in 16 32 128 256 512; do
@@ -168,10 +160,24 @@ PYEOF
             sz2=$((sz * 2))
             sips -z "${sz2}" "${sz2}" "${BASE_PNG}" --out "${ICONSET}/icon_${sz}x${sz}@2x.png" >/dev/null
         done
-        iconutil -c icns "${ICONSET}" -o "${RESOURCES}/AppIcon.icns"
+        iconutil -c icns "${ICONSET}" -o "${RESOURCES}/Plinth.icns"
         rm -rf "${ICONSET}" "${BASE_PNG}"
     fi
 fi
+
+if [[ -f "${PLINTH_ICON}/Assets/black_smaller.png" ]]; then
+    cp "${PLINTH_ICON}/Assets/black_smaller.png" "${RESOURCES}/PlinthLogo.png"
+fi
+
+# Optional local-only Plinth commercial fonts (never committed to the public repo).
+FONT_SRC="${PLINTH_FONTS_DIR:-/Users/markus/GIT/plinth/Shared/Resources/LicencedFont}"
+for font_file in \
+    "${FONT_SRC}/MintGrotesk/Mint-Grotesk-Bold-V131.otf" \
+    "${FONT_SRC}/Maison Mono Regular/MaisonMonoRegular.otf"; do
+    if [[ -f "${font_file}" ]]; then
+        cp "${font_file}" "${RESOURCES}/$(basename "${font_file}")"
+    fi
+done
 
 codesign --force --deep --sign - "${APP}"
 echo "Built and signed ${APP}"

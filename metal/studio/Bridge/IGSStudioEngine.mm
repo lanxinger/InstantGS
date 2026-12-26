@@ -3575,7 +3575,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     rpd.colorAttachments[0].texture = texture;
     rpd.colorAttachments[0].loadAction = clearBG ? MTLLoadActionClear : MTLLoadActionLoad;
     rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.05, 0.06, 0.08, 1.0);
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(14.0 / 255.0, 19.0 / 255.0, 20.0 / 255.0, 1.0);
     rpd.depthAttachment.texture = _overlayDepthTex;
     rpd.depthAttachment.loadAction = MTLLoadActionClear;
     rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
