@@ -1191,6 +1191,12 @@ CamOptSpec build_cam_opt_spec(const CameraRec& cam, bool refine_pp, bool freeze_
     return spec;
 }
 
+inline bool is_refine_cancelled(const SfmRefineOptions& opts) {
+    if (opts.cancel_flag && opts.cancel_flag->load(std::memory_order_relaxed)) return true;
+    if (opts.should_cancel && opts.should_cancel()) return true;
+    return false;
+}
+
 double compute_mean_reproj(
     const std::vector<CameraRec>& cams,
     const std::vector<ImageRec>& imgs,
@@ -1356,7 +1362,7 @@ void run_schur_ba(
     std::vector<PtCache> pt_cache(P);
 
     for (uint32_t it = 0; it < max_iters; ++it) {
-        if (opts.cancel_flag && opts.cancel_flag->load(std::memory_order_relaxed)) return;
+        if (is_refine_cancelled(opts)) return;
         std::fill(S.begin(), S.end(), 0.0);
         std::fill(b.begin(), b.end(), 0.0);
 
@@ -1686,7 +1692,7 @@ SfmRefineResult refine_colmap_sparse_model(
         }
 
         for (size_t m = 0; m < imgs.size(); ++m) {
-            if (opts.cancel_flag && opts.cancel_flag->load(std::memory_order_relaxed)) {
+            if (is_refine_cancelled(opts)) {
                 res.message = "Cancelled";
                 return res;
             }
@@ -1954,7 +1960,8 @@ SfmRefineResult refine_colmap_sparse_model(
     res.num_cameras = cams.size();
     res.num_images = imgs.size();
     res.num_points = pts.size();
-    res.mean_reproj_after = compute_mean_reproj(cams, imgs, pts, cam_map, pt_map);
+    size_t obs_after = 0;
+    res.mean_reproj_after = compute_mean_reproj(cams, imgs, pts, cam_map, pt_map, &obs_after);
 
     // Compute max principal point shift vs original cameras
     std::unordered_map<int32_t, const CameraRec*> orig_map;
@@ -1972,8 +1979,16 @@ SfmRefineResult refine_colmap_sparse_model(
         res.max_pp_shift_px = std::max(res.max_pp_shift_px, shift);
     }
 
-    if (opts.cancel_flag && opts.cancel_flag->load(std::memory_order_relaxed)) {
+    if (is_refine_cancelled(opts)) {
         res.message = "Cancelled";
+        return res;
+    }
+
+    const bool usable = (!pts.empty() && obs_after >= 2u);
+    if (!usable) {
+        res.ok = false;
+        res.modified = false;
+        res.message = "Refinement discarded: no surviving 3D observations";
         return res;
     }
 

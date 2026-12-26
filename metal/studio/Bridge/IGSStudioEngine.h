@@ -175,6 +175,11 @@ NS_ASSUME_NONNULL_BEGIN
                                                refinePrincipalPoint:(BOOL)refinePP
                                                           poseRetry:(BOOL)poseRetry
                                                               error:(NSError * _Nullable * _Nullable)error;
++ (nullable NSDictionary<NSString *, id> *)refineColmapSparseAtPath:(NSString *)workDir
+                                               refinePrincipalPoint:(BOOL)refinePP
+                                                          poseRetry:(BOOL)poseRetry
+                                                       shouldCancel:(BOOL (^ _Nullable)(void))shouldCancel
+                                                              error:(NSError * _Nullable * _Nullable)error;
 + (BOOL)writeNpyFloat32:(NSData *)floatData
                   width:(uint32_t)width
                  height:(uint32_t)height

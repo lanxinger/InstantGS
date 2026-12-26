@@ -1512,6 +1512,18 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
                                                refinePrincipalPoint:(BOOL)refinePP
                                                           poseRetry:(BOOL)poseRetry
                                                               error:(NSError * _Nullable * _Nullable)error {
+    return [self refineColmapSparseAtPath:workDir
+                     refinePrincipalPoint:refinePP
+                                poseRetry:poseRetry
+                             shouldCancel:nil
+                                    error:error];
+}
+
++ (nullable NSDictionary<NSString *, id> *)refineColmapSparseAtPath:(NSString *)workDir
+                                               refinePrincipalPoint:(BOOL)refinePP
+                                                          poseRetry:(BOOL)poseRetry
+                                                       shouldCancel:(BOOL (^ _Nullable)(void))shouldCancel
+                                                              error:(NSError * _Nullable * _Nullable)error {
     try {
         if (!workDir || workDir.length == 0) {
             set_error(error, 32, "Empty work directory for SfM refinement.");
@@ -1531,6 +1543,10 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         igs_metal::SfmRefineOptions ropts;
         ropts.refine_principal_point = (refinePP == YES);
         ropts.pose_retry = (poseRetry == YES);
+        if (shouldCancel) {
+            BOOL (^cancelBlock)(void) = [shouldCancel copy];
+            ropts.should_cancel = [cancelBlock]() { return cancelBlock() == YES; };
+        }
         const auto rr = igs_metal::refine_colmap_sparse_model(sparseDir.string(), ropts);
         if (!rr.ok) {
             set_error(error, 34, rr.message.empty() ? "COLMAP sparse refinement failed." : rr.message);

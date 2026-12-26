@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace igs_metal {
@@ -17,6 +18,7 @@ struct SfmRefineOptions {
     double huber_delta_px = 2.0;
     double max_pp_shift_frac = 0.12;
     const std::atomic<bool>* cancel_flag = nullptr;
+    std::function<bool()> should_cancel;
 };
 
 struct SfmRefineResult {

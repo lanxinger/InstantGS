@@ -495,7 +495,35 @@ bool test_sfm_refine_pp_and_pose_retry() {
     }
     fs::remove_all(dir_clean, ec);
 
-    std::printf("  PASS: shared & per-image (cx, cy) BA + P3P retry + track-preservation + cancel OK (per-img cams=%zu, reproj=%.4fpx)\n",
+    // Regression check (PR #33 P2): pruning all observations must reject the result rather than writing empty points3D.
+    const fs::path dir_empty = fs::temp_directory_path() / "plinth_wave25_empty_after_prune";
+    fs::remove_all(dir_empty, ec);
+    fs::create_directories(dir_empty);
+    {
+        std::ofstream f(dir_empty / "cameras.txt");
+        f << "1 PINHOLE 640 480 500 500 320 240\n";
+    }
+    {
+        std::ofstream f(dir_empty / "images.txt");
+        f << "1 1 0 0 0 0 0 3 1 a.jpg\n330 240 1\n";
+        f << "2 1 0 0 0 0.5 0 3 1 b.jpg\n413.333333 240 1\n";
+    }
+    {
+        std::ofstream f(dir_empty / "points3D.txt");
+        f << "1 0 0 0 200 200 200 10.0 1 0 2 0\n";
+    }
+    igs_metal::SfmRefineOptions e_opts;
+    e_opts.pose_retry = true;
+    e_opts.refine_principal_point = false;
+    e_opts.max_ba_iters = 0;
+    const auto r_empty = igs_metal::refine_colmap_sparse_model(dir_empty.string(), e_opts);
+    if (r_empty.ok || r_empty.modified) {
+        std::cerr << "  FAIL: refinement accepted empty post-prune model (ok=" << r_empty.ok << " mod=" << r_empty.modified << ")\n";
+        return false;
+    }
+    fs::remove_all(dir_empty, ec);
+
+    std::printf("  PASS: shared & per-image (cx, cy) BA + P3P retry + track-preservation + empty-reject + cancel OK (per-img cams=%zu, reproj=%.4fpx)\n",
                 rr_pi.num_cameras, rr_pi.mean_reproj_after);
     return true;
 }

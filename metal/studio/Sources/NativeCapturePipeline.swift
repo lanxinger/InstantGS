@@ -1194,19 +1194,26 @@ enum NativeCapturePipeline {
         onSparseSnapshot?(sparse0, imgDir, false)
 
         if refinePP || poseRetry {
+            if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
             onStatus("Refining (cx, cy) & outlier poses…")
             onProgress?("refining", 0, 1)
-            if let rr = try? IGSStudioEngine.refineColmapSparse(atPath: workDir.path, refinePrincipalPoint: refinePP, poseRetry: poseRetry) {
+            if let rr = try? IGSStudioEngine.refineColmapSparse(
+                atPath: workDir.path,
+                refinePrincipalPoint: refinePP,
+                poseRetry: poseRetry,
+                shouldCancel: { cancelToken.isCancelled }
+            ) {
                 onLog(String(format: "[native] SfM refine: retried=%@ recovered=%@ pruned=%@ reproj=%.3f->%.3f max_pp=%.2fpx",
                              "\(rr["retried_cameras"] ?? 0)", "\(rr["recovered_cameras"] ?? 0)",
                              "\(rr["pruned_observations"] ?? 0)",
                              (rr["mean_reproj_before"] as? Double) ?? 0.0,
                              (rr["mean_reproj_after"] as? Double) ?? 0.0,
                              (rr["max_pp_shift_px"] as? Double) ?? 0.0))
-                if (rr["modified"] as? Bool) == true {
+                if (rr["modified"] as? Bool) == true && !cancelToken.isCancelled {
                     onSparseSnapshot?(sparse0, imgDir, false)
                 }
             }
+            if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
             onProgress?("refining", 1, 1)
         }
         return (reg, usedVisionPairs ? (tag + "+VisionPairs") : tag, minDistByName)
