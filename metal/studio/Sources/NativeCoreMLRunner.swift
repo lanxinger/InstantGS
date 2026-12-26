@@ -569,37 +569,43 @@ enum NativeCoreMLRunner {
                     }
                     do {
                         try fm.moveItem(at: bundleDir, to: installURL)
+                        onProgress(0.95, "Verifying \(kind.displayName) on Apple Silicon…")
+                        let relHead = installURL.appendingPathComponent("VGGTMu_RelHead.mlpackage", isDirectory: true)
+                        var lastCompileErr: Error?
+                        var compiledOK = false
+                        for cu in kind.preferredComputeOrder {
+                            do {
+                                _ = try NativeCoreMLRunner.loadCompiledModel(at: relHead, computeUnits: cu)
+                                compiledOK = true
+                                break
+                            } catch {
+                                lastCompileErr = error
+                            }
+                        }
+                        if !compiledOK {
+                            throw lastCompileErr ?? NativeCoreMLError.message("Failed verifying \(kind.displayName).")
+                        }
+                        let licDir = modelsDir.appendingPathComponent(kind.licenseDirName, isDirectory: true)
+                        try? fm.removeItem(at: licDir)
+                        if !licenseFiles.isEmpty {
+                            try fm.createDirectory(at: licDir, withIntermediateDirectories: true)
+                            for lf in licenseFiles {
+                                let installedLF = installURL.appendingPathComponent(lf.lastPathComponent)
+                                let dst = licDir.appendingPathComponent(lf.lastPathComponent)
+                                if fm.fileExists(atPath: installedLF.path) {
+                                    try? fm.copyItem(at: installedLF, to: dst)
+                                }
+                            }
+                        }
                         if hadOld { try? fm.removeItem(at: backupURL) }
                     } catch {
-                        if hadOld && !fm.fileExists(atPath: installURL.path) {
+                        if fm.fileExists(atPath: installURL.path) {
+                            try? fm.removeItem(at: installURL)
+                        }
+                        if hadOld && fm.fileExists(atPath: backupURL.path) {
                             try? fm.moveItem(at: backupURL, to: installURL)
                         }
                         throw error
-                    }
-                    let licDir = modelsDir.appendingPathComponent(kind.licenseDirName, isDirectory: true)
-                    try? fm.removeItem(at: licDir)
-                    if !licenseFiles.isEmpty {
-                        try fm.createDirectory(at: licDir, withIntermediateDirectories: true)
-                        for lf in licenseFiles {
-                            let dst = licDir.appendingPathComponent(lf.lastPathComponent)
-                            try? fm.copyItem(at: lf, to: dst)
-                        }
-                    }
-                    onProgress(0.95, "Verifying \(kind.displayName) on Apple Silicon…")
-                    let relHead = installURL.appendingPathComponent("VGGTMu_RelHead.mlpackage", isDirectory: true)
-                    var lastCompileErr: Error?
-                    var compiledOK = false
-                    for cu in kind.preferredComputeOrder {
-                        do {
-                            _ = try NativeCoreMLRunner.loadCompiledModel(at: relHead, computeUnits: cu)
-                            compiledOK = true
-                            break
-                        } catch {
-                            lastCompileErr = error
-                        }
-                    }
-                    if !compiledOK {
-                        throw lastCompileErr ?? NativeCoreMLError.message("Failed verifying \(kind.displayName).")
                     }
                     onProgress(1.0, "\(kind.displayName) ready")
                     finish(.success(installURL), session: session)
