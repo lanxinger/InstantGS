@@ -989,6 +989,16 @@ void populate_transforms_probe(
             if ([frames isKindOfClass:[NSArray class]]) {
                 NSArray* arr = (NSArray*)frames;
                 res.viewCount = static_cast<NSInteger>(arr.count);
+                if (!res.hasMasks) {
+                    for (id item in arr) {
+                        if (![item isKindOfClass:[NSDictionary class]]) continue;
+                        id mp = ((NSDictionary*)item)[@"mask_path"];
+                        if ([mp isKindOfClass:[NSString class]] && [(NSString*)mp length] > 0) {
+                            res.hasMasks = YES;
+                            break;
+                        }
+                    }
+                }
                 const size_t want = std::min<size_t>(arr.count, 512);
                 for (size_t i = 0; i < want; ++i) {
                     const size_t idx = (want == 1) ? 0 : (i * (arr.count - 1)) / (want - 1);

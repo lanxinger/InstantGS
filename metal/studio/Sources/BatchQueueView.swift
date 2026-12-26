@@ -5,7 +5,8 @@ import UniformTypeIdentifiers
 struct BatchQueueView: View {
     @ObservedObject var vm: StudioViewModel
     @State private var dropTargeted = false
-    @State private var batchPreset: TrainingPreset = .balanced3DGS
+    @State private var batchCaptureMode: CaptureMode = .object
+    @State private var batchPreset: TrainingPreset = .standard
     @State private var batchTurntable = false
     @State private var batchExportSOG = true
     @State private var batchExportUSDZ = true
@@ -32,19 +33,43 @@ struct BatchQueueView: View {
 
             Divider()
 
-            HStack(spacing: 12) {
-                Picker("Preset", selection: $batchPreset) {
-                    ForEach(TrainingPreset.allCases) { p in
-                        Text(p.title).tag(p)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 12) {
+                    PlinthSegmentedPicker(
+                        selection: $batchCaptureMode,
+                        items: Array(CaptureMode.allCases),
+                        label: { $0.title },
+                        compact: true
+                    )
+                    .frame(width: 200)
+                    .onChange(of: batchCaptureMode) { _, mode in
+                        if mode == .environment { batchTurntable = false }
+                    }
+
+                    PlinthSegmentedPicker(
+                        selection: $batchPreset,
+                        items: Array(TrainingPreset.allCases),
+                        label: { $0.title },
+                        compact: true
+                    )
+                    .frame(width: 270)
+
+                    Spacer()
+
+                    if batchCaptureMode == .object {
+                        Toggle("Turntable", isOn: $batchTurntable)
+                            .font(.caption)
                     }
                 }
-                .frame(maxWidth: 210)
-                Toggle("Turntable", isOn: $batchTurntable)
-                Toggle("SOG v3", isOn: $batchExportSOG)
-                Toggle("USDZ", isOn: $batchExportUSDZ)
-                Toggle("360° MP4", isOn: $batchExportMP4)
+
+                HStack(spacing: 14) {
+                    Toggle("SOG v3", isOn: $batchExportSOG)
+                    Toggle("USDZ", isOn: $batchExportUSDZ)
+                    Toggle("360° MP4", isOn: $batchExportMP4)
+                    Spacer()
+                }
+                .font(.caption)
             }
-            .font(.caption)
             .disabled(vm.isRunningBatch)
 
             List {
@@ -151,6 +176,7 @@ struct BatchQueueView: View {
                 } else {
                     Button("Run Queue") {
                         vm.runBatchQueue(
+                            captureMode: batchCaptureMode,
                             preset: batchPreset,
                             turntable: batchTurntable,
                             exportSOG: batchExportSOG,
