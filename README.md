@@ -88,15 +88,17 @@ open build/InstantGSStudio.app
 
 ### One-command capture pipeline (`capture_to_splat.py`)
 
+Exports `.ply`, `.splat`, `.spz`, `.sog` (v3), and `.usdz` by default (pass `--no-sog` or `--no-usdz` to skip):
+
 ```bash
 # Plinth iOS HEIC folder (auto-extracts embedded depth & gravity, runs Metal SfM, trains)
-python3 metal/scripts/capture_to_splat.py /path/to/heic_capture --out ./out/object --export-sog --export-usdz
+python3 metal/scripts/capture_to_splat.py /path/to/heic_capture --out ./out/object
 
 # Plinth ARQuickScan.json with Metal SIFT known-pose BA refinement
-python3 metal/scripts/capture_to_splat.py /path/to/quickscan --out ./out/scan --refine-arquickscan --export-sog
+python3 metal/scripts/capture_to_splat.py /path/to/quickscan --out ./out/scan --refine-arquickscan
 
 # Walkthrough video (extracts sharp frames, runs SfM + optional DA3 mono-depth)
-python3 metal/scripts/capture_to_splat.py /path/to/walkthrough.mov --out ./out/video --video-fps 2 --export-sog
+python3 metal/scripts/capture_to_splat.py /path/to/walkthrough.mov --out ./out/video --video-fps 2
 ```
 
 ### Training CLI (`instantgs-train`)
